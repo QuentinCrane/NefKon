@@ -63,7 +63,7 @@ impl Workspace {
         }
         let next = ctx.input_mut(|i| {
             let ctrl = egui::Modifiers::COMMAND;
-            if i.consume_key(ctrl, Key::Num0) {
+            if (i.modifiers.shift || self.selected.is_none()) && i.consume_key(ctrl, Key::Num0) {
                 Some(100)
             } else if i.consume_key(ctrl, Key::Plus) || i.consume_key(ctrl, Key::Equals) {
                 Some(step(self.ui_scale, true))
@@ -82,7 +82,7 @@ impl Workspace {
         let title = format!("界面 {}%", self.ui_scale);
         ui.menu_button(title, |ui| self.scale_choices(ui))
             .response
-            .on_hover_text("缩放菜单、文字和控件    Ctrl + / −    Ctrl + 0 恢复 100%");
+            .on_hover_text("缩放菜单、文字和控件    Ctrl + / −    Ctrl + Shift + 0 恢复 100%");
         if let Some(error) = &self.ui_scale_error {
             ui.colored_label(GOLD, "未保存").on_hover_text(error);
         }
@@ -96,7 +96,7 @@ impl Workspace {
             .show(ui, |ui| {
                 for percent in STEPS {
                     let label = match percent {
-                        100 => "100%    Ctrl+0".to_owned(),
+                        100 => "100%    Ctrl+Shift+0".to_owned(),
                         125 => "125%    推荐".to_owned(),
                         _ => format!("{percent}%"),
                     };

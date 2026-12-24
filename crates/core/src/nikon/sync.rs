@@ -1,4 +1,4 @@
-//! Per-user exposure agreements for existing, verified NX Studio sidecars.
+//! Per-user field agreements for existing, verified NX Studio sidecars.
 //! A photo directory alone must never grant permission to automatically write.
 use super::*;
 use crate::recipe;
@@ -32,12 +32,74 @@ pub enum Direction {
     SendLocal,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Scope {
+    #[default]
+    Exposure,
+    Selection,
+    Both,
+}
+impl Scope {
+    pub fn exposure(self) -> bool {
+        self != Self::Selection
+    }
+    pub fn selection(self) -> bool {
+        self != Self::Exposure
+    }
+    fn legacy(&self) -> bool {
+        *self == Self::Exposure
+    }
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Exposure => "仅曝光",
+            Self::Selection => "仅评级和标签",
+            Self::Both => "曝光、评级和标签",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Values {
+    pub(super) hundredths: i16,
+    pub(super) marks: Option<Marks>,
+}
+impl Values {
+    fn from_edits(scope: Scope, edit: &Edits) -> Result<Self> {
+        let hundredths = if scope.exposure() {
+            if edit.bypass || edit.disabled_groups & 4 != 0 {
+                return Err("请先启用曝光调整".into());
+            }
+            hundredths(edit.ev)?
+        } else {
+            0
+        };
+        let marks = scope.selection().then(|| Marks::from_edits(edit));
+        if let Some(m) = marks {
+            m.validate()?;
+        }
+        Ok(Self { hundredths, marks })
+    }
+    fn apply(self, scope: Scope, mut edit: Edits) -> Result<Edits> {
+        if scope.exposure() {
+            edit.ev = self.hundredths as f32 / 100.;
+        }
+        if let Some(m) = self.marks {
+            edit.rating = m.rating;
+            edit.label = m.label;
+        }
+        edit.validate()?;
+        Ok(edit)
+    }
+}
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
 #[serde(deny_unknown_fields)]
 struct Agreement {
     version: u8,
     photo: String,
-    // Fingerprint the exact packet with a fixed placeholder gain.
+    #[serde(default, skip_serializing_if = "Scope::legacy")]
+    scope: Scope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    marks: Option<Marks>,
+    // Exact fingerprint with just the agreed fields neutralized.
     other_fields: String,
     hundredths: i16,
 }
@@ -142,20 +204,67 @@ pub fn unlink(root: &Path, photo: &Path) -> Result<()> {
     Ok(())
 }
 
-fn classify(base: Option<&Agreement>, current: &Agreement, local: i16) -> State {
+impl Agreement {
+    fn values(&self) -> Values {
+        Values {
+            hundredths: self.hundredths,
+            marks: self.marks,
+        }
+    }
+    fn valid(&self) -> bool {
+        self.version == if self.scope.selection() { 2 } else { 1 }
+            && self.scope.selection() == self.marks.is_some()
+            && self.marks.is_none_or(|m| m.validate().is_ok())
+            && (-500..=500).contains(&self.hundredths)
+            && (self.scope.exposure() || self.hundredths == 0)
+    }
+}
+fn classify(base: Option<&Agreement>, current: &Agreement, local: Values) -> State {
     let Some(old) = base else {
         return State::Unlinked;
     };
-    if current.other_fields != old.other_fields {
+    if old.scope != current.scope || old.other_fields != current.other_fields {
         State::OtherChanges
-    } else if local == current.hundredths {
+    } else if local == current.values() {
         State::Equal
-    } else if local == old.hundredths {
+    } else if local == old.values() {
         State::Incoming
-    } else if current.hundredths == old.hundredths {
+    } else if current.values() == old.values() {
         State::Outgoing
     } else {
         State::Conflict
+    }
+}
+
+// Normalize every agreed field for fingerprints. For real writes, keep
+// the exact spelling of an unchanged Gain, including NX's rounding residue.
+pub(super) fn replacement(
+    snapshot: &Snapshot,
+    scope: Scope,
+    current: Values,
+    desired: Values,
+) -> Result<String> {
+    if scope == Scope::Both && current.hundredths == desired.hundredths {
+        return snapshot.with_marks(desired.marks.ok_or("缺少选片记录")?);
+    }
+    patch(snapshot, scope, desired)
+}
+
+fn patch(snapshot: &Snapshot, scope: Scope, values: Values) -> Result<String> {
+    let xml = if scope.exposure() {
+        snapshot.exposure_packet(values.hundredths as f32 / 100.)?
+    } else {
+        snapshot.xml.clone()
+    };
+    if let Some(m) = values.marks {
+        Snapshot {
+            path: snapshot.path.clone(),
+            fields: parse(&xml)?,
+            xml,
+        }
+        .with_marks(m)
+    } else {
+        Ok(xml)
     }
 }
 
@@ -166,15 +275,26 @@ pub struct Plan {
     previous: Option<Agreement>,
     current: Agreement,
     local: Edits,
+    local_values: Values,
     packet_hash: String,
 }
 pub struct Saved {
+    pub scope: Scope,
     pub recipe: recipe::Snapshot,
     pub edits: Edits,
     pub backup: Option<PathBuf>,
 }
 impl Plan {
     pub fn inspect(root: &Path, photo: &Path, local: Edits, snapshot: &Snapshot) -> Result<Self> {
+        Self::inspect_scope(root, photo, local, snapshot, None)
+    }
+    pub fn inspect_scope(
+        root: &Path,
+        photo: &Path,
+        local: Edits,
+        snapshot: &Snapshot,
+        requested: Option<Scope>,
+    ) -> Result<Self> {
         if !photo
             .extension()
             .is_some_and(|v| v.eq_ignore_ascii_case("nef"))
@@ -187,19 +307,49 @@ impl Plan {
             return Err("仅支持已验证的 Z30 NEF 和原位旁文件".into());
         }
         local.validate()?;
-        if local.bypass || local.disabled_groups & 4 != 0 {
-            return Err("请先启用曝光调整".into());
-        }
-        hundredths(local.ev)?;
-        let gain = hundredths(snapshot.fields.exposure_ev.ok_or("没有已启用的曝光值")?)?;
-        let other_fields = digest(snapshot.exposure_packet(0.)?.as_bytes());
         let previous: Option<Agreement> = bounded(&record(root, photo)?)?
             .as_deref()
             .map(toml::from_str)
             .transpose()?;
+        let scope = previous
+            .as_ref()
+            .map(|old| old.scope)
+            .or(requested)
+            .unwrap_or_else(|| {
+                if snapshot.fields.exposure_ev.is_some() {
+                    Scope::Exposure
+                } else {
+                    Scope::Selection
+                }
+            });
+        if requested.is_some_and(|v| v != scope) {
+            return Err("请先解除原有关联，再更改同步范围".into());
+        }
+        let local_values = Values::from_edits(scope, &local)?;
+        let gain = if scope.exposure() {
+            hundredths(snapshot.fields.exposure_ev.ok_or("没有已启用的曝光值")?)?
+        } else {
+            0
+        };
+        let marks = if scope.selection() {
+            Some(snapshot.marks()?)
+        } else {
+            None
+        };
+        let other_fields = digest(
+            patch(
+                snapshot,
+                scope,
+                Values {
+                    hundredths: 0,
+                    marks: marks.map(|_| Marks::default()),
+                },
+            )?
+            .as_bytes(),
+        );
         let hash = identity(photo)?;
         if let Some(old) = &previous
-            && (old.version != 1 || old.photo != hash || !(-500..=500).contains(&old.hundredths))
+            && (!old.valid() || old.photo != hash)
         {
             return Err("照片内容或同步记录已变化，保留两端数据".into());
         }
@@ -208,27 +358,41 @@ impl Plan {
             photo: photo.to_owned(),
             previous,
             current: Agreement {
-                version: 1,
+                version: if scope.selection() { 2 } else { 1 },
+                scope,
+                marks,
                 photo: hash,
                 other_fields,
                 hundredths: gain,
             },
             local,
+            local_values,
             packet_hash: digest(snapshot.xml.as_bytes()),
         })
     }
+    pub fn scope(&self) -> Scope {
+        self.current.scope
+    }
     pub fn state(&self) -> State {
-        classify(
-            self.previous.as_ref(),
-            &self.current,
-            (self.local.ev * 100.).round() as i16,
-        )
+        classify(self.previous.as_ref(), &self.current, self.local_values)
+    }
+    pub fn same(&self) -> bool {
+        self.local_values == self.current.values()
+    }
+    pub fn unchanged(&self) -> bool {
+        self.previous.as_ref() == Some(&self.current)
     }
     pub fn previous_ev(&self) -> Option<f32> {
-        self.previous.as_ref().map(|a| a.hundredths as f32 / 100.)
+        self.previous
+            .as_ref()
+            .filter(|a| a.scope.exposure())
+            .map(|a| a.hundredths as f32 / 100.)
     }
-    pub fn current_ev(&self) -> f32 {
-        self.current.hundredths as f32 / 100.
+    pub fn previous_marks(&self) -> Option<Marks> {
+        self.previous.as_ref()?.marks
+    }
+    pub fn current_marks(&self) -> Option<Marks> {
+        self.current.marks
     }
     pub fn commit(
         &self,
@@ -247,7 +411,7 @@ impl Plan {
                         | (State::Equal, _)
                 ))
         {
-            return Err("须先人工核对两端曝光".into());
+            return Err("须先人工核对两端记录".into());
         }
         // Allow reading but refuse concurrent in-place writers. The packet
         // must still be renameable for the final same-directory replacement.
@@ -265,7 +429,14 @@ impl Plan {
                     .open(&snapshot.path)?,
             )
         };
-        if Self::inspect(&self.root, &self.photo, self.local, snapshot)? != *self {
+        if Self::inspect_scope(
+            &self.root,
+            &self.photo,
+            self.local,
+            snapshot,
+            Some(self.scope()),
+        )? != *self
+        {
             return Err("同步基准已改变，请重新核对".into());
         }
         snapshot.check_current()?;
@@ -274,17 +445,17 @@ impl Plan {
         if automatic && existing != Some(self.local) {
             return Err("本地配方已变化或丢失".into());
         }
-        let mut edits = self.local;
-        if direction == Direction::TakeNikon {
-            edits.ev = self.current_ev();
-        }
-        let value = hundredths(edits.ev)?;
+        let edits = match direction {
+            Direction::TakeNikon => self.current.values().apply(self.scope(), self.local)?,
+            Direction::SendLocal => self.local,
+        };
+        let value = Values::from_edits(self.scope(), &edits)?;
         let mut backup = None;
-        let replacement = if value != self.current.hundredths {
+        let replacement = if value != self.current.values() {
             if fs::metadata(&snapshot.path)?.permissions().readonly() {
                 return Err("尼康记录为只读，解除只读后可按 Ctrl+S 重试".into());
             }
-            let xml = snapshot.exposure_packet(value as f32 / 100.)?;
+            let xml = replacement(snapshot, self.scope(), self.current.values(), value)?;
             let folder = self.root.join("backups").join(&self.current.photo);
             fs::create_dir_all(&folder)?;
             let path = folder.join(format!("{}.nksc", self.packet_hash));
@@ -324,16 +495,19 @@ impl Plan {
             }
         }
         let agreement = Agreement {
-            version: 1,
+            version: self.current.version,
+            scope: self.scope(),
+            marks: value.marks,
             photo: self.current.photo.clone(),
             other_fields: self.current.other_fields.clone(),
-            hundredths: value,
+            hundredths: value.hundredths,
         };
         write_settings(
             &record(&self.root, &self.photo)?,
             &toml::to_string(&agreement)?,
         )?;
         Ok(Saved {
+            scope: self.scope(),
             recipe: saved,
             edits,
             backup,
@@ -348,21 +522,89 @@ mod tests {
         Agreement {
             version: 1,
             photo: "photo".into(),
+            scope: Scope::Exposure,
+            marks: None,
             other_fields: "fields".into(),
             hundredths: value,
         }
     }
     #[test]
+    fn legacy_permissions_stay_exposure_only() {
+        let raw = "version = 1\nphoto = 'photo'\nother_fields = 'fields'\nhundredths = 100\n";
+        let mut agreement: Agreement = toml::from_str(raw).unwrap();
+        assert_eq!(agreement, base(100));
+        assert!(agreement.valid());
+        assert!(!toml::to_string(&agreement).unwrap().contains("scope"));
+        agreement.scope = Scope::Both;
+        assert!(!agreement.valid());
+        agreement.marks = Some(Marks::default());
+        assert!(!agreement.valid());
+        agreement.version = 2;
+        assert!(agreement.valid());
+        agreement.scope = Scope::Selection;
+        assert!(!agreement.valid());
+        agreement.hundredths = 0;
+        assert!(agreement.valid());
+        agreement.marks.as_mut().unwrap().rating = -1;
+        assert!(!agreement.valid());
+        let rejected = Edits {
+            rating: -1,
+            ..Default::default()
+        };
+        assert!(Values::from_edits(Scope::Selection, &rejected).is_err());
+        assert!(Values::from_edits(Scope::Exposure, &rejected).is_ok());
+    }
+
+    #[test]
+    fn selection_conflicts_include_clears_and_disjoint_edits() {
+        for scope in [Scope::Selection, Scope::Both] {
+            let record = |rating, label| Agreement {
+                scope,
+                version: 2,
+                marks: Some(Marks { rating, label }),
+                ..base(0)
+            };
+            let old = record(3, 1);
+            let remote = record(0, 0);
+            let local = record(3, 8).values();
+            assert_eq!(classify(Some(&old), &remote, old.values()), State::Incoming);
+            assert_eq!(classify(Some(&old), &old, local), State::Outgoing);
+            assert_eq!(classify(Some(&old), &remote, remote.values()), State::Equal);
+            assert_eq!(classify(Some(&old), &remote, local), State::Conflict);
+            assert_eq!(classify(Some(&old), &record(2, 1), local), State::Conflict);
+            let edit = Edits {
+                rating: 3,
+                label: 1,
+                ev: 0.25,
+                saturation: 0.5,
+                ..Default::default()
+            };
+            let taken = remote.values().apply(scope, edit).unwrap();
+            assert_eq!((taken.rating, taken.label, taken.saturation), (0, 0, 0.5));
+            assert_eq!(taken.ev, if scope == Scope::Selection { 0.25 } else { 0. });
+        }
+    }
+    #[test]
     fn three_way_direction_and_foreign_metadata() {
+        fn check(base: Option<&Agreement>, current: &Agreement, ev: i16) -> State {
+            classify(
+                base,
+                current,
+                Values {
+                    hundredths: ev,
+                    marks: None,
+                },
+            )
+        }
         let b = base(100);
         let old = Some(&b);
-        assert_eq!(classify(None, &b, 100), State::Unlinked);
-        assert_eq!(classify(old, &b, 50), State::Outgoing);
-        assert_eq!(classify(old, &base(75), 100), State::Incoming);
-        assert_eq!(classify(old, &base(75), 75), State::Equal);
-        assert_eq!(classify(old, &base(75), 50), State::Conflict);
+        assert_eq!(check(None, &b, 100), State::Unlinked);
+        assert_eq!(check(old, &b, 50), State::Outgoing);
+        assert_eq!(check(old, &base(75), 100), State::Incoming);
+        assert_eq!(check(old, &base(75), 75), State::Equal);
+        assert_eq!(check(old, &base(75), 50), State::Conflict);
         assert_eq!(
-            classify(
+            check(
                 old,
                 &Agreement {
                     other_fields: "new".into(),

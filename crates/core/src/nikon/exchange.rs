@@ -1,10 +1,43 @@
-//! Exchange only the enabled exposure on a new NEF/sidecar pair.
-//! Preserve the original byte stream outside the single numeric leaf.
+//! Exchange one verified group on a new NEF/sidecar pair.
+//! Preserve the original byte stream outside the corresponding value.
 use super::*;
 use std::{fs, io::Write, path::PathBuf};
 
 const SDC: &str = "http://ns.nikon.com/sdc/1.0/";
 
+pub(super) fn verified_container<'a, 'input>(
+    doc: &'a Document<'input>,
+    xml: &str,
+) -> Result<Node<'a, 'input>> {
+    let find = |ns: &str, tag: &str| -> Result<Node<'_, '_>> {
+        unique(doc.descendants().filter(|n| n.has_tag_name((ns, tag))))?
+            .ok_or_else(|| "missing sidecar field".into())
+    };
+    let edits = find(NINE, "NineEdits")?;
+    let container = edits.parent_element().ok_or("missing edit container")?;
+    if !container.has_tag_name((RDF, "Description"))
+        || edits.children().count() != 1
+        || !xml.trim_end().ends_with("<?xpacket end=\"w\"?>")
+    {
+        return Err("unexpected or read-only packet".into());
+    }
+    for (ns, key, value) in [
+        (SDC, "about", "nikon sidecar/1.0"),
+        (SDC, "version", "1.1.0"),
+        (SDC, "appname", "NX Studio"),
+        (SDC, "appversion", "1.11 W"),
+        (NINE, "version", "2.0.0"),
+    ] {
+        let n = find(ns, key)?;
+        if n.parent_element() != Some(container)
+            || n.children().count() != 1
+            || n.text() != Some(value)
+        {
+            return Err("unknown NX Studio version or structure".into());
+        }
+    }
+    Ok(container)
+}
 impl Snapshot {
     pub(super) fn exposure_packet(&self, ev: f32) -> Result<String> {
         if !(-5.0..=5.0).contains(&ev) || (ev * 100. - (ev * 100.).round()).abs() > 0.0001 {
@@ -16,33 +49,13 @@ impl Snapshot {
             .filter(|v| (-5.0..=5.0).contains(v))
             .ok_or("no active gain")?;
         let doc = Document::parse(&self.xml)?;
-        let find = |ns: &str, tag: &str| -> Result<Node<'_, '_>> {
-            unique(doc.descendants().filter(|n| n.has_tag_name((ns, tag))))?
-                .ok_or_else(|| "missing sidecar field".into())
-        };
-        let edits = find(NINE, "NineEdits")?;
-        let container = edits.parent_element().ok_or("missing edit container")?;
-        if !container.has_tag_name((RDF, "Description"))
-            || edits.children().count() != 1
-            || !self.xml.trim_end().ends_with("<?xpacket end=\"w\"?>")
-        {
-            return Err("unexpected or read-only packet".into());
-        }
-        for (ns, key, value) in [
-            (SDC, "about", "nikon sidecar/1.0"),
-            (SDC, "version", "1.1.0"),
-            (SDC, "appname", "NX Studio"),
-            (SDC, "appversion", "1.11 W"),
-            (NINE, "version", "2.0.0"),
-        ] {
-            let n = find(ns, key)?;
-            if n.parent_element() != Some(container)
-                || n.children().count() != 1
-                || n.text() != Some(value)
-            {
-                return Err("unknown NX Studio version or structure".into());
-            }
-        }
+        let container = verified_container(&doc, &self.xml)?;
+        let edits = unique(
+            container
+                .children()
+                .filter(|n| n.has_tag_name((NINE, "NineEdits"))),
+        )?
+        .ok_or("missing edits")?;
         let inner = edits.text().ok_or("missing edits")?;
         let nested = Document::parse(inner)?;
         let gain = unique(nested.descendants().filter(|n| n.has_tag_name("Gain")))?
@@ -82,6 +95,17 @@ impl Snapshot {
     /// The destination must not exist. Publish the photo last so a browser
     /// never sees a half-copied RAW or a new RAW without its record.
     pub fn copy_with_exposure(&self, photo: &Path, ev: f32, destination: &Path) -> Result<PathBuf> {
+        self.copy_pair(photo, self.exposure_packet(ev)?, destination)
+    }
+    pub fn copy_with_marks(
+        &self,
+        photo: &Path,
+        value: super::Marks,
+        destination: &Path,
+    ) -> Result<PathBuf> {
+        self.copy_pair(photo, self.with_marks(value)?, destination)
+    }
+    fn copy_pair(&self, photo: &Path, xml: String, destination: &Path) -> Result<PathBuf> {
         if !photo
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("nef"))
@@ -92,7 +116,6 @@ impl Snapshot {
             return Err("expected a matched NEF and sidecar".into());
         }
         let name = photo.file_name().ok_or("no NEF name")?;
-        let xml = self.exposure_packet(ev)?;
         self.check_current()?;
         let mut source = File::open(photo)?;
         let before = source.metadata()?;
@@ -124,9 +147,9 @@ impl Snapshot {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    fn sample() -> String {
+    pub(crate) fn sample() -> String {
         format!(r#"<rdf:Description xmlns:rdf="{RDF}" xmlns:s="{SDC}" xmlns:e="{NINE}">
 <s:about>nikon sidecar/1.0</s:about><s:version>1.1.0</s:version><s:appname>NX Studio</s:appname><s:appversion>1.11 W</s:appversion>
 <e:version>2.0.0</e:version><unknown>保留 &amp; 123</unknown>
@@ -134,7 +157,7 @@ mod tests {
 </rdf:Description>
 <?xpacket end="w"?>"#).replace('\n',"\r\n")
     }
-    fn snapshot(xml: String) -> Snapshot {
+    pub(crate) fn snapshot(xml: String) -> Snapshot {
         Snapshot {
             path: PathBuf::new(),
             fields: parse(&xml).unwrap(),

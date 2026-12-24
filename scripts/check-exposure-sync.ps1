@@ -27,7 +27,7 @@ function Set-TestRecipe([string]$Ev){
 function Open-TestReview{
  Invoke-Control '编辑(E)'
  Invoke-Control '核对尼康旁文件…'
- Wait-ForControl '确认关联当前照片并仅同步曝光'
+ Wait-ForControl '确认关联当前照片 · 仅曝光'
 }
 function Assert-TestExposure([string]$Local,[string]$Remote){
  $text=Get-Content -LiteralPath $recipe -Raw
@@ -54,11 +54,11 @@ try{
  Invoke-Control '独立保存，手动同步'
  if((Get-Content $mode -Raw) -ne 'independent'){throw 'Missing independent choice'}
  Open-TestReview
- Invoke-Control '确认关联当前照片并仅同步曝光'
+ Invoke-Control '确认关联当前照片 · 仅曝光'
  Invoke-Control '取消核对'
  if((Get-FileHash $record).Hash -ne $before){throw 'Cancel modified remote'}
  Open-TestReview
- Invoke-Control '确认关联当前照片并仅同步曝光'
+ Invoke-Control '确认关联当前照片 · 仅曝光'
  Invoke-Control '备份并写入尼康旁文件'
  Wait-ForControl '已写入尼康旁文件*'
  Assert-TestExposure '0.5' '0.5'
@@ -75,7 +75,7 @@ try{
  Invoke-Control '编辑(E)'
  Invoke-Control '选项 Ctrl+K'
  Invoke-Control '更改保存方式'
- Invoke-Control '已关联 NEF 自动同步曝光'
+ Invoke-Control '自动同步已关联的 NEF'
  Close-Trial
  if((Get-Content $mode -Raw) -ne 'exposure-v1'){throw 'Missing automatic choice'}
  if($ReturnedSidecar){
@@ -98,7 +98,7 @@ try{
  Invoke-Control '知道了'
  Close-Trial
  Start-SyncTest
- Wait-ForControl '*本地曝光尚未同步*'
+ Wait-ForControl '*本地关联字段尚未同步*'
  Invoke-Control '知道了'
  Invoke-Control '文件(F)'
  Invoke-Control '保存调整*Ctrl+S'
@@ -110,13 +110,13 @@ try{
  Set-TestRecipe '0.25'
  Copy-Item -LiteralPath $original -Destination $record -Force
  Start-SyncTest
- Wait-ForControl '*两端都改过曝光*'
+ Wait-ForControl '*两端都改过关联字段*'
  Invoke-Control '知道了'
  Assert-TestExposure '0.25' '1.0'
  Open-TestReview
- Wait-ForControl '曝光冲突*'
- Invoke-Control '确认关联当前照片并仅同步曝光'
- Invoke-Control '以尼康曝光更新本地并关联'
+ Wait-ForControl '同步冲突*'
+ Invoke-Control '确认关联当前照片 · 仅曝光'
+ Invoke-Control '以尼康记录更新本地并关联'
  Assert-TestExposure '1.0' '1.0'
  Close-Trial
  Write-Result 'PASS conflicting local and Nikon changes survived restart and were resolved explicitly.'
@@ -133,8 +133,8 @@ try{
  Write-Result 'PASS unrelated Nikon change blocked auto write while local edits survived. Photo and reference hashes unchanged.'
  Invoke-Control '知道了'
  Open-TestReview
- Invoke-Control '解除当前照片的曝光关联'
- Wait-ForControl '已解除曝光关联*'
+ Invoke-Control '解除当前照片的同步关联'
+ Wait-ForControl '已解除同步关联*'
  Close-Trial
  Start-SyncTest
  Set-TestEV 0.50

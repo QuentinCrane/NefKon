@@ -1,5 +1,7 @@
 //! Inspect NX Studio sidecars. Exchange copies leave source records untouched.
 mod exchange;
+mod marks;
+pub use marks::Marks;
 pub mod sync;
 use crate::{Result, catalog::Edits};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -66,8 +68,8 @@ impl Fields {
             "cyan" | "青色" => 5,
             "blue" | "蓝色" => 6,
             "purple" | "紫色" => 7,
-            "magenta" | "品红色" | "洋红色" => 8,
-            "pink" | "粉红色" | "粉色" => 9,
+            "magenta" | "品红色" | "洋红色" | "洋红" => 8,
+            "pink" | "粉红色" | "粉色" | "粉红" => 9,
             _ => 0,
         };
         (rating, label)

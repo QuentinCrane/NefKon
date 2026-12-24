@@ -237,6 +237,49 @@ pub(super) fn thumbnail(
 }
 
 impl Workspace {
+    pub(super) fn selection_shortcuts(&mut self, ctx: &Context) {
+        if self.selected.is_none() {
+            return;
+        }
+        let change = ctx.input_mut(|i| {
+            let mods = i.modifiers;
+            let rating = mods.command && !mods.alt && !mods.shift;
+            if !rating && !mods.is_none() {
+                return None;
+            }
+            for (n, key) in [
+                Key::Num0,
+                Key::Num1,
+                Key::Num2,
+                Key::Num3,
+                Key::Num4,
+                Key::Num5,
+                Key::Num6,
+                Key::Num7,
+                Key::Num8,
+                Key::Num9,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if rating && n > 5 {
+                    break;
+                }
+                if i.consume_key(mods, key) {
+                    return Some(if rating {
+                        Change::Rating(n as i8)
+                    } else {
+                        Change::Label(n as u8)
+                    });
+                }
+            }
+            None
+        });
+        if let Some(change) = change {
+            self.apply_review(ctx, change);
+        }
+    }
+
     pub(super) fn apply_review(&mut self, ctx: &Context, change: Change) {
         let paths = if matches!(self.current_view(), ViewMode::Two | ViewMode::Four) {
             self.selected.iter().cloned().collect()
@@ -523,5 +566,76 @@ impl Workspace {
         if changed {
             self.refresh();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn numeric_shortcuts_distinguish_stars_labels_and_ui_zoom() {
+        let ctx = Context::default();
+        let path = PathBuf::from("missing-test-folder/selected.NEF");
+        let mut ws = Workspace::new(
+            &ctx,
+            PathBuf::from("missing-test-folder"),
+            Mode::Independent,
+            None,
+        );
+        ws.reference_layout = true;
+        ws.files.push(path.clone());
+        ws.selected = Some(path.clone());
+        ws.refresh();
+        let mut press = |key, ctrl, shift, alt| {
+            let modifiers = egui::Modifiers {
+                ctrl,
+                command: ctrl,
+                shift,
+                alt,
+                ..Default::default()
+            };
+            let input = egui::RawInput {
+                modifiers,
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                ws.scale_shortcuts(ctx);
+                ws.selection_shortcuts(ctx);
+            });
+            ws.dirty.clear();
+            let edit = ws.edits.get(&path).copied().unwrap_or_default();
+            (edit.rating, edit.label, ws.ui_scale)
+        };
+        let keys = [
+            Key::Num0,
+            Key::Num1,
+            Key::Num2,
+            Key::Num3,
+            Key::Num4,
+            Key::Num5,
+            Key::Num6,
+            Key::Num7,
+            Key::Num8,
+            Key::Num9,
+        ];
+        for (i, &key) in keys.iter().enumerate().skip(1) {
+            assert_eq!(press(key, false, false, false), (0, i as u8, 125));
+        }
+        for (i, &key) in keys.iter().enumerate().take(6).skip(1) {
+            assert_eq!(press(key, true, false, false), (i as i8, 9, 125));
+        }
+        assert_eq!(press(Key::Num2, false, true, false), (5, 9, 125));
+        assert_eq!(press(Key::Num4, true, false, true), (5, 9, 125));
+        assert_eq!(press(Key::Num0, true, false, false), (0, 9, 125));
+        assert_eq!(press(Key::Num3, true, false, false), (3, 9, 125));
+        assert_eq!(press(Key::Num0, true, true, false), (3, 9, 100));
+        assert_eq!(press(Key::Num0, false, false, false), (3, 0, 100));
     }
 }

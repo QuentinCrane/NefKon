@@ -40,8 +40,8 @@ RA04,显影,原厂优化校准色彩、传感器和独立引擎,blocked-authoriz
 RA05,显影,原尺寸RGB16逐像素完全一致,blocked-evidence,PLAN 0差正式门槛,原厂双EV最终回归：0 EV 20668416/20668416像素不同(max56996)，+1 EV 20668413(max61628)；独立两次自一致不是原厂一致,获得合法原厂显影/ICC与各机型参照；形式门槛失败
 RA06,显影,像素位移合并生成NEFX、缺帧及输入组,blocked-evidence,原厂官方53；研究03,无真实序列,支持机型真实像素位移序列与公开格式/参照缺
 SV01,保存/互通,独立配方、冲突与原片保留,partial,研究07,recipe tests; check-gui-trial.ps1；check-rgb.ps1 两种普通格式重启续修和源文件哈希,独立锁及原子写、重启验证；跨文件迁移未完整
-SV02,保存/互通,NKSC_PARAM 初读取/部分参数,partial,研究07,nikon tests,check-sidecar-review.ps1 实测三字段选择导入、取消与原厂旁文件变化拦截；未知字段、曝光以外的写回和版本差异待验
-SV03,保存/互通,首次两模式选择、原厂双向同步冲突,partial,PLAN；研究07；EXPOSURE_SYNC.md,实机 NX Studio 1.11.0 Z30 NEF 从+1到+0.50再由工坊保存+0.75；check-exposure-sync.ps1 实测两模式、重启、三方冲突、只读失败重试及解除关联；工坊进程重启回读+0.25 EV,其他字段机型和嵌入保存、断电及并发覆盖防护；未使用专有 SDK
+SV02,保存/互通,NKSC_PARAM 初读取/部分参数,partial,研究07,nikon tests,check-sidecar-review.ps1 实测三字段选择导入、取消与原厂旁文件变化拦截；混合 XMP 选片写回、未知字段和版本差异待验
+SV03,保存/互通,首次两模式选择、原厂双向同步冲突,partial,PLAN；研究07；EXPOSURE_SYNC.md,实机 NX Studio 1.11.0 Z30 NEF 从+1到+0.50再由工坊保存+0.75；check-exposure-sync.ps1 实测两模式、重启、三方冲突、只读失败重试及解除关联；工坊进程重启回读+0.25 EV；check-selection-sync.ps1 对照12份完整旁文件并实测工坊五星粉红回传两星及桌面联合同步,其他字段机型和嵌入保存、断电及并发覆盖防护；未使用专有 SDK
 SV04,保存/互通,RAW内嵌/普通格式保存、Original备份,blocked-evidence,PLAN；官方76,原片不会写入,缺公开安全写入格式、真实副本两端往返
 SV05,保存/互通,另存为、文件移动时配方/附属文件跟随,partial,研究07/计划,check-menus.ps1 中文另存为及后续独立修改；单元测试验证独立配方、XMP、版本、冲突拒绝；check-utilities.ps1 复制改名,原厂全部记录迁移、多文件提交中断恢复、硬件文件系统故障与双向互通
 EX01,导出,JPEG、TIFF16、尺寸、LZW、ICC与批量,partial,研究08,check-gui-trial.ps1 RGB16/LZW/ICC；check-metadata-export.ps1 实际两种格式可选标准EXIF，底层41个测试,原厂ICC与原厂像素不一致；原厂完整元数据及色彩管理

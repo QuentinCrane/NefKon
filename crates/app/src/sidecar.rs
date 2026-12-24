@@ -1,7 +1,7 @@
 //! Read selected fields or opt into per-photo exposure exchange.
 use super::*;
 use nefkon_core::{nikon, recipe};
-use nikon::sync::{self, Direction, State};
+use nikon::sync::{self, Direction, Scope, State};
 
 pub(super) struct Review {
     photo: PathBuf,
@@ -10,6 +10,7 @@ pub(super) struct Review {
     take: [bool; 3],
     plan: Result<sync::Plan, String>,
     confirmed: bool,
+    scope: Scope,
     linked: bool,
     error: Option<String>,
 }
@@ -25,7 +26,9 @@ impl Review {
             let root = root.ok_or_else(|| "没有可用设置目录".to_owned())?;
             sync::Plan::inspect(root, &photo, local, p).map_err(|e| e.to_string())
         });
+        let scope = plan.as_ref().map(|p| p.scope()).unwrap_or_default();
         Self {
+            scope,
             plan,
             confirmed: false,
             linked: root.is_some_and(|r| sync::linked(r, &photo).unwrap_or(false)),
@@ -115,7 +118,7 @@ impl Workspace {
         }
     }
     pub(super) fn sidecar_window(&mut self, ctx: &Context) {
-        self.exposure_dialogs(ctx);
+        self.sync_dialogs(ctx);
         let mut direction = None;
         let mut unlink = false;
         let Some(mut review) = self.sidecar_review.take() else {
@@ -129,7 +132,7 @@ impl Workspace {
             .default_width(515.).vscroll(true)
             .show(ctx, |ui| {
                 ui.strong(name(&review.photo));
-                ui.label("表格勾选项只导入独立配方。双向曝光同步需单独确认。");
+                ui.label("表格勾选项只导入独立配方。双向同步需单独确认。");
                 match &review.packet {
                     Ok(snapshot) => {
                         let f = snapshot.fields();
@@ -196,37 +199,57 @@ impl Workspace {
                         ui.colored_label(GOLD, e);
                     }
                 }
+                ui.separator();
+                ui.strong("同步范围 · 实验功能");
+                if !review.linked && let Ok(packet)=&review.packet && let Some(root)=&self.sync.root{
+                    let old=review.scope;
+                    ui.horizontal_wrapped(|ui|{
+                        for scope in [Scope::Exposure,Scope::Selection,Scope::Both]{
+                            ui.selectable_value(&mut review.scope,scope,scope.title());
+                        }
+                    });
+                    if old!=review.scope{
+                        review.confirmed=false;
+                        review.error=None;
+                        review.plan=sync::Plan::inspect_scope(root,&review.photo,review.local,packet,Some(review.scope)).map_err(|e|e.to_string());
+                    }
+                }
                 if let Ok(plan)=&review.plan{
-                    ui.separator();
-                    ui.strong("仅同步曝光 · 实验功能");
+                    if review.linked {ui.strong(format!("已关联范围 · {}",plan.scope().title()));}
                     if let Some(ev)=plan.previous_ev(){ui.label(format!("上次一致 {ev:+.2} EV"));}
+                    let selection=|m:nikon::Marks|format!("{} 星 · {}",m.rating,review::LABELS[usize::from(m.label)]);
+                    if let Some(m)=plan.previous_marks(){ui.label(format!("上次选片记录 · {}",selection(m)));}
+                    if let Some(m)=plan.current_marks(){
+                        ui.label(format!("尼康选片记录 · {}",selection(m)));
+                        ui.weak("同步范围包含清空星级和标签。选择一端后，以该端的全部已选字段为准。");
+                    }
                     let status=match plan.state(){
-                        State::Unlinked=>"尚未关联。确认后记住这张照片的曝光基准。",
-                        State::Incoming=>"尼康工坊更改了曝光。",
-                        State::Outgoing=>"本地更改了曝光。",
-                        State::Conflict=>"曝光冲突。两端都改过，请明确选择要保留的值。",
+                        State::Unlinked=>"尚未关联。确认后记住这张照片的同步基准。",
+                        State::Incoming=>"尼康工坊更改了关联字段。",
+                        State::Outgoing=>"本地更改了关联字段。",
+                        State::Conflict=>"同步冲突。两端都改过，请明确选择要保留的值。",
                         State::OtherChanges=>"尼康记录还有其他变化，请核对后再关联。",
-                        State::Equal=>"两端曝光一致。",
+                        State::Equal=>"关联字段一致。",
                     };
                     ui.label(status);
                     ui.label(format!("目标 {}",nikon::sidecar_for(&review.photo).unwrap().display()));
                     ui.weak(format!("保存方式为「{}」。写入前备份旁文件。请先在尼康工坊完成保存并切换到其他照片。",self.sync.label()));
-                    ui.add_enabled(!review.take.contains(&true),egui::Checkbox::new(&mut review.confirmed,"确认关联当前照片并仅同步曝光"));
+                    ui.add_enabled(!review.take.contains(&true),egui::Checkbox::new(&mut review.confirmed,format!("确认关联当前照片 · {}",plan.scope().title())));
                     ui.add_enabled_ui(review.confirmed&&!review.take.contains(&true)&&review.error.is_none(),|ui|{
                         ui.horizontal_wrapped(|ui|{
-                            if (plan.current_ev()-review.local.ev).abs()<0.00001{
-                                if ui.button("确认相同曝光并关联").clicked(){direction=Some(Direction::TakeNikon)}
+                            if plan.same(){
+                                if ui.button("确认相同记录并关联").clicked(){direction=Some(Direction::TakeNikon)}
                             }else{
-                                if ui.button("以尼康曝光更新本地并关联").clicked(){direction=Some(Direction::TakeNikon)}
+                                if ui.button("以尼康记录更新本地并关联").clicked(){direction=Some(Direction::TakeNikon)}
                                 if ui.button("备份并写入尼康旁文件").clicked(){direction=Some(Direction::SendLocal)}
                             }
                         });
                     });
                 }else if let Err(e)=&review.plan && review.packet.is_ok(){
-                    ui.weak(format!("仅可读取，曝光同步不可用。{e}"));
+                    ui.weak(format!("当前范围仅可读取。{e}"));
                 }
                 if review.linked {
-                    unlink=ui.button("解除当前照片的曝光关联").clicked();
+                    unlink=ui.button("解除当前照片的同步关联").clicked();
                 }
                 if let Some(e) = &review.error {
                     ui.colored_label(GOLD, e);
@@ -251,7 +274,7 @@ impl Workspace {
             } else {
                 match sync::unlink(root, &review.photo) {
                     Ok(()) => {
-                        self.status = "已解除曝光关联，两端记录和备份保持不变。".into();
+                        self.status = "已解除同步关联，两端记录和备份保持不变。".into();
                         return;
                     }
                     Err(e) => review.error = Some(e.to_string()),
@@ -287,7 +310,7 @@ impl Settings {
     }
     pub(super) fn label(&self) -> &'static str {
         if self.automatic() {
-            "已关联 NEF 自动同步曝光"
+            "自动同步已关联的 NEF"
         } else {
             "独立保存，手动同步"
         }
@@ -305,22 +328,33 @@ impl Workspace {
             Err(e) => self.sync.notice = Some(e.to_string()),
         }
         self.sync.root = Some(root);
-        self.check_selected_exposure();
+        self.check_selected_sync();
     }
     pub(super) fn choose_sync_mode(&mut self) {
         self.sync.choosing = true;
         self.sync.asked = true;
         self.sync.preview = self.selected.as_ref().and_then(|path| {
             let record = nikon::sidecar_for(path)?;
-            let ev = nikon::read(&record).ok()?.exposure_ev?;
-            let local = self.edits.get(path).map_or(0., |e| e.ev);
+            let fields = nikon::read(&record).ok()?;
+            let local = self.edits.get(path).copied().unwrap_or_default();
+            let remote = fields.selection();
+            let ev = fields
+                .exposure_ev
+                .map(|v| format!("{v:+.2} EV"))
+                .unwrap_or_else(|| "无曝光值".into());
             Some(format!(
-                "打开时本地 {local:+.2} EV · 尼康 {ev:+.2} EV\n{}",
+                "本地 {:+.2} EV · {} 星 · {}\\n尼康 {} · {} 星 · {}\\n{}",
+                local.ev,
+                local.rating,
+                review::LABELS[local.label as usize],
+                ev,
+                remote.0.unwrap_or_default(),
+                review::LABELS[remote.1 as usize],
                 record.display()
             ))
         });
     }
-    pub(super) fn check_selected_exposure(&mut self) {
+    pub(super) fn check_selected_sync(&mut self) {
         let Some(path) = self.selected.clone() else {
             return;
         };
@@ -342,7 +376,7 @@ impl Workspace {
             self.choose_sync_mode();
         }
         if self.sync.automatic() && !self.dirty.contains(&path) {
-            match self.auto_exposure(&path, true) {
+            match self.auto_sync(&path, true) {
                 Ok(Some(message)) => self.status = message,
                 Err(e) => self.sync.notice = Some(format!("{} · {e}", name(&path))),
                 _ => {}
@@ -360,14 +394,14 @@ impl Workspace {
         self.snapshots.insert(path.to_owned(), saved.recipe);
         self.edits.insert(path.to_owned(), saved.edits);
         self.dirty.remove(path);
-        let ev = saved.edits.ev;
+        let scope = saved.scope.title();
         if let Some(p) = saved.backup {
-            format!("已写入尼康旁文件 {ev:+.2} EV。备份 {}", p.display())
+            format!("已写入尼康旁文件 · {scope}。备份 {}", p.display())
         } else {
-            format!("曝光已关联 {ev:+.2} EV，原片未改动。")
+            format!("已关联 · {scope}，原片未改动。")
         }
     }
-    pub(super) fn auto_exposure(
+    pub(super) fn auto_sync(
         &mut self,
         path: &Path,
         opening: bool,
@@ -388,12 +422,14 @@ impl Workspace {
         let direction = match plan.state() {
             State::Incoming if opening => Direction::TakeNikon,
             State::Outgoing if !opening => Direction::SendLocal,
-            State::Equal if plan.previous_ev() == Some(plan.current_ev()) => return Ok(None),
+            State::Equal if plan.unchanged() => return Ok(None),
             State::Equal => Direction::TakeNikon,
             State::Unlinked => return Ok(None),
-            State::Incoming => return Err("尼康曝光已变化，请重新打开或手动核对".into()),
-            State::Outgoing => return Err("本地曝光尚未同步，可按 Ctrl+S 重试或手动核对".into()),
-            State::Conflict => return Err("两端都改过曝光，已暂停同步".into()),
+            State::Incoming => return Err("尼康关联字段已变化，请重新打开或手动核对".into()),
+            State::Outgoing => {
+                return Err("本地关联字段尚未同步，可按 Ctrl+S 重试或手动核对".into());
+            }
+            State::Conflict => return Err("两端都改过关联字段，已暂停同步".into()),
             State::OtherChanges => return Err("尼康记录有其他变化，已暂停同步".into()),
         };
         let old = self.snapshots.get(path).ok_or("本地配方不可用")?;
@@ -406,14 +442,14 @@ impl Workspace {
             return;
         }
         if let Some(p) = self.selected.clone() {
-            match self.auto_exposure(&p, false) {
+            match self.auto_sync(&p, false) {
                 Ok(Some(s)) => self.status = s,
                 Err(e) => self.sync.notice = Some(format!("{} · {e}", name(&p))),
                 _ => {}
             }
         }
     }
-    fn exposure_dialogs(&mut self, ctx: &Context) {
+    fn sync_dialogs(&mut self, ctx: &Context) {
         if self.sync.choosing {
             let mut open = true;
             let mut choice = None;
@@ -424,8 +460,8 @@ impl Workspace {
                 ui.separator();
                 if ui.button("独立保存，手动同步").clicked(){choice=Some(sync::Mode::Independent);}
                 ui.label("仅在「编辑 → 核对尼康旁文件」中明确确认后才写入旁文件。");
-                if ui.button("已关联 NEF 自动同步曝光").clicked(){choice=Some(sync::Mode::Automatic);}
-                ui.label("仅对逐张确认关联的 Z30 NEF 生效。打开时读入尼康的曝光更改，保存时回写本地曝光。其他调整仍独立保存。冲突时暂停。");
+                if ui.button("自动同步已关联的 NEF").clicked(){choice=Some(sync::Mode::Automatic);}
+                ui.label("仅对逐张确认关联的 Z30 NEF 生效。打开时读入尼康的更改，保存时回写本地更改。仅处理关联时选择的字段。其他调整仍独立保存。冲突时暂停。");
                 ui.weak("此处只保存模式，不批量关联已有照片。原旁文件备份保存在当前账户设置目录的 ExposureSync/backups。");
                 cancel=ui.button("暂不选择").clicked();
             });
@@ -449,7 +485,7 @@ impl Workspace {
         }
         if let Some(message) = self.sync.notice.clone() {
             let mut close = false;
-            egui::Window::new("曝光同步待核对")
+            egui::Window::new("尼康同步待核对")
                 .collapsible(false)
                 .default_width(415.)
                 .show(ctx, |ui| {

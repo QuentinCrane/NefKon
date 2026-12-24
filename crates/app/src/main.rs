@@ -1493,7 +1493,7 @@ impl Workspace {
                 Ok(s) => {
                     self.snapshots.insert(path.clone(), s);
                     self.dirty.remove(&path);
-                    match self.auto_exposure(&path, false) {
+                    match self.auto_sync(&path, false) {
                         Ok(Some(s)) => sync_message = Some(s),
                         Err(e) => pending.push(format!("{} · {e}", name(&path))),
                         _ => {}
@@ -1627,7 +1627,7 @@ impl Workspace {
         self.patch_source = None;
         self.crop_start = None;
         self.selected = path;
-        self.check_selected_exposure();
+        self.check_selected_sync();
         self.version_list = self
             .selected
             .as_ref()
@@ -2942,7 +2942,9 @@ impl Workspace {
                         self.set_ui_scale(ctx, nefkon_core::preferences::DEFAULT_UI_SCALE);
                     }
                 });
-                ui.weak("即时保存。Ctrl + / − 调整界面，Ctrl + 0 恢复 100%。照片倍率独立。");
+                ui.weak(
+                    "即时保存。Ctrl + / − 调整界面，Ctrl + Shift + 0 恢复 100%。照片倍率独立。",
+                );
                 ui.separator();
                 ui.checkbox(&mut self.show_navigation, "保存导航面板可见");
                 ui.checkbox(&mut self.show_toolbar, "保存工具栏可见");
@@ -5735,6 +5737,7 @@ impl eframe::App for Workspace {
             self.open(path);
         }
         if shortcuts && !egui::Popup::is_any_open(ctx) {
+            self.selection_shortcuts(ctx);
             let change = ctx.input_mut(|i| {
                 let bare = i.modifiers.is_none();
                 if (bare

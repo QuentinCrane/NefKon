@@ -20,6 +20,16 @@ cargo build --workspace --release --locked
 
 [曝光往返测试](EXPOSURE_SYNC.md)需要 Z30 的 DSC_4301.NEF 及原厂 +1 EV 旁文件。回传参数使用同一记录在工坊保存 +0.75 EV 后生成的旁文件。脚本只在新建副本上写入。
 
+[选片回归](../scripts/check-selection-sync.ps1)使用本机隔离副本和工坊保存的参照记录，均不随仓库分发。PowerShell 示例中各路径请指向自己的测试数据。
+
+```powershell
+.\scripts\check-selection-sync.ps1 -Source D:\测试\Z30 -ReferenceDirectory D:\测试\选片 -CombinedDirectory D:\测试\联合 -ReturnedSidecar D:\测试\回传\two.nksc
+```
+
+- 选片目录对应 DSC_4345.NEF。initial.nksc 为三星红色，label-N.nksc 的 N 取 0 至 9，标签号为 N，星级为 N 与 5 中的较小值。only5.nksc 仅五星，only8.nksc 仅 8 号标签。回传文件为工坊将五星 9 号标签改为两星的保存结果。
+- 可选联合目录对应 DSC_4301.NEF。red.nksc、pink.nksc 和 one.nksc 均为 +1 EV，分别为三星红色、五星粉红和一星粉红。省略可选目录或回传文件时会跳过对应测试。脚本不会调用工坊。
+- 命令行工具的 `nefkon-lab exchange-marks <NEF> <星级> <标签号> <新目录>` 用于制作测试副本。只支持符合条件的现有记录。
+
 ## 显影引擎
 
 默认是完整独立的 Rust 引擎。右侧「显影引擎」可选择独立 Rust 或自动选择；本版本没有注册外部引擎，因此自动选择也会明确标注回退到 Rust，并生成完全相同的结果。“仅已授权外部引擎”在没有扩展时不可用。
