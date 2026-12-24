@@ -41,8 +41,13 @@ cargo build --workspace --release --locked
 .\scripts\check-export-recovery.ps1
 .\scripts\check-batch-cancel.ps1
 .\scripts\check-export-queue.ps1
+.\scripts\check-export-folders.ps1
 .\scripts\check-gui-trial.ps1
 ```
+
+递归回归需要 DSC_4301.JPG，在中文多级目录中混入上一批成片、临时离线的原片和挡住子目录的同名文件。另测与原片同目录导出时避开遗留配方。跨版本测试给 `check-export-recovery.ps1` 传入 `-PreviousExePath` 指向上个预览版的可执行文件，传入 `-ExePath` 指向待测版。
+
+编码故障单测 `partial_writes_and_permission_failures_never_publish_truncated_photos` 通过受限写入器模拟拒绝写入、写入 47 和 511 字节后空间不足。覆盖 JPEG 和两种位深的 TIFF，TIFF 均测 LZW 开关。核对没有成片或临时残留并可原路径重试。未实际填满磁盘，未模拟设备拔出或最终同步时的故障。
 
 ## 显影引擎
 
@@ -66,6 +71,7 @@ cargo clippy --workspace --all-targets --release --locked -- -D warnings
 .\scripts\check-gui-trial.ps1
 .\scripts\check-rgb.ps1
 .\scripts\check-export-queue.ps1
+.\scripts\check-export-folders.ps1
 .\scripts\check-export-recovery.ps1
 .\scripts\check-large-gallery.ps1
 .\scripts\benchmark-viewer.ps1 -Candidate .\target\release\nefkon.exe -Iterations 30 -FullJpeg

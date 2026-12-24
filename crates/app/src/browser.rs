@@ -111,6 +111,10 @@ impl Browser {
             self.forward.clear();
         }
     }
+    pub(super) fn scanning(&self) -> bool {
+        self.scan.is_some()
+    }
+
     pub(super) fn recursive(&self) -> bool {
         self.recursive || self.scan.is_some()
     }
@@ -224,7 +228,7 @@ impl Workspace {
         }
     }
 
-    fn stop_subfolders(&mut self) {
+    pub(super) fn stop_subfolders(&mut self) {
         if self.browser.scan.is_some() && !self.browser.recursive {
             self.browser.cancel();
             self.status = "已取消读取子文件夹".into();

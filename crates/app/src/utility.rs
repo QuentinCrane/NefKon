@@ -16,12 +16,21 @@ use std::{
     thread,
 };
 
+mod delivery;
+mod export_ui;
 pub(crate) mod journal;
+
+pub struct FolderView<'a> {
+    pub root: &'a Path,
+    pub recursive: bool,
+    pub scanning: bool,
+}
 
 pub enum Action {
     SelectFile(PathBuf),
     StartSlides { seconds: u64, repeat: bool },
     OpenFolder(PathBuf),
+    ShowSubfolders(bool),
 }
 struct ImportForm {
     source: String,
@@ -37,41 +46,6 @@ enum Naming {
     Sequence,
     StemSequence,
 }
-impl Naming {
-    fn basename(self, prefix: &str, photo: &Path, number: usize) -> nefkon_core::Result<String> {
-        let stem = photo
-            .file_stem()
-            .ok_or("missing filename")?
-            .to_string_lossy();
-        let base = match self {
-            Self::Export => format!("{prefix}{stem}_export"),
-            Self::Original => format!("{prefix}{stem}"),
-            Self::Sequence => format!("{prefix}{number:04}"),
-            Self::StemSequence => format!("{prefix}{stem}_{number:04}"),
-        };
-        nefkon_core::file_ops::validate_leaf(&base)?;
-        Ok(base)
-    }
-}
-#[test]
-fn generated_names_are_single_windows_components_and_numbered() {
-    let photo = Path::new("nested/风光.NEF");
-    for (template, expected) in [
-        (Naming::Export, "样片_风光_export"),
-        (Naming::Original, "样片_风光"),
-        (Naming::Sequence, "样片_0017"),
-        (Naming::StemSequence, "样片_风光_0017"),
-    ] {
-        assert_eq!(template.basename("样片_", photo, 17).unwrap(), expected);
-        assert!(template.basename("../", photo, 17).is_err());
-    }
-    assert!(
-        Naming::Original
-            .basename("", Path::new("CON.jpg"), 1)
-            .is_err()
-    );
-}
-
 #[derive(PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExportQueue {
@@ -83,6 +57,14 @@ struct ExportQueue {
 #[serde(deny_unknown_fields)]
 struct ExportForm {
     naming: Naming,
+    #[serde(default)]
+    location: delivery::Location,
+    #[serde(default)]
+    batch: Option<String>,
+    #[serde(default)]
+    suffix: String,
+    #[serde(default = "delivery::four")]
+    digits: usize,
     start: u32,
     selected_only: bool,
     destination: String,
@@ -111,6 +93,7 @@ enum Message {
     Progress(String),
     Pending(ExportQueue),
     Done(String, Option<PathBuf>),
+    Delivered(String, Option<PathBuf>),
 }
 enum FileJob {
     Create(PathBuf),
@@ -146,6 +129,7 @@ pub struct Utility {
     active: Option<Active>,
     report: String,
     imported: Option<PathBuf>,
+    delivered: bool,
 }
 fn send(ctx: &Context, tx: &Sender<Message>, m: Message) {
     if tx.send(m).is_ok() {
@@ -211,6 +195,10 @@ impl Utility {
         }
         self.exporter = Some(ExportForm {
             naming: Naming::default(),
+            location: delivery::Location::Target,
+            batch: None,
+            suffix: String::new(),
+            digits: delivery::four(),
             start: 1,
             selected_only: false,
             destination: folder.join("NefKon Exports").display().to_string(),
@@ -296,7 +284,13 @@ impl Utility {
                 match a.receive.try_recv() {
                     Ok(Message::Progress(s)) => a.latest = s,
                     Ok(Message::Pending(queue)) => self.pending = Some(queue),
+                    Ok(Message::Delivered(s, d)) => {
+                        self.delivered = true;
+                        end = Some((s, d));
+                        break;
+                    }
                     Ok(Message::Done(s, d)) => {
+                        self.delivered = false;
                         end = Some((s, d));
                         break;
                     }
@@ -381,7 +375,10 @@ impl Utility {
         ui.label(format!(
             "高级导出剩余 {} 张 · {}",
             pending.items.len(),
-            pending.form.destination
+            pending.form.base_dir().map_or_else(
+                || "各自的原片所在文件夹".into(),
+                |p| p.display().to_string()
+            )
         ));
         ui.weak(if self.journal.is_some() {
             "已在本机保存编号、调整与设置。请恢复原文件，意外退出后先核对最后一张输出。"
@@ -415,7 +412,9 @@ impl Utility {
                 .max_height(144.)
                 .show(ui, |ui| {
                     for (n, path, _) in &pending.items {
-                        ui.label(format!("{n:04}  {}", path.display()));
+                        if let Ok(target) = pending.form.preview(path, *n) {
+                            ui.label(format!("{} → {}", path.display(), target.display()));
+                        }
                     }
                 });
         });
@@ -455,22 +454,15 @@ impl Utility {
         let ctx = ctx.clone();
         let engines = engines.clone();
         thread::spawn(move || {
-            let mut journal = match journal_path
-                .as_deref()
-                .map(|path| {
-                    if !retry {
-                        queue.form.destination = std::path::absolute(&queue.form.destination)?
-                            .into_os_string()
-                            .into_string()
-                            .map_err(|_| "输出路径不是有效 Unicode")?;
-                        for (_, source, _) in &mut queue.items {
-                            *source = std::path::absolute(&*source)?;
-                        }
-                    }
-                    journal::Journal::begin(path, &queue, retry)
-                })
-                .transpose()
-            {
+            let mut journal = match (|| -> nefkon_core::Result<_> {
+                if !retry {
+                    queue.prepare()?;
+                }
+                journal_path
+                    .as_deref()
+                    .map(|path| journal::Journal::begin(path, &queue, retry))
+                    .transpose()
+            })() {
                 Ok(j) => j,
                 Err(e) => {
                     send(
@@ -491,10 +483,9 @@ impl Utility {
                 items: snapshot,
                 mode,
             } = queue;
-            let dir = PathBuf::from(&form.destination);
+            let dir = form.base_dir();
             let mut completed = std::collections::HashSet::new();
             let result = (|| -> nefkon_core::Result<(usize, Vec<String>)> {
-                std::fs::create_dir_all(&dir)?;
                 let profile = if form.embed {
                     std::env::var_os("WINDIR")
                         .map(PathBuf::from)
@@ -506,6 +497,7 @@ impl Utility {
                 } else {
                     None
                 };
+                let inputs = delivery::Inputs::new(snapshot.iter().map(|(_, p, _)| p.as_path()));
                 let mut errors = Vec::new();
                 let mut ok = 0;
                 for (i, (number, p, e)) in snapshot.iter().enumerate() {
@@ -532,15 +524,7 @@ impl Utility {
                             (form.resize != 0).then_some(form.edge),
                             form.resize == 2,
                         )?;
-                        let ext = if form.format == 0 { "jpg" } else { "tif" };
-                        let basename = form.naming.basename(&form.prefix, p, *number)?;
-                        let mut dest = dir.join(format!("{basename}.{ext}"));
-                        for n in 2.. {
-                            if !dest.try_exists()? {
-                                break;
-                            }
-                            dest = dir.join(format!("{basename}_{n}.{ext}"));
-                        }
+                        let dest = form.output_path(p, *number, &inputs)?;
                         let metadata = form
                             .metadata
                             .then(|| nefkon_core::photo::read(p).ok())
@@ -584,10 +568,13 @@ impl Utility {
                     snapshot.len() - n - errors.len()
                 ),
                 Ok((n, errors)) => format!(
-                    "高级导出完成：{} 张，失败 {} 张；{}",
+                    "高级导出完成：{} 张，失败 {} 张{}",
                     n,
                     errors.len(),
-                    errors.first().map(String::as_str).unwrap_or("")
+                    errors
+                        .first()
+                        .map(|s| format!(" · {s}"))
+                        .unwrap_or_default()
                 ),
                 Err(e) => format!("高级导出失败：{e}"),
             };
@@ -603,7 +590,7 @@ impl Utility {
                 );
             }
             drop(journal);
-            send(&ctx, &tx, Message::Done(message, Some(dir)));
+            send(&ctx, &tx, Message::Delivered(message, dir));
         });
     }
     fn launch_print(
@@ -650,6 +637,7 @@ impl Utility {
     pub fn show(
         &mut self,
         ctx: &Context,
+        folder: Option<FolderView<'_>>,
         selected: Option<&Path>,
         visible: &[PathBuf],
         marked: &std::collections::HashSet<PathBuf>,
@@ -737,42 +725,27 @@ impl Utility {
             let mut go = false;
             let mut paths = vec![];
             let mut retry = false;
-            egui::Window::new("高级导出设置").open(&mut open).default_width(480.).show(ctx,|ui|{
+            egui::Window::new("高级导出设置").open(&mut open).default_width(535.).vscroll(true).show(ctx,|ui|{
                 if let Some(error)=&self.journal_error {ui.label(error);return;}
                 if self.pending.is_some(){
                     self.pending_controls(ui,&mut retry);
                     return;
                 }
-                ui.horizontal_wrapped(|ui|{
-                    if ui.selectable_label(!form.all&&!form.selected_only,"当前导出照片").clicked(){form.all=false;form.selected_only=false;}
-                    if ui.selectable_label(form.selected_only,"仅导出多选照片").clicked(){form.selected_only=true;form.all=false;}
-                    if ui.selectable_label(form.all,"导出当前筛选全部").clicked(){form.all=true;form.selected_only=false;}
-                });
-                paths=if form.all{visible.to_vec()}else if form.selected_only{visible.iter().filter(|p|marked.contains(*p)).cloned().collect()}else{selected.map(Path::to_owned).into_iter().collect()};
+                paths=form.scope(ui,folder.as_ref(),selected,visible,marked,&mut action);
+                ui.separator();
                 ui.horizontal(|ui|{ui.selectable_value(&mut form.format,0,"JPEG");ui.selectable_value(&mut form.format,1,"TIFF 16 位");ui.selectable_value(&mut form.format,2,"TIFF 8 位");});
                 if form.format==0{ui.add(egui::Slider::new(&mut form.quality,1..=100).text("JPEG 质量"));}else{ui.checkbox(&mut form.lzw,"LZW 压缩");}
                 ui.checkbox(&mut form.embed,"嵌入 Windows sRGB 配置");
                 ui.checkbox(&mut form.metadata,"保留标准拍摄 EXIF（不含 GPS、序列号和 MakerNote）");
                 ui.horizontal(|ui|{ui.selectable_value(&mut form.resize,0,"原尺寸");ui.selectable_value(&mut form.resize,1,"限制长边");ui.selectable_value(&mut form.resize,2,"限制短边");});
                 if form.resize!=0{ui.add(egui::DragValue::new(&mut form.edge).range(32..=16000).suffix(" px"));}
-                ui.label("目标文件夹");text_input(ui,egui::Id::new("export_directory"),"高级导出目标",&mut form.destination);
-                ui.label("可选前缀");text_input(ui,egui::Id::new("export_prefix"),"高级导出前缀",&mut form.prefix);
-                ui.horizontal_wrapped(|ui|{
-                  for (value,label) in [(Naming::Export,"原名加 _export"),(Naming::Original,"原名"),(Naming::Sequence,"流水号"),(Naming::StemSequence,"原名加流水号")]{
-                    ui.selectable_value(&mut form.naming,value,label);
-                  }
-                });
-                if matches!(form.naming,Naming::Sequence|Naming::StemSequence){
-                    ui.horizontal(|ui|{ui.label("起始序号");ui.add(egui::DragValue::new(&mut form.start).range(1..=9999999));});
-                }
-                if let Some(first)=paths.first(){
-                    match form.naming.basename(&form.prefix,first,form.start as usize){
-                        Ok(base)=>{ui.label(format!("共 {} 张 · 首张 {}.{} · 同名追加编号",paths.len(),base,if form.format==0{"jpg"}else{"tif"}));}
-                        Err(_)=>{ui.label("文件名无效，请检查前缀。");return;}
-                    }
-                }else{ui.label("请先在图库中选中照片。");}
-                ui.weak("独立导出不放大或覆盖；可选标准拍摄EXIF，不复制相机私有记录/GPS及XMP。RAW由真实独立配方渲染，普通图片按 sRGB 解释并应用独立配方，导出 RGB 不保留透明通道。");
-                go=ui.add_enabled(!self.busy()&&!paths.is_empty()&&!form.destination.trim().is_empty(),egui::Button::new("开始高级导出")).clicked();
+                ui.separator();
+                form.destination_ui(ui,folder.as_ref());
+                form.naming_ui(ui);
+                ui.separator();
+                let valid = form.preview_ui(ui,&mut paths,folder.as_ref());
+                go=ui.add_enabled(!self.busy()&&valid,egui::Button::new("开始高级导出")).clicked();
+                ui.weak("不放大、不覆盖。可选标准拍摄 EXIF，不复制 GPS、相机私有记录及 XMP。普通图片按 sRGB 解释，成片不保留透明通道。");
             });
             if retry && let Some(work) = self.pending.take() {
                 self.launch_export(ctx, work, engines, true);
@@ -1104,7 +1077,13 @@ impl Utility {
                     } else {
                         ui.label(&self.report);
                         if let Some(path) = &self.imported
-                            && ui.button("浏览导入目标").clicked()
+                            && ui
+                                .button(if self.delivered {
+                                    "浏览导出目标"
+                                } else {
+                                    "浏览导入目标"
+                                })
+                                .clicked()
                         {
                             action = Some(Action::OpenFolder(path.clone()));
                         }

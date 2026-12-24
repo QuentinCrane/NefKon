@@ -44,6 +44,7 @@ impl Queue for ExportQueue {
         {
             return Err("invalid export options".into());
         }
+        f.validate_options()?;
         let mut previous = 0;
         for (n, p, e) in &q.items {
             if *n <= previous
@@ -53,6 +54,7 @@ impl Queue for ExportQueue {
             {
                 return Err("invalid export sequence".into());
             }
+            f.preview(p, *n)?;
             previous = *n;
             e.validate()?;
         }

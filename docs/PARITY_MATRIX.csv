@@ -47,7 +47,7 @@ SV05,保存/互通,另存为、文件移动时配方/附属文件跟随,partial,
 EX01,导出,JPEG、TIFF16、尺寸、LZW、ICC与批量,partial,研究08,check-gui-trial.ps1 RGB16/LZW/ICC；check-metadata-export.ps1 实际两种格式可选标准EXIF，底层41个测试,原厂ICC与原厂像素不一致；原厂完整元数据及色彩管理
 EX02,导出,TIFF8及JPEG质量、长短边、目的地,partial,研究08,check-preferences-export.ps1 TIFF8 2667×2000/压缩1；check-metadata-export.ps1 JPEG与TIFF16可选标准EXIF,完整原厂选项、色彩转换、HEIF及更多标签
 EX03,导出,HEIF HLG/PQ、元数据移除/保留,blocked-evidence,研究08,无,合法编码器、HDR样片及检查器
-EX04,导出,导出命名、递归、失败取消和重试,partial,研究08,check-gui-trial.ps1；check-preferences-export.ps1 高级独立路径与前缀、无覆盖；check-gui-trial.ps1 两张 RAW 中一张离线后重试只补一张；check-export-queue.ps1 实测多选、编号遇重名和仅重试失败项；check-export-recovery.ps1 普通与高级均在首张提交后终止进程并重启恢复三张；check-batch-cancel.ps1 确认停止和放弃后保留成片,递归交付命名规则、磁盘故障和全部原厂行为
+EX04,导出,导出命名、递归、失败取消和重试,partial,研究08,check-gui-trial.ps1；check-preferences-export.ps1 高级独立路径与前缀、无覆盖；check-gui-trial.ps1 两张 RAW 中一张离线后重试只补一张；check-export-queue.ps1 实测多选、编号遇重名和仅重试失败项；check-export-recovery.ps1 普通与高级均在首张提交后终止进程并重启恢复三张；check-batch-cancel.ps1 确认停止和放弃后保留成片；check-export-folders.ps1 多级目录和批次命名、离线与目标占用后补导；预览版7队列升级恢复；output 模拟写满与拒写,全部原厂命名与对照、实际只读介质和满盘及同步阶段失败
 IO01,独立入口,传输照片/设备导入,partial,研究03/08；官方File,ingest tests; check-utilities.ps1 实机2复制/1冲突/0错误且hash不变；check-menus.ps1 传输时复制旋转配方并排除评级标签；ingest 取消恢复和孤立旧配方冲突单测,相机直连、真实拔卡、原厂自动规则和取消时序
 IO02,独立入口,幻灯片/间隔/循环/键鼠退出,partial,研究03；官方图像菜单,check-utilities.ps1 实机开始/暂停/继续/定时全屏/退出,独立实机；原厂全部设置、转场、多选播放语义待对照
 IO03,独立入口,页面设置/打印预览/打印,partial,研究03；官方打印,printing tests; check-utilities.ps1 实机第二页预览、切至每页20张后复位和两张A4 PDF；扩展多选、翻页预览、每页最多20张和普通图像配方渲染,PDF预览/输出真实；系统纸质打印、页码/文字配置和原厂色彩未验证

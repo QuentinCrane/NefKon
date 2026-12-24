@@ -6752,6 +6752,11 @@ impl eframe::App for Workspace {
         let visible: Vec<_> = self.visible.iter().map(|v| v.path.clone()).collect();
         if let Some(action) = self.utility.show(
             ctx,
+            self.active_album.is_none().then_some(utility::FolderView {
+                root: &self.current_dir,
+                recursive: self.browser.recursive(),
+                scanning: self.browser.scanning(),
+            }),
             self.selected.as_deref(),
             &visible,
             &self.marked,
@@ -6765,6 +6770,8 @@ impl eframe::App for Workspace {
                 utility::Action::StartSlides { seconds, repeat } => {
                     self.start_slides(ctx, seconds, repeat)
                 }
+                utility::Action::ShowSubfolders(true) => self.start_subfolders(ctx, false),
+                utility::Action::ShowSubfolders(false) => self.stop_subfolders(),
                 utility::Action::OpenFolder(path) => self.open(path),
                 utility::Action::SelectFile(path) => {
                     if let Some(old) = self.selected.clone() {

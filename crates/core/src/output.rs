@@ -52,6 +52,13 @@ pub fn export_with_metadata(
     if !(1..=100).contains(&opts.jpeg_quality) {
         return Err("JPEG quality must be 1..100".into());
     }
+    publish(path, |file| {
+        encode(file, &ext, rgb, profile, opts, metadata)
+    })
+}
+
+// Publish only after the encoder, buffered writes and final sync all succeed.
+fn publish(path: &Path, write: impl FnOnce(&mut std::fs::File) -> Result<()>) -> Result<()> {
     if path.exists() {
         return Err("target already exists".into());
     }
@@ -60,55 +67,65 @@ pub fn export_with_metadata(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    {
-        let mut file = BufWriter::new(temp.as_file_mut());
-        if matches!(ext.as_str(), "jpg" | "jpeg") {
-            let img = DynamicImage::ImageRgb16(rgb).into_rgb8();
-            let mut enc = JpegEncoder::new_with_quality(&mut file, opts.jpeg_quality);
-            if let Some(icc) = profile {
-                enc.set_icc_profile(icc)?;
-            }
-            if let Some(meta) = metadata {
-                enc.set_exif_metadata(exif_packet(meta, img.width(), img.height())?)?;
-            }
-            enc.encode_image(&img)?;
-        } else {
-            let mut enc = TiffEncoder::new(&mut file)?.with_compression(if opts.lzw {
-                Compression::Lzw
-            } else {
-                Compression::Uncompressed
-            });
-            let exif = metadata
-                .map(|meta| exif_directory(&mut enc, meta, rgb.width(), rgb.height()))
-                .transpose()?;
-            if opts.tiff8 {
-                let pixels = DynamicImage::ImageRgb16(rgb).into_rgb8();
-                let mut page = enc
-                    .new_image::<tiff::encoder::colortype::RGB8>(pixels.width(), pixels.height())?;
-                page.encoder().write_tag(Tag::Orientation, 1u16)?;
-                if let (Some(meta), Some(offset)) = (metadata, exif) {
-                    root_tags(page.encoder(), meta, offset)?;
-                }
-                if let Some(icc) = profile {
-                    page.encoder().write_tag(Tag::IccProfile, icc.as_slice())?;
-                }
-                page.write_data(pixels.as_raw())?;
-            } else {
-                let mut page = enc.new_image::<RGB16>(rgb.width(), rgb.height())?;
-                page.encoder().write_tag(Tag::Orientation, 1u16)?;
-                if let (Some(meta), Some(offset)) = (metadata, exif) {
-                    root_tags(page.encoder(), meta, offset)?;
-                }
-                if let Some(icc) = profile {
-                    page.encoder().write_tag(Tag::IccProfile, icc.as_slice())?;
-                }
-                page.write_data(rgb.as_raw())?;
-            }
-        }
-        file.flush()?;
-    }
+    write(temp.as_file_mut())?;
     temp.as_file().sync_all()?;
     temp.persist_noclobber(path)?;
+    Ok(())
+}
+
+fn encode(
+    sink: impl Write + Seek,
+    ext: &str,
+    rgb: Rgb16,
+    profile: Option<Vec<u8>>,
+    opts: Options,
+    metadata: Option<&Photo>,
+) -> Result<()> {
+    let mut file = BufWriter::new(sink);
+    if matches!(ext, "jpg" | "jpeg") {
+        let img = DynamicImage::ImageRgb16(rgb).into_rgb8();
+        let mut enc = JpegEncoder::new_with_quality(&mut file, opts.jpeg_quality);
+        if let Some(icc) = profile {
+            enc.set_icc_profile(icc)?;
+        }
+        if let Some(meta) = metadata {
+            enc.set_exif_metadata(exif_packet(meta, img.width(), img.height())?)?;
+        }
+        enc.encode_image(&img)?;
+    } else {
+        let mut enc = TiffEncoder::new(&mut file)?.with_compression(if opts.lzw {
+            Compression::Lzw
+        } else {
+            Compression::Uncompressed
+        });
+        let exif = metadata
+            .map(|meta| exif_directory(&mut enc, meta, rgb.width(), rgb.height()))
+            .transpose()?;
+        if opts.tiff8 {
+            let pixels = DynamicImage::ImageRgb16(rgb).into_rgb8();
+            let mut page =
+                enc.new_image::<tiff::encoder::colortype::RGB8>(pixels.width(), pixels.height())?;
+            page.encoder().write_tag(Tag::Orientation, 1u16)?;
+            if let (Some(meta), Some(offset)) = (metadata, exif) {
+                root_tags(page.encoder(), meta, offset)?;
+            }
+            if let Some(icc) = profile {
+                page.encoder().write_tag(Tag::IccProfile, icc.as_slice())?;
+            }
+            page.write_data(pixels.as_raw())?;
+        } else {
+            let mut page = enc.new_image::<RGB16>(rgb.width(), rgb.height())?;
+            page.encoder().write_tag(Tag::Orientation, 1u16)?;
+            if let (Some(meta), Some(offset)) = (metadata, exif) {
+                root_tags(page.encoder(), meta, offset)?;
+            }
+            if let Some(icc) = profile {
+                page.encoder().write_tag(Tag::IccProfile, icc.as_slice())?;
+            }
+            page.write_data(rgb.as_raw())?;
+        }
+    }
+    file.flush()?;
     Ok(())
 }
 
@@ -181,6 +198,85 @@ fn exif_packet(meta: &Photo, w: u32, h: u32) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct Limited<'a> {
+        file: &'a mut std::fs::File,
+        remaining: usize,
+        kind: std::io::ErrorKind,
+        failed: &'a mut bool,
+    }
+
+    impl Seek for Limited<'_> {
+        fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.file.seek(position)
+        }
+    }
+
+    impl Write for Limited<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.remaining == 0 && !bytes.is_empty() {
+                *self.failed = true;
+                return Err(self.kind.into());
+            }
+            let n = self.file.write(&bytes[..bytes.len().min(self.remaining)])?;
+            self.remaining -= n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.file.flush()
+        }
+    }
+
+    #[test]
+    fn partial_writes_and_permission_failures_never_publish_truncated_photos() {
+        use std::io::ErrorKind;
+        let image = Rgb16::from_fn(90, 61, |x, y| {
+            image::Rgb([
+                (x * 619 + y * 79) as u16,
+                (x * 367 + y * 367) as u16,
+                (x * y * 211) as u16,
+            ])
+        });
+        for (ext, tiff8, lzw) in [
+            ("jpg", false, false),
+            ("tif", true, false),
+            ("tif", true, true),
+            ("tif", false, false),
+            ("tif", false, true),
+        ] {
+            let opts = Options {
+                tiff8,
+                lzw,
+                ..Default::default()
+            };
+            for (remaining, kind) in [
+                (0, ErrorKind::PermissionDenied),
+                (47, ErrorKind::StorageFull),
+                (511, ErrorKind::StorageFull),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let target = dir.path().join(format!("交付.{ext}"));
+                let mut failed = false;
+                let result = publish(&target, |file| {
+                    let sink = Limited {
+                        file,
+                        remaining,
+                        kind,
+                        failed: &mut failed,
+                    };
+                    encode(sink, ext, image.clone(), None, opts, None)
+                });
+                assert!(failed && result.is_err(), "{ext} {opts:?} {remaining}");
+                assert!(!target.exists());
+                assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+                export_with(&target, image.clone(), None, opts).unwrap();
+                assert_eq!(
+                    image::open(target).unwrap().into_rgb16().dimensions(),
+                    image.dimensions()
+                );
+            }
+        }
+    }
+
     #[test]
     fn whitelisted_exif_survives_jpeg_and_tiff_and_can_be_omitted() {
         let dir = tempfile::tempdir().unwrap();

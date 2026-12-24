@@ -20,6 +20,8 @@
 
 ## 安装和更新
 
+实测预览版 8 可读取预览版 7 的高级导出待办。新版本队列含新增的目录和命名设置，回退前请先完成或放弃待办，再备份设置和配方。旧版本可能无法识别新队列。
+
 先保存调整并退出程序。默认位置为 `%LOCALAPPDATA%\Programs\NefKon Preview`，首次安装请使用新的专用目录。开始菜单的 NefKon Preview 文件夹含主程序和快速上手说明。安装器不接管照片格式的默认打开方式。
 
 重复运行安装包可覆盖同一目录中的程序文件。更换安装目录前请先卸载。切换版本前建议备份照片旁的 `NefKon Edits`、`NefKon Versions`、`NKSC_PARAM`、独立 XMP 及 `%LOCALAPPDATA%\NefKon`。请确认旧版本能识别当前配方再考虑回退。当前未提供自动更新。[照片关联、模式和原旁文件备份](EXPOSURE_SYNC.md)保存在设置目录的 `ExposureSync` 中。预览版 3 的关联升级后仍只同步曝光。旧版无法处理新版选片关联。回退前请先在新版解除这类关联。回退不会还原已写入的旁文件。
@@ -41,13 +43,13 @@
 打包时会在临时目录解压便携包，核对文件清单、字节数、SHA-256、可执行文件和文档相对链接。也可以单独复测已生成的本机包。比对本次编译产物时保留 -CompareBuild 参数。
 
 ```powershell
-.\scripts\check-portable.ps1 -Archive (Get-Item .\artifacts\windows\NefKon-0.1.0-preview.7-windows-x64-portable.zip).FullName -CompareBuild .\target\release
+.\scripts\check-portable.ps1 -Archive (Get-Item .\artifacts\windows\NefKon-0.1.0-preview.8-windows-x64-portable.zip).FullName -CompareBuild .\target\release
 ```
 
 在没有安装 NefKon Preview 的测试账号上运行下列命令。脚本在临时目录中安装、重复安装、运行并卸载程序，检查快捷方式、版本、文件哈希和用户文件。它会短暂注册当前用户的卸载项。可另传 `-PreviousSetup` 验证已知旧包到当前包再返回旧包的安装流程。
 
 ```powershell
-.\scripts\check-windows.ps1 -Setup (Get-Item .\artifacts\windows\NefKon-0.1.0-preview.7-windows-x64-setup.exe).FullName
+.\scripts\check-windows.ps1 -Setup (Get-Item .\artifacts\windows\NefKon-0.1.0-preview.8-windows-x64-setup.exe).FullName
 ```
 
 安装包带有第三方清单与依赖附带的许可文本。公开分发前仍需复核第三方声明、字体、rawler 的源码与重新链接安排，以及正式版验收条件。项目许可留待决定。

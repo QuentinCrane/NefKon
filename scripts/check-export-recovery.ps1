@@ -1,10 +1,15 @@
 [CmdletBinding()]
-param([string]$ExePath=(Join-Path $PSScriptRoot '..\target\release\nefkon.exe'),[switch]$RawBatch)
+param([string]$ExePath=(Join-Path $PSScriptRoot '..\target\release\nefkon.exe'),[switch]$RawBatch,[string]$PreviousExePath)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 . (Join-Path $PSScriptRoot 'reference-ui-helpers.ps1')
 $exe=(Resolve-Path -LiteralPath $ExePath).Path
+$currentExe=$exe
+if($PreviousExePath){
+    $exe=(Resolve-Path -LiteralPath $PreviousExePath).Path
+    Write-Host "Create queue with $exe and resume with $currentExe"
+}
 $root=New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('NefKon-interrupt-'+[guid]::NewGuid().ToString('N')))
 $settings=Join-Path $root 'settings'
 $photos=New-Item -ItemType Directory -Path (Join-Path $root '照片')
@@ -49,6 +54,7 @@ try{
     [void][IO.Directory]::CreateDirectory($edits)
     @('version = 2','[edits]','ev = 1.0')|Set-Content -LiteralPath "$edits\DSC_4345.NEF.toml" -Encoding ascii
  }
+ $exe=$currentExe
  Start-Trial
  if($RawBatch){
     Invoke-Control '编辑(E)'

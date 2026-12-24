@@ -46,7 +46,7 @@ fn metadata(p: &Path) -> Result<PathBuf> {
 }
 // An orphan record can silently supply adjustments to an unrelated photo.
 // Check every destination, including record types absent from the source.
-fn vacant(target: &Path) -> Result<()> {
+pub fn occupied_path(target: &Path) -> Result<Option<PathBuf>> {
     let name = target.file_name().ok_or("missing destination name")?;
     let versions = target
         .parent()
@@ -63,8 +63,15 @@ fn vacant(target: &Path) -> Result<()> {
         match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
-            Ok(_) => return Err(format!("目标照片或记录已存在，未覆盖 {}", path.display()).into()),
+            Ok(_) => return Ok(Some(path)),
         }
+    }
+    Ok(None)
+}
+
+fn vacant(target: &Path) -> Result<()> {
+    if let Some(path) = occupied_path(target)? {
+        return Err(format!("目标照片或记录已存在，未覆盖 {}", path.display()).into());
     }
     Ok(())
 }
