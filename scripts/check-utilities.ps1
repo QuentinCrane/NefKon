@@ -35,7 +35,10 @@ try{
  note 'PASS: GUI import copies nested originals, skips collision, does not change source or destination collision.'
  click '浏览导入目标';waitfor {find '照片 b.jpg'} 'new folder is browsed'
  click '打印';waitfor {find '打印 PDF 目标'} 'print preview'
- click '当前筛选的全部照片';click '2 张'
+ click '当前筛选的全部照片';waitfor {find '2 张照片 · 第 1 / 2 页'} 'print pagination'
+ click '下一页预览';waitfor {find '2 张照片 · 第 2 / 2 页'} 'page two'
+ click '20 张';waitfor {find '2 张照片 · 第 1 / 1 页'} 'contact sheet resets page'
+ click '2 张'
  $pdf=Join-Path $root 'output.pdf';txt '打印 PDF 目标' $pdf;click '输出打印 PDF'
  waitfor {matching '打印 PDF 完成：1 页*'} 'real PDF finished'
  $bytes=[IO.File]::ReadAllBytes($pdf);$head=[Text.Encoding]::ASCII.GetString($bytes,0,5);if($head-ne'%PDF-'){throw 'not a PDF'}

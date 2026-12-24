@@ -8,3 +8,6 @@ nefkon-core = { path = "../core" }
 nefkon-desktop = { path = "../desktop" }
 image.workspace = true
 eframe = { version = "0.33", features = ["wgpu"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+tempfile = "3"

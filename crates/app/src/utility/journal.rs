@@ -1,0 +1,213 @@
+//! The settings directory contains at most one advanced export queue. The
+//! snapshot is replaced atomically. Each confirmed output costs one log line.
+use super::ExportQueue;
+use nefkon_core::Result;
+use std::{
+    collections::HashSet,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+
+const MARKER: &str = "\n# NefKon completed v1\n";
+const LIMIT: u64 = 128 * 1024 * 1024;
+
+pub(super) struct Journal {
+    path: PathBuf,
+    _lock: File,
+    log: Option<File>,
+}
+
+fn validate(q: &ExportQueue) -> Result<()> {
+    let f = &q.form;
+    if q.items.is_empty()
+        || f.format > 2
+        || f.resize > 2
+        || !(1..=100).contains(&f.quality)
+        || !(32..=16000).contains(&f.edge)
+        || !Path::new(&f.destination).is_absolute()
+        || !(1..=9_999_999).contains(&f.start)
+    {
+        return Err("invalid export options".into());
+    }
+    let mut previous = 0;
+    for (n, p, e) in &q.items {
+        if *n <= previous || *n < f.start as usize || !p.is_absolute() || p.file_name().is_none() {
+            return Err("invalid export sequence".into());
+        }
+        previous = *n;
+        e.validate()?;
+    }
+    Ok(())
+}
+
+impl Journal {
+    fn lock(path: &Path) -> Result<Self> {
+        fs::create_dir_all(path.parent().ok_or("missing settings directory")?)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))?;
+        lock.try_lock().map_err(|_| "另一个窗口正在导出")?;
+        Ok(Self {
+            path: path.to_owned(),
+            _lock: lock,
+            log: None,
+        })
+    }
+
+    fn read(&self) -> Result<Option<ExportQueue>> {
+        if !self.path.try_exists()? {
+            return Ok(None);
+        }
+        let mut text = String::new();
+        File::open(&self.path)?
+            .take(LIMIT + 1)
+            .read_to_string(&mut text)?;
+        if text.len() as u64 > LIMIT {
+            return Err("queue too large".into());
+        }
+        let (snapshot, log) = text
+            .split_once(MARKER)
+            .ok_or("incomplete export snapshot")?;
+        let mut q: ExportQueue = toml::from_str(snapshot)?;
+        validate(&q)?;
+        let mut completed = HashSet::new();
+        // Only a full, newline-terminated entry confirms an output. A torn
+        // final line cannot mark an unrelated shorter sequence number done.
+        for line in log.split_inclusive('\n') {
+            if !line.ends_with('\n') {
+                break;
+            }
+            let n = line
+                .trim_end()
+                .strip_prefix("# done ")
+                .ok_or("invalid progress")?
+                .parse::<usize>()?;
+            if !completed.insert(n) {
+                return Err("duplicate progress".into());
+            }
+        }
+        q.items.retain(|(n, _, _)| !completed.remove(n));
+        if !completed.is_empty() {
+            return Err("unknown completed item".into());
+        }
+        Ok(Some(q))
+    }
+
+    pub(super) fn restore(path: &Path) -> Result<Option<ExportQueue>> {
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let journal = Self::lock(path)?;
+        let queue = journal.read()?;
+        if queue.as_ref().is_some_and(|q| q.items.is_empty()) {
+            journal.clear()?;
+            return Ok(None);
+        }
+        Ok(queue)
+    }
+
+    pub(super) fn begin(path: &Path, queue: &ExportQueue, retry: bool) -> Result<Self> {
+        validate(queue)?;
+        let mut journal = Self::lock(path)?;
+        if journal.read()?.as_ref() != retry.then_some(queue) {
+            return Err("队列已在其他窗口更改".into());
+        }
+        let snapshot = toml::to_string(queue)?;
+        if snapshot.len() + MARKER.len() + queue.items.len() * 32 > LIMIT as usize
+            || snapshot.contains(MARKER)
+        {
+            return Err("cannot store export snapshot".into());
+        }
+        let mut f = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+        f.write_all(snapshot.as_bytes())?;
+        f.write_all(MARKER.as_bytes())?;
+        f.as_file().sync_all()?;
+        if retry {
+            f.persist(path)?;
+        } else {
+            f.persist_noclobber(path)?;
+        }
+        journal.log = Some(OpenOptions::new().append(true).open(path)?);
+        Ok(journal)
+    }
+
+    pub(super) fn complete(&mut self, n: usize) -> Result<()> {
+        let log = self.log.as_mut().ok_or("no open export log")?;
+        writeln!(log, "# done {n}")?;
+        log.sync_all()?;
+        Ok(())
+    }
+    pub(super) fn clear(mut self) -> Result<()> {
+        drop(self.log.take());
+        fs::remove_file(&self.path)?;
+        Ok(())
+    }
+    pub(super) fn discard(path: &Path, expected: &ExportQueue) -> Result<()> {
+        let journal = Self::lock(path)?;
+        if journal.read()?.as_ref() != Some(expected) {
+            return Err("队列已改变".into());
+        }
+        journal.clear()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Edits, Mode, Naming, Utility};
+    use super::*;
+    fn queue() -> ExportQueue {
+        let mut app = Utility::default();
+        app.export(&std::path::absolute("相册").unwrap());
+        let mut form = app.exporter.unwrap();
+        form.naming = Naming::Sequence;
+        let edits = Edits {
+            ev: 0.75,
+            ..Default::default()
+        };
+        ExportQueue {
+            mode: Mode::Auto,
+            form,
+            items: vec![
+                (1, std::path::absolute("照片.png").unwrap(), edits),
+                (12, std::path::absolute("b.nef").unwrap(), Edits::default()),
+            ],
+        }
+    }
+    #[test]
+    fn restart_retries_only_confirmed_remainder_and_rejects_stale_windows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("queue.toml");
+        let mut j = Journal::begin(&path, &queue(), false).unwrap();
+        assert!(Journal::begin(&path, &queue(), true).is_err());
+        j.complete(12).unwrap();
+        drop(j);
+        let q = Journal::restore(&path).unwrap().unwrap();
+        assert_eq!(q.items, queue().items[..1]);
+        assert!(Journal::discard(&path, &queue()).is_err());
+        assert!(Journal::begin(&path, &queue(), false).is_err());
+        let mut j = Journal::begin(&path, &q, true).unwrap();
+        j.complete(1).unwrap();
+        drop(j);
+        assert!(Journal::restore(&path).unwrap().is_none());
+        assert!(!path.exists());
+        assert!(Journal::begin(&path, &q, true).is_err());
+    }
+    #[test]
+    fn incomplete_progress_replays_conservatively_and_bad_manifest_survives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("queue.toml");
+        let mut j = Journal::begin(&path, &queue(), false).unwrap();
+        j.log.as_mut().unwrap().write_all(b"# done 1").unwrap();
+        drop(j);
+        assert!(Journal::restore(&path).unwrap().unwrap() == queue());
+        Journal::discard(&path, &queue()).unwrap();
+        fs::write(&path, "broken").unwrap();
+        assert!(Journal::restore(&path).is_err());
+        assert!(Journal::begin(&path, &queue(), false).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "broken");
+    }
+}

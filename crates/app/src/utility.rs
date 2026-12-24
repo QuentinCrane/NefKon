@@ -16,6 +16,8 @@ use std::{
     thread,
 };
 
+mod journal;
+
 pub enum Action {
     SelectFile(PathBuf),
     StartSlides { seconds: u64, repeat: bool },
@@ -27,7 +29,62 @@ struct ImportForm {
     recursive: bool,
     edits: Option<Edits>,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+enum Naming {
+    #[default]
+    Export,
+    Original,
+    Sequence,
+    StemSequence,
+}
+impl Naming {
+    fn basename(self, prefix: &str, photo: &Path, number: usize) -> nefkon_core::Result<String> {
+        let stem = photo
+            .file_stem()
+            .ok_or("missing filename")?
+            .to_string_lossy();
+        let base = match self {
+            Self::Export => format!("{prefix}{stem}_export"),
+            Self::Original => format!("{prefix}{stem}"),
+            Self::Sequence => format!("{prefix}{number:04}"),
+            Self::StemSequence => format!("{prefix}{stem}_{number:04}"),
+        };
+        nefkon_core::file_ops::validate_leaf(&base)?;
+        Ok(base)
+    }
+}
+#[test]
+fn generated_names_are_single_windows_components_and_numbered() {
+    let photo = Path::new("nested/风光.NEF");
+    for (template, expected) in [
+        (Naming::Export, "样片_风光_export"),
+        (Naming::Original, "样片_风光"),
+        (Naming::Sequence, "样片_0017"),
+        (Naming::StemSequence, "样片_风光_0017"),
+    ] {
+        assert_eq!(template.basename("样片_", photo, 17).unwrap(), expected);
+        assert!(template.basename("../", photo, 17).is_err());
+    }
+    assert!(
+        Naming::Original
+            .basename("", Path::new("CON.jpg"), 1)
+            .is_err()
+    );
+}
+
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportQueue {
+    form: ExportForm,
+    items: Vec<(usize, PathBuf, Edits)>,
+    mode: Mode,
+}
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ExportForm {
+    naming: Naming,
+    start: u32,
+    selected_only: bool,
     destination: String,
     prefix: String,
     all: bool,
@@ -40,6 +97,8 @@ struct ExportForm {
     edge: u32,
 }
 struct PrintForm {
+    page: usize,
+    selected_only: bool,
     destination: String,
     all: bool,
     layout: printing::Layout,
@@ -50,6 +109,7 @@ struct SlideForm {
 }
 enum Message {
     Progress(String),
+    Pending(ExportQueue),
     Done(String, Option<PathBuf>),
 }
 enum FileJob {
@@ -72,6 +132,9 @@ pub struct Utility {
     importer: Option<ImportForm>,
     printer: Option<PrintForm>,
     exporter: Option<ExportForm>,
+    journal: Option<PathBuf>,
+    journal_error: Option<String>,
+    pending: Option<ExportQueue>,
     external: Option<(PathBuf, String)>,
     video: Option<(String, Option<String>, bool)>,
     slides: Option<SlideForm>,
@@ -124,8 +187,28 @@ impl Utility {
     pub fn external(&mut self, photo: &Path) {
         self.external = Some((photo.to_owned(), String::new()));
     }
+    pub fn configure_queue(&mut self, preferences: Option<&Path>) {
+        self.journal = preferences.map(|p| p.with_file_name("pending-export.toml"));
+    }
     pub fn export(&mut self, folder: &Path) {
+        self.journal_error = None;
+        if let Some(path) = &self.journal
+            && !self.busy()
+        {
+            match journal::Journal::restore(path) {
+                Ok(queue) => self.pending = queue,
+                Err(e) => {
+                    self.journal_error = Some(format!(
+                        "无法读取导出队列，请检查其他窗口或备份并核对 {}：{e}",
+                        path.display()
+                    ))
+                }
+            }
+        }
         self.exporter = Some(ExportForm {
+            naming: Naming::default(),
+            start: 1,
+            selected_only: false,
             destination: folder.join("NefKon Exports").display().to_string(),
             prefix: String::new(),
             all: false,
@@ -140,6 +223,8 @@ impl Utility {
     }
     pub fn print(&mut self, folder: &Path) {
         self.printer = Some(PrintForm {
+            page: 0,
+            selected_only: false,
             destination: folder.join("NefKon Print.pdf").display().to_string(),
             all: false,
             layout: Default::default(),
@@ -203,6 +288,7 @@ impl Utility {
             loop {
                 match a.receive.try_recv() {
                     Ok(Message::Progress(s)) => a.latest = s,
+                    Ok(Message::Pending(queue)) => self.pending = Some(queue),
                     Ok(Message::Done(s, d)) => {
                         end = Some((s, d));
                         break;
@@ -281,15 +367,77 @@ impl Utility {
             send(&ctx, &tx, msg);
         });
     }
+    fn pending_controls(&mut self, ui: &mut egui::Ui, retry: &mut bool) {
+        let Some(pending) = self.pending.as_ref() else {
+            return;
+        };
+        ui.label(format!(
+            "高级导出剩余 {} 张 · {}",
+            pending.items.len(),
+            pending.form.destination
+        ));
+        ui.weak(if self.journal.is_some() {
+            "已在本机保存编号、调整与设置。请恢复原文件，意外退出后先核对最后一张输出。"
+        } else {
+            "本次会话内可重试。退出程序会清空队列。"
+        });
+        ui.label(format!(
+            "{} · {} · {}",
+            ["JPEG", "TIFF 16 位", "TIFF 8 位"][pending.form.format as usize],
+            if pending.form.metadata {
+                "保留标准拍摄 EXIF"
+            } else {
+                "不附加拍摄 EXIF"
+            },
+            if pending.form.resize == 0 {
+                "原尺寸".into()
+            } else {
+                format!(
+                    "{} {} px",
+                    if pending.form.resize == 1 {
+                        "长边"
+                    } else {
+                        "短边"
+                    },
+                    pending.form.edge
+                )
+            }
+        ));
+        ui.collapsing("高级导出待处理文件", |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(144.)
+                .show(ui, |ui| {
+                    for (n, path, _) in &pending.items {
+                        ui.label(format!("{n:04}  {}", path.display()));
+                    }
+                });
+        });
+        ui.horizontal_wrapped(|ui| {
+            *retry = ui
+                .add_enabled(!self.busy(), egui::Button::new("重试高级导出剩余项"))
+                .clicked();
+            if ui
+                .add_enabled(!self.busy(), egui::Button::new("放弃高级导出剩余项"))
+                .clicked()
+            {
+                if let (Some(path), Some(queue)) = (&self.journal, &self.pending)
+                    && let Err(e) = journal::Journal::discard(path, queue)
+                {
+                    self.journal_error = Some(format!("未清除队列，请重新打开导出窗口：{e}"));
+                    return;
+                }
+                self.pending = None;
+            }
+        });
+    }
     fn launch_export(
         &mut self,
         ctx: &Context,
-        form: ExportForm,
-        paths: Vec<PathBuf>,
-        edits: &HashMap<PathBuf, Edits>,
-        mode: Mode,
+        mut queue: ExportQueue,
         engines: &Registry,
+        retry: bool,
     ) {
+        let journal_path = self.journal.clone();
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         self.active = Some(Active {
@@ -297,21 +445,48 @@ impl Utility {
             stop: Some(stop.clone()),
             latest: "正在准备导出…".into(),
         });
-        let snapshot: Vec<_> = paths
-            .into_iter()
-            .map(|p| {
-                let e = edits.get(&p).copied().unwrap_or_default();
-                (p, e)
-            })
-            .collect();
         let ctx = ctx.clone();
         let engines = engines.clone();
         thread::spawn(move || {
-            let dir = PathBuf::from(&form.destination);
-            let result = (|| -> nefkon_core::Result<(usize, Vec<String>)> {
-                if !form.prefix.is_empty() {
-                    nefkon_core::file_ops::validate_leaf(&form.prefix)?;
+            let mut journal = match journal_path
+                .as_deref()
+                .map(|path| {
+                    if !retry {
+                        queue.form.destination = std::path::absolute(&queue.form.destination)?
+                            .into_os_string()
+                            .into_string()
+                            .map_err(|_| "输出路径不是有效 Unicode")?;
+                        for (_, source, _) in &mut queue.items {
+                            *source = std::path::absolute(&*source)?;
+                        }
+                    }
+                    journal::Journal::begin(path, &queue, retry)
+                })
+                .transpose()
+            {
+                Ok(j) => j,
+                Err(e) => {
+                    send(
+                        &ctx,
+                        &tx,
+                        Message::Done(
+                            format!(
+                                "无法保存导出队列，未开始导出，请检查存储并重新打开导出窗口：{e}"
+                            ),
+                            None,
+                        ),
+                    );
+                    return;
                 }
+            };
+            let ExportQueue {
+                form,
+                items: snapshot,
+                mode,
+            } = queue;
+            let dir = PathBuf::from(&form.destination);
+            let mut completed = std::collections::HashSet::new();
+            let result = (|| -> nefkon_core::Result<(usize, Vec<String>)> {
                 std::fs::create_dir_all(&dir)?;
                 let profile = if form.embed {
                     std::env::var_os("WINDIR")
@@ -326,7 +501,7 @@ impl Utility {
                 };
                 let mut errors = Vec::new();
                 let mut ok = 0;
-                for (i, (p, e)) in snapshot.iter().enumerate() {
+                for (i, (number, p, e)) in snapshot.iter().enumerate() {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
@@ -351,11 +526,10 @@ impl Utility {
                             form.resize == 2,
                         )?;
                         let ext = if form.format == 0 { "jpg" } else { "tif" };
-                        let stem = p.file_stem().unwrap_or_default().to_string_lossy();
-                        let basename = format!("{}{}_export", form.prefix, stem);
+                        let basename = form.naming.basename(&form.prefix, p, *number)?;
                         let mut dest = dir.join(format!("{basename}.{ext}"));
                         for n in 2.. {
-                            if !dest.exists() {
+                            if !dest.try_exists()? {
                                 break;
                             }
                             dest = dir.join(format!("{basename}_{n}.{ext}"));
@@ -377,9 +551,22 @@ impl Utility {
                         )
                     })();
                     match item {
-                        Ok(()) => ok += 1,
+                        Ok(()) => {
+                            ok += 1;
+                            completed.insert(*number);
+                            if let Some(j) = &mut journal {
+                                j.complete(*number).map_err(|e| {
+                                    format!("第 {number} 张已写出，进度未确认，请核对目标目录：{e}")
+                                })?;
+                            }
+                        }
                         Err(e) => errors.push(format!("{}: {e}", p.display())),
                     }
+                }
+                if completed.len() == snapshot.len()
+                    && let Some(j) = journal.take()
+                {
+                    j.clear()?;
                 }
                 Ok((ok, errors))
             })();
@@ -397,6 +584,18 @@ impl Utility {
                 ),
                 Err(e) => format!("高级导出失败：{e}"),
             };
+            if completed.len() < snapshot.len() {
+                let items = snapshot
+                    .into_iter()
+                    .filter(|(n, _, _)| !completed.contains(n))
+                    .collect();
+                send(
+                    &ctx,
+                    &tx,
+                    Message::Pending(ExportQueue { form, items, mode }),
+                );
+            }
+            drop(journal);
             send(&ctx, &tx, Message::Done(message, Some(dir)));
         });
     }
@@ -446,6 +645,7 @@ impl Utility {
         ctx: &Context,
         selected: Option<&Path>,
         visible: &[PathBuf],
+        marked: &std::collections::HashSet<PathBuf>,
         edits: &HashMap<PathBuf, Edits>,
         mode: Mode,
         engines: &Registry,
@@ -529,9 +729,19 @@ impl Utility {
             let mut open = true;
             let mut go = false;
             let mut paths = vec![];
+            let mut retry = false;
             egui::Window::new("高级导出设置").open(&mut open).default_width(480.).show(ctx,|ui|{
-                ui.horizontal(|ui|{ui.selectable_value(&mut form.all,false,"当前导出照片");ui.selectable_value(&mut form.all,true,"导出当前筛选全部");});
-                paths=if form.all{visible.to_vec()}else{selected.map(Path::to_owned).into_iter().collect()};
+                if let Some(error)=&self.journal_error {ui.label(error);return;}
+                if self.pending.is_some(){
+                    self.pending_controls(ui,&mut retry);
+                    return;
+                }
+                ui.horizontal_wrapped(|ui|{
+                    if ui.selectable_label(!form.all&&!form.selected_only,"当前导出照片").clicked(){form.all=false;form.selected_only=false;}
+                    if ui.selectable_label(form.selected_only,"仅导出多选照片").clicked(){form.selected_only=true;form.all=false;}
+                    if ui.selectable_label(form.all,"导出当前筛选全部").clicked(){form.all=true;form.selected_only=false;}
+                });
+                paths=if form.all{visible.to_vec()}else if form.selected_only{visible.iter().filter(|p|marked.contains(*p)).cloned().collect()}else{selected.map(Path::to_owned).into_iter().collect()};
                 ui.horizontal(|ui|{ui.selectable_value(&mut form.format,0,"JPEG");ui.selectable_value(&mut form.format,1,"TIFF 16 位");ui.selectable_value(&mut form.format,2,"TIFF 8 位");});
                 if form.format==0{ui.add(egui::Slider::new(&mut form.quality,1..=100).text("JPEG 质量"));}else{ui.checkbox(&mut form.lzw,"LZW 压缩");}
                 ui.checkbox(&mut form.embed,"嵌入 Windows sRGB 配置");
@@ -540,11 +750,35 @@ impl Utility {
                 if form.resize!=0{ui.add(egui::DragValue::new(&mut form.edge).range(32..=16000).suffix(" px"));}
                 ui.label("目标文件夹");text_input(ui,egui::Id::new("export_directory"),"高级导出目标",&mut form.destination);
                 ui.label("可选前缀");text_input(ui,egui::Id::new("export_prefix"),"高级导出前缀",&mut form.prefix);
+                ui.horizontal_wrapped(|ui|{
+                  for (value,label) in [(Naming::Export,"原名加 _export"),(Naming::Original,"原名"),(Naming::Sequence,"流水号"),(Naming::StemSequence,"原名加流水号")]{
+                    ui.selectable_value(&mut form.naming,value,label);
+                  }
+                });
+                if matches!(form.naming,Naming::Sequence|Naming::StemSequence){
+                    ui.horizontal(|ui|{ui.label("起始序号");ui.add(egui::DragValue::new(&mut form.start).range(1..=9999999));});
+                }
+                if let Some(first)=paths.first(){
+                    match form.naming.basename(&form.prefix,first,form.start as usize){
+                        Ok(base)=>{ui.label(format!("共 {} 张 · 首张 {}.{} · 同名追加编号",paths.len(),base,if form.format==0{"jpg"}else{"tif"}));}
+                        Err(_)=>{ui.label("文件名无效，请检查前缀。");return;}
+                    }
+                }else{ui.label("请先在图库中选中照片。");}
                 ui.weak("独立导出不放大或覆盖；可选标准拍摄EXIF，不复制相机私有记录/GPS及XMP。RAW由真实独立配方渲染，普通图片按 sRGB 解释并应用独立配方，导出 RGB 不保留透明通道。");
-                go=ui.add_enabled(!self.busy()&&!paths.is_empty()&&paths.len()<=100&&!form.destination.trim().is_empty(),egui::Button::new("开始高级导出")).clicked();
+                go=ui.add_enabled(!self.busy()&&!paths.is_empty()&&!form.destination.trim().is_empty(),egui::Button::new("开始高级导出")).clicked();
             });
-            if go {
-                self.launch_export(ctx, form, paths, edits, mode, engines);
+            if retry && let Some(work) = self.pending.take() {
+                self.launch_export(ctx, work, engines, true);
+            } else if go {
+                let items = paths
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let e = edits.get(&p).copied().unwrap_or_default();
+                        (form.start as usize + i, p, e)
+                    })
+                    .collect();
+                self.launch_export(ctx, ExportQueue { form, items, mode }, engines, false);
             } else if open {
                 self.exporter = Some(form);
             }
@@ -558,11 +792,14 @@ impl Utility {
                 .default_width(530.)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.selectable_value(&mut form.all, false, "当前照片");
-                        ui.selectable_value(&mut form.all, true, "当前筛选的全部照片");
+                        if ui.selectable_label(!form.all && !form.selected_only,"当前照片").clicked(){form.all=false;form.selected_only=false;}
+                        if ui.selectable_label(form.selected_only,"打印多选照片").clicked(){form.all=false;form.selected_only=true;}
+                        if ui.selectable_label(form.all,"当前筛选的全部照片").clicked(){form.all=true;form.selected_only=false;}
                     });
                     paths = if form.all {
                         visible.to_vec()
+                    } else if form.selected_only {
+                        visible.iter().filter(|p|marked.contains(*p)).cloned().collect()
                     } else {
                         selected.map(Path::to_owned).into_iter().collect()
                     };
@@ -570,9 +807,9 @@ impl Utility {
                         ui.selectable_value(&mut form.layout.landscape, false, "A4 纵向");
                         ui.selectable_value(&mut form.layout.landscape, true, "A4 横向");
                     });
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("每页");
-                        for n in [1, 2, 4] {
+                        for n in [1, 2, 4,6,9,12,20] {
                             ui.selectable_value(&mut form.layout.per_page, n, format!("{n} 张"));
                         }
                         ui.separator();
@@ -585,6 +822,13 @@ impl Utility {
                             .suffix(" mm")
                             .text("打印边距"),
                     );
+                    let pages=paths.len().div_ceil(usize::from(form.layout.per_page));
+                    form.page=form.page.min(pages.saturating_sub(1));
+                    ui.horizontal_wrapped(|ui|{
+                        if ui.add_enabled(form.page>0,egui::Button::new("上一页预览")).clicked(){form.page-=1;}
+                        ui.label(format!("{} 张照片 · 第 {} / {} 页",paths.len(),(form.page+1).min(pages),pages));
+                        if ui.add_enabled(form.page+1<pages,egui::Button::new("下一页预览")).clicked(){form.page+=1;}
+                    });
                     let [pw, ph] = form.layout.page();
                     let size = vec2(pw, ph) * (270. / ph.max(pw));
                     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
@@ -595,7 +839,7 @@ impl Utility {
                             let dst = egui::Rect::from_min_size(
                                 egui::pos2(
                                     rect.left() + c.x / pw * rect.width(),
-                                    rect.top() + (ph - c.y - c.h) / ph * rect.height(),
+                                    rect.top() + c.y / ph * rect.height(),
                                 ),
                                 vec2(c.w / pw * rect.width(), c.h / ph * rect.height()),
                             );
@@ -605,7 +849,7 @@ impl Utility {
                                 (1_f32, Color32::GRAY),
                                 egui::StrokeKind::Inside,
                             );
-                            if let Some(path) = paths.get(i) {
+                            if let Some(path) = paths.get(form.page*usize::from(form.layout.per_page)+i) {
                                 let t = if Some(path.as_path()) == selected {
                                     canvas.or_else(|| thumbs.get(path))
                                 } else {
@@ -627,11 +871,7 @@ impl Utility {
                             }
                         }
                     }
-                    ui.label(format!(
-                        "{} 张照片，共 {} 页（预览第一页）",
-                        paths.len(),
-                        paths.len().div_ceil(form.layout.per_page as usize)
-                    ));
+                    if paths.len()>100 {ui.label("单份 PDF 最多 100 张，请减少选择。");}
                     ui.label("PDF 目标文件");
                     text_input(
                         ui,

@@ -44,7 +44,7 @@ impl Layout {
         }
     }
     pub fn cells(&self) -> Result<Vec<Cell>> {
-        if ![1, 2, 4].contains(&self.per_page)
+        if ![1, 2, 4, 6, 9, 12, 20].contains(&self.per_page)
             || !(3.0..=25.).contains(&self.margin_mm)
             || ![150, 300].contains(&self.dpi)
         {
@@ -57,7 +57,14 @@ impl Layout {
             (1, _) => (1, 1),
             (2, true) => (2, 1),
             (2, false) => (1, 2),
-            _ => (2, 2),
+            (4, _) => (2, 2),
+            (6, true) => (3, 2),
+            (6, false) => (2, 3),
+            (9, _) => (3, 3),
+            (12, true) => (4, 3),
+            (12, false) => (3, 4),
+            (20, true) => (5, 4),
+            _ => (4, 5),
         };
         let cw = (w - 2. * m - gap * (cols - 1) as f32) / cols as f32;
         let ch = (h - 2. * m - gap * (rows - 1) as f32) / rows as f32;
@@ -138,7 +145,7 @@ pub fn write_pdf(
                     s.prepare(&item.path, Quality::Full)?.render(&item.edits)?,
                 )
             } else {
-                decode::preview(&item.path)?
+                render::adjust_rgb(decode::preview(&item.path)?, &item.edits)?
             };
             let fit = cells[slot].fit(img.width(), img.height());
             let maxpx = ((fit.w.max(fit.h) * f32::from(layout.dpi)) / 72.).ceil() as u32;
@@ -192,6 +199,33 @@ pub fn write_pdf(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn contact_sheet_cells_stay_inside_printable_page_without_overlap() {
+        for landscape in [true, false] {
+            for per_page in [1, 2, 4, 6, 9, 12, 20] {
+                let layout = Layout {
+                    landscape,
+                    per_page,
+                    margin_mm: 25.,
+                    ..Default::default()
+                };
+                let [w, h] = layout.page();
+                let cells = layout.cells().unwrap();
+                assert_eq!(cells.len(), usize::from(per_page));
+                for (i, a) in cells.iter().enumerate() {
+                    assert!(a.x > 70. && a.y > 70. && a.x + a.w < w - 70. && a.y + a.h < h - 70.);
+                    for b in &cells[..i] {
+                        assert!(
+                            a.x + a.w < b.x
+                                || b.x + b.w < a.x
+                                || a.y + a.h < b.y
+                                || b.y + b.h < a.y
+                        );
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn a4_and_fit() {
         let l = Layout {

@@ -78,7 +78,7 @@ impl Photos {
     pub(super) fn apply(self, workspace: &mut Workspace) {
         if self.read + self.failed > 0 {
             workspace.status = format!(
-                "只读检查 {} 份尼康记录，失败 {} 份。仅载入可识别的曝光、星级与红标。",
+                "只读检查 {} 份尼康记录，失败 {} 份。仅载入可识别的曝光、评级与颜色标签。",
                 self.read, self.failed
             );
         }

@@ -6,7 +6,7 @@
 
 [快速上手](docs/GUIDE.md) · [Windows 安装与构建](docs/WINDOWS.md) · [预览版说明](docs/PREVIEW.md) · [反馈问题](https://github.com/QuentinCrane/NefKon/issues)
 
-> **0.1.0-preview.1 · Windows x64**
+> **0.1.0-preview.2 · Windows x64**
 > 独立开发的 Rust 桌面应用，已用尼康 Z30 样片验证。显影结果与 NX Studio 有明显差异。尼康旁文件只读，请保留原来的编辑记录。建议先用照片副本试用。
 
 ## 一张固定，三张轮换
@@ -22,8 +22,10 @@
 | 从一张存储卡开始 | 复制目录并保留层级，跳过同名文件。可对新复制的 RAW 套用所选照片的调整。 |
 | 整组选片 | 按拍摄时间间隔分组，或使用手动多选。评星、九色标签、保护和待删除标记都保存在本地。 |
 | 统一色调 | 按组增减曝光、阴影、亮部、对比度、冷暖和色调。单张可进一步调整曲线、局部控制点和构图。JPEG 和 TIFF 也可独立编辑。 |
+| 继续之前的调整 | 在「编辑 → 核对尼康旁文件」里逐项查看曝光、评级和颜色标签，只把勾选的差异写入独立配方。 |
+| 打印选片样张 | 每页可排 1 至 20 张照片，翻页检查 A4 排版后生成 PDF。 |
 | 留出更多画面空间 | 可在工坊、Studio 和 Classic 三种布局间切换，把浏览器、调整面板或第二张照片移到另一块屏幕。 |
-| 批量交付 | 按当前筛选导出 RAW。临时中断后可在本次运行中单独重试剩余项目，已成功的文件无需再做一遍。 |
+| 批量交付 | 按多选或筛选结果导出，保留原名或添加连续编号。高级导出中断后，重启软件可按原编号继续。 |
 
 ![工坊布局单图查看器与左侧胶片条](docs/media/workspace.png)
 
@@ -31,7 +33,7 @@
 
 ## 开始试用
 
-已拿到安装包时，运行 `NefKon-0.1.0-preview.1-windows-x64-setup.exe`。便携版解压后打开 `nefkon.exe`。当前仓库提供源码和[打包脚本](scripts/package-windows.ps1)，尚未发布公开二进制下载。
+已拿到安装包时，运行 `NefKon-0.1.0-preview.2-windows-x64-setup.exe`。便携版解压后打开 `nefkon.exe`。当前仓库提供源码和[打包脚本](scripts/package-windows.ps1)，尚未发布公开二进制下载。
 
 本地构建需要 Windows x64、Rust stable MSVC、Visual Studio C++ 构建工具和 Windows SDK。在仓库根目录运行以下命令。
 

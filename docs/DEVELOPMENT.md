@@ -35,6 +35,11 @@ cargo clippy --workspace --all-targets --release --locked -- -D warnings
 .\scripts\check-z30.ps1
 .\scripts\check-gui-trial.ps1
 .\scripts\check-rgb.ps1
+.\scripts\check-export-queue.ps1
+.\scripts\check-export-recovery.ps1
+.\scripts\check-large-gallery.ps1
+.\scripts\benchmark-viewer.ps1 -Candidate .\target\release\nefkon.exe -Iterations 30 -FullJpeg
+.\scripts\check-sidecar-review.ps1 -SidecarDirectory "D:\验收副本\NKSC_PARAM"
 .\scripts\check-engines.ps1
 .\scripts\check-ui-scale.ps1
 .\scripts\check-shooting-card.ps1

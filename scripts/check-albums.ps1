@@ -51,6 +51,14 @@ try{
  click '调整(A)';click '粘贴调整到选中照片 Ctrl+Shift+V'
  $r2=Join-Path $dst 'NefKon Edits\DSC_4345.NEF.toml'
  waitfor {$a=Get-Content $r1 -Raw;$b=Get-Content $r2 -Raw;$a-match 'ev = 0.75' -and $a-match 'protected = true' -and $b-match 'ev = 0.75' -and $b-match 'protected = false'} 'multi-photo paste preserves protection'
+ click '照片 DSC_4345.NEF';click '图像(I)';click '旋转 180°'
+ waitfor {(Get-Content $r2 -Raw) -match 'turns = 2'} 'rotate only second'
+ click '照片 DSC_4301.NEF';slider 'EV' 1.25
+ click '调整(A)';click '复制所有调整 Ctrl+Shift+C'
+ click '照片 DSC_4345.NEF';click '调整(A)';click '选择性粘贴 ⏵'
+ click '只选曝光值';click '粘贴勾选的调整'
+ waitfor {$b=Get-Content $r2 -Raw;$b -match 'ev = 1.25' -and $b -match 'turns = 2'} 'exposure-only paste preserves target rotation'
+ note 'PASS selective exposure paste preserved target rotation.'
  if((Get-FileHash $raw1).Hash-ne$h1-or(Get-FileHash $raw2).Hash-ne$h2){throw 'photo source changed'}
  note 'PASS: real virtual album persisted across restart, added independent photos from two directories, protected photo refused rename, multi-selection paste preserved photo protection and underlying RAW hashes.'
 }finally{if($script:proc){stopapp};Write-Output "Album test folder: $($root.FullName)"}

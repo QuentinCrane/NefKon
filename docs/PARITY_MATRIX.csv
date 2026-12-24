@@ -32,7 +32,7 @@ ED12,编辑,矫正、旋转、无图像区域、透视,partial,研究05,check-ed
 ED13,编辑,镜头、相机、暗角、失真与色差,partial,研究05/06,check-editor-geometry.ps1 独立手动畸变、暗角和透视；真实焦点映射,原厂自动镜头校准数据库、像差、镜头和机型参数
 ED14,编辑,负片转换,partial,研究05/计划,check-editor-local.ps1 独立负片：真实GUI设置和RGB16输出,原厂负片基色、相机配置、色彩校准未复现
 ED15,编辑,变更记录、历史、保存后可逆,partial,研究07,原始文件不动；check-editor-advanced.ps1；独立具名版本重启恢复，焦点训练与撤销重做,原厂历史浏览、版本互通与嵌入记录
-ED16,编辑,复制调整、单/多选与NKA预设,partial,研究05 BATCH-001,check-albums.ps1 实际多选粘贴+.75EV且保留星标及标签保护；check-gui-trial.ps1,Nikon NKA 互通、选定参数和原厂预设
+ED16,编辑,复制调整、单/多选与NKA预设,partial,研究05 BATCH-001,check-albums.ps1 实际多选粘贴+.75EV且保留保护状态；只粘贴+1.25EV保留旋转；check-gui-trial.ps1,独立七组选择性粘贴已实现；Nikon NKA 互通、原厂全部选择和预设仍待验
 RA01,显影,嵌入预览而非伪 RAW、真实16位渲染,partial,研究05/08,check-z30.ps1; check-gui-trial.ps1,独立 Z30 RAW 路径，更多规格未验
 RA02,显影,全部支持机型/全部NEF、NRW有效规格,blocked-evidence,官方1.11机型支持表；PLAN,仅 Z30 样片 10 张；CAMERAS.md 与 check-camera-samples.ps1 实测同一 14 位压缩组合,缺各机型各规格真实未改样片及原厂参考输出
 RA03,显影,HDR、HLG、PQ 与灵活色彩 FC,blocked-evidence,研究05/06；官方格式,HDR按钮禁用,缺真实样片、公开或授权算法；不伪造原厂
@@ -40,22 +40,22 @@ RA04,显影,原厂优化校准色彩、传感器和独立引擎,blocked-authoriz
 RA05,显影,原尺寸RGB16逐像素完全一致,blocked-evidence,PLAN 0差正式门槛,原厂双EV最终回归：0 EV 20668416/20668416像素不同(max56996)，+1 EV 20668413(max61628)；独立两次自一致不是原厂一致,获得合法原厂显影/ICC与各机型参照；形式门槛失败
 RA06,显影,像素位移合并生成NEFX、缺帧及输入组,blocked-evidence,原厂官方53；研究03,无真实序列,支持机型真实像素位移序列与公开格式/参照缺
 SV01,保存/互通,独立配方、冲突与原片保留,partial,研究07,recipe tests; check-gui-trial.ps1；check-rgb.ps1 两种普通格式重启续修和源文件哈希,独立锁及原子写、重启验证；跨文件迁移未完整
-SV02,保存/互通,NKSC_PARAM 初读取/部分参数,partial,研究07,nikon tests,独立读取少数字段；未知字段、写回、版本差异未授权验证
+SV02,保存/互通,NKSC_PARAM 初读取/部分参数,partial,研究07,nikon tests,check-sidecar-review.ps1 实测三字段选择导入、取消与原厂旁文件变化拦截；未知字段、写回、版本差异待验
 SV03,保存/互通,首次两模式选择、原厂双向同步冲突,blocked-authorization,PLAN；研究07；SDK许可,独立模式仅；没有原厂写入,未公开格式、需合法无损读写规范及原厂往返证据
 SV04,保存/互通,RAW内嵌/普通格式保存、Original备份,blocked-evidence,PLAN；官方76,原片不会写入,缺公开安全写入格式、真实副本两端往返
 SV05,保存/互通,另存为、文件移动时配方/附属文件跟随,partial,研究07/计划,check-menus.ps1 中文另存为及后续独立修改；单元测试验证独立配方、XMP、版本、冲突拒绝；check-utilities.ps1 复制改名,原厂全部记录迁移、多文件提交中断恢复、硬件文件系统故障与双向互通
 EX01,导出,JPEG、TIFF16、尺寸、LZW、ICC与批量,partial,研究08,check-gui-trial.ps1 RGB16/LZW/ICC；check-metadata-export.ps1 实际两种格式可选标准EXIF，底层41个测试,原厂ICC与原厂像素不一致；原厂完整元数据及色彩管理
 EX02,导出,TIFF8及JPEG质量、长短边、目的地,partial,研究08,check-preferences-export.ps1 TIFF8 2667×2000/压缩1；check-metadata-export.ps1 JPEG与TIFF16可选标准EXIF,完整原厂选项、色彩转换、HEIF及更多标签
 EX03,导出,HEIF HLG/PQ、元数据移除/保留,blocked-evidence,研究08,无,合法编码器、HDR样片及检查器
-EX04,导出,导出命名、递归、失败取消和重试,partial,研究08,check-gui-trial.ps1；check-preferences-export.ps1 高级独立路径与前缀、无覆盖；check-gui-trial.ps1 两张 RAW 中一张离线后重试只补一张；高级导出支持在文件之间停止,递归交付命名规则、任务跨进程恢复、磁盘故障和全部原厂行为
+EX04,导出,导出命名、递归、失败取消和重试,partial,研究08,check-gui-trial.ps1；check-preferences-export.ps1 高级独立路径与前缀、无覆盖；check-gui-trial.ps1 两张 RAW 中一张离线后重试只补一张；check-export-queue.ps1 实测多选、编号遇重名和仅重试失败项；check-export-recovery.ps1 在首张提交后终止进程并重启恢复三张；支持文件之间停止,递归交付命名规则、普通队列跨进程恢复、磁盘故障和全部原厂行为
 IO01,独立入口,传输照片/设备导入,partial,研究03/08；官方File,ingest tests; check-utilities.ps1 实机2复制/1冲突/0错误且hash不变；check-menus.ps1 传输时复制旋转配方并排除评级标签；ingest 取消恢复和孤立旧配方冲突单测,相机直连、真实拔卡、原厂自动规则和取消时序
 IO02,独立入口,幻灯片/间隔/循环/键鼠退出,partial,研究03；官方图像菜单,check-utilities.ps1 实机开始/暂停/继续/定时全屏/退出,独立实机；原厂全部设置、转场、多选播放语义待对照
-IO03,独立入口,页面设置/打印预览/打印,partial,研究03；官方打印,printing tests; check-utilities.ps1 实机两张A4 PDF,PDF预览/输出真实；系统纸质打印、页码/文字配置和原厂色彩未验证
+IO03,独立入口,页面设置/打印预览/打印,partial,研究03；官方打印,printing tests; check-utilities.ps1 实机第二页预览、切至每页20张后复位和两张A4 PDF；扩展多选、翻页预览、每页最多20张和普通图像配方渲染,PDF预览/输出真实；系统纸质打印、页码/文字配置和原厂色彩未验证
 IO04,独立入口,打开方式/资源管理器/外部编辑,partial,研究03,菜单及顶部打开资源管理器入口；未进行真实第三方应用启动,外部应用、系统关联、相机链路和错误流程尚未证
 IO05,独立入口,优化校准工具/远控/传输后自动应用,blocked-evidence,研究03；官方File,无,对应硬件、外部应用及安全验证缺
 IO06,独立入口,编辑视频/AF降噪/语音留言,partial,研究03；官方Image,check-local-location-video.ps1实际H264元数据GUI：2.000秒320×240；系统播放器显式入口未实际外启,内置视频播放与剪辑、原厂AF视频和机型专用文件、真实各格式参照
-PF01,性能,30次冷/热启动、预览、滑动、导出统计,partial,研究09；PLAN,nefkon-lab bench 30 Z30：prepare p50=351.526/p95=405.211ms，cached preview p50=72.776/p95=74.990ms，cached RGB16 p50=655.706/p95=682.804ms,本次 GUI 三轮换片回看矩阵已测；仍需真实冷缓存、显存/内存峰值、千张目录、30轮GUI及全尺寸编码；不能作原厂性能一致结论
+PF01,性能,30次冷/热启动、预览、滑动、导出统计,partial,研究09；PLAN,nefkon-lab bench 30 Z30：prepare p50=351.526/p95=405.211ms，cached preview p50=72.776/p95=74.990ms，cached RGB16 p50=655.706/p95=682.804ms；PREVIEW.md 记录30轮GUI与全尺寸JPEG、进程工作集峰值及千张合成JPEG筛选,仍需真实冷缓存、显存峰值、千张 RAW、连续滑动和原厂性能对照
 PF02,性能,Arc/RTX4060/CPU路径、GPU像素验收,blocked-evidence,PLAN,CPU独立+WGPU画布；无完整GPU对照,独立驱动环境与适用机型基准
-PF03,可靠性,导入/保存/重名/写保护/异常退出,partial,PLAN；研究07/08,配方冲突、独立导出临时文件不覆写、导入冲突、XMP另存、复制改名、首选项重启测试,系统写满/断电/应用崩溃恢复、原厂两端互通未覆盖
-PK01,发布,Windows安装、升级、回退、干净电脑,partial,PLAN,portable-trial-20261224-final/nefkon.exe 真正独立目录启动并通过两项GUI回归，SHA256与链接产物一致；NSIS 安装包、check-windows.ps1 中文路径安装重装、实机运行和保留额外文件卸载；264 个 Cargo 包声明清单,全新 Windows、跨版本升级和回退、完整许可与重新链接复核、签名及原厂严格门槛
+PF03,可靠性,导入/保存/重名/写保护/异常退出,partial,PLAN；研究07/08,配方冲突、独立导出临时文件不覆写、导入冲突、XMP另存、复制改名、首选项重启测试；高级导出强制中断恢复以及损坏记录和多窗口互斥单测,系统写满/断电/更多应用崩溃恢复场景、原厂两端互通未覆盖
+PK01,发布,Windows安装、升级、回退、干净电脑,partial,PLAN,portable-trial-20261224-final/nefkon.exe 真正独立目录启动并通过两项GUI回归，SHA256与链接产物一致；NSIS 安装包、check-windows.ps1 中文路径预览版1升级到2、重装及回退到1、旧配方读取和保留额外文件卸载；264 个 Cargo 包声明清单,全新 Windows 安装升级和回退、完整许可与重新链接复核、签名及原厂严格门槛
 PK02,正式门槛,全部适用项证据、零差与双向同步,blocked-evidence,PLAN,状态矩阵与当前显著缺口,任何partial/missing/blocked均不允许正式发布

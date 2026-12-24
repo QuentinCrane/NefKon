@@ -137,6 +137,122 @@ pub struct Edits {
     /// Fractional left/top/right/bottom insets in display orientation.
     pub crop: [f32; 4],
 }
+/// Partial transfer leaves the target's global bypass, review flags and all
+/// unrelated tools alone. Crop coordinates travel with the rotation.
+#[derive(Clone, Copy, Default)]
+pub struct PasteFields {
+    pub exposure: bool,
+    pub white_balance: bool,
+    pub curves: bool,
+    pub geometry: bool,
+    pub local: bool,
+    pub color: bool,
+    pub style: bool,
+}
+impl PasteFields {
+    pub fn any(self) -> bool {
+        self.exposure
+            || self.white_balance
+            || self.curves
+            || self.geometry
+            || self.local
+            || self.style
+            || self.color
+    }
+    pub fn apply(self, mut target: Edits, source: Edits) -> Edits {
+        macro_rules! transfer {
+            ($enabled:expr,$mask:expr,$($field:ident),+) => {
+                if $enabled {
+                    $(target.$field=source.$field;)+
+                    target.disabled_groups=(target.disabled_groups & !$mask) | (source.disabled_groups & $mask);
+                }
+            }
+        }
+        transfer!(self.exposure, 4, ev);
+        transfer!(self.white_balance, 2, wb_preset, wb_kelvin, warmth, tint);
+        transfer!(self.curves, 8, levels, curves, free_curves);
+        transfer!(
+            self.geometry,
+            16,
+            turns,
+            crop,
+            straighten,
+            perspective,
+            distortion,
+            vignette
+        );
+        transfer!(self.local, 32, patches, local);
+        transfer!(
+            self.color,
+            0,
+            mid,
+            saturation,
+            brightness,
+            dehaze,
+            hue,
+            color_boost,
+            lch,
+            skin_softness,
+            skin_tone,
+            dynamic_tone,
+            negative
+        );
+        transfer!(
+            self.style,
+            1,
+            style,
+            quick_sharp,
+            sharpness,
+            mid_sharp,
+            clarity,
+            contrast,
+            highlights,
+            shadows,
+            tone_ends,
+            denoise,
+            grain,
+            grain_seed
+        );
+        target
+    }
+}
+#[test]
+fn partial_paste_copies_group_switches_without_overwriting_review_or_crop() {
+    let source = Edits {
+        ev: 1.,
+        rating: -1,
+        disabled_groups: 4,
+        turns: 1,
+        wb_kelvin: 3700,
+        wb_preset: 7,
+        ..Default::default()
+    };
+    let target = Edits {
+        protected: true,
+        label: 5,
+        rating: 3,
+        disabled_groups: 18,
+        crop: [0.1, 0., 0., 0.],
+        bypass: true,
+        ..Default::default()
+    };
+    let fields = PasteFields {
+        exposure: true,
+        white_balance: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        fields.apply(target, source),
+        Edits {
+            ev: 1.,
+            disabled_groups: 20,
+            wb_kelvin: 3700,
+            wb_preset: 7,
+            ..target
+        }
+    );
+    assert_eq!(PasteFields::default().apply(target, source), target);
+}
 impl Edits {
     /// Crop insets use display orientation. Keep the same area after turning.
     pub fn rotate(&mut self, clockwise_quarters: u8) {

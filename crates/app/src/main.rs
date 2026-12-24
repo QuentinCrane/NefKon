@@ -11,6 +11,7 @@ mod menus;
 mod monitors;
 mod review;
 mod shooting;
+mod sidecar;
 mod ui_scale;
 use nefkon_core::preferences::CommandIcon;
 use ui_scale::FloatingPanel;
@@ -183,6 +184,9 @@ fn main() -> eframe::Result {
             if !workspace.reference_layout {
                 workspace.load_preferences(mode == Mode::Auto);
                 workspace.load_albums();
+                workspace
+                    .utility
+                    .configure_queue(workspace.preference_path.as_deref());
             }
 
             if let Some(scale) = startup_scale.or(workspace.reference_layout.then_some(100)) {
@@ -490,6 +494,7 @@ struct Workspace {
     startup_full: bool,
     utility: utility::Utility,
     xmp_editors: HashMap<PathBuf, utility::XmpEditor>,
+    sidecar_review: Option<sidecar::Review>,
     preference_path: Option<PathBuf>,
     preference_dialog: bool,
     review_selection: Option<Filter>,
@@ -510,6 +515,7 @@ struct Workspace {
     batch_active: bool,
     pending_batch: Option<jobs::Batch>,
     clipboard: Option<Edits>,
+    paste_fields: catalog::PasteFields,
     version_name: String,
     version_list: Vec<String>,
     tool_search: String,
@@ -1426,6 +1432,7 @@ impl Workspace {
             startup_full: false,
             utility: utility::Utility::default(),
             xmp_editors: HashMap::new(),
+            sidecar_review: None,
             preference_path: None,
             preference_dialog: false,
             review_selection: None,
@@ -1446,6 +1453,7 @@ impl Workspace {
             batch_active: false,
             pending_batch: None,
             clipboard: None,
+            paste_fields: Default::default(),
             version_name: String::new(),
             version_list: vec![],
             tool_search: String::new(),
@@ -2812,18 +2820,25 @@ impl Workspace {
         self.apply_review(ctx, review::Change::Protect(value));
     }
     fn paste_adjustments(&mut self, ctx: &Context) {
+        self.paste_fields_to_selection(ctx, None);
+    }
+    fn paste_fields_to_selection(&mut self, ctx: &Context, fields: Option<catalog::PasteFields>) {
         let Some(clip) = self.clipboard else {
             return;
         };
         for path in self.marked_paths() {
             let before = self.edits.get(&path).copied().unwrap_or_default();
-            let e = Edits {
-                rating: before.rating,
-                label: before.label,
-                protected: before.protected,
-                ..clip
+            let e = if let Some(which) = fields {
+                which.apply(before, clip)
+            } else {
+                Edits {
+                    rating: before.rating,
+                    label: before.label,
+                    protected: before.protected,
+                    ..clip
+                }
             };
-            if e != before {
+            if e != before && e.validate().is_ok() {
                 self.history
                     .entry(path.clone())
                     .or_default()
@@ -5661,6 +5676,7 @@ impl eframe::App for Workspace {
         }
         let shortcuts = !ctx.wants_keyboard_input()
             && self.review_selection.is_none()
+            && self.sidecar_review.is_none()
             && !self.preference_dialog
             && !self.export_dialog
             && !self.utility.dialog_open();
@@ -6641,12 +6657,14 @@ impl eframe::App for Workspace {
             }
             self.export_dialog = visible && !advanced;
         }
+        self.sidecar_window(ctx);
         self.preferences_ui(ctx);
         let visible: Vec<_> = self.visible.iter().map(|v| v.path.clone()).collect();
         if let Some(action) = self.utility.show(
             ctx,
             self.selected.as_deref(),
             &visible,
+            &self.marked,
             &self.edits,
             self.mode,
             &self.engines,

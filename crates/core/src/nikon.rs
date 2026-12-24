@@ -1,5 +1,5 @@
 //! Read-only NX Studio sidecar inspection. Never replace or serialize an XMP packet.
-use crate::Result;
+use crate::{Result, catalog::Edits};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use roxmltree::{Document, Node};
 use std::{fs::File, io::Read, path::Path};
@@ -27,6 +27,31 @@ pub fn sidecar_for(photo: &Path) -> Option<std::path::PathBuf> {
 }
 
 impl Fields {
+    pub fn apply_selected(&self, mut local: Edits, selected: [bool; 3]) -> Result<Edits> {
+        let (rating, label) = self.selection();
+        if selected[0] {
+            local.ev = self
+                .exposure_ev
+                .filter(|v| (-5.0..=5.0).contains(v))
+                .ok_or("missing or invalid exposure")?;
+        }
+        if selected[1] {
+            let value = rating.ok_or("missing or invalid rating")?;
+            if local.protected && value < 0 {
+                return Err("protected photo".into());
+            }
+            local.rating = value;
+        }
+        if selected[2] {
+            if label == 0 {
+                return Err("missing or unknown label".into());
+            }
+            local.label = label;
+        }
+        local.validate()?;
+        Ok(local)
+    }
+
     /// Observed on the 1.11.0 Z30 copies. Preserve both sets of original values.
     pub fn selection(&self) -> (Option<i8>, u8) {
         let rating = self.xmp_rating.filter(|v| (-1..=5).contains(v));
@@ -47,13 +72,41 @@ impl Fields {
     }
 }
 
+pub struct Snapshot {
+    path: std::path::PathBuf,
+    xml: String,
+    fields: Fields,
+}
+impl Snapshot {
+    pub fn open(path: &Path) -> Result<Self> {
+        let xml = packet(path)?;
+        let fields = parse(&xml)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            xml,
+            fields,
+        })
+    }
+    pub fn fields(&self) -> &Fields {
+        &self.fields
+    }
+    pub fn check_current(&self) -> Result<()> {
+        if packet(&self.path)? != self.xml {
+            return Err("sidecar changed".into());
+        }
+        Ok(())
+    }
+}
 pub fn read(path: &Path) -> Result<Fields> {
+    parse(&packet(path)?)
+}
+fn packet(path: &Path) -> Result<String> {
     let mut xml = String::new();
     File::open(path)?.take(LIMIT + 1).read_to_string(&mut xml)?;
     if xml.len() as u64 > LIMIT {
         return Err("oversize sidecar".into());
     }
-    parse(&xml)
+    Ok(xml)
 }
 
 fn unique<'a, 'input>(
@@ -170,6 +223,47 @@ mod tests {
             assert_eq!(f.selection(), (Some(-1), id));
             assert_eq!(f.xmp_label.as_deref(), Some(name));
         }
+    }
+    #[test]
+    fn explicit_fields_preserve_unknown_labels_and_protection() {
+        let local = Edits {
+            rating: 5,
+            protected: true,
+            label: 9,
+            ev: 0.25,
+            saturation: 0.5,
+            ..Default::default()
+        };
+        let f = Fields {
+            exposure_ev: Some(1.),
+            xmp_rating: Some(-1),
+            xmp_label: Some("Custom".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            f.apply_selected(local, [true, false, false]).unwrap(),
+            Edits { ev: 1., ..local }
+        );
+        assert!(f.apply_selected(local, [false, true, false]).is_err());
+        assert!(f.apply_selected(local, [false, false, true]).is_err());
+        assert!(
+            Fields::default()
+                .apply_selected(local, [true, false, false])
+                .is_err()
+        );
+    }
+    #[test]
+    fn review_detects_unrelated_change_or_missing_packet() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("review.nksc");
+        let xml = format!(r#"<x xmlns:n="{NINE}"><n:Rating>0</n:Rating></x>"#);
+        std::fs::write(&p, &xml).unwrap();
+        let snapshot = Snapshot::open(&p).unwrap();
+        assert!(snapshot.check_current().is_ok());
+        std::fs::write(&p, format!("{xml}<!-- unrelated -->")).unwrap();
+        assert!(snapshot.check_current().is_err());
+        std::fs::remove_file(p).unwrap();
+        assert!(snapshot.check_current().is_err());
     }
     #[test]
     fn nested_edits_and_namespace() {

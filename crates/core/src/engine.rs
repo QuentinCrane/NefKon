@@ -4,7 +4,7 @@
 use crate::{Result, Rgb16, catalog::Edits, decode, render};
 use std::{path::Path, sync::Arc};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Mode {
     #[default]
     Independent,

@@ -261,6 +261,13 @@ impl Workspace {
 
     fn edit_menu(&mut self, ui: &mut Ui) {
         self.retry_batch_ui(ui);
+        if action(
+            ui,
+            self.selected.is_some() && self.marked.len() <= 1,
+            "核对尼康旁文件…",
+        ) {
+            self.open_sidecar_review();
+        }
         let history = self.selected.as_ref().and_then(|p| self.history.get(p));
         let undo = history.is_some_and(|h| !h.undo.is_empty());
         let redo = history.is_some_and(|h| !h.redo.is_empty());
@@ -750,6 +757,23 @@ impl Workspace {
                     ) {
                         self.paste_adjustments(ctx);
                     }
+                    ui.add_enabled_ui(self.clipboard.is_some(), |ui| {
+                        ui.menu_button("选择性粘贴", |ui| {
+                            let f = &mut self.paste_fields;
+                            ui.checkbox(&mut f.exposure, "只选曝光值");
+                            ui.checkbox(&mut f.white_balance, "白平衡与色温");
+                            ui.checkbox(&mut f.curves, "色阶与曲线");
+                            ui.checkbox(&mut f.style, "风格、明暗与细节");
+                            ui.checkbox(&mut f.color, "色彩、人像与负片");
+                            ui.checkbox(&mut f.geometry, "旋转、裁切与镜头校正");
+                            ui.checkbox(&mut f.local, "控制点与修复");
+                            ui.weak("保留目标照片的评级、标签、保护和总开关。");
+                            let fields = *f;
+                            if action(ui, fields.any(), "粘贴勾选的调整") {
+                                self.paste_fields_to_selection(ctx, Some(fields));
+                            }
+                        });
+                    });
                     if action(ui, true, "打开调整面板") {
                         self.reveal_inspector(ctx);
                         self.inspector = Inspector::Adjust;
