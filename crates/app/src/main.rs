@@ -7,6 +7,7 @@ mod components;
 mod folder_tree;
 mod jobs;
 mod menus;
+mod shooting;
 mod ui_scale;
 use nefkon_core::preferences::CommandIcon;
 use ui_scale::FloatingPanel;
@@ -54,6 +55,12 @@ fn main() -> eframe::Result {
                     family.push("yahei".into());
                 }
             }
+            let mut card_fonts = fonts.families[&egui::FontFamily::Proportional].clone();
+            if fonts.font_data.contains_key("yahei") {
+                card_fonts.retain(|name| name != "yahei");
+                card_fonts.insert(0, "yahei".into());
+            }
+            fonts.families.insert(shooting::font_family(), card_fonts);
             ctx.set_fonts(fonts);
             ctx.options_mut(|o| o.zoom_with_keyboard = false);
             let mut style = (*ctx.style()).clone();
@@ -1849,20 +1856,24 @@ impl Workspace {
                         })
                         .unwrap_or_default()
                 };
+                let meta = if active {
+                    self.meta.as_ref()
+                } else {
+                    pane.meta.as_ref()
+                };
                 viewer_marks(
                     &painter.with_clip_rect(content),
                     dst,
-                    if active {
-                        self.meta.as_ref()
-                    } else {
-                        pane.meta.as_ref()
-                    },
+                    meta,
                     &edits,
                     self.show_grid,
                     self.show_focus,
                     self.show_focus_box,
                     self.show_focus_center,
                 );
+                if self.show_overlay {
+                    shooting::card(ui, content, meta, i);
+                }
             } else {
                 let label = if pane.path.is_none() {
                     "从胶片选择照片"
@@ -3156,10 +3167,9 @@ impl Workspace {
             return self.canvas.as_ref().map(TextureHandle::size_vec2);
         }
         if let Some(m) = &self.meta
-            && let Some(f) = m.focus
+            && let Some([w, h]) = m.image_dimensions()
         {
-            let [w, h] = f.frame;
-            let mut size = vec2(f32::from(w), f32::from(h));
+            let mut size = vec2(w as f32, h as f32);
             let e = self.shown_edits.effective();
             if (m.orientation >= 5) ^ (e.turns % 2 == 1) {
                 size = vec2(size.y, size.x);
@@ -3547,192 +3557,6 @@ impl Workspace {
                 }
             }
         });
-    }
-    fn photo_overlay(&self, painter: &egui::Painter, area: egui::Rect) {
-        if !self.show_overlay {
-            return;
-        }
-        let Some(m) = &self.meta else { return };
-        if components::modern(painter.ctx()) {
-            let reference = components::reference(painter.ctx());
-            let mut lines = Vec::new();
-            if !m.time.is_empty() {
-                let mut time = m.time.replacen(':', "/", 2);
-                if reference && !m.subsecond.is_empty() {
-                    time.push('.');
-                    time.push_str(&m.subsecond);
-                }
-                lines.push(time);
-            }
-            if !m.model.is_empty() {
-                lines.push(m.model.replacen("NIKON ", "Nikon ", 1));
-            }
-            let dimensions = m.focus.map(|f| format!("{}×{}", f.frame[0], f.frame[1]));
-            if !m.lens.is_empty() {
-                lines.push(m.lens.clone());
-            }
-            let mb = self
-                .selected
-                .as_deref()
-                .and_then(|p| std::fs::metadata(p).ok())
-                .map(|s| format!("{:.1} MB", s.len() as f64 / 1_048_576.));
-            let details = [dimensions, mb]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" · ");
-            if !details.is_empty() {
-                lines.push(details);
-            }
-            let exposure = [
-                m.focal.filter(|v| *v > 0.).map(|v| format!("{v}mm")),
-                m.iso.map(|v| format!("ISO {v}")),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" · ");
-            if !exposure.is_empty() {
-                lines.push(exposure);
-            }
-            let shutter = m.shutter.filter(|v| *v > 0.).map(|v| {
-                if v < 1. {
-                    format!("1/{:.0}s", 1. / v)
-                } else {
-                    format!("{v:.1}s")
-                }
-            });
-            let aperture = m.aperture.filter(|v| *v > 0.).map(|v| format!("f/{v:.1}"));
-            let speed = [shutter, aperture]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" · ");
-            if !speed.is_empty() {
-                lines.push(speed);
-            }
-            let e = self.shown_edits.effective();
-            if self.selected.as_ref().is_some_and(|p| decode::is_raw(p)) {
-                lines.push(format!(
-                    "{:+.2} EV · {}",
-                    e.ev,
-                    if e.wb_kelvin > 0 {
-                        format!("独立 WB {}K", e.wb_kelvin)
-                    } else {
-                        "独立原始 WB".into()
-                    }
-                ));
-            }
-            if lines.is_empty() {
-                return;
-            }
-            let narrow = reference && area.width() < 390.;
-            let font = egui::FontId::proportional(if narrow {
-                10.5
-            } else if reference {
-                14.
-            } else {
-                13.
-            });
-            let longest = lines
-                .iter()
-                .map(|line| {
-                    painter
-                        .layout_no_wrap(line.clone(), font.clone(), Color32::WHITE)
-                        .size()
-                        .x
-                })
-                .fold(0_f32, f32::max);
-            let inset = if reference && !narrow { 22. } else { 11. };
-            let pitch = if narrow {
-                15.
-            } else if reference {
-                23.5
-            } else {
-                21.
-            };
-            let w = (area.width() - 20.).clamp(
-                1.,
-                if reference {
-                    (longest + 2. * inset).max(if narrow { 135. } else { 229.5 })
-                } else {
-                    270.
-                },
-            );
-            let h = lines.len() as f32 * pitch + if reference { 21. } else { 18. };
-            if w < 135. || area.height() < h + 12. {
-                return;
-            }
-            let r = egui::Rect::from_min_size(
-                area.min
-                    + if reference {
-                        vec2(1., 2.)
-                    } else {
-                        vec2(10., 10.)
-                    },
-                vec2(w, h),
-            );
-            painter.rect_filled(r, 5., Color32::from_rgba_unmultiplied(30, 30, 30, 232));
-            painter.rect_stroke(
-                r,
-                5.,
-                (1., Color32::from_gray(76)),
-                egui::StrokeKind::Inside,
-            );
-            for (i, s) in lines.iter().enumerate() {
-                painter.with_clip_rect(r.shrink(8.)).text(
-                    r.min + vec2(inset, 11. + i as f32 * pitch),
-                    egui::Align2::LEFT_TOP,
-                    s,
-                    font.clone(),
-                    Color32::from_gray(230),
-                );
-            }
-            return;
-        }
-        let dates = m.time.replacen(':', "/", 2);
-        let lines = [
-            dates,
-            m.model.clone(),
-            m.lens.clone(),
-            format!(
-                "{} mm  · ISO {}",
-                m.focal.map(|v| format!("{v:.1}")).unwrap_or_default(),
-                m.iso.unwrap_or(0)
-            ),
-            format!(
-                "{} · {}",
-                m.shutter
-                    .map(|v| if v > 0. && v < 1. {
-                        format!("1/{:.0}s", 1. / v)
-                    } else {
-                        format!("{v}s")
-                    })
-                    .unwrap_or_default(),
-                m.aperture.map(|v| format!("f/{v:.1}")).unwrap_or_default()
-            ),
-        ];
-        let w = (area.width() - 12.).clamp(1., 270.);
-        let r = egui::Rect::from_min_size(area.min + vec2(9., 9.), vec2(w, 114.));
-        if r.width() < 125. || area.height() < 130. {
-            return;
-        }
-        painter.rect_filled(r, 2., Color32::from_black_alpha(181));
-        painter.rect_stroke(
-            r,
-            2.,
-            (1., Color32::from_gray(72)),
-            egui::StrokeKind::Inside,
-        );
-        for (i, line) in lines.iter().enumerate() {
-            painter.with_clip_rect(r.shrink(7.)).text(
-                r.min + vec2(10., 9. + i as f32 * 19.),
-                egui::Align2::LEFT_TOP,
-                line,
-                egui::FontId::proportional(12.),
-                Color32::WHITE,
-            );
-        }
     }
     fn marked_paths(&self) -> Vec<PathBuf> {
         if self.marked.is_empty() {
@@ -4370,7 +4194,8 @@ impl Workspace {
                 .striped(true)
                 .show(ui, |ui| {
                     for (k, v) in [
-                        ("拍摄日期", m.time.clone()),
+                        ("拍摄日期", shooting::timestamp(m)),
+                        ("图像尺寸", shooting::image_size(m)),
                         ("照相机", m.model.clone()),
                         ("镜头", m.lens.clone()),
                         (
@@ -4385,19 +4210,13 @@ impl Workspace {
                             "光圈",
                             m.aperture.map(|v| format!("f/{v:.1}")).unwrap_or_default(),
                         ),
-                        (
-                            "快门",
-                            m.shutter
-                                .map(|v| {
-                                    if v > 0. && v < 1. {
-                                        format!("1/{:.0} s", 1. / v)
-                                    } else {
-                                        format!("{v}s")
-                                    }
-                                })
-                                .unwrap_or_default(),
-                        ),
+                        ("快门", shooting::shutter(m)),
+                        ("拍摄曝光补偿", shooting::bias(m)),
+                        ("拍摄白平衡", shooting::white_balance(m)),
                     ] {
+                        if v.is_empty() {
+                            continue;
+                        }
                         ui.weak(k);
                         ui.label(v);
                         ui.end_row();
@@ -6446,6 +6265,7 @@ impl eframe::App for Workspace {
                         self.shown_percent = percent;
                         ctx.request_repaint();
                     }
+                    let viewport = ui.available_rect_before_wrap();
                     egui::ScrollArea::both().show(ui, |ui| {
                         let (rect, response) = ui.allocate_exact_size(
                             shown.max(available),
@@ -6473,11 +6293,10 @@ impl eframe::App for Workspace {
                             self.show_focus_center,
                         );
                         self.canvas_interaction(ui, image_rect, &response);
-                        self.photo_overlay(
-                            ui.painter(),
-                            egui::Rect::from_min_size(rect.min, available),
-                        );
                     });
+                    if self.show_overlay {
+                        shooting::card(ui, viewport, self.meta.as_ref(), 0);
+                    }
                 } else {
                     ui.centered_and_justified(|ui| {
                         if self.info.is_empty() {

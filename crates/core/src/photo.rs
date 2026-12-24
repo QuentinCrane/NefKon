@@ -1,4 +1,4 @@
-//! Read standard TIFF/Exif and documented Nikon AFInfo2-v03 fields only.
+//! Read standard TIFF/Exif and selected documented Nikon shooting and AFInfo2-v03 fields.
 //! ExifTool Nikon AFInfo2V0300: image dimensions, AF centre and area size.
 //! GPS is read separately only on explicit local inspection; no private lens data, Nikon SDK or external executable.
 use crate::Result;
@@ -10,6 +10,11 @@ pub struct Photo {
     pub lens: String,
     pub time: String,
     pub subsecond: String,
+    pub file_bytes: Option<u64>,
+    pub dimensions: Option<[u32; 2]>,
+    pub exposure_bias: Option<f64>,
+    pub auto_white_balance: Option<bool>,
+    pub nikon: NikonShooting,
     pub iso: Option<u32>,
     pub shutter: Option<f64>,
     pub aperture: Option<f64>,
@@ -17,6 +22,23 @@ pub struct Photo {
     pub focus: Option<Focus>,
     pub orientation: u16,
 }
+/// Optional, read-only capture metadata. These values are never applied as edits.
+#[derive(Debug, Default, Clone)]
+pub struct NikonShooting {
+    pub raw_size: Option<u16>,
+    pub image_area: Option<u16>,
+    pub shutter_mode: Option<u16>,
+    pub white_balance: String,
+    pub fine_tune: Option<[f64; 2]>,
+    pub auto_kelvin: Option<u16>,
+}
+impl Photo {
+    pub fn image_dimensions(&self) -> Option<[u32; 2]> {
+        self.dimensions
+            .or_else(|| self.focus.map(|f| f.frame.map(u32::from)))
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Focus {
     pub frame: [u16; 2],
@@ -229,9 +251,9 @@ impl<'a> Tif<'a> {
             }
             let width = match kind {
                 1 | 2 | 7 => 1,
-                3 => 2,
+                3 | 8 => 2,
                 4 => 4,
-                5 => 8,
+                5 | 10 => 8,
                 _ => return None,
             };
             let len = (self.long(&e[4..])? as usize).checked_mul(width)?;
@@ -251,6 +273,24 @@ impl<'a> Tif<'a> {
             .chars()
             .take(150)
             .collect()
+    }
+    fn scalar(self, d: usize, k: u16) -> Option<u16> {
+        let b = self.tag(d, k, 3)?;
+        (b.len() == 2).then(|| self.short(b))?
+    }
+    fn dimension(self, d: usize, k: u16) -> Option<u32> {
+        self.scalar(d, k)
+            .map(u32::from)
+            .or_else(|| {
+                let b = self.tag(d, k, 4)?;
+                (b.len() == 4).then(|| self.long(b))?
+            })
+            .filter(|v| *v > 0)
+    }
+    fn signed_ratio(self, b: &[u8]) -> Option<f64> {
+        let n = self.long(b)? as i32;
+        let den = self.long(b.get(4..)?)? as i32;
+        (den != 0).then(|| f64::from(n) / f64::from(den))
     }
     fn rational(self, d: usize, k: u16) -> Option<f64> {
         let b = self.tag(d, k, 5)?;
@@ -290,11 +330,47 @@ fn packet(b: &[u8]) -> Option<&[u8]> {
     }
     None
 }
-fn af(b: &[u8]) -> Option<Focus> {
+fn nikon_ifd(b: &[u8]) -> Option<Tif<'_>> {
     if !b.starts_with(b"Nikon\0\x02") {
         return None;
     }
-    let s = Tif::new(b.get(10..)?)?;
+    Tif::new(b.get(10..)?)
+}
+
+// ExifTool Nikon tags 0x0005/0x000b, 0x001b, 0x0034, 0x003e/3f, 0x0045 and 0x004f.
+// MakerNote offsets and byte order are relative to its own TIFF header.
+fn shooting(p: &mut Photo, s: Tif<'_>, d: usize) {
+    let mut n = NikonShooting {
+        white_balance: s.asc(d, 5),
+        raw_size: s.scalar(d, 0x3e),
+        shutter_mode: s.scalar(d, 0x34),
+        auto_kelvin: s.scalar(d, 0x4f).filter(|v| (1000..=50000).contains(v)),
+        ..Default::default()
+    };
+    if let Some(area) = s.tag(d, 0x1b, 3).filter(|v| v.len() == 14) {
+        n.image_area = s.short(area);
+    }
+    if let Some(crop) = s.tag(d, 0x45, 3).filter(|v| v.len() == 8)
+        && let (Some(w), Some(h)) = (s.short(&crop[4..]), s.short(&crop[6..]))
+        && w > 0
+        && h > 0
+    {
+        p.dimensions = Some([u32::from(w), u32::from(h)]);
+    }
+    n.fine_tune = s
+        .tag(d, 0x3f, 10)
+        .filter(|v| v.len() == 16)
+        .and_then(|b| Some([s.signed_ratio(b)?, s.signed_ratio(&b[8..])?]))
+        .or_else(|| {
+            let b = s.tag(d, 0x0b, 8).filter(|v| v.len() == 4)?;
+            Some([
+                f64::from(s.short(b)? as i16),
+                f64::from(s.short(&b[2..])? as i16),
+            ])
+        });
+    p.nikon = n;
+}
+fn af(s: Tif<'_>) -> Option<Focus> {
     let a = s.tag(s.root()?, 0xb7, 7)?;
     if !matches!(a.get(..4)?, b"0300" | b"0301") || a.get(7) != Some(&1) {
         return None;
@@ -333,31 +409,52 @@ fn parse(b: &[u8]) -> Option<Photo> {
         p.aperture = s.rational(ex, 0x829d);
         p.focal = s.rational(ex, 0x920a);
         p.iso = s.tag(ex, 0x8827, 3).and_then(|b| s.short(b)).map(u32::from);
-        p.focus = s.tag(ex, 0x927c, 7).and_then(af);
+        p.exposure_bias = s
+            .tag(ex, 0x9204, 10)
+            .filter(|v| v.len() == 8)
+            .and_then(|v| s.signed_ratio(v));
+        p.auto_white_balance = match s.scalar(ex, 0xa403) {
+            Some(0) => Some(true),
+            Some(1) => Some(false),
+            _ => None,
+        };
+        if let (Some(w), Some(h)) = (s.dimension(ex, 0xa002), s.dimension(ex, 0xa003)) {
+            p.dimensions = Some([w, h]);
+        }
+        if let Some(note) = s.tag(ex, 0x927c, 7).and_then(nikon_ifd)
+            && let Some(root) = note.root()
+        {
+            p.focus = af(note);
+            shooting(&mut p, note, root);
+        }
     }
     Some(p)
 }
 pub fn read(path: &Path) -> Result<Photo> {
-    let mut v = Vec::new();
-    File::open(path)?
-        .take(2 * 1024 * 1024)
-        .read_to_end(&mut v)?;
-    if path
+    let file = File::open(path)?;
+    let file_bytes = file.metadata().ok().map(|meta| meta.len());
+    let mut p = if path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("tiff") || e.eq_ignore_ascii_case("tif"))
     {
-        return read_tiff(path);
-    }
-    parse(&v).ok_or_else(|| "unsupported or missing EXIF header".into())
+        read_tiff(file)?
+    } else {
+        let mut v = Vec::new();
+        file.take(2 * 1024 * 1024).read_to_end(&mut v)?;
+        parse(&v).ok_or("unsupported or missing EXIF header")?
+    };
+    p.file_bytes = file_bytes;
+    Ok(p)
 }
 /// Public TIFF directory reader can seek to trailing IFDs without loading pixel bytes.
-fn read_tiff(path: &Path) -> Result<Photo> {
+fn read_tiff(file: File) -> Result<Photo> {
     use tiff::{
         decoder::{Decoder, ifd::Value},
         tags::Tag,
     };
-    let mut d = Decoder::new(File::open(path)?)?;
+    let mut d = Decoder::new(file)?;
     let mut p = Photo {
+        dimensions: d.dimensions().ok().map(|(w, h)| [w, h]),
         make: d.get_tag_ascii_string(Tag::Make).unwrap_or_default(),
         model: d.get_tag_ascii_string(Tag::Model).unwrap_or_default(),
         orientation: d.get_tag_unsigned(Tag::Orientation).unwrap_or(1),
@@ -376,6 +473,22 @@ fn read_tiff(path: &Path) -> Result<Photo> {
             .get_tag_ascii_string(Tag::Unknown(0xa434))
             .unwrap_or_default();
         p.iso = ex.get_tag_unsigned(Tag::Unknown(0x8827)).ok();
+        if let Ok(digits) = ex.get_tag_ascii_string(Tag::Unknown(0x9291))
+            && digits.len() <= 9
+            && digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            p.subsecond = digits;
+        }
+        if let Ok(Value::SRational(n, den)) = ex.get_tag(Tag::Unknown(0x9204))
+            && den != 0
+        {
+            p.exposure_bias = Some(f64::from(n) / f64::from(den));
+        }
+        p.auto_white_balance = match ex.get_tag_unsigned::<u16>(Tag::Unknown(0xa403)) {
+            Ok(0) => Some(true),
+            Ok(1) => Some(false),
+            _ => None,
+        };
         let mut rat = |tag| match ex.get_tag(Tag::Unknown(tag)).ok()? {
             Value::Rational(n, d) if d != 0 => Some(f64::from(n) / f64::from(d)),
             _ => None,
@@ -628,9 +741,32 @@ mod tests {
         assert!(parse(&bytes).unwrap().subsecond.is_empty());
     }
     #[test]
+    fn signed_exposure_bias_and_zero_denominators() {
+        let mut bytes = *b"II\x2a\0\x08\0\0\0\x01\0\x69\x87\x04\0\x01\0\0\0\x1a\0\0\0\0\0\0\0\x01\0\x04\x92\x0a\0\x01\0\0\0\x2c\0\0\0\0\0\0\0\xfd\xff\xff\xff\x06\0\0\0";
+        assert_eq!(parse(&bytes).unwrap().exposure_bias, Some(-0.5));
+        bytes[48] = 0;
+        assert!(parse(&bytes).unwrap().exposure_bias.is_none());
+        assert!(parse(&bytes[..51]).unwrap().exposure_bias.is_none());
+    }
+    #[test]
+    fn nikon_maker_note_uses_its_own_endianness_without_autofocus() {
+        let mut bytes = *b"Nikon\0\x02\x11\0\0MM\0\x2a\0\0\0\x08\0\x02\0\x4f\0\x03\0\0\0\x01\x10\x90\0\0\0\x0b\0\x08\0\0\0\x02\xff\xff\0\x02\0\0\0\0";
+        let mut p = Photo::default();
+        let note = nikon_ifd(&bytes).unwrap();
+        shooting(&mut p, note, note.root().unwrap());
+        assert_eq!(p.nikon.auto_kelvin, Some(4240));
+        assert_eq!(p.nikon.fine_tune, Some([-1., 2.]));
+        assert!(af(note).is_none());
+        bytes[28] = 0;
+        bytes[29] = 0;
+        let note = nikon_ifd(&bytes).unwrap();
+        shooting(&mut p, note, note.root().unwrap());
+        assert!(p.nikon.auto_kelvin.is_none());
+    }
+    #[test]
     fn truncated_and_unknown() {
         for n in 0..70 {
-            assert!(af(&vec![0; n]).is_none());
+            assert!(nikon_ifd(&vec![0; n]).is_none());
             assert!(parse(&vec![255; n]).is_none());
         }
         assert!(packet(&[255, 216, 255, 225, 0, 1]).is_none());

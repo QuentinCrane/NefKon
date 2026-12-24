@@ -200,6 +200,12 @@ mod tests {
                 center: [50, 50],
                 size: [20, 20],
             }),
+            exposure_bias: Some(-0.5),
+            nikon: crate::photo::NikonShooting {
+                auto_kelvin: Some(4900),
+                ..Default::default()
+            },
+            ..Default::default()
         };
         let pixels = Rgb16::from_fn(800, 600, |x, y| {
             image::Rgb([(x * 97) as u16, (y * 117) as u16, ((x + y) * 57) as u16])
@@ -232,6 +238,8 @@ mod tests {
             assert_eq!(p.focal, meta.focal);
             assert_eq!(p.orientation, 1);
             assert!(p.focus.is_none());
+            assert!(p.exposure_bias.is_none());
+            assert!(p.nikon.auto_kelvin.is_none());
             let no = dir.path().join(format!("no-metadata.{ext}"));
             export(&no, pixels.clone(), None).unwrap();
             assert!(crate::photo::read(&no).map_or_else(|_| true, |p| p.model.is_empty()));

@@ -1,11 +1,11 @@
 [CmdletBinding()]
 param(
     [string] $Source = (Join-Path $PSScriptRoot '..\samples'),
-    [string] $WorkRoot = 'E:\Dev-tmp\Temp\NefKon-Rust'
+    [string] $WorkRoot = 'E:\Dev-tmp\Temp\NefKon-Rust',
+    [string] $LabPath = (Join-Path $PSScriptRoot '..\target\release\nefkon-lab.exe')
 )
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $PSScriptRoot
-$lab = Join-Path $root 'target\release\nefkon-lab.exe'
+$lab = $LabPath
 $icc = Join-Path $env:WINDIR 'System32\spool\drivers\color\sRGB Color Space Profile.icm'
 if (!(Test-Path -LiteralPath $lab -PathType Leaf)) { throw 'Build the release workspace first' }
 if (!(Test-Path -LiteralPath $icc -PathType Leaf)) { throw 'Missing Windows sRGB profile' }
@@ -35,7 +35,14 @@ if ($before.Count -ne 21 -or @($before | Where-Object Name -Like '*.NEF').Count 
 $before | Export-Csv (Join-Path $run 'before.csv')
 try {
     foreach ($file in $before) { Copy-Item -LiteralPath (Join-Path $Source $file.Name) -Destination $copy }
+    # Independent inspection of each Z30 MakerNote 0x004f, not a universal preset.
+    $kelvin=@{4301=5100;4333=4650;4335=4800;4345=4240;4356=4850;4365=5050;4376=4170;4387=4930;4393=4230;4405=4880}
     foreach ($raw in Get-ChildItem -LiteralPath $copy -File -Filter '*.NEF') {
+        $metadata = Invoke-PhotoLab @('metadata', $raw.FullName)
+        $expected = $kelvin[[int]($raw.BaseName -replace '^DSC_', '')]
+        foreach($field in 'dimensions: Some([5568, 3712])','white_balance: "AUTO1"','exposure_bias: Some(0.0)',"auto_kelvin: Some($expected)"){
+            if(!$metadata.Contains($field)){throw "Missing '$field' for $raw"}
+        }
         $probe = Invoke-PhotoLab @('probe',$raw.FullName)
         if (!($probe -match 'raw_bits=14 tiff_compression=34713') -or
             !($probe -match 'sensor=NIKON Z 30 5600x3728 cpp=1 .*samples=20876800 u16') -or
@@ -64,4 +71,4 @@ try {
     if (Compare-Object $before $after -Property Name,Hash) {throw 'Originals changed'}
     if (Compare-Object $before @(Get-PhotoFingerprints $copy) -Property Name,Hash) {throw 'Input copies differ'}
 }
-Write-Output 'Passed Z30 decoder, repeatability, exposure difference and file integrity checks. Nikon parity remains untested.'
+Write-Output 'Passed Z30 decoder, capture metadata, repeatability, exposure difference and file integrity checks. Nikon parity remains untested.'
