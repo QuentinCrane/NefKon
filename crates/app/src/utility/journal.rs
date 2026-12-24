@@ -45,6 +45,15 @@ impl Queue for ExportQueue {
             return Err("invalid export options".into());
         }
         f.validate_options()?;
+        if let Some(data) = &f.xmp {
+            for (key, record) in data {
+                let number = key.parse::<usize>()?;
+                if number < f.start as usize || number.to_string() != *key {
+                    return Err("invalid XMP index".into());
+                }
+                record.packet(f.format == 0)?;
+            }
+        }
         let mut previous = 0;
         for (n, p, e) in &q.items {
             if *n <= previous
@@ -217,6 +226,39 @@ mod tests {
         assert!(!path.exists());
         assert!(Journal::begin(&path, &q, true).is_err());
     }
+    #[test]
+    fn restored_queue_uses_saved_xmp_snapshot_for_the_original_sequence_number() {
+        use nefkon_core::xmp::preset::Local;
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("pending.toml");
+        let mut q = queue();
+        q.form.xmp = Some(Default::default());
+        q.items[0].1 = d.path().join("a.NEF");
+        let photo = d.path().join("b.NEF");
+        fs::write(&photo, b"source").unwrap();
+        q.items[1].1 = photo.clone();
+        let (mut state, packet) = Local::load(&photo).unwrap();
+        let mut v = packet.values.clone();
+        v[0] = "入队标题".into();
+        let packet = state.save(&packet, &v).unwrap();
+        q.prepare().unwrap();
+        let mut j = Journal::begin(&path, &q, false).unwrap();
+        j.complete(1).unwrap();
+        drop(j);
+        v[0] = "later".into();
+        state.save(&packet, &v).unwrap();
+        let restored = Journal::restore::<ExportQueue>(&path).unwrap().unwrap();
+        assert_eq!(restored.items.len(), 1);
+        let saved = restored.form.xmp.as_ref().unwrap();
+        assert_eq!(saved.len(), 1);
+        let text = String::from_utf8(saved["12"].packet(true).unwrap()).unwrap();
+        assert!(text.contains("入队标题") && !text.contains("later"));
+        let mut resumed = Journal::begin(&path, &restored, true).unwrap();
+        resumed.complete(12).unwrap();
+        drop(resumed);
+        assert!(Journal::restore::<ExportQueue>(&path).unwrap().is_none());
+    }
+
     #[test]
     fn incomplete_progress_replays_conservatively_and_bad_manifest_survives() {
         let tmp = tempfile::tempdir().unwrap();

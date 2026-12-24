@@ -2232,7 +2232,7 @@ dependencies = [
 
 [[package]]
 name = "nefkon"
-version = "0.1.0-preview.8"
+version = "0.1.0-preview.9"
 dependencies = [
  "eframe",
  "image",
@@ -2245,7 +2245,7 @@ dependencies = [
 
 [[package]]
 name = "nefkon-core"
-version = "0.1.0-preview.8"
+version = "0.1.0-preview.9"
 dependencies = [
  "base64",
  "image",
@@ -2261,7 +2261,7 @@ dependencies = [
 
 [[package]]
 name = "nefkon-desktop"
-version = "0.1.0-preview.8"
+version = "0.1.0-preview.9"
 
 [[package]]
 name = "no_std_io2"

@@ -1,4 +1,6 @@
 //! Independent XMP/IPTC packet editor. Uses byte-range edits; never mutates source paths.
+pub mod delivery;
+pub mod preset;
 use crate::Result;
 use roxmltree::{Document, Node};
 use std::{
@@ -91,7 +93,11 @@ fn escape(s: &str) -> String {
 }
 fn expr(f: Field, v: &str) -> String {
     let q = format!("{}:{}", f.prefix, f.key);
-    let value = match f.kind {
+    let value = field_body(f, v);
+    format!("<{q} xmlns:{}=\"{}\">{value}</{q}>", f.prefix, f.uri)
+}
+fn field_body(f: Field, v: &str) -> String {
+    match f.kind {
         Kind::Scalar => escape(v),
         Kind::Alt => format!(
             "<rdf:Alt xmlns:rdf=\"{RDF}\"><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt>",
@@ -108,8 +114,7 @@ fn expr(f: Field, v: &str) -> String {
                     .collect::<String>()
             )
         }
-    };
-    format!("<{q} xmlns:{}=\"{}\">{value}</{q}>", f.prefix, f.uri)
+    }
 }
 fn lookup<'a, 'i>(nodes: &[Node<'a, 'i>], f: Field) -> Result<Option<(Node<'a, 'i>, bool)>> {
     let mut hits = Vec::new();
@@ -195,6 +200,23 @@ fn append_child(raw: &str, n: Node, xml: &str) -> Result<(Range<usize>, String)>
         .ok_or("missing QName")?;
     Ok(((r.end - 2)..r.end, format!(">{xml}</{q}>")))
 }
+fn validate_text(v: &str) -> Result<()> {
+    if v.len() > 32768
+        || v.chars()
+            .any(|c| c.is_control() && !['\n', '\r', '\t'].contains(&c))
+    {
+        return Err("invalid XMP text".into());
+    }
+    Ok(())
+}
+fn replace_content(raw: &str, n: Node, body: String) -> Result<(Range<usize>, String)> {
+    if raw[n.range()].ends_with("/>") {
+        append_child(raw, n, &body)
+    } else {
+        Ok((content_range(raw, n)?, body))
+    }
+}
+
 pub struct Packet {
     raw: String,
     pub values: Vec<String>,
@@ -228,10 +250,66 @@ impl Packet {
         }
         Self::parse(raw)
     }
+    fn check_editable(&self, selected: impl Fn(usize, Field) -> bool) -> Result<()> {
+        let d = Document::parse(&self.raw)?;
+        let nodes = descriptions(&d);
+        for f in FIELDS
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(i, f)| selected(*i, *f))
+            .map(|(_, f)| f)
+        {
+            let Some((n, attr)) = lookup(&nodes, f)? else {
+                continue;
+            };
+            if attr {
+                if f.kind != Kind::Scalar {
+                    return Err(format!("{} 为非标准属性，未改动", f.label).into());
+                }
+                continue;
+            }
+            if n.attributes().any(|a| a.namespace() == Some(RDF)) {
+                return Err(format!("{} 含限定属性，未改动", f.label).into());
+            }
+            if plain(n) {
+                continue;
+            }
+            let mut elements = n.children().filter(|c| c.is_element());
+            let Some(group) = elements.next() else {
+                return Err(format!("{} 包含不支持的节点", f.label).into());
+            };
+            if f.kind == Kind::Scalar
+                || elements.next().is_some()
+                || !is(group, RDF, container(f.kind))
+            {
+                return Err(format!("{} 含复合内容，未改动", f.label).into());
+            }
+            if f.kind == Kind::Alt {
+                let mut defaults = group.children().filter(|c| {
+                    is(*c, RDF, "li") && c.attribute((XML, "lang")) == Some("x-default")
+                });
+                if defaults
+                    .next()
+                    .is_some_and(|entry| !plain(entry) || entry.attributes().len() != 1)
+                    || defaults.next().is_some()
+                {
+                    return Err(format!("{} 的默认语言不唯一或含限定内容", f.label).into());
+                }
+            } else if group.children().any(|n| {
+                !(n.is_text() && n.text().unwrap_or("").trim().is_empty())
+                    && !(is(n, RDF, "li") && plain(n) && n.attributes().len() == 0)
+            }) {
+                return Err(format!("{} 列表含附加内容，未改动", f.label).into());
+            }
+        }
+        Ok(())
+    }
     pub fn render(&self, values: &[String]) -> Result<String> {
         if values.len() != FIELDS.len() {
             return Err("XMP field count mismatch".into());
         }
+        self.check_editable(|i, _| values[i] != self.values[i])?;
         let d = Document::parse(&self.raw)?;
         let nodes = descriptions(&d);
         let mut changes: Vec<(Range<usize>, String)> = Vec::new();
@@ -241,12 +319,7 @@ impl Packet {
             if v == &self.values[i] {
                 continue;
             }
-            if v.len() > 32768
-                || v.chars()
-                    .any(|c| c.is_control() && !['\n', '\r', '\t'].contains(&c))
-            {
-                return Err("invalid XMP text".into());
-            }
+            validate_text(v)?;
             let Some((n, attr)) = lookup(&nodes, f)? else {
                 append.push_str(&expr(f, v));
                 continue;
@@ -269,7 +342,7 @@ impl Packet {
                 if !plain(n) {
                     return Err(format!("complex property {}; preserve original", f.label).into());
                 }
-                changes.push((content_range(&self.raw, n)?, escape(v)));
+                changes.push(replace_content(&self.raw, n, field_body(f, v))?);
                 continue;
             }
             let c = n
@@ -284,7 +357,7 @@ impl Packet {
                     if !plain(li) {
                         return Err("qualified multilingual text not editable".into());
                     }
-                    changes.push((content_range(&self.raw, li)?, escape(v)));
+                    changes.push(replace_content(&self.raw, li, escape(v))?);
                 } else {
                     changes.push(append_child(
                         &self.raw,
@@ -296,21 +369,13 @@ impl Packet {
                     )?);
                 }
             } else {
-                if c.children().any(|n| {
-                    !(n.is_text() && n.text().unwrap_or("").trim().is_empty())
-                        && !(is(n, RDF, "li") && plain(n) && n.attributes().len() == 0)
-                }) {
-                    return Err(
-                        format!("qualified list {} preserved; editing refused", f.label).into(),
-                    );
-                }
                 let body = v
                     .lines()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(|s| format!("<rdf:li xmlns:rdf=\"{RDF}\">{}</rdf:li>", escape(s)))
                     .collect::<String>();
-                changes.push((content_range(&self.raw, c)?, body));
+                changes.push(replace_content(&self.raw, c, body)?);
             }
         }
         if !append.is_empty() {
@@ -329,6 +394,9 @@ impl Packet {
             }
             boundary = r.start;
             rendered.replace_range(r, &v);
+        }
+        if rendered.len() > 4 * 1024 * 1024 {
+            return Err("XMP exceeds 4 MiB".into());
         }
         Document::parse(&rendered)?;
         Ok(rendered)

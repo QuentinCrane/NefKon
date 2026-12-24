@@ -36,14 +36,7 @@ pub fn new_folder(parent: &Path, name: &str) -> Result<PathBuf> {
     fs::create_dir(&p)?;
     Ok(p)
 }
-fn metadata(p: &Path) -> Result<PathBuf> {
-    let mut n = p.file_name().ok_or("missing photo name")?.to_owned();
-    n.push(".xmp");
-    Ok(p.parent()
-        .ok_or("missing parent")?
-        .join("NefKon Metadata")
-        .join(n))
-}
+use crate::xmp::preset::local_path as metadata;
 // An orphan record can silently supply adjustments to an unrelated photo.
 // Check every destination, including record types absent from the source.
 pub fn occupied_path(target: &Path) -> Result<Option<PathBuf>> {

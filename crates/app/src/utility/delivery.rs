@@ -273,6 +273,20 @@ impl ExportQueue {
         for (_, source, _) in &mut self.items {
             *source = std::path::absolute(&*source)?;
         }
+        if let Some(data) = &mut self.form.xmp {
+            let mut size = 0;
+            for (n, path, _) in &self.items {
+                if let Some(record) = nefkon_core::xmp::delivery::Fields::snapshot(path)
+                    .map_err(|e| format!("{}：{e}", path.display()))?
+                {
+                    size += record.packet(self.form.format == 0)?.len();
+                    if size > 96 * 1024 * 1024 {
+                        return Err("XMP 批次过大，请分批导出".into());
+                    }
+                    data.insert(n.to_string(), record);
+                }
+            }
+        }
         self.validate()?;
         self.form.allocate_batch()
     }

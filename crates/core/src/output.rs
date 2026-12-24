@@ -41,6 +41,17 @@ pub fn export_with_metadata(
     opts: Options,
     metadata: Option<&Photo>,
 ) -> Result<()> {
+    export_with_records(path, rgb, profile, opts, metadata, None)
+}
+
+pub fn export_with_records(
+    path: &Path,
+    rgb: Rgb16,
+    profile: Option<Vec<u8>>,
+    opts: Options,
+    metadata: Option<&Photo>,
+    xmp: Option<&crate::xmp::delivery::Fields>,
+) -> Result<()> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -52,8 +63,11 @@ pub fn export_with_metadata(
     if !(1..=100).contains(&opts.jpeg_quality) {
         return Err("JPEG quality must be 1..100".into());
     }
+    let bytes = xmp
+        .map(|x| x.packet(matches!(ext.as_str(), "jpeg" | "jpg")))
+        .transpose()?;
     publish(path, |file| {
-        encode(file, &ext, rgb, profile, opts, metadata)
+        encode(file, &ext, rgb, profile, opts, metadata, bytes.as_deref())
     })
 }
 
@@ -80,11 +94,18 @@ fn encode(
     profile: Option<Vec<u8>>,
     opts: Options,
     metadata: Option<&Photo>,
+    xmp: Option<&[u8]>,
 ) -> Result<()> {
     let mut file = BufWriter::new(sink);
     if matches!(ext, "jpg" | "jpeg") {
         let img = DynamicImage::ImageRgb16(rgb).into_rgb8();
-        let mut enc = JpegEncoder::new_with_quality(&mut file, opts.jpeg_quality);
+        let mut encoded = Vec::new();
+        let target: &mut dyn Write = if xmp.is_some() {
+            &mut encoded
+        } else {
+            &mut file
+        };
+        let mut enc = JpegEncoder::new_with_quality(target, opts.jpeg_quality);
         if let Some(icc) = profile {
             enc.set_icc_profile(icc)?;
         }
@@ -92,6 +113,9 @@ fn encode(
             enc.set_exif_metadata(exif_packet(meta, img.width(), img.height())?)?;
         }
         enc.encode_image(&img)?;
+        if let Some(packet) = xmp {
+            crate::xmp::delivery::write_jpeg(&mut file, &encoded, packet)?;
+        }
     } else {
         let mut enc = TiffEncoder::new(&mut file)?.with_compression(if opts.lzw {
             Compression::Lzw
@@ -106,6 +130,9 @@ fn encode(
             let mut page =
                 enc.new_image::<tiff::encoder::colortype::RGB8>(pixels.width(), pixels.height())?;
             page.encoder().write_tag(Tag::Orientation, 1u16)?;
+            if let Some(packet) = xmp {
+                page.encoder().write_tag(Tag::Unknown(700), packet)?;
+            }
             if let (Some(meta), Some(offset)) = (metadata, exif) {
                 root_tags(page.encoder(), meta, offset)?;
             }
@@ -116,6 +143,9 @@ fn encode(
         } else {
             let mut page = enc.new_image::<RGB16>(rgb.width(), rgb.height())?;
             page.encoder().write_tag(Tag::Orientation, 1u16)?;
+            if let Some(packet) = xmp {
+                page.encoder().write_tag(Tag::Unknown(700), packet)?;
+            }
             if let (Some(meta), Some(offset)) = (metadata, exif) {
                 root_tags(page.encoder(), meta, offset)?;
             }
@@ -263,7 +293,7 @@ mod tests {
                         kind,
                         failed: &mut failed,
                     };
-                    encode(sink, ext, image.clone(), None, opts, None)
+                    encode(sink, ext, image.clone(), None, opts, None, None)
                 });
                 assert!(failed && result.is_err(), "{ext} {opts:?} {remaining}");
                 assert!(!target.exists());

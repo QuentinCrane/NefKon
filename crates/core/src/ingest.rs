@@ -9,6 +9,7 @@ use std::{
 pub struct Report {
     pub copied: usize,
     pub applied: usize,
+    pub metadata: usize,
     pub cancelled: bool,
     pub skipped: usize,
     pub errors: Vec<String>,
@@ -81,8 +82,30 @@ pub fn copy_with_options(
     recursive: bool,
     adjustments: Option<Edits>,
     cancelled: impl Fn() -> bool,
+    progress: impl FnMut(usize, usize, &Path),
+) -> Result<Report> {
+    copy_with_preset(
+        source,
+        destination,
+        recursive,
+        adjustments,
+        None,
+        cancelled,
+        progress,
+    )
+}
+pub fn copy_with_preset(
+    source: &Path,
+    destination: &Path,
+    recursive: bool,
+    adjustments: Option<Edits>,
+    preset: Option<&crate::xmp::preset::Preset>,
+    cancelled: impl Fn() -> bool,
     mut progress: impl FnMut(usize, usize, &Path),
 ) -> Result<Report> {
+    if let Some(preset) = preset {
+        preset.validate()?;
+    }
     let root = source.canonicalize()?;
     // Do not create arbitrary directories inside source, directly or through links.
     let absolute = if destination.is_absolute() {
@@ -145,6 +168,9 @@ pub fn copy_with_options(
             if dst.try_exists()? {
                 return Ok(false);
             }
+            if preset.is_some() && crate::xmp::preset::Local::load(&dst)?.0.exists() {
+                return Err("目标有遗留的独立 XMP，未复制照片".into());
+            }
             let mut input = File::open(src_real)?;
             let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
             std::io::copy(&mut input, &mut tmp)?;
@@ -159,6 +185,14 @@ pub fn copy_with_options(
         match result {
             Ok(true) => {
                 report.copied += 1;
+                if let Some(preset) = preset {
+                    match crate::xmp::preset::import(&root.join(&rel), &target.join(&rel), preset) {
+                        Ok(()) => report.metadata += 1,
+                        Err(e) => report
+                            .errors
+                            .push(format!("{} 已复制，未套用 XMP 预设：{e}", rel.display())),
+                    }
+                }
                 if let Some(edit) = adjustments.filter(|_| decode::is_raw(&rel)) {
                     let photo = target.join(&rel);
                     let applied = (|| -> Result<()> {

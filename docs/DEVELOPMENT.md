@@ -49,6 +49,19 @@ cargo build --workspace --release --locked
 
 编码故障单测 `partial_writes_and_permission_failures_never_publish_truncated_photos` 通过受限写入器模拟拒绝写入、写入 47 和 511 字节后空间不足。覆盖 JPEG 和两种位深的 TIFF，TIFF 均测 LZW 开关。核对没有成片或临时残留并可原路径重试。未实际填满磁盘，未模拟设备拔出或最终同步时的故障。
 
+## XMP/IPTC
+
+准备本地 DSC_4301.JPG、DSC_4301.NEF、DSC_4345.NEF 后依次运行。脚本使用独立的设置与照片副本。成片验证还通过 Windows PresentationCore 调用系统图像解码器，核对标题、关键词、机型、尺寸和位深。
+
+```powershell
+.\scripts\check-xmp-presets.ps1
+.\scripts\check-xmp-delivery.ps1
+.\scripts\check-metadata-export.ps1
+.\target\release\nefkon-lab.exe embedded-xmp 'D:\测试\成片.tif'
+```
+
+[支持字段和边界](XMP.md)列出默认关闭的输出选项及未支持的扩展。TIFF 的 ICC 和 XMP 把标签长度与图像像素数量分开检查，避免小图的配置文件被误判为缺失。测试核对了 101 × 77 合成图开关 XMP 前后的像素与 ICC。严格原厂对照的零差异条件不变。
+
 ## 显影引擎
 
 默认是完整独立的 Rust 引擎。右侧「显影引擎」可选择独立 Rust 或自动选择；本版本没有注册外部引擎，因此自动选择也会明确标注回退到 Rust，并生成完全相同的结果。“仅已授权外部引擎”在没有扩展时不可用。

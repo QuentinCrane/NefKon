@@ -2945,6 +2945,9 @@ impl Workspace {
             .default_width(440.)
             .vscroll(true)
             .show(ctx, |ui| {
+                if ui.button("管理 XMP/IPTC 预设").clicked() {
+                    self.utility.presets.open();
+                }
                 ui.strong("界面与浏览");
                 ui.horizontal_wrapped(|ui| {
                     ui.label("界面缩放");
@@ -4664,7 +4667,7 @@ impl Workspace {
                         self.xmp_editors
                             .entry(p.clone())
                             .or_insert_with(|| utility::XmpEditor::new(&p))
-                            .ui(ui);
+                            .ui(ui, &mut self.utility.presets);
                     }
                     ui.weak("尼康嵌入 XMP/IPTC、全部扩展字段及双向互通仍未实现。");
                 }

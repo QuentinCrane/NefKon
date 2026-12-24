@@ -6,8 +6,8 @@
 
 [快速上手](docs/GUIDE.md) · [Windows 安装与构建](docs/WINDOWS.md) · [预览版说明](docs/PREVIEW.md) · [反馈问题](https://github.com/QuentinCrane/NefKon/issues)
 
-> **0.1.0-preview.8 · Windows x64**
-> 独立开发的 Rust 桌面应用，选片与编辑流程以尼康 Z30 实测。[相机样片报告](docs/CAMERAS.md)另列出 NEF、NRW 显影结果和失败样片。显影结果与 NX Studio 有明显差异。预览版 8 支持[按原目录批量导出](docs/GUIDE.md#按文件夹批量交付)。可以[从 RAW 内嵌预览估算机内观感](docs/CAMERA_FIT.md)，或在逐张确认后同步特定 Z30 NEF 旁文件中的曝光、星级和颜色标签。请先用照片和旁文件副本试用。
+> **0.1.0-preview.9 · Windows x64**
+> 独立开发的 Rust 桌面应用，选片与编辑流程以尼康 Z30 实测。[相机样片报告](docs/CAMERAS.md)另列出 NEF、NRW 显影结果和失败样片。显影结果与 NX Studio 有明显差异。预览版 9 支持[导入时套用 XMP/IPTC 预设](docs/XMP.md)，导出时可把署名、版权和关键词写入成片。可以[从 RAW 内嵌预览估算机内观感](docs/CAMERA_FIT.md)，或在逐张确认后同步特定 Z30 NEF 旁文件中的曝光、星级和颜色标签。请先用照片和旁文件副本试用。
 
 ## 一张固定，三张轮换
 
@@ -28,7 +28,8 @@
 | 把选片结果带回尼康工坊 | [Z30 旁文件同步](docs/EXPOSURE_SYNC.md)可单独同步曝光、单独同步星级和标签，或一起同步。写入前备份原记录，两端有冲突时暂停。 |
 | 打印选片样张 | 每页可排 1 至 20 张照片，翻页检查 A4 排版后生成 PDF。 |
 | 留出更多画面空间 | 可在工坊、Studio 和 Classic 三种布局间切换，把浏览器、调整面板或第二张照片移到另一块屏幕。 |
-| 批量交付 | 按筛选结果导出整个目录树，保留原来的分类或集中保存。每批可新建文件夹，给照片加前后缀和连续编号。重启后可按原目录和编号补导剩余照片。 |
+| 添加署名和关键词 | 在「编辑 → 选项」建立预设，按字段套用。导出时勾选嵌入已保存的本地 XMP，分享前核对地点和作者信息。 |
+| 批量交付 | [按筛选结果导出整个目录树](docs/GUIDE.md#按文件夹批量交付)，保留原来的分类或集中保存。每批可新建文件夹，给照片加前后缀和连续编号。重启后可按原目录和编号补导剩余照片。 |
 
 ![工坊布局单图查看器与左侧胶片条](docs/media/workspace.png)
 
@@ -36,7 +37,7 @@
 
 ## 开始试用
 
-已拿到安装包时，运行 `NefKon-0.1.0-preview.8-windows-x64-setup.exe`。便携版解压后打开 `nefkon.exe`。当前仓库提供源码和[打包脚本](scripts/package-windows.ps1)，尚未发布公开二进制下载。
+已拿到安装包时，运行 `NefKon-0.1.0-preview.9-windows-x64-setup.exe`。便携版解压后打开 `nefkon.exe`。当前仓库提供源码和[打包脚本](scripts/package-windows.ps1)，尚未发布公开二进制下载。
 
 本地构建需要 Windows x64、Rust stable MSVC、Visual Studio C++ 构建工具和 Windows SDK。在仓库根目录运行以下命令。
 

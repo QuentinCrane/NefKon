@@ -38,6 +38,8 @@ try {
   $ext=if($variant-eq'JPEG'){'jpg'}else{'tif'}
   $output=Join-Path $dst ('DSC_4301_export.'+$ext)
   if(!(Test-Path $output)){throw 'no export'}
+  $xmp=(& $lab embedded-xmp $output|Out-String)
+  if($LASTEXITCODE -ne 0 -or $xmp.Trim() -ne 'No embedded XMP'){throw 'Unexpected XMP in EXIF-only output'}
   $m=(& $lab metadata $output|Out-String)
   if($LASTEXITCODE-ne0){throw 'cannot read generated EXIF'}
   foreach($field in @('make','model','lens','time','iso','shutter','aperture','focal')) {

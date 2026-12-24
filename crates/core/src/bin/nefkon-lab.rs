@@ -27,6 +27,14 @@ fn main() -> Result<()> {
             println!("recorded={:?}",m.focus);println!("display_geometry={:?}",m.focus.and_then(|f|f.geometry(m.orientation,&e)));
         }
         (Some("video-info"), 2) => println!("{:?}", nefkon_core::video::read(Path::new(&args[1]))?),
+        (Some("embedded-xmp"),2)=>{
+            match nefkon_core::xmp::delivery::read_embedded(Path::new(&args[1]))?{
+                None=>println!("No embedded XMP"),
+                Some(packet)=>for (field,value) in nefkon_core::xmp::FIELDS.iter().zip(packet.values){
+                    if !value.is_empty(){println!("{}={value:?}",field.id());}
+                }
+            }
+        }
         (Some("metadata"), 2) => println!("{:?}", nefkon_core::photo::read(Path::new(&args[1]))?),
         (Some("recipe"), 2) => println!("{:?}", nefkon_core::recipe::load(Path::new(&args[1]))?.1),
         (Some("render-recipe"), 3..=5) => {
@@ -140,7 +148,7 @@ fn main() -> Result<()> {
             }
         }
         _ => return Err(concat!(
-            "nefkon-lab estimate-camera RAW [NEW_DIR] | probe RAW | exchange-marks PHOTO.NEF RATING LABEL NEW_DIR | exchange-copy PHOTO.NEF EV NEW_DIR | sidecar FILE.nksc | render RAW EV OUT.tif|OUT.jpg [sRGB.icm] ",
+            "nefkon-lab embedded-xmp JPEG_OR_TIFF | estimate-camera RAW [NEW_DIR] | probe RAW | exchange-marks PHOTO.NEF RATING LABEL NEW_DIR | exchange-copy PHOTO.NEF EV NEW_DIR | sidecar FILE.nksc | render RAW EV OUT.tif|OUT.jpg [sRGB.icm] ",
             "| bench RAW [ITERATIONS] | engines | render-with rust|auto|alternate RAW EV OUT [sRGB.icm] | focus PHOTO [recipe] | metadata PHOTO | video-info MP4|MOV | recipe PHOTO | render-recipe PHOTO OUT [sRGB.icm [MAX_EDGE]] | inspect REF.tif | compare REF.tif TEST.tif | diagnose REF.tif TEST.tif"
         )
         .into()),

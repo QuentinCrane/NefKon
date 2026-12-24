@@ -2,6 +2,28 @@ use crate::{Result, Rgb16};
 use image::{DynamicImage, ImageDecoder, ImageReader, metadata::Orientation};
 use std::path::Path;
 
+// Do not size the metadata budget from pixel dimensions. On small images the
+// image decoder can silently return None for an ICC larger than that allowance.
+pub(crate) fn tiff_bytes(
+    mut ifd: tiff::decoder::IfdDecoder<'_>,
+    tag: tiff::tags::Tag,
+    limit: usize,
+) -> Result<Option<Vec<u8>>> {
+    use tiff::tags::Type;
+    let Some(entry) = ifd.find_entry(tag) else {
+        return Ok(None);
+    };
+    let size = usize::try_from(entry.count())?;
+    if size == 0 || size > limit || !matches!(entry.field_type(), Type::BYTE | Type::UNDEFINED) {
+        return Err(format!("invalid TIFF {tag:?} type or length: {size}").into());
+    }
+    let mut bytes = vec![0; size];
+    if ifd.find_tag_bytes(tag, &mut bytes, 0)? != Some(size) {
+        return Err("truncated TIFF metadata".into());
+    }
+    Ok(Some(bytes))
+}
+
 pub struct Reference {
     pub compression: u16,
     pub pixels: Rgb16,
@@ -28,7 +50,7 @@ impl Reference {
             .unwrap_or(1);
         let mut decoder = reader.into_decoder()?;
         let orientation = decoder.orientation()?;
-        let icc = decoder.icc_profile()?;
+        let icc = tiff_bytes(tags.image_ifd(), Tag::IccProfile, 16 * 1024 * 1024)?;
         if decoder.color_type() != image::ColorType::Rgb16 {
             return Err(format!("expected RGB16, found {:?}", decoder.color_type()).into());
         }

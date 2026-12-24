@@ -18,6 +18,11 @@ use std::{
 
 mod delivery;
 mod export_ui;
+pub(crate) mod xmp_ui;
+use nefkon_core::xmp::{
+    Packet,
+    preset::{Local, Preset},
+};
 pub(crate) mod journal;
 
 pub struct FolderView<'a> {
@@ -33,6 +38,7 @@ pub enum Action {
     ShowSubfolders(bool),
 }
 struct ImportForm {
+    preset: Option<Preset>,
     source: String,
     destination: String,
     recursive: bool,
@@ -75,6 +81,8 @@ struct ExportForm {
     lzw: bool,
     embed: bool,
     metadata: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    xmp: Option<std::collections::BTreeMap<String, nefkon_core::xmp::delivery::Fields>>,
     resize: u8,
     edge: u32,
 }
@@ -116,6 +124,7 @@ struct Active {
 }
 #[derive(Default)]
 pub struct Utility {
+    pub(crate) presets: xmp_ui::Manager,
     importer: Option<ImportForm>,
     printer: Option<PrintForm>,
     exporter: Option<ExportForm>,
@@ -160,6 +169,7 @@ impl Utility {
     }
     pub fn import(&mut self, folder: &Path) {
         self.importer = Some(ImportForm {
+            preset: None,
             source: String::new(),
             destination: folder.display().to_string(),
             recursive: true,
@@ -176,6 +186,8 @@ impl Utility {
         self.external = Some((photo.to_owned(), String::new()));
     }
     pub fn configure_queue(&mut self, preferences: Option<&Path>) {
+        self.presets
+            .configure(preferences.map(|p| p.with_file_name("xmp-presets.toml")));
         self.journal = preferences.map(|p| p.with_file_name("pending-export.toml"));
     }
     pub fn export(&mut self, folder: &Path) {
@@ -209,6 +221,7 @@ impl Utility {
             lzw: true,
             embed: true,
             metadata: false,
+            xmp: None,
             resize: 0,
             edge: 2000,
         });
@@ -265,7 +278,8 @@ impl Utility {
         });
     }
     pub fn dialog_open(&self) -> bool {
-        self.importer.is_some()
+        self.presets.active()
+            || self.importer.is_some()
             || self.printer.is_some()
             || self.exporter.is_some()
             || self.external.is_some()
@@ -326,11 +340,12 @@ impl Utility {
         let src = PathBuf::from(f.source);
         let dest = PathBuf::from(f.destination);
         thread::spawn(move || {
-            let result = ingest::copy_with_options(
+            let result = ingest::copy_with_preset(
                 &src,
                 &dest,
                 f.recursive,
                 f.edits,
+                f.preset.as_ref(),
                 || stop.load(Ordering::Acquire),
                 |i, n, p| {
                     send(
@@ -349,7 +364,7 @@ impl Utility {
                         .unwrap_or_default();
                     Message::Done(
                         format!(
-                            "{}：复制 {}，跳过重名 {}，错误 {}{detail}，套用调整 {} 张",
+                            "{}：复制 {}，跳过重名 {}，错误 {}{detail}，套用调整 {} 张，写入独立 XMP {} 份",
                             if r.cancelled {
                                 "导入已停止"
                             } else {
@@ -358,7 +373,8 @@ impl Utility {
                             r.copied,
                             r.skipped,
                             r.errors.len(),
-                            r.applied
+                            r.applied,
+                            r.metadata
                         ),
                         Some(dest),
                     )
@@ -407,6 +423,14 @@ impl Utility {
                 )
             }
         ));
+        if let Some(data) = &pending.form.xmp {
+            let count = pending
+                .items
+                .iter()
+                .filter(|(n, _, _)| data.contains_key(&n.to_string()))
+                .count();
+            ui.label(format!("剩余 {count} 张含本地 XMP 快照"));
+        }
         ui.collapsing("高级导出待处理文件", |ui| {
             egui::ScrollArea::vertical()
                 .max_height(144.)
@@ -529,7 +553,7 @@ impl Utility {
                             .metadata
                             .then(|| nefkon_core::photo::read(p).ok())
                             .flatten();
-                        nefkon_core::output::export_with_metadata(
+                        nefkon_core::output::export_with_records(
                             &dest,
                             img,
                             profile.clone(),
@@ -539,6 +563,9 @@ impl Utility {
                                 lzw: form.lzw,
                             },
                             metadata.as_ref(),
+                            form.xmp
+                                .as_ref()
+                                .and_then(|data| data.get(&number.to_string())),
                         )
                     })();
                     match item {
@@ -678,6 +705,7 @@ impl Utility {
             egui::Window::new("传输照片 · 独立复制")
                 .open(&mut open)
                 .default_width(470.)
+                .vscroll(true)
                 .show(ctx, |ui| {
                     ui.label("来源目录（可填写相机存储卡 DCIM 或照片目录）");
                     text_input(
@@ -694,6 +722,10 @@ impl Utility {
                         &mut form.destination,
                     );
                     ui.checkbox(&mut form.recursive, "包含子文件夹");
+                    self.presets.picker(ui,&mut form.preset);
+                    if form.preset.is_some(){
+                        ui.weak("仅处理新复制的照片。保留来源的独立 XMP 或同名 .xmp 中未选字段，写入目标 NefKon Metadata。");
+                    }
                     if let Some(e) = form.edits {
                         ui.label(format!(
                             "新导入 RAW 沿用所选照片的独立调整（{:+.2} EV），包含裁切及局部调整。",
@@ -737,6 +769,11 @@ impl Utility {
                 if form.format==0{ui.add(egui::Slider::new(&mut form.quality,1..=100).text("JPEG 质量"));}else{ui.checkbox(&mut form.lzw,"LZW 压缩");}
                 ui.checkbox(&mut form.embed,"嵌入 Windows sRGB 配置");
                 ui.checkbox(&mut form.metadata,"保留标准拍摄 EXIF（不含 GPS、序列号和 MakerNote）");
+                let mut embed_xmp=form.xmp.is_some();
+                if ui.checkbox(&mut embed_xmp,"嵌入已保存的本地 XMP（含地点文字）").changed(){
+                    form.xmp=embed_xmp.then(Default::default);
+                }
+                if embed_xmp{ui.weak("仅写入 17 项支持字段的非空值，多语言取默认文本。缺少本地记录时省略。请核对作者、地点等信息。");}
                 ui.horizontal(|ui|{ui.selectable_value(&mut form.resize,0,"原尺寸");ui.selectable_value(&mut form.resize,1,"限制长边");ui.selectable_value(&mut form.resize,2,"限制短边");});
                 if form.resize!=0{ui.add(egui::DragValue::new(&mut form.edge).range(32..=16000).suffix(" px"));}
                 ui.separator();
@@ -745,7 +782,7 @@ impl Utility {
                 ui.separator();
                 let valid = form.preview_ui(ui,&mut paths,folder.as_ref());
                 go=ui.add_enabled(!self.busy()&&valid,egui::Button::new("开始高级导出")).clicked();
-                ui.weak("不放大、不覆盖。可选标准拍摄 EXIF，不复制 GPS、相机私有记录及 XMP。普通图片按 sRGB 解释，成片不保留透明通道。");
+                ui.weak("不放大、不覆盖。可选标准拍摄 EXIF，不复制 GPS 坐标和相机私有记录。普通图片按 sRGB 解释，成片不保留透明通道。");
             });
             if retry && let Some(work) = self.pending.take() {
                 self.launch_export(ctx, work, engines, true);
@@ -1094,11 +1131,15 @@ impl Utility {
                 self.imported = None;
             }
         }
+        self.presets.show(ctx);
         action
     }
 }
 
 pub struct XmpEditor {
+    photo: PathBuf,
+    local: Option<Local>,
+    preset: Option<Preset>,
     source: String,
     destination: String,
     packet: nefkon_core::xmp::Packet,
@@ -1107,24 +1148,77 @@ pub struct XmpEditor {
 }
 impl XmpEditor {
     pub fn new(photo: &Path) -> Self {
-        let packet = nefkon_core::xmp::Packet::empty();
-        let parent = photo.parent().unwrap_or(Path::new("."));
-        let name = photo
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("photo");
-        let dest = parent.join("NefKon Metadata").join(format!("{name}.xmp"));
+        let (local, packet, status) = match Local::load(photo) {
+            Ok((state, packet)) => {
+                let msg = if state.exists() {
+                    "已载入本地 XMP"
+                } else {
+                    ""
+                };
+                (Some(state), packet, msg.into())
+            }
+            Err(e) => (
+                None,
+                Packet::empty(),
+                format!("无法读取本地 XMP，保留原记录：{e}"),
+            ),
+        };
+        let dest = nefkon_core::xmp::preset::local_path(photo).unwrap_or_default();
         Self {
+            photo: photo.to_owned(),
+            local,
+            preset: None,
             source: photo.with_extension("xmp").display().to_string(),
             destination: dest.display().to_string(),
             values: packet.values.clone(),
             packet,
-            status: String::new(),
+            status,
         }
     }
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, presets: &mut xmp_ui::Manager) {
         ui.strong("XMP / IPTC 独立侧车记录");
-        ui.weak("显式打开已有 XMP，保留未知 XML 字段；仅另存独立副本，不向原片、原 XMP 或尼康记录写入。");
+        ui.weak("本地记录随照片重开。只更新 NefKon Metadata 内的独立记录，或另存新文件。");
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(self.local.is_some(), egui::Button::new("保存本地 XMP"))
+                .clicked()
+                && let Some(local) = &mut self.local
+            {
+                match local.save(&self.packet, &self.values) {
+                    Ok(packet) => {
+                        self.values = packet.values.clone();
+                        self.packet = packet;
+                        self.status = "已保存本地 XMP".into();
+                    }
+                    Err(e) => self.status = format!("未保存本地 XMP：{e}"),
+                }
+            }
+            if ui.button("重新载入本地 XMP").clicked() {
+                let fresh = Self::new(&self.photo);
+                if fresh.local.is_some() {
+                    *self = fresh;
+                } else {
+                    self.status = fresh.status;
+                }
+            }
+        });
+        presets.picker(ui, &mut self.preset);
+        if let Some(preset) = &self.preset
+            && ui.button("套用到当前 XMP 草稿").clicked()
+        {
+            match preset.apply(&self.packet, &self.values) {
+                Ok(v) => {
+                    self.values = v;
+                    self.status = format!("已套用「{}」，请核对后保存", preset.name);
+                }
+                Err(e) => self.status = format!("无法套用：{e}"),
+            }
+        }
+        if !self.status.is_empty() {
+            ui.label(&self.status);
+        }
+        ui.separator();
         ui.label("读取来源 XMP");
         text_input(
             ui,
@@ -1132,7 +1226,7 @@ impl XmpEditor {
             "XMP 来源文件",
             &mut self.source,
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("读取现有 XMP").clicked() {
                 match nefkon_core::xmp::Packet::read(Path::new(&self.source)) {
                     Ok(p) => {
@@ -1140,6 +1234,22 @@ impl XmpEditor {
                         self.packet = p;
                         self.status = "已读取独立工作副本".into();
                     }
+                    Err(e) => self.status = format!("读取失败：{e}"),
+                }
+            }
+            if self.photo.extension().is_some_and(|e| {
+                ["jpg", "jpeg", "tif", "tiff"]
+                    .iter()
+                    .any(|ext| e.eq_ignore_ascii_case(ext))
+            }) && ui.button("读取成片内嵌 XMP").clicked()
+            {
+                match nefkon_core::xmp::delivery::read_embedded(&self.photo) {
+                    Ok(Some(p)) => {
+                        self.values = p.values.clone();
+                        self.packet = p;
+                        self.status = "已读取成片内嵌 XMP，原片未改动".into();
+                    }
+                    Ok(None) => self.status = "成片没有内嵌 XMP，保留当前草稿".into(),
                     Err(e) => self.status = format!("读取失败：{e}"),
                 }
             }
@@ -1153,32 +1263,7 @@ impl XmpEditor {
         for (i, field) in nefkon_core::xmp::FIELDS.iter().enumerate() {
             ui.label(field.label);
             let id = ui.make_persistent_id(("xmp-field", i));
-            if i == 1 || i == 2 || i == 3 || i == 4 || i == 14 {
-                let text = &mut self.values[i];
-                let r = ui.add(
-                    egui::TextEdit::multiline(text)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(2)
-                        .id(id)
-                        .hint_text(field.label),
-                );
-                if ui.is_enabled() {
-                    ui.input(|input| {
-                        for req in
-                            input.accesskit_action_requests(r.id, egui::accesskit::Action::SetValue)
-                        {
-                            if let Some(egui::accesskit::ActionData::Value(v)) = &req.data {
-                                *text = v.to_string();
-                            }
-                        }
-                    });
-                }
-                r.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, field.label)
-                });
-            } else {
-                text_input(ui, id, field.label, &mut self.values[i]);
-            }
+            xmp_ui::input(ui, id, field.label, &mut self.values[i], field.multiline());
         }
         ui.separator();
         ui.label("另存目标 XMP（新文件）");
@@ -1196,9 +1281,6 @@ impl XmpEditor {
                 Ok(()) => format!("XMP 副本已保存：{}", self.destination),
                 Err(e) => format!("XMP 保存失败：{e}"),
             };
-        }
-        if !self.status.is_empty() {
-            ui.label(&self.status);
         }
     }
 }
