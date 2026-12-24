@@ -7,7 +7,7 @@
 [快速上手](docs/GUIDE.md) · [Windows 安装与构建](docs/WINDOWS.md) · [预览版说明](docs/PREVIEW.md) · [反馈问题](https://github.com/QuentinCrane/NefKon/issues)
 
 > **0.1.0-preview.2 · Windows x64**
-> 独立开发的 Rust 桌面应用，已用尼康 Z30 样片验证。显影结果与 NX Studio 有明显差异。尼康旁文件只读，请保留原来的编辑记录。建议先用照片副本试用。
+> 独立开发的 Rust 桌面应用，选片与编辑流程以尼康 Z30 实测。[相机样片报告](docs/CAMERAS.md)另列出 NEF、NRW 显影结果和失败样片。显影结果与 NX Studio 有明显差异。尼康旁文件只读，请保留原来的编辑记录。建议先用照片副本试用。
 
 ## 一张固定，三张轮换
 

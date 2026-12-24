@@ -19,6 +19,7 @@ Windows x64 本地预览版。版本号描述当前开发阶段，安装包和�
 | --- | --- | --- |
 | Rust 代码 | 84 项测试通过，格式与 Clippy 检查通过 | [开发与测试](DEVELOPMENT.md) |
 | 真实 NEF | 10 张 Z30 NEF，14 位，采样 5600 × 3728。重复显影像素差为零 | [Z30](../scripts/check-z30.ps1) · [样片统计](../scripts/check-camera-samples.ps1) |
+| 公开样片 | 8 份 NEF 或 NRW 独立显影通过，Z8 高效率压缩样片 1 份解码失败 | [逐份结果](CAMERAS.md) |
 | RAW 主流程 | 曝光、评级和标签重启恢复。JPEG 5568 × 3712，RGB16 TIFF 2000 × 1333。模拟一张源文件暂时不可用后仅补导失败项 | [桌面回归](../scripts/check-gui-trial.ps1) |
 | JPEG 与 TIFF | 两种测试图从 600 × 400 旋转到 400 × 600，+1 EV 重启恢复。高级导出读回尺寸和亮度正确，原图哈希未变 | [普通图像](../scripts/check-rgb.ps1) |
 | 审片 | 四张 RAW 相对曝光和评级保存。另用六张同时间副本验证分组、翻页固定和取消固定 | [连拍](../scripts/check-culling.ps1) |
