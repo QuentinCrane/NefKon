@@ -3,6 +3,28 @@ use image::{DynamicImage, ImageDecoder, ImageReader};
 use rawler::{RawImage, RawImageData, rawsource::RawSource};
 use std::path::Path;
 
+// The orientation for a NEF can be in IFD0 even when the decoder
+// returns Normal for the sensor IFD. Apply it after the sensor crop.
+fn orientation(path: &Path) -> Result<Option<rawler::Orientation>> {
+    use rawler::{
+        formats::tiff::{GenericTiffReader, reader::TiffReader},
+        tags::TiffCommonTag,
+    };
+    let mut input = std::io::BufReader::new(std::fs::File::open(path)?);
+    let tiff = GenericTiffReader::new(&mut input, 0, 0, None, &[])?;
+    let Some(tag) = tiff.root_ifd().get_entry(TiffCommonTag::Orientation) else {
+        return Ok(None);
+    };
+    let value = tag
+        .get_u32(0)
+        .map_err(|_| "invalid orientation")?
+        .ok_or("empty orientation")?;
+    if !(1..=8).contains(&value) {
+        return Err("invalid orientation code".into());
+    }
+    Ok(Some(rawler::Orientation::from_u16(value as u16)))
+}
+
 pub fn sensor_tags(path: &Path) -> Result<(u32, u32)> {
     use rawler::{
         formats::tiff::{GenericTiffReader, reader::TiffReader},
@@ -34,9 +56,15 @@ pub fn preview(path: &Path) -> Result<DynamicImage> {
     if is_raw(path) {
         let source = RawSource::new(path)?;
         let decoder = rawler::get_decoder(&source)?;
-        return decoder
+        let mut img = decoder
             .preview_image(&source, &Default::default())?
-            .ok_or_else(|| "no embedded preview".into());
+            .ok_or("no embedded preview")?;
+        if let Some(tag) = orientation(path)?
+            && let Some(transform) = image::metadata::Orientation::from_exif(tag.to_u16() as u8)
+        {
+            img.apply_orientation(transform);
+        }
+        return Ok(img);
     }
     let mut decoder = ImageReader::open(path)?
         .with_guessed_format()?
@@ -49,7 +77,10 @@ pub fn preview(path: &Path) -> Result<DynamicImage> {
 
 /// The sensor path never falls back to an embedded or neighbouring JPEG.
 pub fn sensor(path: &Path) -> Result<RawImage> {
-    let raw = rawler::decode_file(path)?;
+    let mut raw = rawler::decode_file(path)?;
+    if let Some(tag) = orientation(path)? {
+        raw.orientation = tag;
+    }
     let expected = raw
         .width
         .checked_mul(raw.height)

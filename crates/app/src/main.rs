@@ -30,6 +30,7 @@ fn main() -> eframe::Result {
         opts,
         Box::new(|cc| {
             let ctx = &cc.egui_ctx;
+            ctx.set_theme(egui::ThemePreference::Dark);
             let mut fonts = egui::FontDefinitions::default();
             if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/msyh.ttc") {
                 fonts
@@ -48,7 +49,7 @@ fn main() -> eframe::Result {
             style.visuals.selection.bg_fill = Color32::from_rgb(100, 80, 32);
             style.visuals.selection.stroke.color = GOLD;
             style.visuals.widgets.active.fg_stroke.color = GOLD;
-            ctx.set_style(style);
+            ctx.set_style_of(egui::Theme::Dark, style);
             let dir = std::env::args_os()
                 .nth(1)
                 .map(PathBuf::from)
@@ -421,6 +422,10 @@ impl Workspace {
     }
 }
 
+fn alt_pressed(input: &egui::InputState, key: Key) -> bool {
+    input.events.iter().any(|event|matches!(event, egui::Event::Key{key:k,pressed:true,modifiers,..} if *k==key && modifiers.alt))
+}
+
 impl eframe::App for Workspace {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.receive(ctx);
@@ -433,8 +438,8 @@ impl eframe::App for Workspace {
                 (
                     i.key_pressed(Key::ArrowLeft),
                     i.key_pressed(Key::ArrowRight),
-                    i.modifiers.alt && i.key_pressed(Key::Num0),
-                    i.modifiers.alt && i.key_pressed(Key::Num9),
+                    alt_pressed(i, Key::Num0),
+                    alt_pressed(i, Key::Num9),
                 )
             });
             if grid || viewer {

@@ -6,6 +6,7 @@ use rawler::{
 
 /// Floating point, after demosaicing and camera calibration, before display transfer.
 pub struct LinearRgb {
+    orientation: image::metadata::Orientation,
     width: u32,
     height: u32,
     pixels: Vec<[f32; 3]>,
@@ -19,6 +20,8 @@ pub fn develop(raw: &RawImage) -> Result<LinearRgb> {
     };
     let size = rgb.dim();
     Ok(LinearRgb {
+        orientation: image::metadata::Orientation::from_exif(raw.orientation.to_u16() as u8)
+            .unwrap_or(image::metadata::Orientation::NoTransforms),
         width: size.w.try_into()?,
         height: size.h.try_into()?,
         pixels: rgb.data,
@@ -51,6 +54,7 @@ impl LinearRgb {
             .flat_map(|row| row.iter().step_by(step as usize).copied())
             .collect();
         Self {
+            orientation: self.orientation,
             width,
             height,
             pixels,
@@ -69,8 +73,11 @@ impl LinearRgb {
             }
             samples.extend(rgb.map(|c| srgb(c * gain)));
         }
-        Rgb16::from_raw(self.width, self.height, samples)
-            .ok_or_else(|| "invalid RGB dimensions".into())
+        let pixels =
+            Rgb16::from_raw(self.width, self.height, samples).ok_or("invalid RGB dimensions")?;
+        let mut out = image::DynamicImage::ImageRgb16(pixels);
+        out.apply_orientation(self.orientation);
+        Ok(out.into_rgb16())
     }
 }
 
@@ -80,6 +87,7 @@ mod tests {
     #[test]
     fn gain_precedes_transfer_and_does_not_accumulate() {
         let linear = LinearRgb {
+            orientation: image::metadata::Orientation::NoTransforms,
             width: 1,
             height: 1,
             pixels: vec![[0.25, 0.5, 0.0]],
@@ -87,5 +95,19 @@ mod tests {
         assert_eq!(linear.render(1.).unwrap().as_raw(), &[48192, 65535, 0]);
         assert_eq!(linear.render(0.).unwrap().as_raw(), &[35199, 48192, 0]);
         assert!(linear.render(f32::NAN).is_err());
+    }
+
+    #[test]
+    fn portrait_matches_preview_and_export() {
+        let linear = LinearRgb {
+            orientation: image::metadata::Orientation::Rotate270,
+            width: 2,
+            height: 1,
+            pixels: vec![[1., 0., 0.], [0., 1., 0.]],
+        };
+        let full = linear.render(0.).unwrap();
+        assert_eq!(full.dimensions(), (1, 2));
+        assert_eq!(full[(0, 0)].0, [0, 65535, 0]);
+        assert_eq!(linear.preview(2048).render(0.).unwrap(), full);
     }
 }
