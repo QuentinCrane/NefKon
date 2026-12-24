@@ -578,12 +578,12 @@ impl Workspace {
         rows.separator(ui);
         if rows.item(
             ui,
-            selected && !self.dirty.is_empty(),
+            selected && (!self.dirty.is_empty() || self.sync.automatic()),
             "保存(S)",
             "Ctrl+S",
             "保存调整    Ctrl+S",
         ) {
-            self.flush();
+            self.save_with_sync();
         }
         if rows.item(
             ui,
@@ -792,7 +792,7 @@ impl Workspace {
                     "https://github.com/QuentinCrane/NefKon/blob/main/docs/GUIDE.md",
                 );
                 ui.hyperlink_to("反馈问题", "https://github.com/QuentinCrane/NefKon/issues");
-                ui.label("独立配方 · 尼康旁文件只读");
+                ui.label(self.sync.label());
                 ui.weak("不具备尼康原厂全部功能或像素一致性");
             });
             if ui.available_width() >= 106. {

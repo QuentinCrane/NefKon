@@ -30,6 +30,7 @@ foreach($n in 'DSC_4345.NEF','DSC_4301.NEF'){
  $hash=(Get-FileHash -LiteralPath $record).Hash
  try{
   Start-Trial
+  if($n -eq 'DSC_4345.NEF'){Invoke-Control '独立保存，手动同步'}
   Open-ReviewWindow
   if($n -eq 'DSC_4345.NEF'){
    Invoke-Control '采用评级'

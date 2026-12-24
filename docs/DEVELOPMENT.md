@@ -18,6 +18,8 @@ cargo build --workspace --release --locked
 
 只需要本地代码的检查包括 fmt、test、clippy 和 check-parity。涉及照片的验收依赖未公开样片或本地环境，请先检查脚本参数并使用副本。GUI 脚本会启动真实窗口，逐个运行。部分脚本需要显式传入可执行文件路径。可用 `scripts/make-demo-images.py` 制作浏览演示图，不能用于 RAW 或机型验收。
 
+[曝光往返测试](EXPOSURE_SYNC.md)需要 Z30 的 DSC_4301.NEF 及原厂 +1 EV 旁文件。回传参数使用同一记录在工坊保存 +0.75 EV 后生成的旁文件。脚本只在新建副本上写入。
+
 ## 显影引擎
 
 默认是完整独立的 Rust 引擎。右侧「显影引擎」可选择独立 Rust 或自动选择；本版本没有注册外部引擎，因此自动选择也会明确标注回退到 Rust，并生成完全相同的结果。“仅已授权外部引擎”在没有扩展时不可用。
@@ -40,6 +42,7 @@ cargo clippy --workspace --all-targets --release --locked -- -D warnings
 .\scripts\check-large-gallery.ps1
 .\scripts\benchmark-viewer.ps1 -Candidate .\target\release\nefkon.exe -Iterations 30 -FullJpeg
 .\scripts\check-sidecar-review.ps1 -SidecarDirectory "D:\验收副本\NKSC_PARAM"
+.\scripts\check-exposure-sync.ps1 -Source "D:\验收副本" -ReturnedSidecar "D:\工坊回传\NKSC_PARAM\DSC_4301.NEF.nksc"
 .\scripts\check-engines.ps1
 .\scripts\check-ui-scale.ps1
 .\scripts\check-shooting-card.ps1

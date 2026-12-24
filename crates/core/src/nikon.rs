@@ -1,4 +1,6 @@
-//! Read-only NX Studio sidecar inspection. Never replace or serialize an XMP packet.
+//! Inspect NX Studio sidecars. Exchange copies leave source records untouched.
+mod exchange;
+pub mod sync;
 use crate::{Result, catalog::Edits};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use roxmltree::{Document, Node};

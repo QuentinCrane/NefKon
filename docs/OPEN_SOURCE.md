@@ -6,7 +6,8 @@
 | --- | --- | --- |
 | [dnglab / rawler](https://github.com/dnglab/dnglab) | NEF 传感器解码、内嵌图、TIFF 标签、去马赛克与相机矩阵 | 0.8.0，清单声明 LGPL-2.1。将算法与接口隔开，分发前核对链接、重链接和源码提供等要求。 |
 | [image](https://github.com/image-rs/image) | TIFF、JPEG 编解码，读取和嵌入 ICC | 编码器嵌入 ICC 与执行色彩转换是两步。实验路径只编码 sRGB。 |
-| [roxmltree](https://github.com/RazrFalcon/roxmltree) | 用 XML 名字空间解析 XMP 和内层 NineEdits | 只读取，避免重写整包导致未知内容丢失。 |
+| [roxmltree](https://github.com/RazrFalcon/roxmltree) | 用 XML 名字空间解析 XMP 和内层 NineEdits | 按字节定位已验证的曝光值，保留其他字段原文。 |
+| [RustCrypto sha2](https://github.com/RustCrypto/hashes) | 核对原片、曝光之外的记录和原始备份 | 仅用于内容校验，不能验证文件来源。 |
 | [egui / eframe](https://github.com/emilk/egui) | 桌面窗口、控件和 wgpu 画布 | 显影基线依然由 CPU 计算。 |
 
 ## 优先对照

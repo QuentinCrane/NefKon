@@ -42,6 +42,14 @@ fn main() -> Result<()> {
             println!("{}x{} {e:?}", pixels.width(), pixels.height());
             output::export(Path::new(&args[2]),pixels,args.get(3).map(fs::read).transpose()?)?;
         }
+        (Some("exchange-copy"), 4) => {
+            let photo=Path::new(&args[1]);
+            let record=nikon::sidecar_for(photo).ok_or("missing record path")?;
+            let snapshot=nikon::Snapshot::open(&record)?;
+            let ev=args[2].to_str().ok_or("invalid EV")?.parse()?;
+            let copy=snapshot.copy_with_exposure(photo,ev,Path::new(&args[3]))?;
+            println!("exchange={} ev={ev}",copy.display());
+        }
         (Some("sidecar"), 2) => println!("{:?}", nikon::read(Path::new(&args[1]))?),
         (Some("bench"),2|3) => {
             let path=Path::new(&args[1]);
@@ -110,7 +118,7 @@ fn main() -> Result<()> {
             }
         }
         _ => return Err(concat!(
-            "nefkon-lab probe RAW | sidecar FILE.nksc | render RAW EV OUT.tif|OUT.jpg [sRGB.icm] ",
+            "nefkon-lab probe RAW | exchange-copy PHOTO.NEF EV NEW_DIR | sidecar FILE.nksc | render RAW EV OUT.tif|OUT.jpg [sRGB.icm] ",
             "| bench RAW [ITERATIONS] | engines | render-with rust|auto|alternate RAW EV OUT [sRGB.icm] | focus PHOTO [recipe] | metadata PHOTO | video-info MP4|MOV | recipe PHOTO | render-recipe PHOTO OUT [sRGB.icm [MAX_EDGE]] | inspect REF.tif | compare REF.tif TEST.tif | diagnose REF.tif TEST.tif"
         )
         .into()),

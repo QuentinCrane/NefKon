@@ -71,6 +71,14 @@ pub fn load(photo: &Path) -> Result<(Snapshot, Option<Edits>)> {
     let e = b.as_deref().map(decode).transpose()?;
     Ok((Snapshot(b), e))
 }
+impl Snapshot {
+    pub(crate) fn verify(&self, photo: &Path) -> Result<()> {
+        if bytes(&path_for(photo)?)? != self.0 {
+            return Err("本地配方已变化，请重新打开照片".into());
+        }
+        Ok(())
+    }
+}
 pub(crate) fn encoded(edits: Edits) -> Result<Vec<u8>> {
     edits.validate()?;
     Ok(toml::to_string_pretty(&Doc {

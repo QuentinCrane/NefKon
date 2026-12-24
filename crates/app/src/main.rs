@@ -184,6 +184,9 @@ fn main() -> eframe::Result {
             if !workspace.reference_layout {
                 workspace.load_preferences(mode == Mode::Auto);
                 workspace.load_albums();
+                if workspace.capture.is_none() {
+                    workspace.load_sync_mode();
+                }
                 workspace
                     .utility
                     .configure_queue(workspace.preference_path.as_deref());
@@ -495,6 +498,7 @@ struct Workspace {
     utility: utility::Utility,
     xmp_editors: HashMap<PathBuf, utility::XmpEditor>,
     sidecar_review: Option<sidecar::Review>,
+    sync: sidecar::Settings,
     preference_path: Option<PathBuf>,
     preference_dialog: bool,
     review_selection: Option<Filter>,
@@ -1433,6 +1437,7 @@ impl Workspace {
             utility: utility::Utility::default(),
             xmp_editors: HashMap::new(),
             sidecar_review: None,
+            sync: Default::default(),
             preference_path: None,
             preference_dialog: false,
             review_selection: None,
@@ -1473,6 +1478,8 @@ impl Workspace {
             return true;
         }
         let mut errors = Vec::new();
+        let mut sync_message = None;
+        let mut pending = Vec::new();
         for path in self.dirty.clone() {
             let result = self
                 .snapshots
@@ -1486,15 +1493,28 @@ impl Workspace {
                 Ok(s) => {
                     self.snapshots.insert(path.clone(), s);
                     self.dirty.remove(&path);
+                    match self.auto_exposure(&path, false) {
+                        Ok(Some(s)) => sync_message = Some(s),
+                        Err(e) => pending.push(format!("{} · {e}", name(&path))),
+                        _ => {}
+                    }
                 }
                 Err(e) => errors.push(format!("{}: {e}", name(&path))),
             }
+        }
+        if !pending.is_empty() {
+            self.sync.notice = Some(format!(
+                "本地已保存，{} 张尼康记录待处理。{}",
+                pending.len(),
+                pending[0]
+            ));
+            sync_message = Some("本地已保存，尼康记录待核对".into());
         }
         self.save_error = !errors.is_empty();
         self.status = if self.save_error {
             format!("独立记录未保存：{}", errors.join("；"))
         } else {
-            "已保存到 NefKon Edits；原图和尼康记录未改动。".into()
+            sync_message.unwrap_or_else(|| "已保存到 NefKon Edits；原图和尼康记录未改动。".into())
         };
         !self.save_error
     }
@@ -1607,6 +1627,7 @@ impl Workspace {
         self.patch_source = None;
         self.crop_start = None;
         self.selected = path;
+        self.check_selected_exposure();
         self.version_list = self
             .selected
             .as_ref()
@@ -2943,11 +2964,12 @@ impl Workspace {
                     self.request();
                 }
                 ui.label("保存模式");
-                ui.label("● 独立无损配方（不会写入原片）");
-                ui.add_enabled(
-                    false,
-                    egui::RadioButton::new(false, "原厂双向同步（未具备授权与验证）"),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(self.sync.label());
+                    if ui.button("更改保存方式").clicked() {
+                        self.choose_sync_mode();
+                    }
+                });
                 ui.horizontal(|ui| {
                     save = ui.button("保存独立设置").clicked();
                     restore = ui.button("恢复独立默认设置").clicked();
@@ -5581,7 +5603,7 @@ impl Workspace {
             return;
         }
         ui.separator();
-        ui.weak("试用版 · 自动保存独立记录，不修改原图或尼康记录");
+        ui.weak(format!("试用版 · {} · 原片不变", self.sync.label()));
         if !self.snapshots.contains_key(&path) {
             ui.colored_label(GOLD, "此照片的记录不可读，仅可预览，无法保存调整。");
         }
@@ -5677,6 +5699,8 @@ impl eframe::App for Workspace {
         let shortcuts = !ctx.wants_keyboard_input()
             && self.review_selection.is_none()
             && self.sidecar_review.is_none()
+            && !self.sync.choosing
+            && self.sync.notice.is_none()
             && !self.preference_dialog
             && !self.export_dialog
             && !self.utility.dialog_open();
@@ -5687,10 +5711,13 @@ impl eframe::App for Workspace {
         {
             self.save_as_current();
         }
+        let save = shortcuts && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::S));
+        if save && self.dirty.is_empty() {
+            self.save_with_sync();
+        }
         if !self.dirty.is_empty() {
             let close = ctx.input(|i| i.viewport().close_requested());
-            let save =
-                shortcuts && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::S));
+
             if close
                 || save
                 || (!self.save_error
