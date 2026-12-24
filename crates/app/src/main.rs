@@ -83,6 +83,7 @@ fn main() -> eframe::Result {
             let mut full = false;
             let mut capture = None;
             let mut capture_size = None;
+            let mut capture_file_menu = false;
             let mut settings_dir = None;
             let mut first = None;
             let mut appearance = Appearance::Reference;
@@ -119,6 +120,8 @@ fn main() -> eframe::Result {
                         .and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)));
                 } else if arg == "--settings-dir" {
                     settings_dir = args.next().map(PathBuf::from);
+                } else if arg == "--capture-file-menu" {
+                    capture_file_menu = true;
                 } else if arg == "--capture-ui" {
                     capture = args.next().map(PathBuf::from);
                 } else {
@@ -142,6 +145,7 @@ fn main() -> eframe::Result {
             components::set_mode(ctx, appearance);
             let mut workspace = Workspace::new(ctx, dir, mode, capture);
             workspace.reference_layout = capture_size.is_some();
+            workspace.capture_file_menu = capture_file_menu;
             workspace.preference_path = settings_dir
                 .map(|p| p.join("preferences.toml"))
                 .or_else(nefkon_core::preferences::default_path);
@@ -388,6 +392,7 @@ struct Workspace {
     histogram_open: bool,
     capture: Option<PathBuf>,
     capture_sent: bool,
+    capture_file_menu: bool,
     reference_layout: bool,
     panel_width: f32,
     panel_ratios: [f32; 2],
@@ -1202,6 +1207,7 @@ impl Workspace {
             histogram_open: false,
             capture,
             capture_sent: false,
+            capture_file_menu: false,
             reference_layout: false,
             panel_width: 0.,
             panel_ratios: [0.167; 2],
@@ -5431,6 +5437,9 @@ impl eframe::App for Workspace {
             self.open(path);
         }
         if shortcuts {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::O)) {
+                self.request_directory_input(ctx);
+            }
             if components::modern(ctx)
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F))
             {
@@ -5494,7 +5503,7 @@ impl eframe::App for Workspace {
                 self.utility.print(&self.current_dir);
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::E)) {
-                self.export_dialog = true;
+                self.open_export();
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Q)) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -6408,6 +6417,7 @@ impl eframe::App for Workspace {
         if self.export_dialog {
             let mut visible = true;
             let mut chosen = None;
+            let mut advanced = false;
             egui::Window::new("导出当前照片")
                 .open(&mut visible)
                 .resizable(false)
@@ -6431,6 +6441,10 @@ impl eframe::App for Workspace {
                                 chosen = Some("tif");
                             }
                         });
+                        if ui.button("高级导出设置…").clicked() {
+                            self.utility.export(&self.current_dir);
+                            advanced = true;
+                        }
                         ui.weak("从原始采样与当前配方显影；保留已存在文件。");
                     } else {
                         ui.weak("需要先选中可显影的 RAW。");
@@ -6440,7 +6454,7 @@ impl eframe::App for Workspace {
                 self.export_selected(ext);
                 visible = false;
             }
-            self.export_dialog = visible;
+            self.export_dialog = visible && !advanced;
         }
         self.preferences_ui(ctx);
         let visible: Vec<_> = self.visible.iter().map(|v| v.path.clone()).collect();
@@ -6483,6 +6497,9 @@ impl eframe::App for Workspace {
             self.toggle_full_frame(ctx);
             self.capture_last = std::time::Instant::now();
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            return;
+        }
+        if self.capture_file_menu {
             return;
         }
         if self.capture.is_some()

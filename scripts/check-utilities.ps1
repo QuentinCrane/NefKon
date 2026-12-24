@@ -1,11 +1,11 @@
 [CmdletBinding()]
-param([string]$WorkRoot=(Join-Path ([System.IO.Path]::GetTempPath()) 'NefKon-utilities'))
+param([string]$ExePath=(Join-Path $PSScriptRoot '..\target\release\nefkon.exe'), [string]$WorkRoot=(Join-Path ([System.IO.Path]::GetTempPath()) 'NefKon-utilities'))
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Drawing
 $workspace=Split-Path $PSScriptRoot -Parent
-$exe=(Resolve-Path (Join-Path $workspace 'target\release\nefkon.exe')).Path
+$exe=(Resolve-Path -LiteralPath $ExePath).Path
 $root=New-Item -ItemType Directory -Path (Join-Path $WorkRoot ([guid]::NewGuid().ToString('N')))
 $src=New-Item -ItemType Directory (Join-Path $root 'source')
 $dst=New-Item -ItemType Directory (Join-Path $root 'destination')
@@ -22,7 +22,7 @@ function matching($p){@(elems|Where-Object{$_.Current.Name-like$p})}
 function waitfor([scriptblock]$check,[string]$label){$end=(Get-Date).AddSeconds(45);while((Get-Date)-lt$end){try{if(& $check){return}}catch{};Start-Sleep -Milliseconds 250};throw "Timeout: $label"}
 function click($n){Write-Host "Click: $n";$e=find $n;if(!$e){throw "Missing $n"};$p=$null;if($e.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$p)){$p.Invoke()}elseif($e.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern,[ref]$p)){$p.Select()}elseif($e.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern,[ref]$p)){$p.Toggle()}else{throw "No action $n / $($e.Current.ControlType.ProgrammaticName)"};Start-Sleep -Milliseconds 300}
 function txt($n,$value){Write-Host "Set: $n";$e=@(elems|Where-Object{$_.Current.Name-eq$n-and$_.Current.ControlType.ProgrammaticName-eq"ControlType.Edit"})[0];if(!$e){throw "Missing text input $n"};$e.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($value);Start-Sleep -Milliseconds 250}
-$script:proc=Start-Process -FilePath $exe -ArgumentList ('"'+$src1+'"') -WindowStyle Hidden -PassThru
+$script:proc=Start-Process -FilePath $exe -ArgumentList ('--settings-dir "'+(Join-Path $root 'settings')+'" "'+$src1+'"') -WindowStyle Hidden -PassThru
 try{
  waitfor {find '导入'} 'initial workspace'
  click '导入';waitfor {find '导入来源目录'} 'import input'

@@ -1,11 +1,11 @@
 [CmdletBinding()]
-param([string]$WorkRoot=(Join-Path ([System.IO.Path]::GetTempPath()) 'NefKon-albums'))
+param([string]$ExePath=(Join-Path $PSScriptRoot '..\target\release\nefkon.exe'), [string]$WorkRoot=(Join-Path ([System.IO.Path]::GetTempPath()) 'NefKon-albums'))
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Drawing
 $workspace=Split-Path $PSScriptRoot -Parent
-$exe=(Resolve-Path (Join-Path $workspace 'target\release\nefkon.exe')).Path
+$exe=(Resolve-Path -LiteralPath $ExePath).Path
 $root=New-Item -ItemType Directory -Path (Join-Path $WorkRoot ([guid]::NewGuid().ToString('N')))
 $src=New-Item -ItemType Directory (Join-Path $root 'source')
 $dst=New-Item -ItemType Directory (Join-Path $root 'destination')
