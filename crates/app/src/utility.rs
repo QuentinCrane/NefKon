@@ -1,5 +1,5 @@
 //! Independent import / printing / slideshow dialogs and nonblocking local jobs.
-use eframe::egui::{self, Color32, Context, TextureHandle, vec2};
+use eframe::egui::{self, Color32, Context};
 use nefkon_core::{
     catalog::Edits,
     engine::{Mode, Registry},
@@ -18,6 +18,7 @@ use std::{
 
 mod delivery;
 mod export_ui;
+mod print_ui;
 pub(crate) mod xmp_ui;
 use nefkon_core::xmp::{
     Packet,
@@ -86,13 +87,6 @@ struct ExportForm {
     resize: u8,
     edge: u32,
 }
-struct PrintForm {
-    page: usize,
-    selected_only: bool,
-    destination: String,
-    all: bool,
-    layout: printing::Layout,
-}
 enum Message {
     Progress(String),
     Pending(ExportQueue),
@@ -122,7 +116,8 @@ struct Active {
 pub struct Utility {
     pub(crate) presets: xmp_ui::Manager,
     importer: Option<ImportForm>,
-    printer: Option<PrintForm>,
+    printer: Option<print_ui::Form>,
+    last_print: Option<printing::Options>,
     exporter: Option<ExportForm>,
     journal: Option<PathBuf>,
     journal_error: Option<String>,
@@ -220,15 +215,6 @@ impl Utility {
             xmp: None,
             resize: 0,
             edge: 2000,
-        });
-    }
-    pub fn print(&mut self, folder: &Path) {
-        self.printer = Some(PrintForm {
-            page: 0,
-            selected_only: false,
-            destination: folder.join("NefKon Print.pdf").display().to_string(),
-            all: false,
-            layout: Default::default(),
         });
     }
     pub fn slideshow(&mut self) {
@@ -616,43 +602,6 @@ impl Utility {
             send(&ctx, &tx, Message::Delivered(message, dir));
         });
     }
-    fn launch_print(
-        &mut self,
-        ctx: &Context,
-        form: PrintForm,
-        paths: Vec<PathBuf>,
-        edits: &HashMap<PathBuf, Edits>,
-        mode: Mode,
-        engines: &Registry,
-    ) {
-        let items: Vec<_> = paths
-            .into_iter()
-            .map(|path| printing::Item {
-                edits: edits.get(&path).copied().unwrap_or_default(),
-                path,
-            })
-            .collect();
-        let target = PathBuf::from(form.destination);
-        let layout = form.layout;
-        let (tx, rx) = mpsc::channel();
-        self.active = Some(Active {
-            receive: rx,
-            stop: None,
-            latest: "正在准备PDF…".into(),
-        });
-        let ctx = ctx.clone();
-        let engines = engines.clone();
-        thread::spawn(move || {
-            let result = printing::write_pdf(&target, &items, layout, mode, &engines, |i, n| {
-                send(&ctx, &tx, Message::Progress(format!("输出 PDF {i}/{n}")))
-            });
-            let msg = match result {
-                Ok(n) => format!("打印 PDF 完成：{n} 页 · {}", target.display()),
-                Err(e) => format!("输出 PDF 失败：{e}"),
-            };
-            send(&ctx, &tx, Message::Done(msg, None));
-        });
-    }
     #[allow(
         clippy::too_many_arguments,
         reason = "editor snapshot and preview data are separate"
@@ -667,8 +616,6 @@ impl Utility {
         edits: &HashMap<PathBuf, Edits>,
         mode: Mode,
         engines: &Registry,
-        thumbs: &HashMap<PathBuf, TextureHandle>,
-        canvas: Option<&TextureHandle>,
     ) -> Option<Action> {
         let mut action = None;
         if let Some((mut path, mut report, mut valid)) = self.video.take() {
@@ -796,111 +743,7 @@ impl Utility {
                 self.exporter = Some(form);
             }
         }
-        if let Some(mut form) = self.printer.take() {
-            let mut open = true;
-            let mut start = false;
-            let mut paths: Vec<PathBuf> = vec![];
-            egui::Window::new("页面设置与打印预览")
-                .open(&mut open)
-                .default_width(530.)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.selectable_label(!form.all && !form.selected_only,"当前照片").clicked(){form.all=false;form.selected_only=false;}
-                        if ui.selectable_label(form.selected_only,"打印多选照片").clicked(){form.all=false;form.selected_only=true;}
-                        if ui.selectable_label(form.all,"当前筛选的全部照片").clicked(){form.all=true;form.selected_only=false;}
-                    });
-                    paths = if form.all {
-                        visible.to_vec()
-                    } else if form.selected_only {
-                        visible.iter().filter(|p|marked.contains(*p)).cloned().collect()
-                    } else {
-                        selected.map(Path::to_owned).into_iter().collect()
-                    };
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut form.layout.landscape, false, "A4 纵向");
-                        ui.selectable_value(&mut form.layout.landscape, true, "A4 横向");
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("每页");
-                        for n in [1, 2, 4,6,9,12,20] {
-                            ui.selectable_value(&mut form.layout.per_page, n, format!("{n} 张"));
-                        }
-                        ui.separator();
-                        for n in [150, 300] {
-                            ui.selectable_value(&mut form.layout.dpi, n, format!("{n} dpi"));
-                        }
-                    });
-                    ui.add(
-                        egui::Slider::new(&mut form.layout.margin_mm, 3.0..=25.)
-                            .suffix(" mm")
-                            .text("打印边距"),
-                    );
-                    let pages=paths.len().div_ceil(usize::from(form.layout.per_page));
-                    form.page=form.page.min(pages.saturating_sub(1));
-                    ui.horizontal_wrapped(|ui|{
-                        if ui.add_enabled(form.page>0,egui::Button::new("上一页预览")).clicked(){form.page-=1;}
-                        ui.label(format!("{} 张照片 · 第 {} / {} 页",paths.len(),(form.page+1).min(pages),pages));
-                        if ui.add_enabled(form.page+1<pages,egui::Button::new("下一页预览")).clicked(){form.page+=1;}
-                    });
-                    let [pw, ph] = form.layout.page();
-                    let size = vec2(pw, ph) * (270. / ph.max(pw));
-                    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                    let p = ui.painter();
-                    p.rect_filled(rect, 0., Color32::WHITE);
-                    if let Ok(cells) = form.layout.cells() {
-                        for (i, c) in cells.into_iter().enumerate() {
-                            let dst = egui::Rect::from_min_size(
-                                egui::pos2(
-                                    rect.left() + c.x / pw * rect.width(),
-                                    rect.top() + c.y / ph * rect.height(),
-                                ),
-                                vec2(c.w / pw * rect.width(), c.h / ph * rect.height()),
-                            );
-                            p.rect_stroke(
-                                dst,
-                                0.,
-                                (1_f32, Color32::GRAY),
-                                egui::StrokeKind::Inside,
-                            );
-                            if let Some(path) = paths.get(form.page*usize::from(form.layout.per_page)+i) {
-                                let t = if Some(path.as_path()) == selected {
-                                    canvas.or_else(|| thumbs.get(path))
-                                } else {
-                                    thumbs.get(path)
-                                };
-                                if let Some(t) = t {
-                                    let sz = t.size_vec2();
-                                    let fit = (dst.size() / sz).min_elem();
-                                    p.image(
-                                        t.id(),
-                                        egui::Rect::from_center_size(dst.center(), sz * fit),
-                                        egui::Rect::from_min_max(
-                                            egui::Pos2::ZERO,
-                                            egui::pos2(1., 1.),
-                                        ),
-                                        Color32::WHITE,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    if paths.len()>100 {ui.label("单份 PDF 最多 100 张，请减少选择。");}
-                    ui.label("PDF 目标文件");
-                    text_input(
-                        ui,
-                        egui::Id::new("print-target"),
-                        "打印 PDF 目标",
-                        &mut form.destination,
-                    );
-                    start=ui.add_enabled(!self.busy()&&!paths.is_empty()&&paths.len()<=100&&!form.destination.trim().is_empty(),egui::Button::new("输出打印 PDF")).clicked();
-                    ui.weak("本地 PDF 生成，不访问实体打印机；目标文件已存在则拒绝覆盖。当前预览使用已加载缩略图，输出从独立配方重新渲染。");
-                });
-            if start {
-                self.launch_print(ctx, form, paths, edits, mode, engines);
-            } else if open {
-                self.printer = Some(form);
-            }
-        }
+        self.print_ui(ctx, selected, visible, marked, edits, mode, engines);
         if let Some(mut form) = self.slides.take() {
             match form.dialog(ctx, visible, marked, selected) {
                 Some(true) => action = Some(Action::StartSlides(form)),

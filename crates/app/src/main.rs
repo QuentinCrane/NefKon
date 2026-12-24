@@ -6704,8 +6704,6 @@ impl eframe::App for Workspace {
             &self.edits,
             self.mode,
             &self.engines,
-            &self.thumbs,
-            self.canvas.as_ref(),
         ) {
             match action {
                 utility::Action::StartSlides(settings) => self.start_slides(ctx, settings),

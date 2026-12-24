@@ -1,4 +1,4 @@
-//! A4 print layout and local PDF generation. Does not open a printer or spool jobs.
+//! Page geometry is in points. Preview, local PDF and printer use the same compositor.
 use crate::{
     Result,
     catalog::Edits,
@@ -6,17 +6,55 @@ use crate::{
     engine::{Mode, Quality, Registry},
     render,
 };
+use image::{Rgb, RgbImage};
 use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref};
 use std::{
     io::Write,
     path::{Path, PathBuf},
 };
-#[derive(Clone, Copy, Debug)]
+mod lettering;
+use lettering::Ink;
+const MM: f32 = 72. / 25.4;
+const GAP: f32 = 8.;
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub enum Paper {
+    #[default]
+    A4,
+    A5,
+    Letter,
+    Photo,
+}
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub enum Grid {
+    #[default]
+    Preset,
+    Rows(u8, u8),
+    Size(u16, u16),
+    Count(u8),
+}
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub enum Align {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct Layout {
     pub landscape: bool,
     pub per_page: u8,
     pub margin_mm: f32,
     pub dpi: u16,
+    pub paper: Paper,
+    pub grid: Grid,
+    pub rotate: bool,
+    pub fill: bool,
+    pub dark: bool,
+    pub border_mm: f32,
+    pub scale: u8,
+    pub quick: bool,
+    pub copies: u8,
 }
 impl Default for Layout {
     fn default() -> Self {
@@ -25,7 +63,115 @@ impl Default for Layout {
             per_page: 1,
             margin_mm: 10.,
             dpi: 300,
+            paper: Paper::A4,
+            grid: Grid::Preset,
+            rotate: false,
+            fill: false,
+            dark: false,
+            border_mm: 0.,
+            scale: 100,
+            quick: false,
+            copies: 1,
         }
+    }
+}
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Info {
+    pub filename: bool,
+    pub date: bool,
+    pub time: bool,
+    pub camera: bool,
+    pub exposure: bool,
+    pub comment: String,
+    pub header: String,
+    pub footer: String,
+    pub header_align: Align,
+    pub footer_align: Align,
+    pub numbers: bool,
+    pub top: bool,
+    pub total: bool,
+    pub large: bool,
+    pub bold: bool,
+}
+impl Info {
+    fn line(&self) -> f32 {
+        if self.large { 16. } else { 12. }
+    }
+    fn has_band(&self, top: bool) -> bool {
+        (self.numbers && self.top == top)
+            || !(if top { &self.header } else { &self.footer })
+                .trim()
+                .is_empty()
+    }
+    fn rows(&self) -> usize {
+        [
+            self.filename,
+            self.date || self.time,
+            self.camera,
+            self.exposure,
+            !self.comment.trim().is_empty(),
+        ]
+        .into_iter()
+        .filter(|v| *v)
+        .count()
+    }
+    fn captions(&self, path: &Path) -> Vec<String> {
+        let mut out = vec![];
+        if self.filename {
+            out.push(
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        if self.date || self.time || self.camera || self.exposure {
+            let meta = crate::photo::read(path).unwrap_or_default();
+            if self.date || self.time {
+                let (date, time) = meta.time.split_once(' ').unwrap_or((&meta.time, ""));
+                let mut fields = vec![];
+                if self.date {
+                    fields.push(date.replace(':', "-"));
+                }
+                if self.time {
+                    fields.push(time.to_owned());
+                }
+                out.push(fields.join(" "));
+            }
+            if self.camera {
+                out.push(
+                    [meta.model, meta.lens]
+                        .into_iter()
+                        .filter(|s| !s.trim().is_empty())
+                        .collect::<Vec<_>>()
+                        .join("   "),
+                );
+            }
+            if self.exposure {
+                let mut fields = vec![];
+                if let Some(t) = meta.shutter.filter(|t| *t > 0.) {
+                    fields.push(if t < 1. {
+                        format!("1/{:.0} s", 1. / t)
+                    } else {
+                        format!("{t} s")
+                    });
+                }
+                if let Some(a) = meta.aperture.filter(|a| *a > 0.) {
+                    fields.push(format!("f/{a:.1}"));
+                }
+                if let Some(iso) = meta.iso {
+                    fields.push(format!("ISO {iso}"));
+                }
+                if let Some(f) = meta.focal {
+                    fields.push(format!("{f} mm"));
+                }
+                out.push(fields.join("   "));
+            }
+        }
+        if !self.comment.trim().is_empty() {
+            out.push(self.comment.clone());
+        }
+        out
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -35,66 +181,411 @@ pub struct Cell {
     pub w: f32,
     pub h: f32,
 }
+impl Cell {
+    fn inset(self, x: f32, y: f32) -> Self {
+        Self {
+            x: self.x + x,
+            y: self.y + y,
+            w: self.w - 2. * x,
+            h: self.h - 2. * y,
+        }
+    }
+    fn fit(self, iw: u32, ih: u32) -> Self {
+        let s = (self.w / iw as f32).min(self.h / ih as f32);
+        self.inset((self.w - iw as f32 * s) / 2., (self.h - ih as f32 * s) / 2.)
+    }
+}
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Options {
+    pub layout: Layout,
+    pub info: Info,
+}
 impl Layout {
     pub fn page(&self) -> [f32; 2] {
-        if self.landscape {
-            [841.89, 595.28]
-        } else {
-            [595.28, 841.89]
+        let [w, h] = match self.paper {
+            Paper::A4 => [210. * MM, 297. * MM],
+            Paper::A5 => [148. * MM, 210. * MM],
+            Paper::Letter => [612., 792.],
+            Paper::Photo => [101.6 * MM, 152.4 * MM],
+        };
+        if self.landscape { [h, w] } else { [w, h] }
+    }
+    fn grid(&self, area: Cell, extra: f32) -> Result<(usize, usize, usize)> {
+        let (cols, rows, count) = match self.grid {
+            Grid::Preset => {
+                let (c, r) = match self.per_page {
+                    1 => (1, 1),
+                    2 => (1, 2),
+                    4 => (2, 2),
+                    6 => (2, 3),
+                    9 => (3, 3),
+                    12 => (3, 4),
+                    20 => (4, 5),
+                    _ => return Err("预设张数无效".into()),
+                };
+                if self.landscape {
+                    (r, c, r * c)
+                } else {
+                    (c, r, r * c)
+                }
+            }
+            Grid::Rows(c, r) => {
+                let (c, r) = (c as usize, r as usize);
+                (c, r, c * r)
+            }
+            Grid::Count(n) => {
+                let n = n as usize;
+                let c = (1..=n)
+                    .min_by(|a, b| {
+                        let score = |c: usize| {
+                            let r = n.div_ceil(c);
+                            let ratio = (area.w / c as f32) / (area.h / r as f32);
+                            ratio.ln().abs() + ((c * r - n) as f32 / n as f32)
+                        };
+                        score(*a).total_cmp(&score(*b))
+                    })
+                    .ok_or("每页张数无效")?;
+                (c, n.div_ceil(c), n)
+            }
+            Grid::Size(w, h) => {
+                if w < 10 || h < 10 {
+                    return Err("照片尺寸过小".into());
+                }
+                let c = ((area.w + GAP) / (w as f32 * MM + GAP)).floor() as usize;
+                let r = ((area.h + GAP) / (h as f32 * MM + extra + GAP)).floor() as usize;
+                (c, r, c * r)
+            }
+        };
+        if count == 0 || count > 100 {
+            return Err("页面无法容纳指定尺寸，或单页超过 100 张".into());
         }
+        Ok((cols, rows, count))
     }
     pub fn cells(&self) -> Result<Vec<Cell>> {
-        if ![1, 2, 4, 6, 9, 12, 20].contains(&self.per_page)
-            || !(3.0..=25.).contains(&self.margin_mm)
-            || ![150, 300].contains(&self.dpi)
+        Options {
+            layout: *self,
+            ..Default::default()
+        }
+        .cells()
+    }
+}
+impl Options {
+    pub fn cells(&self) -> Result<Vec<Cell>> {
+        let l = self.layout;
+        if !(3.0..=25.).contains(&l.margin_mm)
+            || ![150, 300].contains(&l.dpi)
+            || !(0.0..=5.).contains(&l.border_mm)
+            || !(10..=100).contains(&l.scale)
+            || !(1..=20).contains(&l.copies)
         {
-            return Err("invalid print settings".into());
+            return Err("打印设置超出范围".into());
         }
-        let [w, h] = self.page();
-        let m = self.margin_mm * 72. / 25.4;
-        let gap = 8.;
-        let (cols, rows) = match (self.per_page, self.landscape) {
-            (1, _) => (1, 1),
-            (2, true) => (2, 1),
-            (2, false) => (1, 2),
-            (4, _) => (2, 2),
-            (6, true) => (3, 2),
-            (6, false) => (2, 3),
-            (9, _) => (3, 3),
-            (12, true) => (4, 3),
-            (12, false) => (3, 4),
-            (20, true) => (5, 4),
-            _ => (4, 5),
+        let [w, h] = l.page();
+        let m = l.margin_mm * MM;
+        let band = self.info.line() + GAP;
+        let top = if self.info.has_band(true) { band } else { 0. };
+        let bottom = if self.info.has_band(false) { band } else { 0. };
+        let a = Cell {
+            x: m,
+            y: m + top,
+            w: w - 2. * m,
+            h: h - 2. * m - top - bottom,
         };
-        let cw = (w - 2. * m - gap * (cols - 1) as f32) / cols as f32;
-        let ch = (h - 2. * m - gap * (rows - 1) as f32) / rows as f32;
-        Ok((0..self.per_page)
-            .map(|i| Cell {
-                x: m + (i % cols) as f32 * (cw + gap),
-                y: m + (i / cols) as f32 * (ch + gap),
-                w: cw,
-                h: ch,
+        let rows = self.info.rows();
+        let extra = rows as f32 * self.info.line() + if rows > 0 { 3. } else { 0. };
+        let (cols, lines, count) = l.grid(a, extra)?;
+        let (cw, ch) = if let Grid::Size(w, h) = l.grid {
+            (w as f32 * MM, h as f32 * MM + extra)
+        } else {
+            (
+                (a.w + GAP) / cols as f32 - GAP,
+                (a.h + GAP) / lines as f32 - GAP,
+            )
+        };
+        let border = MM * l.border_mm;
+        let min = 2. * border + 14.;
+        if cw < min || ch - extra < min || (rows > 0 && cw < 40.) {
+            return Err("照片或文字空间不足，请减少行列、边框或信息项".into());
+        }
+        let start = a.inset(
+            (a.w + GAP - (cw + GAP) * cols as f32) / 2.,
+            (a.h + GAP - (ch + GAP) * lines as f32) / 2.,
+        );
+        let cells = (0..count)
+            .map(|i| {
+                let mut c = Cell {
+                    x: start.x + (i % cols) as f32 * (cw + GAP),
+                    y: start.y + (i / cols) as f32 * (ch + GAP),
+                    w: cw,
+                    h: ch - extra,
+                };
+                if count == 1 && l.grid == Grid::Preset {
+                    let shrink = (100 - l.scale) as f32 / 200.;
+                    c = c.inset(c.w * shrink, c.h * shrink);
+                }
+                c
             })
-            .collect())
-    }
-}
-impl Cell {
-    pub fn fit(&self, iw: u32, ih: u32) -> Cell {
-        let (iw, ih) = (iw as f32, ih as f32);
-        let s = (self.w / iw).min(self.h / ih);
-        let (w, h) = (iw * s, ih * s);
-        Cell {
-            x: self.x + (self.w - w) / 2.,
-            y: self.y + (self.h - h) / 2.,
-            w,
-            h,
+            .collect::<Vec<_>>();
+        if cells.iter().any(|c| c.w < min || c.h < min) {
+            Err("图像比例过小，请调整边框或尺寸".into())
+        } else {
+            Ok(cells)
         }
     }
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Item {
     pub path: PathBuf,
     pub edits: Edits,
+}
+#[derive(Clone, PartialEq)]
+pub struct Job {
+    pub items: Vec<Item>,
+    pub options: Options,
+    pub mode: Mode,
+}
+pub struct Sheet {
+    pub image: RgbImage,
+    pub shortened: usize,
+}
+impl Job {
+    pub fn count(&self) -> usize {
+        self.items.len() * self.options.layout.copies as usize
+    }
+    pub fn pages(&self) -> Result<usize> {
+        if self.items.is_empty() || self.count() > 100 {
+            return Err("每次打印 1 至 100 张，含逐张份数".into());
+        }
+        Ok(self.count().div_ceil(self.options.cells()?.len()))
+    }
+    pub fn render(
+        &self,
+        page: usize,
+        preview: bool,
+        engines: &Registry,
+        cancel: impl Fn() -> bool,
+    ) -> Result<Sheet> {
+        let pages = self.pages()?;
+        if page >= pages {
+            return Err("预览页码无效".into());
+        }
+        let cells = self.options.cells()?;
+        let l = self.options.layout;
+        let info = &self.options.info;
+        let [w, h] = l.page();
+        let scale = if preview {
+            1152. / w.max(h)
+        } else {
+            l.dpi as f32 / 72.
+        };
+        let bg = if l.dark {
+            Rgb([20, 20, 20])
+        } else {
+            Rgb([255, 255, 255])
+        };
+        let fg = if l.dark {
+            Rgb([255, 255, 255])
+        } else {
+            Rgb([20, 20, 20])
+        };
+        let mut canvas = RgbImage::from_pixel(px(w, scale), px(h, scale), bg);
+        let mut ink = Ink::new(scale, fg, info.bold);
+        let m = l.margin_mm * MM;
+        for top in [true, false] {
+            if !info.has_band(top) {
+                continue;
+            }
+            let (text, align) = if top {
+                (&info.header, info.header_align)
+            } else {
+                (&info.footer, info.footer_align)
+            };
+            let mut band = Cell {
+                x: m,
+                y: if top { m } else { h - m - info.line() },
+                w: w - 2. * m,
+                h: info.line(),
+            };
+            if info.numbers && info.top == top {
+                let n = if info.total {
+                    format!("{} / {pages}", page + 1)
+                } else {
+                    (page + 1).to_string()
+                };
+                let nw = (info.line() * 5.).min(band.w);
+                ink.write(
+                    &mut canvas,
+                    &n,
+                    Cell {
+                        x: band.x + band.w - nw,
+                        w: nw,
+                        ..band
+                    },
+                    Align::Right,
+                )?;
+                band.w -= nw + GAP;
+            }
+            ink.write(&mut canvas, text, band, align)?;
+        }
+        let per = cells.len();
+        for (slot, c) in cells.into_iter().enumerate() {
+            if cancel() {
+                return Err("已停止打印".into());
+            }
+            let Some(item) = self.items.get((page * per + slot) / l.copies as usize) else {
+                break;
+            };
+            let raw = decode::is_raw(&item.path);
+            let mut img = if raw && !l.quick {
+                let quality = if preview {
+                    Quality::Preview(1536)
+                } else {
+                    Quality::Full
+                };
+                let provider = engines.select(self.mode, &item.path, &item.edits)?;
+                image::DynamicImage::ImageRgb16(
+                    provider.prepare(&item.path, quality)?.render(&item.edits)?,
+                )
+            } else {
+                let source = decode::preview(&item.path)?;
+                if raw {
+                    source
+                } else {
+                    render::adjust_rgb(source, &item.edits)?
+                }
+            };
+            if cancel() {
+                return Err("已停止打印".into());
+            }
+            let b = l.border_mm * MM;
+            let inner = c.inset(b, b);
+            if l.rotate && (img.width() > img.height()) != (inner.w > inner.h) {
+                img = img.rotate90();
+            }
+            let fit = if l.fill {
+                inner
+            } else {
+                inner.fit(img.width(), img.height())
+            };
+            if b > 0. {
+                let frame = fit.inset(-b, -b);
+                let x = px(frame.x, scale);
+                let y = px(frame.y, scale);
+                for row in y..px(frame.y + frame.h, scale).min(canvas.height()) {
+                    for col in x..px(frame.x + frame.w, scale).min(canvas.width()) {
+                        canvas.put_pixel(col, row, fg);
+                    }
+                }
+            }
+            let tw = px(fit.w, scale).max(1);
+            let th = px(fit.h, scale).max(1);
+            let filter = if preview {
+                image::imageops::FilterType::Triangle
+            } else {
+                image::imageops::FilterType::Lanczos3
+            };
+            // Crop before resizing, so even a very wide panorama stays within the cell budget.
+            if l.fill {
+                let (w, h) = (img.width(), img.height());
+                let cw = ((h as u64 * tw as u64).div_ceil(th as u64)).clamp(1, w as u64) as u32;
+                let ch = ((w as u64 * th as u64).div_ceil(tw as u64)).clamp(1, h as u64) as u32;
+                if cw != w || ch != h {
+                    img = img.crop_imm((w - cw) / 2, (h - ch) / 2, cw, ch);
+                }
+            }
+            let scaled = img.resize_exact(tw, th, filter);
+            image::imageops::replace(
+                &mut canvas,
+                &scaled.into_rgb8(),
+                px(fit.x, scale) as i64,
+                px(fit.y, scale) as i64,
+            );
+            for (i, text) in info.captions(&item.path).iter().enumerate() {
+                let line = Cell {
+                    x: c.x,
+                    y: c.y + c.h + 3. + i as f32 * info.line(),
+                    w: c.w,
+                    h: info.line(),
+                };
+                ink.write(&mut canvas, text, line, Align::Center)?;
+            }
+        }
+        Ok(Sheet {
+            image: canvas,
+            shortened: ink.shortened,
+        })
+    }
+}
+fn px(v: f32, scale: f32) -> u32 {
+    (v * scale).round() as u32
+}
+impl Job {
+    pub fn write_pdf(
+        &self,
+        path: &Path,
+        engines: &Registry,
+        cancel: impl Fn() -> bool,
+        mut progress: impl FnMut(usize, usize),
+    ) -> Result<usize> {
+        let count = self.pages()?;
+        if !path
+            .extension()
+            .is_some_and(|v| v.eq_ignore_ascii_case("pdf"))
+        {
+            return Err("请选择 PDF 文件名".into());
+        }
+        if path.exists() {
+            return Err("PDF 已存在，请更换名称".into());
+        }
+        let [w, h] = self.options.layout.page();
+        let mut pdf = Pdf::new();
+        let catalog = Ref::new(1);
+        let root = Ref::new(2);
+        let pages: Vec<_> = (0..count).map(|n| Ref::new(3 + n as i32 * 3)).collect();
+        pdf.catalog(catalog).pages(root);
+        pdf.pages(root)
+            .kids(pages.iter().copied())
+            .count(count as i32);
+        for (index, page) in pages.into_iter().enumerate() {
+            progress(index + 1, count);
+            let sheet = self.render(index, false, engines, &cancel)?;
+            let img = sheet.image;
+            let mut jpeg = vec![];
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95).encode_image(&img)?;
+            let content_id = Ref::new(page.get() + 1);
+            let id = Ref::new(page.get() + 2);
+            let key = Name(b"Sheet");
+            let mut xo = pdf.image_xobject(id, &jpeg);
+            xo.filter(Filter::DctDecode);
+            xo.width(img.width() as i32);
+            xo.height(img.height() as i32);
+            xo.color_space().device_rgb();
+            xo.bits_per_component(8);
+            xo.finish();
+            let mut content = Content::new();
+            content
+                .save_state()
+                .transform([w, 0., 0., h, 0., 0.])
+                .x_object(key)
+                .restore_state();
+            let mut pg = pdf.page(page);
+            pg.parent(root)
+                .media_box(Rect::new(0., 0., w, h))
+                .contents(content_id);
+            pg.resources().x_objects().pair(key, id);
+            pg.finish();
+            pdf.stream(content_id, &content.finish());
+        }
+        let parent = path.parent().ok_or("目标目录无效")?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        temp.write_all(&pdf.finish())?;
+        temp.as_file().sync_all()?;
+        if cancel() {
+            return Err("已取消输出 PDF".into());
+        }
+        temp.persist_noclobber(path)?;
+        Ok(count)
+    }
 }
 pub fn write_pdf(
     path: &Path,
@@ -102,99 +593,17 @@ pub fn write_pdf(
     layout: Layout,
     mode: Mode,
     engines: &Registry,
-    mut progress: impl FnMut(usize, usize),
+    progress: impl FnMut(usize, usize),
 ) -> Result<usize> {
-    if items.is_empty() || items.len() > 100 {
-        return Err("print 1 to 100 images per PDF".into());
+    Job {
+        items: items.to_vec(),
+        options: Options {
+            layout,
+            ..Default::default()
+        },
+        mode,
     }
-    if !path
-        .extension()
-        .is_some_and(|v| v.eq_ignore_ascii_case("pdf"))
-    {
-        return Err("select a .pdf destination".into());
-    }
-    let [w, h] = layout.page();
-    let cells = layout.cells()?;
-    let page_count = items.len().div_ceil(cells.len());
-    let mut pdf = Pdf::new();
-    let catalog = Ref::new(1);
-    let root = Ref::new(2);
-    let mut next = 3;
-    let page_ids: Vec<_> = (0..page_count)
-        .map(|_| {
-            let r = Ref::new(next);
-            next += 1;
-            r
-        })
-        .collect();
-    pdf.catalog(catalog).pages(root);
-    pdf.pages(root)
-        .kids(page_ids.iter().copied())
-        .count(page_count as i32);
-    for (page, chunk) in page_ids.into_iter().zip(items.chunks(cells.len())) {
-        let content_id = Ref::new(next);
-        next += 1;
-        let mut refs = Vec::new();
-        let mut content = Content::new();
-        for (slot, item) in chunk.iter().enumerate() {
-            let index = (page.get() - 3) as usize * cells.len() + slot + 1;
-            progress(index, items.len());
-            let mut img = if decode::is_raw(&item.path) {
-                let s = engines.select(mode, &item.path, &item.edits)?;
-                image::DynamicImage::ImageRgb16(
-                    s.prepare(&item.path, Quality::Full)?.render(&item.edits)?,
-                )
-            } else {
-                render::adjust_rgb(decode::preview(&item.path)?, &item.edits)?
-            };
-            let fit = cells[slot].fit(img.width(), img.height());
-            let maxpx = ((fit.w.max(fit.h) * f32::from(layout.dpi)) / 72.).ceil() as u32;
-            if img.width().max(img.height()) > maxpx {
-                img = image::DynamicImage::ImageRgb16(render::limit_edge(
-                    img.into_rgb16(),
-                    Some(maxpx.max(1)),
-                )?);
-            }
-            let rgb = img.into_rgb8();
-            let mut jpeg = Vec::new();
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95).encode_image(&rgb)?;
-            let id = Ref::new(next);
-            next += 1;
-            let key = format!("Im{slot}");
-            let mut xo = pdf.image_xobject(id, &jpeg);
-            xo.filter(Filter::DctDecode);
-            xo.width(rgb.width() as i32);
-            xo.height(rgb.height() as i32);
-            xo.color_space().device_rgb();
-            xo.bits_per_component(8);
-            xo.finish();
-            content.save_state();
-            content.transform([fit.w, 0., 0., fit.h, fit.x, h - fit.y - fit.h]);
-            content.x_object(Name(key.as_bytes()));
-            content.restore_state();
-            refs.push((key, id));
-        }
-        let mut pg = pdf.page(page);
-        pg.parent(root)
-            .media_box(Rect::new(0., 0., w, h))
-            .contents(content_id);
-        {
-            let mut resources = pg.resources();
-            let mut x = resources.x_objects();
-            for (n, id) in &refs {
-                x.pair(Name(n.as_bytes()), *id);
-            }
-        }
-        pg.finish();
-        pdf.stream(content_id, &content.finish());
-    }
-    // Atomic output and no replacement; produce complete PDF or no destination.
-    let parent = path.parent().ok_or("missing PDF destination folder")?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(&pdf.finish())?;
-    temp.as_file().sync_all()?;
-    temp.persist_noclobber(path)?;
-    Ok(page_count)
+    .write_pdf(path, engines, || false, progress)
 }
 #[cfg(test)]
 mod tests {

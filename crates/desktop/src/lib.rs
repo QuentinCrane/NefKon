@@ -2,6 +2,7 @@
 //! All application and image processing code keeps forbid(unsafe_code).
 #![deny(unsafe_op_in_unsafe_fn)]
 pub mod audio;
+pub mod printer;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Screen {
     pub work: [i32; 4],

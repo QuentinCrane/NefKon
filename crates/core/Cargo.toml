@@ -13,4 +13,5 @@ image.workspace = true
 roxmltree = "0.21"
 base64 = "0.22"
 pdf-writer = "0.16"
+ab_glyph = "0.2.33"
 tiff = { version = "0.11", default-features = false, features = ["lzw"] }

@@ -2232,7 +2232,7 @@ dependencies = [
 
 [[package]]
 name = "nefkon"
-version = "0.1.0-preview.10"
+version = "0.1.0-preview.11"
 dependencies = [
  "eframe",
  "image",
@@ -2245,8 +2245,9 @@ dependencies = [
 
 [[package]]
 name = "nefkon-core"
-version = "0.1.0-preview.10"
+version = "0.1.0-preview.11"
 dependencies = [
+ "ab_glyph",
  "base64",
  "image",
  "pdf-writer",
@@ -2261,7 +2262,7 @@ dependencies = [
 
 [[package]]
 name = "nefkon-desktop"
-version = "0.1.0-preview.10"
+version = "0.1.0-preview.11"
 dependencies = [
  "windows-sys 0.61.2",
 ]
