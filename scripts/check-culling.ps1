@@ -1,0 +1,59 @@
+﻿[CmdletBinding()]
+param([Parameter(Mandatory)][string]$ExePath,[string]$WorkRoot=(Join-Path ([IO.Path]::GetTempPath()) 'NefKon-culling'))
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+. (Join-Path $PSScriptRoot 'reference-ui-helpers.ps1')
+$exe=(Resolve-Path $ExePath).Path
+$run=New-Item -ItemType Directory -Path (Join-Path $WorkRoot ([guid]::NewGuid().ToString('N')))
+$settings=Join-Path $run 'settings'
+$photos=New-Item -ItemType Directory -Path (Join-Path $run 'photos')
+$recipe=New-Item -ItemType Directory -Path (Join-Path $photos 'NefKon Edits')
+$names=@('DSC_4301.NEF','DSC_4333.NEF','DSC_4335.NEF','DSC_4345.NEF')
+$hash=@{}
+$log=Join-Path $run 'results.txt'
+for($i=0;$i -lt $names.Count;$i++){
+  $n=$names[$i];$src=Join-Path $PSScriptRoot ('..\samples\'+$n)
+  $hash[$n]=(Get-FileHash $src).Hash;Copy-Item $src $photos
+  @('version = 2','[edits]',('ev = '+(0.1*$i).ToString('0.00',[cultureinfo]::InvariantCulture)),'rating = 0',('label = '+($i+1))) | Set-Content -Encoding ascii (Join-Path $recipe ($n+'.toml'))
+}
+$raw=Join-Path $photos $names[0]
+try{
+ $script:proc=Start-Process -FilePath $exe -ArgumentList ('--view=single --ui=reference --settings-dir "'+$settings+'" "'+$raw+'"') -WindowStyle Hidden -PassThru
+ Wait-ForControl 'RAW 显影*'
+ Invoke-Control '编辑(E)';Invoke-Control '全选 Ctrl+A'
+ Invoke-Control '编辑(E)';Invoke-Control '连拍审片工作台…'
+ Wait-ForControl '本组 4 张*';Invoke-Control '比较本批'
+ Wait-ForControl '*DSC_4301.NEF*已就绪*';Wait-ForControl '*DSC_4345.NEF*已就绪*'
+ $s=Find-Control '整组曝光 EV'
+ $s.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern).SetValue(0.25)
+ Invoke-Control '应用整组微调'
+ Wait-ForControl '已更新 4 / 4 张*'
+ Wait-ForControl 'RAW 显影*+0.25 EV*'
+ # The culling window rates only the active photo; advances through actual compare panes.
+ Invoke-Control '保留并前进';Wait-ForControl '当前：DSC_4333.NEF'
+ Invoke-Control '待删除并前进';Wait-ForControl '当前：DSC_4335.NEF'
+ Wait-ForControl '本组 4 张 · 保留 1 · 待删除 1 · 未决定 2'
+ Close-Trial
+ for($i=0;$i -lt $names.Count;$i++){
+  $n=$names[$i];$p=Join-Path $recipe ($n+'.toml');$v=Get-Content $p -Raw
+  $target=0.25+0.1*$i
+  $actual=[double]([regex]::Match($v,'(?m)^ev = ([-.0-9]+)').Groups[1].Value)
+  if([Math]::Abs($actual-$target) -gt 0.001){throw "Expected $target but got $actual for $n"}
+  $rating=@(1,-1,0,0)[$i]
+  if($v -notmatch "(?m)^rating = $rating\s*$" -or $v -notmatch "(?m)^label = $($i+1)\s*$"){throw "Review metadata incorrect for $n"}
+  if((Get-FileHash (Join-Path $photos $n)).Hash -ne $hash[$n] -or (Get-FileHash (Join-Path $PSScriptRoot ('..\samples\'+$n))).Hash -ne $hash[$n]){throw "Original changed: $n"}
+ }
+ Write-Result 'PASS real four-RAW compare, simultaneous relative exposure preserving per-photo differences and labels, keep/reject advances, safe persistence + unchanged source and copies.'
+ $burst=New-Item -ItemType Directory -Path (Join-Path $run 'burst')
+ foreach($i in 1..4){Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\samples\DSC_4301.NEF') -Destination (Join-Path $burst ("Burst_00$i.NEF"))}
+ $settings=Join-Path $run 'settings-auto';$raw=Join-Path $burst 'Burst_001.NEF'
+ $script:proc=Start-Process -FilePath $exe -ArgumentList ('--view=single --ui=reference --settings-dir "'+$settings+'" "'+$raw+'"') -WindowStyle Hidden -PassThru
+ Wait-ForControl 'RAW 显影*';Invoke-Control '编辑(E)';Invoke-Control '连拍审片工作台…'
+ Wait-ForControl '组 1 / 1';Wait-ForControl '本组 4 张*'
+ Invoke-Control '比较本批';Wait-ForControl '*Burst_004.NEF*已就绪*'
+ Close-Trial
+ if(Test-Path (Join-Path $burst 'NefKon Edits')){throw 'Grouping created edits'}
+ Write-Result 'PASS automatic capture-time grouping of four disposable NEF copies with identical embedded timestamp; no edit records created.'
+
+}catch{if($proc -and !$proc.HasExited){Get-Controls|ForEach-Object {$_.Current.Name}|Select-String '审片|本组|整组|当前|微调|EV'|Select-Object -First 30|Write-Host};throw}finally{Close-Trial;Write-Host "Evidence: $run"}

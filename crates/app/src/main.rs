@@ -4,6 +4,7 @@
 mod browser;
 mod chrome;
 mod components;
+mod cull;
 mod folder_tree;
 mod jobs;
 mod menus;
@@ -477,6 +478,7 @@ struct Workspace {
     preference_path: Option<PathBuf>,
     preference_dialog: bool,
     review_selection: Option<Filter>,
+    culling: Option<cull::Session>,
     album_book: nefkon_core::albums::Book,
     album_name: String,
     active_album: Option<String>,
@@ -1406,6 +1408,7 @@ impl Workspace {
             preference_path: None,
             preference_dialog: false,
             review_selection: None,
+            culling: None,
             album_book: Default::default(),
             album_name: String::new(),
             active_album: None,
@@ -1481,6 +1484,7 @@ impl Workspace {
         match catalog::scan(&expanded) {
             Ok(files) => {
                 self.browser.visit(&self.current_dir, &expanded);
+                self.culling = None;
                 self.files.clear();
                 self.active_album = None;
                 self.marked.clear();
@@ -2748,6 +2752,7 @@ impl Workspace {
             .collect::<Vec<_>>();
         self.marked.clear();
         self.browser.cancel();
+        self.culling = None;
         self.files.clear();
         self.active_album = Some(name.to_owned());
         self.edits.clear();
@@ -6522,6 +6527,7 @@ impl eframe::App for Workspace {
             self.curve_popup = open;
         }
         self.show_review_selection(ctx);
+        self.culling_window(ctx);
         if self.export_dialog {
             let mut visible = true;
             let mut chosen = None;

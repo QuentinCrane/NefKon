@@ -295,6 +295,9 @@ impl Workspace {
                     self.mark_matching(|item, _| item.jpeg.is_some());
                 }
             });
+            if action(ui, !self.visible.is_empty(), "连拍审片工作台…") {
+                self.open_culling(ui.ctx());
+            }
             if action(ui, true, "组合选择照片…") {
                 self.review_selection = Some(Filter::default());
             }

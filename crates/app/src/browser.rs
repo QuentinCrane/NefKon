@@ -195,6 +195,7 @@ impl Workspace {
                         self.status = "刷新期间照片发生编辑，已保留更改。请重新刷新。".into();
                         return;
                     }
+                    self.culling = None;
                     self.files.clear();
                     self.edits.clear();
                     self.snapshots.clear();
@@ -234,6 +235,7 @@ impl Workspace {
         }
         self.browser.cancel();
         let root = self.current_dir.as_path();
+        self.culling = None;
         self.files.retain(|p| p.parent() == Some(root));
         self.edits.retain(|p, _| p.parent() == Some(root));
         self.snapshots.retain(|p, _| p.parent() == Some(root));
