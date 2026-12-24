@@ -138,6 +138,23 @@ try{
     Assert-Record $copy 'rating = 1'
     Assert-Record $raw 'rating = 4'
     Write-Result 'PASS: Save As kept source bytes and current recipe, selected new copy, subsequent edits isolated.'
+    $card=New-Item -ItemType Directory (Join-Path $run '模拟卡')
+    $library=Join-Path $run '带调整导入'
+    Copy-Item -LiteralPath $left -Destination $card
+    Invoke-Menu '文件(F)' '对传输的照片应用编辑内容(A)'
+    Wait-ForControl '导入来源目录'
+    (Find-Control '导入来源目录').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($card.FullName)
+    Start-Sleep -Milliseconds 350
+    (Find-Control '导入目标目录').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($library)
+    Start-Sleep -Milliseconds 350
+    Invoke-Control '开始复制导入'
+    Wait-ForControl '导入完成：复制 1，跳过重名 0，错误 0*套用调整 1 张'
+    $import=Join-Path $library 'DSC_4301.NEF'
+    Assert-Record $import 'turns = 2'
+    Assert-Record $import 'rating = 0'
+    Assert-Record $import 'label = 0'
+    if((Get-FileHash -LiteralPath $import).Hash -ne $hash['DSC_4301.NEF']){throw 'Adjusted import changed photo bytes'}
+    Write-Result 'PASS: adjusted import copied original and created a separate recipe without review fields.'
     Close-Trial
     if((Get-Content (Join-Path $settings 'preferences.toml') -Raw) -notmatch 'favorites = \[\]'){throw 'Favorite was not removed'}
     foreach($n in $hash.Keys){

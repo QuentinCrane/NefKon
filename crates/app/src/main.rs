@@ -38,6 +38,12 @@ const DIVIDER: Color32 = Color32::from_gray(79);
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!(
+                    "../../../packaging/windows/nefkon.png"
+                ))
+                .expect("valid application icon"),
+            )
             .with_inner_size([1540., 920.])
             .with_min_inner_size([920., 620.]),
         renderer: eframe::Renderer::Wgpu,
@@ -502,6 +508,7 @@ struct Workspace {
     native_zoom: bool,
     exporting: bool,
     batch_active: bool,
+    pending_batch: Option<jobs::Batch>,
     clipboard: Option<Edits>,
     version_name: String,
     version_list: Vec<String>,
@@ -782,6 +789,10 @@ fn nx_slider(
             .inner
         })
         .inner;
+    // The f32 step passed to the slider can produce 0.99999988 for 1.00 EV.
+    if key == "EV" && changed {
+        display = (display * 100.).round() / 100.;
+    }
     let next = (display / factor).clamp(lo / factor, hi / factor);
     if changed && (next - original).abs() > 0.000001 {
         *v = next;
@@ -1433,6 +1444,7 @@ impl Workspace {
             native_zoom: false,
             exporting: false,
             batch_active: false,
+            pending_batch: None,
             clipboard: None,
             version_name: String::new(),
             version_list: vec![],
@@ -1702,8 +1714,13 @@ impl Workspace {
                     }
                 }
                 Event::Progress(msg) => self.status = msg,
-                Event::Export(msg) => {
+                Event::BatchDone(msg, pending) => {
+                    self.pending_batch = pending;
                     self.batch_active = false;
+                    self.exporting = false;
+                    self.status = msg;
+                }
+                Event::Export(msg) => {
                     self.exporting = false;
                     self.status = msg;
                 }
@@ -2209,9 +2226,8 @@ impl Workspace {
         ctx.request_repaint_after(std::time::Duration::from_millis(450));
     }
     fn can_rotate(&self) -> bool {
-        !self.embedded
-            && self.selected.as_deref().is_some_and(decode::is_raw)
-            && self.marked.iter().all(|p| decode::is_raw(p))
+        self.selected.is_some()
+            && (!self.embedded || self.marked_paths().iter().all(|p| !decode::is_raw(p)))
     }
     fn rotate_selected(&mut self, ctx: &Context, steps: u8) {
         if !self.can_rotate() {
@@ -2482,10 +2498,10 @@ impl Workspace {
         } else {
             self.cursor_rgb = None;
         }
-        let Some(path) = self.selected.clone().filter(|p| decode::is_raw(p)) else {
+        let Some(path) = self.selected.clone() else {
             return;
         };
-        if self.embedded {
+        if self.embedded && decode::is_raw(&path) {
             return;
         }
         if self.canvas_tool == CanvasTool::Gray
@@ -2689,7 +2705,7 @@ impl Workspace {
             if ui.available_width() > 35. {
                 let caption = if ui.available_width() < 116. {
                     "…"
-                } else if self.embedded {
+                } else if self.embedded && self.selected.as_deref().is_some_and(decode::is_raw) {
                     "内嵌预览"
                 } else {
                     "独立 sRGB"
@@ -2799,11 +2815,7 @@ impl Workspace {
         let Some(clip) = self.clipboard else {
             return;
         };
-        for path in self
-            .marked_paths()
-            .into_iter()
-            .filter(|p| decode::is_raw(p))
-        {
+        for path in self.marked_paths() {
             let before = self.edits.get(&path).copied().unwrap_or_default();
             let e = Edits {
                 rating: before.rating,
@@ -2993,6 +3005,45 @@ impl Workspace {
         self.nav_path_open = true;
         ctx.memory_mut(|m| m.request_focus(egui::Id::new("directory_entry")));
     }
+    fn retry_batch_ui(&mut self, ui: &mut Ui) {
+        let Some(batch) = &self.pending_batch else {
+            return;
+        };
+        let n = batch.items.len();
+        ui.label(format!(
+            "上批剩余 {n} 张 · {} · 沿用原目录和调整，关闭程序后清空。",
+            batch.ext
+        ));
+        ui.collapsing("查看待处理文件", |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(140.)
+                .show(ui, |ui| {
+                    for (path, edit) in &batch.items {
+                        ui.label(format!(
+                            "{:+.2} EV  {}",
+                            edit.effective().ev,
+                            path.display()
+                        ));
+                    }
+                });
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!self.exporting, egui::Button::new("重试未完成项"))
+                .clicked()
+                && let Some(work) = self.pending_batch.take()
+            {
+                self.batch_active = true;
+                self.exporting = true;
+                self.jobs.batch(work);
+                self.status = format!("正在重试 {n} 张 RAW。");
+            }
+            if ui.button("放弃剩余队列").clicked() {
+                self.pending_batch = None;
+            }
+        });
+    }
+
     fn export_selected(&mut self, ext: &str) {
         if self.exporting {
             return;
@@ -3779,13 +3830,7 @@ impl Workspace {
                 self.filter.sort.label()
             })
             .show_ui(ui, |ui| {
-                for s in [
-                    catalog::Sort::NameAsc,
-                    catalog::Sort::NameDesc,
-                    catalog::Sort::Newest,
-                    catalog::Sort::Oldest,
-                    catalog::Sort::Rating,
-                ] {
+                for s in catalog::Sort::ALL {
                     ui.selectable_value(&mut self.filter.sort, s, s.label());
                 }
             });
@@ -4656,7 +4701,7 @@ impl Workspace {
                 ui,
                 EditIcon::Gray,
                 "灰点",
-                raw && !self.embedded,
+                !raw || !self.embedded,
                 self.canvas_tool == CanvasTool::Gray,
             ) {
                 self.canvas_tool = CanvasTool::Gray;
@@ -4666,7 +4711,7 @@ impl Workspace {
                 ui,
                 EditIcon::Retouch,
                 "独立克隆润饰",
-                raw && !self.embedded,
+                !raw || !self.embedded,
                 self.canvas_tool == CanvasTool::Retouch,
             ) {
                 self.set_view(ViewMode::Single);
@@ -4677,7 +4722,7 @@ impl Workspace {
                 ui,
                 EditIcon::Local,
                 "独立控制点",
-                raw && !self.embedded,
+                !raw || !self.embedded,
                 self.canvas_tool == CanvasTool::Local,
             ) {
                 self.set_view(ViewMode::Single);
@@ -4687,13 +4732,13 @@ impl Workspace {
                 ui,
                 EditIcon::Crop,
                 "裁剪工具",
-                raw && !self.embedded,
+                !raw || !self.embedded,
                 self.canvas_tool == CanvasTool::Crop,
             ) {
                 self.set_view(ViewMode::Single);
                 self.canvas_tool = CanvasTool::Crop;
             }
-            if edit_icon(ui, EditIcon::Rotate, "旋转", raw && !self.embedded, false) {
+            if edit_icon(ui, EditIcon::Rotate, "旋转", !raw || !self.embedded, false) {
                 edit.rotate(1);
             }
             if !components::reference(ui.ctx())
@@ -4746,9 +4791,9 @@ impl Workspace {
                 .size(12.)
                 .color(Color32::from_gray(200)),
         );
-        ui.add_enabled_ui(raw, |ui| {
+        ui.scope(|ui| {
             let old = self.mode;
-            ui.add_enabled_ui(!self.embedded, |ui| {
+            ui.add_enabled_ui(!raw || !self.embedded, |ui| {
                 section(ui, Module::Picture, |ui| {
                     let mut clicked = false;
                     let mut state=egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(),ui.make_persistent_id("nx_optimization"),true);
@@ -4757,7 +4802,7 @@ impl Workspace {
                             clicked = ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("优化校准（独立） RAW").strong(),
+                                        RichText::new(if raw {"优化校准（独立） RAW"} else {"照片风格（独立） RGB"}).strong(),
                                     )
                                     .frame(false),
                                 )
@@ -4772,7 +4817,7 @@ impl Workspace {
                     }
                     header.body(|ui| {
                         if components::reference(ui.ctx()){ui.spacing_mut().item_spacing.y=8.;ui.add_space(6.);}
-                        egui::ComboBox::from_id_salt("independent_engine")
+                        if raw {egui::ComboBox::from_id_salt("independent_engine")
                             .width(ui.available_width())
                             .selected_text(match self.mode {
                                 Mode::Independent => "独立 Rust 显影系统",
@@ -4798,6 +4843,7 @@ impl Workspace {
                                     );
                                 });
                             });
+                        }else{ui.weak("按 sRGB 处理已有像素，导出为 RGB。");}
                         if old != self.mode {
                             self.canvas = None;
                             self.request();
@@ -5011,7 +5057,7 @@ impl Workspace {
                         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(),id,true)
                             .show_header(ui, |ui|{
                                 ui.strong("曝光补偿");
-                                ui.label(RichText::new("RAW").small().weak());
+                                ui.label(RichText::new(if raw {"RAW"}else{"RGB"}).small().weak());
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|group_switch(ui,&mut edit,4,"启用曝光补偿"));
                             }).body(|ui|{
                                 egui::ComboBox::from_id_salt("exposure-value-source")
@@ -5419,7 +5465,7 @@ impl Workspace {
                     ui.weak("独立具名版本可在重启后继续使用；尼康原厂版本记录未写入。");
                 });
                 }
-                components::heading(ui,"从原始采样导出",&[Module::Output]);
+                components::heading(ui,if raw {"从原始采样导出"}else{"从图像像素导出"},&[Module::Output]);
                 if components::visible(ui,Module::Output) {
                 ui.checkbox(&mut self.small_export, "长边最多 2000 像素");
                 ui.add_enabled_ui(!self.exporting, |ui| {
@@ -5472,7 +5518,8 @@ impl Workspace {
                         .filter(|v| decode::is_raw(&v.path))
                         .count();
                     ui.label(format!("按当前筛选导出 {n} 张 RAW，使用点击时各自的调整。"));
-                    ui.add_enabled_ui(n > 0 && !self.exporting, |ui| {
+                    self.retry_batch_ui(ui);
+                    ui.add_enabled_ui(n > 0 && !self.exporting && self.pending_batch.is_none(), |ui| {
                         ui.horizontal(|ui| {
                             for (title, ext) in [("批量 JPEG", "jpg"), ("批量 TIFF", "tif")] {
                                 if ui.button(title).clicked() {
@@ -5494,12 +5541,11 @@ impl Workspace {
                                             )
                                         })
                                         .collect();
-                                    self.jobs.batch(
-                                        items,
-                                        ext,
-                                        self.small_export.then_some(2000),
-                                        self.mode,
-                                    );
+                                    self.jobs.batch(jobs::Batch {
+                                        items, ext,
+                                        edge: self.small_export.then_some(2000),
+                                        mode: self.mode,
+                                    });
                                     self.batch_active = true;
                                     self.exporting = true;
                                     self.status = format!("已排入 {n} 张 RAW。");
@@ -5510,10 +5556,7 @@ impl Workspace {
                 });}
             });
         });
-        if ui
-            .add_enabled(raw, egui::Checkbox::new(&mut self.embedded, "查看内嵌预览"))
-            .changed()
-        {
+        if raw && ui.checkbox(&mut self.embedded, "查看内嵌预览").changed() {
             self.canvas = None;
             self.request();
         }
@@ -5715,13 +5758,12 @@ impl eframe::App for Workspace {
             if ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::C)
             }) && let Some(p) = &self.selected
-                && decode::is_raw(p)
             {
                 self.clipboard = self.edits.get(p).copied().map(|e| e.appearance());
             }
             if ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::V)
-            }) && self.selected.as_deref().is_some_and(decode::is_raw)
+            }) && self.selected.is_some()
             {
                 self.paste_adjustments(ctx);
             }
@@ -6169,13 +6211,7 @@ impl eframe::App for Workspace {
                             egui::ComboBox::from_id_salt("photo_sort")
                                 .selected_text(self.filter.sort.label())
                                 .show_ui(ui, |ui| {
-                                    for s in [
-                                        catalog::Sort::NameAsc,
-                                        catalog::Sort::NameDesc,
-                                        catalog::Sort::Newest,
-                                        catalog::Sort::Oldest,
-                                        catalog::Sort::Rating,
-                                    ] {
+                                    for s in catalog::Sort::ALL {
                                         ui.selectable_value(&mut self.filter.sort, s, s.label());
                                     }
                                 });
@@ -6545,7 +6581,7 @@ impl eframe::App for Workspace {
         }
         if self.curve_popup {
             let mut open = true;
-            if let Some(path) = self.selected.clone().filter(|p| decode::is_raw(p)) {
+            if let Some(path) = self.selected.clone() {
                 let mut e = self.edits.get(&path).copied().unwrap_or_default();
                 let before = e;
                 egui::Window::new("自定义色调曲线（独立）")

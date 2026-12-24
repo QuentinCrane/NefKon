@@ -96,16 +96,17 @@ pub(super) struct Session {
     groups: Vec<Vec<PathBuf>>,
     group: usize,
     page: usize,
+    pinned: Option<PathBuf>,
     selections: Vec<PathBuf>,
     gap: i64,
     manual: bool,
-    fields: [bool; 4],
-    values: [f32; 4],
+    fields: [bool; 6],
+    values: [f32; 6],
     relative: bool,
     status: String,
     return_view: ViewMode,
 }
-fn adjustment(mut e: Edits, fields: [bool; 4], values: [f32; 4], relative: bool) -> Edits {
+fn adjustment(mut e: Edits, fields: [bool; 6], values: [f32; 6], relative: bool) -> Edits {
     for (i, ((enabled, n), v)) in fields
         .into_iter()
         .zip(values)
@@ -114,6 +115,8 @@ fn adjustment(mut e: Edits, fields: [bool; 4], values: [f32; 4], relative: bool)
             &mut e.shadows,
             &mut e.highlights,
             &mut e.contrast,
+            &mut e.warmth,
+            &mut e.tint,
         ])
         .enumerate()
     {
@@ -124,6 +127,24 @@ fn adjustment(mut e: Edits, fields: [bool; 4], values: [f32; 4], relative: bool)
     }
     e
 }
+fn comparison_order(group: &[PathBuf], pinned: Option<&Path>) -> (Vec<PathBuf>, usize) {
+    let Some(p) = pinned.filter(|p| group.iter().any(|v| v == p)) else {
+        return (group.to_vec(), 4);
+    };
+    let mut order = vec![p.to_path_buf()];
+    order.extend(group.iter().filter(|v| *v != p).cloned());
+    (order, 3)
+}
+fn comparison_page(order: &[PathBuf], capacity: usize, page: usize) -> Vec<PathBuf> {
+    let fixed = usize::from(capacity == 3);
+    order
+        .iter()
+        .take(fixed)
+        .chain(order.iter().skip(fixed + page * capacity).take(capacity))
+        .cloned()
+        .collect()
+}
+
 impl Workspace {
     pub(super) fn open_culling(&mut self, ctx: &Context) {
         if self.culling.is_some() {
@@ -176,22 +197,20 @@ impl Workspace {
             },
             group: 0,
             page: 0,
+            pinned: None,
             selections: selected,
             gap: 2,
             manual,
-            fields: [true, false, false, false],
-            values: [0.; 4],
+            fields: [true, false, false, false, false, false],
+            values: [0.; 6],
             relative: true,
             status: String::new(),
             return_view: self.current_view(),
         });
     }
-    fn cull_show(&mut self, group: &[PathBuf], page: usize) {
-        if group.is_empty() {
-            return;
-        }
-        let start = page * 4;
-        let items: Vec<_> = group.iter().skip(start).take(4).cloned().collect();
+    fn cull_show(&mut self, group: &[PathBuf], page: usize, pinned: Option<&Path>) {
+        let (order, capacity) = comparison_order(group, pinned);
+        let items = comparison_page(&order, capacity, page);
         if items.is_empty() {
             return;
         }
@@ -210,14 +229,17 @@ impl Workspace {
                     *p = ComparePane::for_path(items.get(i).cloned());
                 }
             }
+            if capacity == 3 {
+                self.activate_comparison_pane(1);
+            }
         }
     }
     fn cull_apply(
         &mut self,
         ctx: &Context,
         paths: &[PathBuf],
-        fields: [bool; 4],
-        values: [f32; 4],
+        fields: [bool; 6],
+        values: [f32; 6],
         relative: bool,
     ) -> usize {
         let mut count = 0;
@@ -276,34 +298,44 @@ impl Workspace {
             if s.rx.is_some(){ui.spinner();ui.label("读取拍摄时间…");}
             ui.horizontal_wrapped(|ui|{
                 if ui.selectable_label(!s.manual,"拍摄时间分组").clicked(){
-                    s.manual=false;s.groups=groups(&s.shots,s.gap);s.group=0;s.page=0;
+                    s.manual=false;s.groups=groups(&s.shots,s.gap);s.group=0;s.page=0;s.pinned=None;
                 }
                 if ui.add_enabled(s.selections.len()>1,egui::Button::new("手选组（进入时多选）")).clicked(){
-                    s.manual=true;s.groups=vec![s.selections.clone()];s.group=0;s.page=0;
+                    s.manual=true;s.groups=vec![s.selections.clone()];s.group=0;s.page=0;s.pinned=None;
                 }
             });
             if !s.manual{
-                if ui.add(egui::Slider::new(&mut s.gap,1..=30).text("相邻间隔（秒）")).changed(){s.groups=groups(&s.shots,s.gap);s.group=0;s.page=0;}
+                if ui.add(egui::Slider::new(&mut s.gap,1..=30).text("相邻间隔（秒）")).changed(){s.groups=groups(&s.shots,s.gap);s.group=0;s.page=0;s.pinned=None;}
                 ui.weak("同目录、机型及原始拍摄时间近邻；不是图像内容或原厂连拍识别。时间缺失单独成组。");
             }
             ui.horizontal(|ui|{
-                if ui.add_enabled(s.group>0,egui::Button::new("上一组")).clicked(){s.group-=1;s.page=0;self.cull_show(&s.groups[s.group],0);}
+                if ui.add_enabled(s.group>0,egui::Button::new("上一组")).clicked(){s.group-=1;s.page=0;s.pinned=None;self.cull_show(&s.groups[s.group],0,None);}
                 ui.label(format!("组 {} / {}",if s.groups.is_empty(){0}else{s.group+1},s.groups.len()));
-                if ui.add_enabled(s.group+1<s.groups.len(),egui::Button::new("下一组")).clicked(){s.group+=1;s.page=0;self.cull_show(&s.groups[s.group],0);}
+                if ui.add_enabled(s.group+1<s.groups.len(),egui::Button::new("下一组")).clicked(){s.group+=1;s.page=0;s.pinned=None;self.cull_show(&s.groups[s.group],0,None);}
             });
             let Some(g)=s.groups.get(s.group) else {return};
             let ratings:Vec<_>=g.iter().map(|p|self.edits.get(p).copied().unwrap_or_default().rating).collect();
             ui.label(format!("本组 {} 张 · 保留 {} · 待删除 {} · 未决定 {}",g.len(),ratings.iter().filter(|&&r|r>0).count(),ratings.iter().filter(|&&r|r<0).count(),ratings.iter().filter(|&&r|r==0).count()));
-            let pages=g.len().div_ceil(4);
             ui.horizontal_wrapped(|ui|{
-                if ui.add_enabled(s.page>0,egui::Button::new("上一批")).clicked(){s.page-=1;self.cull_show(g,s.page);}
-                if ui.button("比较本批").clicked(){self.cull_show(g,s.page);}
-                if ui.add_enabled(s.page+1<pages,egui::Button::new("下一批")).clicked(){s.page+=1;self.cull_show(g,s.page);}
+                if let Some(pin)=s.pinned.as_ref(){
+                    ui.label(format!("固定：{}",name(pin)));
+                    if ui.button("取消固定本组").clicked(){s.pinned=None;s.page=0;self.cull_show(g,0,None);}
+                }else if ui.add_enabled(g.len()>1 && self.selected.as_ref().is_some_and(|p|g.contains(p)),egui::Button::new("跨批固定当前照片")).clicked(){
+                    s.pinned=self.selected.clone();s.page=0;self.cull_show(g,0,s.pinned.as_deref());
+                }
+            });
+            let (order,capacity)=comparison_order(g,s.pinned.as_deref());
+            let fixed=usize::from(capacity==3);
+            let pages=(g.len()-fixed).div_ceil(capacity);
+            ui.horizontal_wrapped(|ui|{
+                if ui.add_enabled(s.page>0,egui::Button::new("上一批")).clicked(){s.page-=1;self.cull_show(g,s.page,s.pinned.as_deref());}
+                if ui.button("比较本批").clicked(){self.cull_show(g,s.page,s.pinned.as_deref());}
+                if ui.add_enabled(s.page+1<pages,egui::Button::new("下一批")).clicked(){s.page+=1;self.cull_show(g,s.page,s.pinned.as_deref());}
                 ui.label(format!("批 {} / {}",s.page+1,pages));
             });
             ui.separator();ui.strong("1. 整组统一微调");
             ui.horizontal(|ui|{ui.selectable_value(&mut s.relative,true,"相对增量");ui.selectable_value(&mut s.relative,false,"同一绝对值");});
-            for (i,(title,range)) in [("曝光 EV",-2.0..=2.0),("阴影",-100.0..=100.0),("亮部",-100.0..=100.0),("对比度",-100.0..=100.0)].into_iter().enumerate(){
+            for (i,(title,range)) in [("曝光 EV",-2.0..=2.0),("阴影",-100.0..=100.0),("亮部",-100.0..=100.0),("对比度",-100.0..=100.0),("冷暖",-100.0..=100.0),("色调",-100.0..=100.0)].into_iter().enumerate(){
                 ui.horizontal(|ui|{
                     ui.checkbox(&mut s.fields[i],title);
                     let r=ui.add_enabled(s.fields[i],egui::Slider::new(&mut s.values[i],range).step_by(if i==0{0.01}else{1.0}).fixed_decimals(if i==0{2}else{0}));
@@ -313,7 +345,7 @@ impl Workspace {
             if ui.add_enabled(s.fields.iter().any(|&v|v)&&(!s.relative||s.values.iter().zip(s.fields).any(|(v,en)|en&&v.abs()>0.0001)),egui::Button::new("应用整组微调")).clicked(){
                 let n=self.cull_apply(ctx,g,s.fields,s.values,s.relative);
                 s.status=format!("已更新 {n} / {} 张的本地配方；其余调整与评级保留。",g.len());
-                if s.relative{s.values=[0.;4];}
+                if s.relative{s.values=[0.;6];}
             }
             ui.separator();ui.strong("2. 逐张判断（保留为至少一星）");
             let active=self.selected.clone().filter(|p|g.contains(p));
@@ -330,9 +362,9 @@ impl Workspace {
                                 self.changed=std::time::Instant::now();self.save_error=false;
                                 ctx.request_repaint_after(std::time::Duration::from_millis(450));
                             }
-                            if rating!=0&&let Some(next)=g.iter().position(|p|p==&path).and_then(|i|g.get(i+1)).cloned(){
-                                let i=g.iter().position(|p|p==&next).unwrap();
-                                if i/4!=s.page{s.page=i/4;self.cull_show(g,s.page);}
+                            if rating!=0&&let Some(next)=order.iter().position(|p|p==&path).and_then(|i|order.get(if fixed==1 && i==0 {1+s.page*capacity} else {i+1})).cloned(){
+                                let i=order.iter().position(|p|p==&next).unwrap()-fixed;
+                                if i/capacity!=s.page{s.page=i/capacity;self.cull_show(g,s.page,s.pinned.as_deref());}
                                 else if let Some(pane)=self.compare_view.as_ref().and_then(|v|v.panes.iter().position(|p|p.path.as_ref()==Some(&next))){self.activate_comparison_pane(pane);}
                                 else{self.select(Some(next));}
                             }
@@ -354,6 +386,50 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pinned_photo_stays_first_across_pages_without_duplicates() {
+        let group = ["a", "b", "c", "d", "e", "f"].map(PathBuf::from);
+        let (order, size) = comparison_order(&group, Some(&group[2]));
+        assert_eq!(
+            comparison_page(&order, size, 0),
+            ["c", "a", "b", "d"].map(PathBuf::from)
+        );
+        assert_eq!(
+            comparison_page(&order, size, 1),
+            ["c", "e", "f"].map(PathBuf::from)
+        );
+        assert_eq!(
+            comparison_order(&group, Some(Path::new("unknown"))),
+            (group.to_vec(), 4)
+        );
+    }
+    #[test]
+    fn batch_white_balance_preserves_presets_and_clamps() {
+        let e = Edits {
+            warmth: 0.9,
+            tint: -0.3,
+            wb_preset: 2,
+            ..Default::default()
+        };
+        let fields = [false, false, false, false, true, true];
+        let delta = [0., 0., 0., 0., 25., -80.];
+        assert_eq!(
+            adjustment(e, fields, delta, true),
+            Edits {
+                warmth: 1.,
+                tint: -1.,
+                ..e
+            }
+        );
+        assert_eq!(
+            adjustment(e, fields, delta, false),
+            Edits {
+                warmth: 0.25,
+                tint: -0.8,
+                ..e
+            }
+        );
+    }
     #[test]
     fn time_grouping() {
         let shot = |p: &str, t: &str| Shot {
@@ -382,7 +458,12 @@ mod tests {
             saturation: 0.2,
             ..Default::default()
         };
-        let a = adjustment(e, [true, false, false, false], [0.5, 1., 1., 1.], true);
+        let a = adjustment(
+            e,
+            [true, false, false, false, false, false],
+            [0.5, 1., 1., 1., 1., 1.],
+            true,
+        );
         assert_eq!(a, Edits { ev: 5., ..e });
     }
 }

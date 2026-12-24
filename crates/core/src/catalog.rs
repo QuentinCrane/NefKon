@@ -307,8 +307,27 @@ pub enum Sort {
     Newest,
     Oldest,
     Rating,
+    RatingAsc,
+    Label,
+    LabelDesc,
+    Smallest,
+    Largest,
+    FileType,
 }
 impl Sort {
+    pub const ALL: [Self; 11] = [
+        Self::NameAsc,
+        Self::NameDesc,
+        Self::Newest,
+        Self::Oldest,
+        Self::Rating,
+        Self::RatingAsc,
+        Self::Label,
+        Self::LabelDesc,
+        Self::Smallest,
+        Self::Largest,
+        Self::FileType,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             Self::NameAsc => "文件名升序",
@@ -316,6 +335,12 @@ impl Sort {
             Self::Newest => "修改时间降序",
             Self::Oldest => "修改时间升序",
             Self::Rating => "评级降序",
+            Self::RatingAsc => "评级升序",
+            Self::Label => "标签升序",
+            Self::LabelDesc => "标签降序",
+            Self::Smallest => "文件大小升序",
+            Self::Largest => "文件大小降序",
+            Self::FileType => "文件类型",
         }
     }
 }
@@ -445,7 +470,30 @@ pub fn visible(files: &[PathBuf], edits: &HashMap<PathBuf, Edits>, filter: &Filt
     match filter.sort {
         Sort::NameAsc => result.sort_by_key(name_key),
         Sort::NameDesc => result.sort_by_key(|i| std::cmp::Reverse(name_key(i))),
-        Sort::Rating => result.sort_by_key(|i| {
+        Sort::FileType => result.sort_by_cached_key(|i| {
+            (
+                i.path.extension().unwrap_or_default().to_ascii_lowercase(),
+                name_key(i),
+            )
+        }),
+        Sort::Smallest | Sort::Largest => result.sort_by_cached_key(|i| {
+            let size = std::fs::metadata(&i.path).ok().map(|m| m.len());
+            (
+                size.is_none(),
+                size.map(|v| if filter.sort == Sort::Largest { !v } else { v }),
+                name_key(i),
+            )
+        }),
+        Sort::RatingAsc | Sort::Label | Sort::LabelDesc => result.sort_by_cached_key(|i| {
+            let e = edits.get(&i.path).copied().unwrap_or_default();
+            let key = match filter.sort {
+                Sort::RatingAsc => i16::from(e.rating),
+                Sort::LabelDesc => -i16::from(e.label),
+                _ => i16::from(e.label),
+            };
+            (key, name_key(i))
+        }),
+        Sort::Rating => result.sort_by_cached_key(|i| {
             (
                 std::cmp::Reverse(edits.get(&i.path).map(|e| e.rating).unwrap_or(0)),
                 name_key(i),
@@ -610,6 +658,43 @@ mod tests {
             ..f
         };
         assert_eq!(visible(&files, &e, &f).len(), 1);
+    }
+    #[test]
+    fn review_and_disk_orders_keep_file_identities() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ["b.NEF", "a.JPG", "c.jpg"].map(|n| dir.path().join(n));
+        std::fs::write(&files[0], [1, 2]).unwrap();
+        std::fs::write(&files[1], [1]).unwrap();
+        let edits = HashMap::from([(
+            files[0].clone(),
+            Edits {
+                rating: -1,
+                label: 9,
+                ..Default::default()
+            },
+        )]);
+        for (sort, expected) in [
+            (Sort::RatingAsc, [0, 1, 2]),
+            (Sort::Label, [1, 2, 0]),
+            (Sort::LabelDesc, [0, 1, 2]),
+            (Sort::FileType, [1, 2, 0]),
+            (Sort::Largest, [0, 1, 2]),
+            (Sort::Smallest, [1, 0, 2]),
+        ] {
+            let items = visible(
+                &files,
+                &edits,
+                &Filter {
+                    sort,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                items.iter().map(|item| &item.path).collect::<Vec<_>>(),
+                expected.map(|i| &files[i]),
+                "{sort:?}"
+            );
+        }
     }
     #[test]
     fn no_ambiguous_merge() {

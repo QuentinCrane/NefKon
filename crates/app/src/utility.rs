@@ -5,6 +5,10 @@ use nefkon_core::{
     engine::{Mode, Registry},
     ingest, printing,
 };
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -21,6 +25,7 @@ struct ImportForm {
     source: String,
     destination: String,
     recursive: bool,
+    edits: Option<Edits>,
 }
 struct ExportForm {
     destination: String,
@@ -60,6 +65,7 @@ struct FileForm {
 struct Active {
     receive: Receiver<Message>,
     latest: String,
+    stop: Option<Arc<AtomicBool>>,
 }
 #[derive(Default)]
 pub struct Utility {
@@ -106,7 +112,14 @@ impl Utility {
             source: String::new(),
             destination: folder.display().to_string(),
             recursive: true,
+            edits: None,
         });
+    }
+    pub fn import_adjusted(&mut self, folder: &Path, edits: Edits) {
+        self.import(folder);
+        if let Some(form) = self.importer.as_mut() {
+            form.edits = Some(edits.appearance());
+        }
     }
     pub fn external(&mut self, photo: &Path) {
         self.external = Some((photo.to_owned(), String::new()));
@@ -187,11 +200,16 @@ impl Utility {
     pub fn poll(&mut self, ctx: &Context) -> Option<String> {
         let mut end = None;
         if let Some(a) = &mut self.active {
-            while let Ok(m) = a.receive.try_recv() {
-                match m {
-                    Message::Progress(s) => a.latest = s,
-                    Message::Done(s, d) => {
+            loop {
+                match a.receive.try_recv() {
+                    Ok(Message::Progress(s)) => a.latest = s,
+                    Ok(Message::Done(s, d)) => {
                         end = Some((s, d));
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        end = Some(("本地任务异常中断，请核对已完成的文件。".into(), None));
                         break;
                     }
                 }
@@ -211,21 +229,30 @@ impl Utility {
     }
     fn launch_import(&mut self, ctx: &Context, f: ImportForm) {
         let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
         self.active = Some(Active {
             receive: rx,
+            stop: Some(stop.clone()),
             latest: "正在检查目录…".into(),
         });
         let ctx = ctx.clone();
         let src = PathBuf::from(f.source);
         let dest = PathBuf::from(f.destination);
         thread::spawn(move || {
-            let result = ingest::copy_directory(&src, &dest, f.recursive, |i, n, p| {
-                send(
-                    &ctx,
-                    &tx,
-                    Message::Progress(format!("导入 {i}/{n} · {}", p.display())),
-                );
-            });
+            let result = ingest::copy_with_options(
+                &src,
+                &dest,
+                f.recursive,
+                f.edits,
+                || stop.load(Ordering::Acquire),
+                |i, n, p| {
+                    send(
+                        &ctx,
+                        &tx,
+                        Message::Progress(format!("导入 {i}/{n} · {}", p.display())),
+                    );
+                },
+            );
             let msg = match result {
                 Ok(r) => {
                     let detail = r
@@ -235,10 +262,16 @@ impl Utility {
                         .unwrap_or_default();
                     Message::Done(
                         format!(
-                            "导入完成：复制 {}，跳过重名 {}，错误 {}{detail}",
+                            "{}：复制 {}，跳过重名 {}，错误 {}{detail}，套用调整 {} 张",
+                            if r.cancelled {
+                                "导入已停止"
+                            } else {
+                                "导入完成"
+                            },
                             r.copied,
                             r.skipped,
-                            r.errors.len()
+                            r.errors.len(),
+                            r.applied
                         ),
                         Some(dest),
                     )
@@ -258,8 +291,10 @@ impl Utility {
         engines: &Registry,
     ) {
         let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
         self.active = Some(Active {
             receive: rx,
+            stop: Some(stop.clone()),
             latest: "正在准备导出…".into(),
         });
         let snapshot: Vec<_> = paths
@@ -292,6 +327,9 @@ impl Utility {
                 let mut errors = Vec::new();
                 let mut ok = 0;
                 for (i, (p, e)) in snapshot.iter().enumerate() {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
                     send(
                         &ctx,
                         &tx,
@@ -304,7 +342,8 @@ impl Utility {
                                 .prepare(p, nefkon_core::engine::Quality::Full)?
                                 .render(e)?
                         } else {
-                            nefkon_core::decode::preview(p)?.into_rgb16()
+                            nefkon_core::render::adjust_rgb(nefkon_core::decode::preview(p)?, e)?
+                                .into_rgb16()
                         };
                         let img = nefkon_core::render::limit_delivery(
                             img,
@@ -345,6 +384,11 @@ impl Utility {
                 Ok((ok, errors))
             })();
             let message = match result {
+                Ok((n, errors)) if n + errors.len() < snapshot.len() => format!(
+                    "高级导出已停止：成功 {n} 张，失败 {} 张，未执行 {} 张",
+                    errors.len(),
+                    snapshot.len() - n - errors.len()
+                ),
                 Ok((n, errors)) => format!(
                     "高级导出完成：{} 张，失败 {} 张；{}",
                     n,
@@ -377,6 +421,7 @@ impl Utility {
         let (tx, rx) = mpsc::channel();
         self.active = Some(Active {
             receive: rx,
+            stop: None,
             latest: "正在准备PDF…".into(),
         });
         let ctx = ctx.clone();
@@ -454,6 +499,16 @@ impl Utility {
                         &mut form.destination,
                     );
                     ui.checkbox(&mut form.recursive, "包含子文件夹");
+                    if let Some(e) = form.edits {
+                        ui.label(format!(
+                            "新导入 RAW 沿用所选照片的独立调整（{:+.2} EV），包含裁切及局部调整。",
+                            e.effective().ev
+                        ));
+                        ui.weak("不复制评级、保护或颜色标签。保留已有配方。");
+                        if ui.button("取消套用调整").clicked() {
+                            form.edits = None;
+                        }
+                    }
                     ui.weak("只复制支持的照片，保留目录结构；不删除或覆盖源文件及目标重名文件。");
                     start = ui
                         .add_enabled(
@@ -485,7 +540,7 @@ impl Utility {
                 if form.resize!=0{ui.add(egui::DragValue::new(&mut form.edge).range(32..=16000).suffix(" px"));}
                 ui.label("目标文件夹");text_input(ui,egui::Id::new("export_directory"),"高级导出目标",&mut form.destination);
                 ui.label("可选前缀");text_input(ui,egui::Id::new("export_prefix"),"高级导出前缀",&mut form.prefix);
-                ui.weak("独立导出不放大或覆盖；可选标准拍摄EXIF，不复制相机私有记录/GPS及XMP。RAW由真实独立配方渲染，普通图片从自身像素转换。");
+                ui.weak("独立导出不放大或覆盖；可选标准拍摄EXIF，不复制相机私有记录/GPS及XMP。RAW由真实独立配方渲染，普通图片按 sRGB 解释并应用独立配方，导出 RGB 不保留透明通道。");
                 go=ui.add_enabled(!self.busy()&&!paths.is_empty()&&paths.len()<=100&&!form.destination.trim().is_empty(),egui::Button::new("开始高级导出")).clicked();
             });
             if go {
@@ -702,6 +757,7 @@ impl Utility {
                         let (tx, rx) = mpsc::channel();
                         self.active = Some(Active {
                             receive: rx,
+                            stop: None,
                             latest: "正在复制照片…".into(),
                         });
                         let ctx = ctx.clone();
@@ -778,6 +834,13 @@ impl Utility {
                     if let Some(a) = active {
                         ui.spinner();
                         ui.label(&a.latest);
+                        if let Some(stop) = &a.stop {
+                            if stop.load(Ordering::Acquire) {
+                                ui.label("正在停止，已完成的文件将保留。");
+                            } else if ui.button("完成当前文件后停止").clicked() {
+                                stop.store(true, Ordering::Release);
+                            }
+                        }
                         ui.weak("正在进行本地任务；不会改动原片。");
                     } else {
                         ui.label(&self.report);

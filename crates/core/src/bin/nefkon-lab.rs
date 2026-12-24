@@ -32,7 +32,11 @@ fn main() -> Result<()> {
         (Some("render-recipe"), 3..=5) => {
             let p=Path::new(&args[1]);
             let e=nefkon_core::recipe::load(p)?.1.ok_or("no independent recipe")?;
-            let pixels=engines.select(Mode::Independent,p,&e)?.prepare(p,Quality::Full)?.render(&e)?;
+            let pixels=if decode::is_raw(p) {
+                  engines.select(Mode::Independent,p,&e)?.prepare(p,Quality::Full)?.render(&e)?
+              } else {
+                  render::adjust_rgb(decode::preview(p)?,&e)?.into_rgb16()
+              };
             let edge=args.get(4).map(|v|v.to_str().ok_or("invalid size")?.parse::<u32>().map_err(|_|"invalid size")).transpose()?;
             let pixels=render::limit_edge(pixels,edge)?;
             println!("{}x{} {e:?}", pixels.width(), pixels.height());
@@ -107,7 +111,7 @@ fn main() -> Result<()> {
         }
         _ => return Err(concat!(
             "nefkon-lab probe RAW | sidecar FILE.nksc | render RAW EV OUT.tif|OUT.jpg [sRGB.icm] ",
-            "| bench RAW [ITERATIONS] | engines | render-with rust|auto|alternate RAW EV OUT [sRGB.icm] | focus PHOTO [recipe] | metadata PHOTO | video-info MP4|MOV | recipe PHOTO | render-recipe RAW OUT [sRGB.icm [MAX_EDGE]] | inspect REF.tif | compare REF.tif TEST.tif | diagnose REF.tif TEST.tif"
+            "| bench RAW [ITERATIONS] | engines | render-with rust|auto|alternate RAW EV OUT [sRGB.icm] | focus PHOTO [recipe] | metadata PHOTO | video-info MP4|MOV | recipe PHOTO | render-recipe PHOTO OUT [sRGB.icm [MAX_EDGE]] | inspect REF.tif | compare REF.tif TEST.tif | diagnose REF.tif TEST.tif"
         )
         .into()),
     }

@@ -3,3 +3,8 @@
 *.toml text eol=lf
 *.md text eol=lf
 Cargo.lock text eol=lf
+*.png binary
+*.ico binary
+*.bmp binary
+*.nsi text eol=crlf
+*.ps1 text eol=crlf

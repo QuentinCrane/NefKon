@@ -1,0 +1,39 @@
+#Requires -Version 7.2
+[CmdletBinding()]
+param(
+ [Parameter(Mandatory)][string]$Source,
+ [string]$LabPath=(Join-Path $PSScriptRoot '..\target\release\nefkon-lab.exe'),
+ [string]$Output=(Join-Path ([IO.Path]::GetTempPath()) ('NefKon-cameras-'+[guid]::NewGuid().ToString('N')+'.csv'))
+)
+$ErrorActionPreference='Stop'
+$PSNativeCommandUseErrorActionPreference=$false
+$lab=(Resolve-Path -LiteralPath $LabPath).Path
+$root=(Resolve-Path -LiteralPath $Source).Path
+if(!(Test-Path -LiteralPath $root -PathType Container)){throw 'Use a directory containing camera originals.'}
+if(![IO.Path]::GetExtension($Output).Equals('.csv',[StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $Output)){throw 'Choose a new CSV path.'}
+$inputs=@(Get-ChildItem -LiteralPath $root -File -Recurse | Where-Object Extension -In '.nef','.nrw' | Sort-Object FullName)
+if(!$inputs.Count){throw 'No NEF/NRW inputs.'}
+$records=foreach($file in $inputs){
+ $row=[ordered]@{sha256='';format=$file.Extension.ToLowerInvariant();camera='';bits='';compression='';sensor='';embedded='';status='failed';detail=''}
+ try{
+  $row.sha256=(Get-FileHash -LiteralPath $file.FullName).Hash
+  $probe=(& $lab probe $file.FullName 2>&1 | Out-String)
+  $code=$LASTEXITCODE
+  if($probe -match 'raw_bits=(\d+) tiff_compression=(\d+)'){$row.bits=$Matches[1];$row.compression=$Matches[2]}
+  if($probe -match '(?m)^sensor=(.+?) (\d+x\d+) cpp='){
+   $row.camera=$Matches[1] -replace '^[\s=+@-]+',''
+   $row.sensor=$Matches[2]
+  }
+  if($probe -match '(?m)^embedded=(\d+x\d+)'){$row.embedded=$Matches[1]}
+  if((Get-FileHash -LiteralPath $file.FullName).Hash -ne $row.sha256){throw 'Source changed while probing'}
+  if($code -ne 0 -or !$row.bits -or !$row.sensor -or !$row.embedded){throw "Incomplete sensor or embedded preview probe (exit $code)"}
+  $row.status='decoded'
+ }catch{
+  $row.detail="Probe failed: $($_.Exception.Message)"
+ }
+ [pscustomobject]$row
+}
+$records|Export-Csv -LiteralPath $Output -Encoding utf8BOM -NoClobber
+$records|Group-Object camera,format,bits,compression,sensor,status|Select-Object Count,Name|Format-Table -AutoSize
+Write-Output "Local coverage: $Output"
+if($records.status -contains 'failed'){throw 'Some samples failed. See the CSV.'}

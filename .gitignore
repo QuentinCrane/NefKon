@@ -24,3 +24,17 @@ NKSC_PARAM/
 *.heic
 *.nefkon
 *.sqlite*
+*.nefx
+*.NEFX
+*.hif
+*.HIF
+*.mpo
+*.MPO
+*.nka
+*.NKA
+*.NKSC
+*.xmp
+*.XMP
+NefKon Edits/
+NefKon Exports/
+NefKon Versions/

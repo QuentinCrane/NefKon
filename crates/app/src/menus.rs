@@ -260,6 +260,7 @@ impl Workspace {
     }
 
     fn edit_menu(&mut self, ui: &mut Ui) {
+        self.retry_batch_ui(ui);
         let history = self.selected.as_ref().and_then(|p| self.history.get(p));
         let undo = history.is_some_and(|h| !h.undo.is_empty());
         let redo = history.is_some_and(|h| !h.redo.is_empty());
@@ -416,13 +417,7 @@ impl Workspace {
             }
         });
         ui.menu_button("排序", |ui| {
-            for order in [
-                catalog::Sort::NameAsc,
-                catalog::Sort::NameDesc,
-                catalog::Sort::Newest,
-                catalog::Sort::Oldest,
-                catalog::Sort::Rating,
-            ] {
+            for order in catalog::Sort::ALL {
                 if ui
                     .selectable_value(&mut self.filter.sort, order, order.label())
                     .changed()
@@ -497,11 +492,21 @@ impl Workspace {
             self.utility.import(&self.current_dir);
         }
         rows.separator(ui);
-        rows.pending(
+        let template = self
+            .selected
+            .as_ref()
+            .filter(|p| single && decode::is_raw(p) && self.snapshots.contains_key(*p))
+            .map(|p| self.edits.get(p).copied().unwrap_or_default());
+        if rows.item(
             ui,
+            template.is_some(),
             "对传输的照片应用编辑内容(A)",
-            "传输时自动套用调整尚未实现",
-        );
+            "",
+            "对传输的照片应用编辑内容(A)",
+        ) && let Some(edit) = template
+        {
+            self.utility.import_adjusted(&self.current_dir, edit);
+        }
         rows.separator(ui);
         rows.pending(ui, "正在执行像素变化合并(8)...", "尚未支持像素变化合并");
         rows.separator(ui);
@@ -731,7 +736,7 @@ impl Workspace {
                     }
                 });
             });
-            ui.add_enabled_ui(self.selected.as_deref().is_some_and(decode::is_raw), |ui| {
+            ui.add_enabled_ui(self.selected.is_some(), |ui| {
                 ui.menu_button(title("调整(A)"), |ui| {
                     if action(ui, true, "复制所有调整 Ctrl+Shift+C")
                         && let Some(p) = &self.selected
@@ -757,8 +762,13 @@ impl Workspace {
             ui.menu_button(title("显示(V)"), |ui| self.view_menu(ctx, ui));
             ui.menu_button(title("窗口(W)"), |ui| self.window_menu(ctx, ui));
             ui.menu_button(title("帮助(H)"), |ui| {
-                ui.label("NefKon · 独立 Rust 试用版");
-                ui.label("帮助: README.md");
+                ui.strong(concat!("NefKon  ", env!("CARGO_PKG_VERSION")));
+                ui.hyperlink_to(
+                    "快速上手",
+                    "https://github.com/QuentinCrane/NefKon/blob/main/docs/GUIDE.md",
+                );
+                ui.hyperlink_to("反馈问题", "https://github.com/QuentinCrane/NefKon/issues");
+                ui.label("独立配方 · 尼康旁文件只读");
                 ui.weak("不具备尼康原厂全部功能或像素一致性");
             });
             if ui.available_width() >= 106. {

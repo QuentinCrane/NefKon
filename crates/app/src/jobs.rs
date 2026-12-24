@@ -45,12 +45,82 @@ pub enum Event {
     Thumb(PathBuf, ColorImage),
     Progress(String),
     Export(String),
+    BatchDone(String, Option<Batch>),
     Comparison(u64, std::result::Result<Frame, String>),
 }
 
 enum Delivery {
     Single(PathBuf, Box<Edits>, PathBuf, Option<u32>, Mode),
-    Batch(Vec<(PathBuf, Edits)>, &'static str, Option<u32>, Mode),
+    Batch(Batch),
+}
+
+pub struct Batch {
+    pub items: Vec<(PathBuf, Edits)>,
+    pub ext: &'static str,
+    pub edge: Option<u32>,
+    pub mode: Mode,
+}
+
+impl Batch {
+    // Only remove work after a successful write. Preserve the original order
+    // and settings even when the active folder changes during a batch.
+    fn run(mut self, mut next: impl FnMut(usize, &Path, Edits) -> Option<bool>) -> Option<Self> {
+        let mut index = 0;
+        let mut stopped = false;
+        self.items.retain(|(path, edit)| {
+            if stopped {
+                return true;
+            }
+            index += 1;
+            match next(index, path, *edit) {
+                Some(ok) => !ok,
+                None => {
+                    stopped = true;
+                    true
+                }
+            }
+        });
+        (!self.items.is_empty()).then_some(self)
+    }
+}
+
+#[test]
+fn retry_omits_successes_and_reuses_failure_and_cancelled_snapshots() {
+    let batch = Batch {
+        items: (1..=5)
+            .map(|n| {
+                (
+                    PathBuf::from(n.to_string()),
+                    Edits {
+                        ev: n as f32,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect(),
+        mode: Mode::Auto,
+        edge: Some(2000),
+        ext: "tif",
+    };
+    let retry = batch
+        .run(|n, _, _| match n {
+            2 => Some(false),
+            4 => None,
+            _ => Some(true),
+        })
+        .unwrap();
+    assert_eq!((retry.ext, retry.edge), ("tif", Some(2000)));
+    assert!(retry.mode == Mode::Auto);
+    let mut seen = Vec::new();
+    assert!(
+        retry
+            .run(|_, p, e| {
+                seen.push((p.to_path_buf(), e.ev));
+                Some(true)
+            })
+            .is_none()
+    );
+    assert_eq!(seen, [("2".into(), 2.), ("4".into(), 4.), ("5".into(), 5.)]);
 }
 pub struct Jobs {
     pub events: Receiver<Event>,
@@ -196,9 +266,35 @@ impl Cache {
             self.ready.push_front((key, frame));
             return Ok(());
         }
+        if !raw {
+            let img = render::adjust_rgb(decode::preview(&r.path)?, &r.edit)?;
+            if active.load(Ordering::Acquire) == r.id {
+                let info = format!(
+                    "图像    {} × {}    独立 sRGB  {:+.2} EV",
+                    img.width(),
+                    img.height(),
+                    r.edit.effective().ev
+                );
+                let rendered = frame(&img, info, r.full_pixels, texture_limit(ctx));
+                if let Some(key) = key {
+                    self.ready.push_front((key, rendered.clone()));
+                    self.ready.truncate(4);
+                }
+                publish(
+                    ctx,
+                    tx,
+                    Event::Preview(
+                        r.id,
+                        rendered,
+                        Box::new(r.edit.effective()),
+                        PreviewState::Ready,
+                    ),
+                );
+            }
+            return Ok(());
+        }
         if r.path != self.file
             || self.source_info != fingerprint
-            || !raw
             || r.embedded
             || r.full_pixels != self.full_pixels
             || choice.as_ref().map(|c| c.source.provider) != self.provider
@@ -325,15 +421,25 @@ fn save(
     mode: Mode,
     engines: &Registry,
 ) -> Result<String> {
-    let selected = engines.select(mode, source, &edit)?;
-    let pixels = selected.prepare(source, Quality::Full)?.render(&edit)?;
+    let (pixels, label) = if decode::is_raw(source) {
+        let selected = engines.select(mode, source, &edit)?;
+        (
+            selected.prepare(source, Quality::Full)?.render(&edit)?,
+            selected.source.label(),
+        )
+    } else {
+        (
+            render::adjust_rgb(decode::preview(source)?, &edit)?.into_rgb16(),
+            "RGB · sRGB".to_owned(),
+        )
+    };
     let profile = std::env::var_os("WINDIR")
         .map(PathBuf::from)
         .map(|dir| dir.join("System32/spool/drivers/color/sRGB Color Space Profile.icm"))
         .map(std::fs::read)
         .transpose()?;
     output::export(dest, render::limit_edge(pixels, edge)?, profile)?;
-    Ok(selected.source.label())
+    Ok(label)
 }
 
 impl Jobs {
@@ -377,12 +483,11 @@ impl Jobs {
                 let result = std::panic::catch_unwind(|| -> Result<Frame> {
                     if !decode::is_raw(&r.path) || r.embedded {
                         let img = decode::preview(&r.path)?;
-                        let label = if decode::is_raw(&r.path) {
-                            "内嵌预览"
-                        } else {
-                            "图像"
-                        };
-                        return Ok(frame(&img, label.into(), r.full_pixels, limit));
+                        if decode::is_raw(&r.path) {
+                            return Ok(frame(&img, "内嵌预览".into(), r.full_pixels, limit));
+                        }
+                        let rendered = render::adjust_rgb(img, &r.edit)?;
+                        return Ok(frame(&rendered, "图像".into(), r.full_pixels, limit));
                     }
                     let choice = compare_engines.select(r.mode, &r.path, &r.edit)?;
                     let quality = if r.full_pixels {
@@ -443,34 +548,36 @@ impl Jobs {
                     Delivery::Single(path, edit, dest, edge, mode) => {
                         (path, *edit, dest, edge, mode)
                     }
-                    Delivery::Batch(items, ext, edge, mode) => {
-                        let total = items.len();
+                    Delivery::Batch(batch) => {
+                        let (ext, edge, mode) = (batch.ext, batch.edge, batch.mode);
+                        let total = batch.items.len();
                         let mut ok = 0;
                         let mut fail = 0;
                         let mut errors = Vec::new();
                         let mut sources = std::collections::BTreeSet::new();
-                        for (n, (p, e)) in items.iter().enumerate() {
+                        let pending = batch.run(|n, p, e| {
                             if stop.load(Ordering::Acquire) {
-                                break;
+                                return None;
                             }
                             publish(
                                 &ctx,
                                 &send,
                                 Event::Progress(format!(
                                     "批量导出 {}/{} · {}",
-                                    n + 1,
+                                    n,
                                     total,
                                     p.file_name().unwrap_or_default().to_string_lossy()
                                 )),
                             );
                             let r = std::panic::catch_unwind(|| -> Result<String> {
-                                let out = output_path(p, *e, ext)?;
-                                save(p, *e, &out, edge, mode, &engines)
+                                let out = output_path(p, e, ext)?;
+                                save(p, e, &out, edge, mode, &engines)
                             });
                             match r {
                                 Ok(Ok(source)) => {
                                     ok += 1;
                                     sources.insert(source);
+                                    Some(true)
                                 }
                                 result => {
                                     fail += 1;
@@ -484,18 +591,22 @@ impl Jobs {
                                             p.file_name().unwrap_or_default().to_string_lossy()
                                         ));
                                     }
+                                    Some(false)
                                 }
                             }
-                        }
+                        });
                         publish(
                             &ctx,
                             &send,
-                            Event::Export(format!(
-                                "批量结束：成功 {ok}，失败 {fail}，未执行 {}。{} [{}]",
-                                total - ok - fail,
-                                errors.join("；"),
-                                sources.into_iter().collect::<Vec<_>>().join("; ")
-                            )),
+                            Event::BatchDone(
+                                format!(
+                                    "批量结束：成功 {ok}，失败 {fail}，未执行 {}。{} [{}]",
+                                    total - ok - fail,
+                                    errors.join("；"),
+                                    sources.into_iter().collect::<Vec<_>>().join("; ")
+                                ),
+                                pending,
+                            ),
                         );
                         continue;
                     }
@@ -525,15 +636,9 @@ impl Jobs {
             export,
         }
     }
-    pub fn batch(
-        &self,
-        items: Vec<(PathBuf, Edits)>,
-        ext: &'static str,
-        edge: Option<u32>,
-        mode: Mode,
-    ) {
+    pub fn batch(&self, batch: Batch) {
         self.cancel.store(false, Ordering::Release);
-        let _ = self.export.send(Delivery::Batch(items, ext, edge, mode));
+        let _ = self.export.send(Delivery::Batch(batch));
     }
     pub fn cancel_batch(&self) {
         self.cancel.store(true, Ordering::Release);

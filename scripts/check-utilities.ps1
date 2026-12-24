@@ -44,9 +44,12 @@ try{
  click '开始幻灯片';waitfor {find '暂停幻灯片'} 'fullscreen slideshow begins'
  click '暂停幻灯片';waitfor {find '继续幻灯片'} 'pause'
  click '继续幻灯片';waitfor {find '暂停幻灯片'} 'resume'
- Start-Sleep -Seconds 4
- waitfor {find '退出全屏 Esc'} 'second image or slideshow still active'
- click '退出全屏 Esc';waitfor {find '图像查看器'} 'normal viewer restored'
+ # Fullscreen controls auto-hide after two seconds. Check timed completion with
+ # the normal viewer, then start a fresh run to exercise explicit exit.
+ waitfor {find '幻灯片'} 'non-looping slideshow returned to viewer'
+ click '幻灯片';waitfor {find '开始幻灯片'} 'restart settings'
+ click '开始幻灯片';waitfor {find '退出全屏 Esc'} 'explicit exit available'
+ click '退出全屏 Esc';waitfor {find '导入'} 'normal viewer restored'
  note 'PASS: real fullscreen slideshow start/pause/resume/timing/exit.'
  $xmp=Join-Path $root 'source-metadata.xmp';$copy=Join-Path $root 'independent-metadata.xmp'
  $xml='<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:d="http://purl.org/dc/elements/1.1/" xmlns:u="urn:unknown"><rdf:Description u:keep="yes"><d:title><rdf:Alt><rdf:li xml:lang="x-default">Old Title</rdf:li><rdf:li xml:lang="zh">保留中文</rdf:li></rdf:Alt></d:title><u:field>Untouched</u:field></rdf:Description></rdf:RDF>'

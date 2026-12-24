@@ -28,6 +28,70 @@ pub fn develop(raw: &RawImage) -> Result<LinearRgb> {
     })
 }
 
+/// File decoders have already applied EXIF orientation. Raster edits assume
+/// sRGB transfer; do not run a second demosaic or a camera matrix.
+pub fn adjust_rgb(img: image::DynamicImage, edit: &Edits) -> Result<image::DynamicImage> {
+    let e = edit.effective();
+    if e.appearance() == Edits::default() {
+        return Ok(img);
+    }
+    let rgb = img.into_rgb16();
+    let (width, height) = rgb.dimensions();
+    let table = linear_table();
+    let pixels = rgb
+        .pixels()
+        .map(|p| p.0.map(|v| table[usize::from(v)]))
+        .collect();
+    drop(rgb);
+    let linear = LinearRgb {
+        width,
+        height,
+        pixels,
+        orientation: image::metadata::Orientation::NoTransforms,
+    };
+    Ok(image::DynamicImage::ImageRgb16(linear.render_edits(edit)?))
+}
+
+fn linear_table() -> &'static [f32] {
+    static TABLE: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        (0..=u16::MAX)
+            .map(|v| {
+                let x = f32::from(v) / 65535.;
+                if x <= 0.04045 {
+                    x / 12.92
+                } else {
+                    ((x + 0.055) / 1.055).powf(2.4)
+                }
+            })
+            .collect()
+    })
+}
+
+#[test]
+fn rgb_edits_preserve_depth_apply_exposure_and_rotate_only_once() {
+    for (n, x) in linear_table().iter().enumerate() {
+        assert_eq!(usize::from(srgb(*x)), n);
+    }
+    let src = image::DynamicImage::ImageRgb16(
+        Rgb16::from_raw(2, 1, vec![10001, 21234, 32145, 0, 65535, 0]).unwrap(),
+    );
+    let mut e = Edits {
+        rating: 5,
+        ..Default::default()
+    };
+    assert_eq!(adjust_rgb(src.clone(), &e).unwrap(), src);
+    e.turns = 1;
+    let rotated = adjust_rgb(src.clone(), &e).unwrap().into_rgb16();
+    assert_eq!(rotated.dimensions(), (1, 2));
+    assert_eq!(rotated.get_pixel(0, 0).0, [10001, 21234, 32145]);
+    e.ev = 1.;
+    let brighter = adjust_rgb(src.clone(), &e).unwrap().into_rgb16();
+    assert!(brighter.get_pixel(0, 0).0[0] > 10001);
+    e.bypass = true;
+    assert_eq!(adjust_rgb(src.clone(), &e).unwrap(), src);
+}
+
 fn srgb(linear: f32) -> u16 {
     let x = linear.clamp(0.0, 1.0);
     let encoded = if x <= 0.0031308 {

@@ -46,14 +46,18 @@ try{
  }
  Write-Result 'PASS real four-RAW compare, simultaneous relative exposure preserving per-photo differences and labels, keep/reject advances, safe persistence + unchanged source and copies.'
  $burst=New-Item -ItemType Directory -Path (Join-Path $run 'burst')
- foreach($i in 1..4){Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\samples\DSC_4301.NEF') -Destination (Join-Path $burst ("Burst_00$i.NEF"))}
+ foreach($i in 1..6){Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\samples\DSC_4301.NEF') -Destination (Join-Path $burst ("Burst_00$i.NEF"))}
  $settings=Join-Path $run 'settings-auto';$raw=Join-Path $burst 'Burst_001.NEF'
  $script:proc=Start-Process -FilePath $exe -ArgumentList ('--view=single --ui=reference --settings-dir "'+$settings+'" "'+$raw+'"') -WindowStyle Hidden -PassThru
  Wait-ForControl 'RAW 显影*';Invoke-Control '编辑(E)';Invoke-Control '连拍审片工作台…'
- Wait-ForControl '组 1 / 1';Wait-ForControl '本组 4 张*'
+ Wait-ForControl '组 1 / 1';Wait-ForControl '本组 6 张*'
  Invoke-Control '比较本批';Wait-ForControl '*Burst_004.NEF*已就绪*'
+ Invoke-Control '跨批固定当前照片';Wait-ForControl '固定：Burst_001.NEF'
+ Invoke-Control '下一批';Wait-ForControl '当前：Burst_005.NEF'
+ Wait-ForControl '*Burst_001.NEF*已就绪*';Wait-ForControl '*Burst_006.NEF*已就绪*'
+ Invoke-Control '取消固定本组';Wait-ForControl '当前：Burst_001.NEF'
  Close-Trial
  if(Test-Path (Join-Path $burst 'NefKon Edits')){throw 'Grouping created edits'}
- Write-Result 'PASS automatic capture-time grouping of four disposable NEF copies with identical embedded timestamp; no edit records created.'
+ Write-Result 'PASS automatic capture-time grouping and pinned comparison of six disposable NEF copies with identical embedded timestamp; no edit records created.'
 
 }catch{if($proc -and !$proc.HasExited){Get-Controls|ForEach-Object {$_.Current.Name}|Select-String '审片|本组|整组|当前|微调|EV'|Select-Object -First 30|Write-Host};throw}finally{Close-Trial;Write-Host "Evidence: $run"}

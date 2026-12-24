@@ -1,0 +1,75 @@
+# 构建与复测
+
+[首页](../README.md) · [打包](WINDOWS.md) · [严格验收](PARITY.md)
+
+在 Windows x64 安装 Rust stable MSVC、Visual Studio C++ 构建工具和 Windows SDK。脚本用 PowerShell 7.2 或更高版本。自定义 SDK 位置可用环境变量 RC 指定 rc.exe。运行命令时位于仓库根目录。
+
+```powershell
+cargo build --workspace --release --locked
+.\target\release\nefkon.exe --settings-dir "$env:TEMP\NefKonDemo" "D:\照片副本"
+```
+
+| 目录 | 责任 |
+| --- | --- |
+| [app](../crates/app/src) | 窗口、浏览器、审片、选中状态、预览代次和后台导出 |
+| [core](../crates/core/src) | 解码、显影、目录配对、配方、元数据、导入与编码 |
+| [desktop](../crates/desktop/src) | Windows 显示器工作区信息 |
+| [packaging](../packaging/windows) | 应用资源、安装向导和离线上手说明 |
+
+只需要本地代码的检查包括 fmt、test、clippy 和 check-parity。涉及照片的验收依赖未公开样片或本地环境，请先检查脚本参数并使用副本。GUI 脚本会启动真实窗口，逐个运行。部分脚本需要显式传入可执行文件路径。可用 `scripts/make-demo-images.py` 制作浏览演示图，不能用于 RAW 或机型验收。
+
+## 显影引擎
+
+默认是完整独立的 Rust 引擎。右侧「显影引擎」可选择独立 Rust 或自动选择；本版本没有注册外部引擎，因此自动选择也会明确标注回退到 Rust，并生成完全相同的结果。“仅已授权外部引擎”在没有扩展时不可用。
+
+编辑区包含独立风格、高级细节、亮度与色彩、曝光、白平衡、色阶与曲线和构图工具，均是独立算法，并非尼康原厂的同名算法，也不承诺原始高光恢复。零默认值保留本项目原来的显影结果，旧独立配方继续可读。
+
+扩展接入边界、选择及回退原则见 [引擎契约](ENGINE_PROVIDER.md)。本项目不含尼康 SDK、文档、原厂专有库，也不搜索、调用这类库。
+
+## 复测
+
+```powershell
+cargo fmt --all -- --check
+cargo test --workspace --locked --release
+cargo clippy --workspace --all-targets --release --locked -- -D warnings
+.\scripts\check-z30.ps1
+.\scripts\check-gui-trial.ps1
+.\scripts\check-rgb.ps1
+.\scripts\check-engines.ps1
+.\scripts\check-ui-scale.ps1
+.\scripts\check-shooting-card.ps1
+.\scripts\check-views.ps1
+.\scripts\check-studio-ui.ps1
+.\scripts\check-reference-ui.ps1
+.\scripts\check-menus.ps1
+.\scripts\check-editor-focus.ps1
+.\scripts\check-utilities.ps1
+.\scripts\check-editor-local.ps1
+.\scripts\check-editor-advanced.ps1
+.\scripts\check-preferences-export.ps1
+.\scripts\check-culling.ps1 -ExePath .\target\release\nefkon.exe
+.\scripts\check-parity.ps1
+```
+
+底层检查使用项目的 21 个私人样片，多图验收使用其中四张 NEF 的隔离副本，默认布局验收另测全部 21 个文件的配对和筛选。脚本创建唯一实验目录和独立副本，记录原片前后 SHA-256、传感器及预览尺寸、0 EV 与 +1 EV 两份 TIFF 和一次重复输出。原片、安装包、研究截图和参考输出均留在本机。清单与已测结果见[验证记录](STATUS.md)。
+
+### 无界面工具
+
+```powershell
+$lab = '.\target\release\nefkon-lab.exe'
+$icc = "$env:WINDIR\System32\spool\drivers\color\sRGB Color Space Profile.icm"
+& $lab engines
+& $lab render-with auto .\input\DSC_4301.NEF 0 .\auto.tif $icc
+& $lab metadata .\input\DSC_4301.NEF
+# 使用已保存的独立配方导出 RAW 或 RGB 照片
+& $lab render-recipe .\input\example.jpg .\edited.tif $icc
+& $lab recipe .\input\DSC_4301.NEF
+& $lab probe .\input\DSC_4301.NEF
+& $lab sidecar .\input\NKSC_PARAM\DSC_4301.NEF.nksc
+& $lab render .\input\DSC_4301.NEF 1 .\plus-one.tif $icc
+& $lab inspect .\reference.tif
+& $lab compare .\reference.tif .\plus-one.tif
+& $lab diagnose .\reference.tif .\plus-one.tif
+```
+
+比较工具仅接受 RGB 每通道 16 位 TIFF。缺少 ICC、ICC 字节不一致、方向或压缩标记不一致，或任一像素任一通道不等，命令都会失败。比较前需单独记录原片身份、编辑状态和环境。相同像素不保证所有元数据都一致。传入的配置文件只用于嵌入，当前计算按 sRGB 传递函数执行。

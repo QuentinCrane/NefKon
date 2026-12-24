@@ -1,3 +1,4 @@
+#Requires -Version 7.2
 [CmdletBinding()]
 param([string]$Destination=(Join-Path ([System.IO.Path]::GetTempPath()) ('NefKon-portable-'+[guid]::NewGuid().ToString('N'))),[string]$ExePath='', [string]$LabPath='')
 $ErrorActionPreference='Stop'
@@ -11,16 +12,25 @@ foreach($name in @('nefkon.exe','nefkon-lab.exe')){
 }
 Copy-Item -LiteralPath (Join-Path $repo 'README.md') -Destination (Join-Path $dest 'README.md')
 $docs=New-Item -ItemType Directory -Path (Join-Path $dest 'docs')
-foreach($name in @('PLAN.md','STATUS.md','PARITY.md','PARITY_MATRIX.csv','WORKSPACES.md','STUDIO_DESIGN.md','EDITOR.md','EDITOR_COMPONENTS.md','ENGINE_PROVIDER.md','INDEPENDENT_WORKFLOWS.md','OPEN_SOURCE.md')){
- Copy-Item -LiteralPath (Join-Path $repo ('docs\'+$name)) -Destination (Join-Path $docs $name)
+foreach($name in @('PLAN.md','STATUS.md','PARITY.md','PARITY_MATRIX.csv','WORKSPACES.md','STUDIO_DESIGN.md','EDITOR.md','EDITOR_COMPONENTS.md','ENGINE_PROVIDER.md','INDEPENDENT_WORKFLOWS.md','OPEN_SOURCE.md','GUIDE.md','DEVELOPMENT.md','WINDOWS.md','PREVIEW.md','PRESS.md','CAMERAS.md')){
+ $source=Join-Path $repo ('docs\'+$name)
+ Copy-Item -LiteralPath $source -Destination (Join-Path $docs $name)
 }
-@(
- 'NefKon independent local trial. Not a formal NX Studio replacement.',
- 'Run nefkon.exe. No Nikon SDK, login or external server is required.',
- 'Use --settings-dir "<new independent directory>" to isolate preferences.',
- 'Original RAW files stay unchanged. Do not distribute this development package:',
- 'third-party notice aggregation and formal parity acceptance remain pending.'
-) | Set-Content -LiteralPath (Join-Path $dest 'TRIAL.txt') -Encoding utf8
+$media=New-Item -ItemType Directory -Path (Join-Path $docs 'media')
+foreach($name in 'cover.png','workspace.png','compare.png'){
+ $source=Join-Path $repo ('docs\media\'+$name)
+ Copy-Item -LiteralPath $source -Destination $media
+}
+# Keep bundled docs navigable while pointing source-only links at GitHub.
+$web='https://github.com/QuentinCrane/NefKon'
+foreach($page in Get-ChildItem -LiteralPath $dest -Recurse -File -Filter '*.md'){
+ $body=Get-Content -LiteralPath $page.FullName -Raw
+ $body=$body.Replace('](scripts/',"]($web/blob/main/scripts/").Replace('](../scripts/',"]($web/blob/main/scripts/")
+ $body=$body.Replace('](../crates/',"]($web/tree/main/crates/").Replace('](../packaging/',"]($web/tree/main/packaging/")
+ Set-Content -LiteralPath $page.FullName -Value $body -NoNewline -Encoding utf8
+}
+Get-Content -Raw -Encoding utf8 -LiteralPath (Join-Path $repo 'packaging\windows\QuickStart.txt') | Set-Content -Encoding utf8BOM -LiteralPath (Join-Path $dest 'QuickStart.txt')
+& "$PSScriptRoot\collect-notices.ps1" -Output (Join-Path $dest 'ThirdPartyNotices.txt')
 Get-ChildItem -LiteralPath $dest -File -Recurse | ForEach-Object {
  [pscustomobject]@{name=$_.FullName.Substring($dest.FullName.Length+1); bytes=$_.Length; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dest 'checksums.json') -Encoding utf8

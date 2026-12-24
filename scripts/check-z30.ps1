@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [string] $Source = (Join-Path $PSScriptRoot '..\samples'),
-    [string] $WorkRoot = 'E:\Dev-tmp\Temp\NefKon-Rust',
+    [string] $WorkRoot = (Join-Path ([IO.Path]::GetTempPath()) 'NefKon-Rust'),
     [string] $LabPath = (Join-Path $PSScriptRoot '..\target\release\nefkon-lab.exe')
 )
 $ErrorActionPreference = 'Stop'

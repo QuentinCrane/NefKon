@@ -1,5 +1,5 @@
 //! Copy-only directory/drive import. Never remove or overwrite originals or existing results.
-use crate::{Result, decode};
+use crate::{Result, catalog::Edits, decode, recipe};
 use std::{
     fs::{self, File},
     io::Write,
@@ -8,6 +8,8 @@ use std::{
 #[derive(Debug, Default)]
 pub struct Report {
     pub copied: usize,
+    pub applied: usize,
+    pub cancelled: bool,
     pub skipped: usize,
     pub errors: Vec<String>,
 }
@@ -68,6 +70,17 @@ pub fn copy_directory(
     source: &Path,
     destination: &Path,
     recursive: bool,
+    progress: impl FnMut(usize, usize, &Path),
+) -> Result<Report> {
+    copy_with_options(source, destination, recursive, None, || false, progress)
+}
+
+pub fn copy_with_options(
+    source: &Path,
+    destination: &Path,
+    recursive: bool,
+    adjustments: Option<Edits>,
+    cancelled: impl Fn() -> bool,
     mut progress: impl FnMut(usize, usize, &Path),
 ) -> Result<Report> {
     let root = source.canonicalize()?;
@@ -90,10 +103,25 @@ pub fn copy_directory(
     if target.starts_with(&root) || root.starts_with(&target) {
         return Err("source and destination must be separate directories".into());
     }
-    let files = inventory(&root, recursive)?;
+    if let Some(edit) = adjustments {
+        edit.validate()?;
+    }
+    let files = match inventory_until(&root, recursive, &cancelled) {
+        Err(_) if cancelled() => {
+            return Ok(Report {
+                cancelled: true,
+                ..Default::default()
+            });
+        }
+        result => result?,
+    };
     let n = files.len();
     let mut report = Report::default();
     for (i, rel) in files.into_iter().enumerate() {
+        if cancelled() {
+            report.cancelled = true;
+            break;
+        }
         progress(i + 1, n, &rel);
         let result = (|| -> Result<bool> {
             let src = root.join(&rel);
@@ -129,7 +157,27 @@ pub fn copy_directory(
             }
         })();
         match result {
-            Ok(true) => report.copied += 1,
+            Ok(true) => {
+                report.copied += 1;
+                if let Some(edit) = adjustments.filter(|_| decode::is_raw(&rel)) {
+                    let photo = target.join(&rel);
+                    let applied = (|| -> Result<()> {
+                        let recipe_path = recipe::path_for(&photo)?;
+                        let dir = recipe_path.parent().ok_or("invalid recipe path")?;
+                        if dir.try_exists()? && !dir.canonicalize()?.starts_with(&target) {
+                            return Err("recipe folder redirects outside destination".into());
+                        }
+                        recipe::save(&photo, &recipe::Snapshot::default(), edit.appearance())?;
+                        Ok(())
+                    })();
+                    match applied {
+                        Ok(()) => report.applied += 1,
+                        Err(e) => report
+                            .errors
+                            .push(format!("{} 已复制，未套用调整：{e}", rel.display())),
+                    }
+                }
+            }
             Ok(false) => report.skipped += 1,
             Err(e) => report.errors.push(format!("{}: {e}", rel.display())),
         }
@@ -155,6 +203,61 @@ mod tests {
             inventory(d.path(), true).unwrap(),
             [PathBuf::from("test.jpg")]
         );
+    }
+    #[test]
+    fn cancel_then_resume_applies_only_to_new_raws_and_keeps_old_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("input");
+        let dst = tmp.path().join("out");
+        fs::create_dir_all(&src).unwrap();
+        for f in ["a.NEF", "b.NEF", "c.jpg", "d.NEF"] {
+            fs::write(src.join(f), b"test").unwrap();
+        }
+        let e = Edits {
+            ev: 0.75,
+            rating: 4,
+            label: 5,
+            protected: true,
+            ..Default::default()
+        };
+        let stop = std::cell::Cell::new(false);
+        let r = copy_with_options(
+            &src,
+            &dst,
+            false,
+            Some(e),
+            || stop.get(),
+            |_, _, _| stop.set(true),
+        )
+        .unwrap();
+        assert!(r.cancelled);
+        assert_eq!((r.copied, r.applied), (1, 1));
+        assert!(!dst.join("b.NEF").exists());
+        assert_eq!(
+            recipe::load(&dst.join("a.NEF")).unwrap().1,
+            Some(e.appearance())
+        );
+        recipe::save(&dst.join("d.NEF"), &Default::default(), e).unwrap();
+        let r = copy_with_options(
+            &src,
+            &dst,
+            false,
+            Some(Edits::default()),
+            || false,
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(
+            (r.copied, r.applied, r.skipped, r.errors.len()),
+            (3, 1, 1, 1)
+        );
+        assert_eq!(recipe::load(&dst.join("d.NEF")).unwrap().1, Some(e));
+        assert_eq!(
+            recipe::load(&dst.join("a.NEF")).unwrap().1,
+            Some(e.appearance())
+        );
+        assert!(recipe::load(&dst.join("c.jpg")).unwrap().1.is_none());
+        assert_eq!(fs::read(dst.join("d.NEF")).unwrap(), b"test");
     }
     #[test]
     fn copy_only_nested_and_conflict() {

@@ -76,6 +76,20 @@ try {
  waitfor {controls|Where-Object {$_.Current.Name -like '批量结束：成功 2，失败 0*'}} 'filtered batch'
  if(!(Test-Path (Join-Path $out 'DSC_4301_+0.50EV_2.jpg')) -or !(Test-Path (Join-Path $out 'DSC_4345_+0.00EV.jpg'))){throw 'missing batch products'}
  note 'PASS: independent tone controls saved; two-file batch completed, with engine reported and existing exports retained.'
+ # Simulate temporary loss of the second source in the disposable copy.
+ $second=Join-Path $inputFolder 'DSC_4345.NEF'
+ $offline=Join-Path $d 'offline.NEF'
+ $countBefore=@(Get-ChildItem -LiteralPath $out -Filter '*.jpg').Count
+ Move-Item -LiteralPath $second -Destination $offline
+ try{
+  click '批量 JPEG'
+  waitfor {find '重试未完成项'} 'pending batch after partial failure'
+  if(@(Get-ChildItem -LiteralPath $out -Filter '*.jpg').Count -ne ($countBefore+1)){throw 'expected one successful item'}
+ }finally{Move-Item -LiteralPath $offline -Destination $second}
+ click '重试未完成项'
+ waitfor {controls|Where-Object {$_.Current.Name -like '批量结束：成功 1，失败 0*'}} 'retry just failed photo'
+ if(@(Get-ChildItem -LiteralPath $out -Filter '*.jpg').Count -ne ($countBefore+2) -or !(Test-Path (Join-Path $out 'DSC_4345_+0.00EV_2.jpg'))){throw 'wrong retry set'}
+ note 'PASS: retry after temporary source removal delivered just the failed file.'
  foreach($name in 'DSC_4301.NEF','DSC_4345.NEF'){
   $a=(Get-FileHash -LiteralPath (Join-Path $Source $name)).Hash;$b=(Get-FileHash -LiteralPath (Join-Path $inputFolder $name)).Hash
   if($a -ne $b){throw "Input differs: $name"};note "PASS: $name unchanged $a"

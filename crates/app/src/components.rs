@@ -484,6 +484,9 @@ pub fn studio_slider(
             "范围 {lo} – {hi}，步长 {step} · 方向键微调，双击复位"
         ));
     });
+    if key == "EV" && changed {
+        display = (display * 100.).round() / 100.;
+    }
     let next = (display / factor).clamp(lo / factor, hi / factor);
     if changed && (next - original).abs() > 0.000001 {
         *v = next;
