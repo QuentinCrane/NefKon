@@ -138,9 +138,40 @@ impl Workspace {
                 self.dir = expanded.display().to_string();
                 self.jobs.folder(&self.files);
                 self.status.clear();
+                self.canvas = None;
+                self.info.clear();
+                self.histogram = [[0; 256]; 3];
+                let mut count = 0;
+                let mut failed = 0;
+                for photo in &self.files {
+                    if let Some(record) = nefkon_core::nikon::sidecar_for(photo)
+                        && record.is_file()
+                    {
+                        match nefkon_core::nikon::read(&record) {
+                            Ok(fields) => {
+                                let (rating, red) = fields.selection();
+                                self.edits.entry(photo.clone()).or_insert_with(|| Edits {
+                                    rating: rating.unwrap_or(0),
+                                    red,
+                                    ev: fields
+                                        .exposure_ev
+                                        .filter(|v| (-5.0..=5.0).contains(v))
+                                        .unwrap_or(0.),
+                                });
+                                count += 1;
+                            }
+                            Err(_) => failed += 1,
+                        }
+                    }
+                }
+                if count + failed > 0 {
+                    self.status = format!(
+                        "只读检查 {count} 份尼康记录，失败 {failed} 份。仅载入可识别的曝光、星级与红标。"
+                    );
+                }
                 self.filter.red = false;
                 self.filter.stars = None;
-                self.selected = None;
+                self.select(None);
                 self.refresh();
                 if let Some(n) = file {
                     let path = expanded.join(n);

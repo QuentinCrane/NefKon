@@ -7,3 +7,4 @@ edition.workspace = true
 rawler.workspace = true
 image.workspace = true
 roxmltree = "0.21"
+base64 = "0.22"
