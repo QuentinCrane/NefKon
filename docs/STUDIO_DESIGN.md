@@ -1,5 +1,7 @@
 # NefKon Studio：独立摄影组件系统（2026-12-24）
 
+下文记录早期 Studio 外观。最新版本默认使用[工坊布局](WORKSPACES.md)，原 Studio 通过 `--ui=studio` 保留。
+
 ## 目标与来源
 保持 NX Studio 1.11.0 工作区的操作对象和主要工作流，改善控件质感、筛选效率和独立编辑可访问性，不复制商标、图标素材、原厂软件代码或专有算法。以下均为公开官方说明：
 - Lightroom Classic [Develop Module](https://helpx.adobe.com/lightroom-classic/desktop/process-and-develop-photos/develop-module-tools.html) / [操作快捷键](https://helpx.adobe.com/lightroom-classic/desktop/introduction-to-lightroom-classic/keyboard-shortcuts.html)：单项滑块与组复位、面板聚焦，降低记忆与往返成本。本项目以可见复位、双击、键盘微调、搜索聚焦实现。
