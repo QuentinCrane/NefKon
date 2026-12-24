@@ -160,3 +160,16 @@ Windows 复测入口（使用独立生成的设置和照片副本）：
 .\scripts\benchmark-viewer.ps1 -Baseline <前轮exe> -Candidate <当前exe>
 .\scripts\check-culling.ps1 -ExePath <当前exe>
 ```
+
+
+## 可选多显示器工作区 · 2026-12-24
+参考 [Capture One 多显示器](https://support.captureone.com/hc/en-us/articles/360004312698-Can-I-use-two-monitors-while-working-with-Capture-One)、[Lightroom 第二显示器](https://helpx.adobe.com/ca/lightroom-classic/desktop/workspace/displaying-library-second-monitor.html) 和[对比](https://helpx.adobe.com/lightroom-classic/desktop/viewing-photos/browse-compare-photos.html)；这些是增强参考，不用它们替代默认工坊。
+- 窗口 → 多显示器工作区，分离调整/信息、浏览器/胶片或双屏第二张；前两者释放主窗相应区域，仍操作同一 Workspace、同一 RAW 配方和目录。第二张将既有两图比较的两格拆到两个真正原生 HWND；主窗与比较副窗共享真实原尺寸纹理、相对平移、焦点/拍摄信息和联动状态，取消联动可各自保持倍率。
+- 每个副窗有“放到显示器”，主窗口也有“分配窗口到显示器”替代控制入口。按 Windows 工作区真实坐标移动本进程的精确标题窗口，不激活窗口或自动最大化；用户可以正常拖动。保存只记副窗位置和角色，恢复由用户主动触发，不默认改变工坊单屏布局。物理断屏尚未模拟，位置夹紧逻辑经单测验证。
+- Windows 枚举实测三个显示器：左侧竖屏 DISPLAY2、主屏 DISPLAY3、右侧 DISPLAY1。原生 WGPU 窗口通过 PrintWindow 获取测试副本的真实窗口，不截取用户桌面。截图只存本机。副窗目前没有 Egui/eframe 的 AccessKit UIA 树，因此测试主菜单和实体 HWND、实际窗口渲染；副窗直接键鼠和辅助功能仍待真实验证。
+- Windows 平台互操作单独位于 nefkon-desktop 窄安全边界，主应用/RAW 核心仍保留禁止 unsafe 的约束。无需 Nikon SDK，无系统显示配置修改。
+
+```powershell
+.\scripts\check-multi-monitor.ps1 -ExePath <本轮候选程序>
+```
+- 最终回归证据：NefKon-multi-monitor/1b737d30b3834b6599197ab7bb44de2e（原生窗口截图和 results.txt）；左、右屏实际归属、联动 100%/解除联动适窗、三副窗位置落盘、退出后菜单恢复、关闭收回、原片哈希都通过。另测 CLI `--restore-multi-layout` 恢复全部副窗，NefKon-multi-monitor/4960a647cc5f44899982c12b9a9f1a2f。
