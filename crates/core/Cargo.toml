@@ -1,0 +1,9 @@
+[package]
+name = "nefkon-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rawler.workspace = true
+image.workspace = true
+roxmltree = "0.21"

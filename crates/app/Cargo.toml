@@ -1,0 +1,9 @@
+[package]
+name = "nefkon"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nefkon-core = { path = "../core" }
+image.workspace = true
+eframe = { version = "0.33", features = ["wgpu"] }
