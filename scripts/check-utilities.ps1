@@ -47,9 +47,8 @@ try{
  click '开始幻灯片';waitfor {find '暂停幻灯片'} 'fullscreen slideshow begins'
  click '暂停幻灯片';waitfor {find '继续幻灯片'} 'pause'
  click '继续幻灯片';waitfor {find '暂停幻灯片'} 'resume'
- # Fullscreen controls auto-hide after two seconds. Check timed completion with
- # the normal viewer, then start a fresh run to exercise explicit exit.
- waitfor {find '幻灯片'} 'non-looping slideshow returned to viewer'
+ waitfor {find '幻灯片播放结束'} 'non-looping slideshow offers replay'
+ click '退出全屏 Esc';waitfor {find '幻灯片'} 'returned to viewer'
  click '幻灯片';waitfor {find '开始幻灯片'} 'restart settings'
  click '开始幻灯片';waitfor {find '退出全屏 Esc'} 'explicit exit available'
  click '退出全屏 Esc';waitfor {find '导入'} 'normal viewer restored'

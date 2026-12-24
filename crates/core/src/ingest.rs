@@ -15,12 +15,7 @@ pub struct Report {
     pub errors: Vec<String>,
 }
 fn supported(p: &Path) -> bool {
-    decode::is_raw(p)
-        || p.extension().is_some_and(|e| {
-            ["jpg", "jpeg", "tiff", "tif", "png"]
-                .iter()
-                .any(|x| e.eq_ignore_ascii_case(x))
-        })
+    crate::catalog::is_photo(p)
 }
 /// Directory traversal does not follow symlinks or canonical paths outside the selected source.
 pub fn inventory(source: &Path, recursive: bool) -> Result<Vec<PathBuf>> {

@@ -2,3 +2,6 @@
 name = "nefkon-desktop"
 version.workspace = true
 edition.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Media_Multimedia", "Win32_UI_Controls_Dialogs"] }

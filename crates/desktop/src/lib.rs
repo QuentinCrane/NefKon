@@ -1,6 +1,7 @@
-//! Minimal safe boundary for Windows display work areas and own-process satellite positioning.
+//! Windows work areas, own-process window positioning and local audio.
 //! All application and image processing code keeps forbid(unsafe_code).
 #![deny(unsafe_op_in_unsafe_fn)]
+pub mod audio;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Screen {
     pub work: [i32; 4],

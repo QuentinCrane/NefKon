@@ -514,12 +514,15 @@ pub fn scan(dir: &Path) -> Result<Vec<PathBuf>> {
             continue;
         }
         let path = entry.path();
-        if is_raw(&path) || is_jpeg(&path) || has_extension(&path, &["tiff", "tif", "png"]) {
+        if is_photo(&path) {
             files.push(path);
         }
     }
     files.sort();
     Ok(files)
+}
+pub fn is_photo(path: &Path) -> bool {
+    is_raw(path) || is_jpeg(path) || has_extension(path, &["tiff", "tif", "png"])
 }
 fn has_extension(path: &Path, extensions: &[&str]) -> bool {
     path.extension()

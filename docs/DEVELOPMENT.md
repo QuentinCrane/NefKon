@@ -49,6 +49,17 @@ cargo build --workspace --release --locked
 
 编码故障单测 `partial_writes_and_permission_failures_never_publish_truncated_photos` 通过受限写入器模拟拒绝写入、写入 47 和 511 字节后空间不足。覆盖 JPEG 和两种位深的 TIFF，TIFF 均测 LZW 开关。核对没有成片或临时残留并可原路径重试。未实际填满磁盘，未模拟设备拔出或最终同步时的故障。
 
+## 幻灯片回归
+
+在 Windows 桌面单独运行下列检查。音频测试需要可用的输出设备，使用静音 PCM 文件。另可用 `-SilentTrack` 传入测试用静音 MP3。不要与其他全屏脚本同时运行。
+
+```powershell
+cargo test -p nefkon-desktop --locked --release -- --ignored
+.\scripts\check-slides.ps1
+```
+
+脚本用蓝、红两张 JPEG 夹一张 Z30 NEF 副本，先按文件类型多选，再切换到当前筛选。用 PrintWindow 读取测试窗口的中点与两侧，核对淡入淡出时红蓝通道之和、推移和擦除方向、循环后的首帧。退出时核对两张照片及 100% 倍率。键盘和点击只投递给本次试验窗口。音乐测试核对 Windows 播放状态及句柄释放，不评估扬声器音质。
+
 ## XMP/IPTC
 
 准备本地 DSC_4301.JPG、DSC_4301.NEF、DSC_4345.NEF 后依次运行。脚本使用独立的设置与照片副本。成片验证还通过 Windows PresentationCore 调用系统图像解码器，核对标题、关键词、机型、尺寸和位深。

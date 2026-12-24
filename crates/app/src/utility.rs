@@ -33,7 +33,7 @@ pub struct FolderView<'a> {
 
 pub enum Action {
     SelectFile(PathBuf),
-    StartSlides { seconds: u64, repeat: bool },
+    StartSlides(super::slides::Settings),
     OpenFolder(PathBuf),
     ShowSubfolders(bool),
 }
@@ -93,10 +93,6 @@ struct PrintForm {
     all: bool,
     layout: printing::Layout,
 }
-struct SlideForm {
-    seconds: u64,
-    repeat: bool,
-}
 enum Message {
     Progress(String),
     Pending(ExportQueue),
@@ -133,7 +129,7 @@ pub struct Utility {
     pending: Option<ExportQueue>,
     external: Option<(PathBuf, String)>,
     video: Option<(String, Option<String>, bool)>,
-    slides: Option<SlideForm>,
+    slides: Option<super::slides::Settings>,
     files: Option<FileForm>,
     active: Option<Active>,
     report: String,
@@ -236,10 +232,10 @@ impl Utility {
         });
     }
     pub fn slideshow(&mut self) {
-        self.slides = Some(SlideForm {
-            seconds: 3,
-            repeat: false,
-        });
+        self.slides = Some(Default::default());
+    }
+    pub fn edit_slides(&mut self, settings: super::slides::Settings) {
+        self.slides = Some(settings);
     }
     pub fn new_folder(&mut self, path: &Path) {
         self.files = Some(FileForm {
@@ -906,30 +902,10 @@ impl Utility {
             }
         }
         if let Some(mut form) = self.slides.take() {
-            let mut open = true;
-            let mut start = false;
-            egui::Window::new("幻灯片设置")
-                .open(&mut open)
-                .default_width(320.)
-                .show(ctx, |ui| {
-                    ui.add(
-                        egui::Slider::new(&mut form.seconds, 1..=30)
-                            .suffix(" 秒")
-                            .text("播放间隔"),
-                    );
-                    ui.checkbox(&mut form.repeat, "循环播放");
-                    ui.label(format!("当前筛选共 {} 张", visible.len()));
-                    start = ui
-                        .add_enabled(!visible.is_empty(), egui::Button::new("开始幻灯片"))
-                        .clicked();
-                });
-            if start {
-                action = Some(Action::StartSlides {
-                    seconds: form.seconds,
-                    repeat: form.repeat,
-                });
-            } else if open {
-                self.slides = Some(form);
+            match form.dialog(ctx, visible, marked, selected) {
+                Some(true) => action = Some(Action::StartSlides(form)),
+                Some(false) => {}
+                None => self.slides = Some(form),
             }
         }
         if let Some(mut form) = self.files.take() {

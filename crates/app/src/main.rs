@@ -13,6 +13,7 @@ mod monitors;
 mod review;
 mod shooting;
 mod sidecar;
+mod slides;
 mod ui_scale;
 use nefkon_core::preferences::CommandIcon;
 use ui_scale::FloatingPanel;
@@ -406,13 +407,6 @@ enum CanvasTool {
     Local,
     Retouch,
 }
-struct SlideRun {
-    seconds: u64,
-    repeat: bool,
-    paused: bool,
-    last: std::time::Instant,
-    return_view: ViewMode,
-}
 struct Workspace {
     jobs: Jobs,
     engines: Registry,
@@ -509,7 +503,7 @@ struct Workspace {
     album_book: nefkon_core::albums::Book,
     album_name: String,
     active_album: Option<String>,
-    slide_run: Option<SlideRun>,
+    slide_run: Option<slides::Run>,
     ui_scale: u16,
     floating_panel: Option<FloatingPanel>,
     ui_scale_error: Option<String>,
@@ -1722,6 +1716,12 @@ impl Workspace {
                     );
                 }
                 Event::Comparison(id, result) => {
+                    if let Some(run) = self.slide_run.as_mut()
+                        && run.owns(id)
+                    {
+                        run.receive(id, ctx, result);
+                        continue;
+                    }
                     if let Some(v) = self.compare_view.as_mut()
                         && let Some(pane) = v.panes.iter_mut().find(|p| p.request == id)
                     {
@@ -2173,71 +2173,7 @@ impl Workspace {
             self.activate_comparison_pane(i);
         }
     }
-    fn start_slides(&mut self, ctx: &Context, seconds: u64, repeat: bool) {
-        if self.visible.is_empty() {
-            return;
-        }
-        let return_view = self.current_view();
-        self.set_view(ViewMode::Single);
-        if self.selected.is_none() {
-            self.select(Some(self.visible[0].path.clone()));
-        }
-        self.zoom = 1.;
-        self.slide_run = Some(SlideRun {
-            seconds,
-            repeat,
-            paused: false,
-            last: std::time::Instant::now(),
-            return_view,
-        });
-        self.full_bars_since = std::time::Instant::now();
-        self.full_frame = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-        self.status = "幻灯片播放中".into();
-    }
-    fn stop_slides(&mut self, ctx: &Context) {
-        if let Some(run) = self.slide_run.take() {
-            self.full_frame = false;
-            self.set_view(run.return_view);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-            self.status = "已退出幻灯片".into();
-        }
-    }
-    fn tick_slides(&mut self, ctx: &Context) {
-        let Some(run) = &mut self.slide_run else {
-            return;
-        };
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        if run.paused {
-            return;
-        }
-        if self.canvas.is_none() {
-            run.last = std::time::Instant::now();
-            return;
-        }
-        if run.last.elapsed() < std::time::Duration::from_secs(run.seconds) {
-            return;
-        }
-        run.last = std::time::Instant::now();
-        let i = self
-            .visible
-            .iter()
-            .position(|v| Some(&v.path) == self.selected.as_ref())
-            .unwrap_or(0);
-        if i + 1 < self.visible.len() {
-            self.step_photo(1);
-        } else if run.repeat && !self.visible.is_empty() {
-            self.select(Some(self.visible[0].path.clone()));
-        } else {
-            self.stop_slides(ctx);
-        }
-    }
     fn toggle_full_frame(&mut self, ctx: &Context) {
-        if self.slide_run.is_some() {
-            self.stop_slides(ctx);
-            return;
-        }
-
         self.full_bars_since = std::time::Instant::now();
         self.full_frame = !self.full_frame;
         if self.full_frame && self.grid {
@@ -3779,18 +3715,6 @@ impl Workspace {
                                     }
                                     if ui.button("退出全屏 Esc").clicked() {
                                         self.toggle_full_frame(ctx);
-                                    }
-                                    if let Some(run) = self.slide_run.as_mut()
-                                        && ui
-                                            .button(if run.paused {
-                                                "继续幻灯片"
-                                            } else {
-                                                "暂停幻灯片"
-                                            })
-                                            .clicked()
-                                    {
-                                        run.paused = !run.paused;
-                                        run.last = std::time::Instant::now();
                                     }
                                     self.zoom_row(ui, components::reference(ctx));
                                 });
@@ -5731,7 +5655,9 @@ fn alt_pressed(input: &egui::InputState, key: Key) -> bool {
 
 impl eframe::App for Workspace {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        self.scale_shortcuts(ctx);
+        if self.slide_run.is_none() {
+            self.scale_shortcuts(ctx);
+        }
         self.receive(ctx);
         self.poll_camera(ctx);
         self.poll_subfolders();
@@ -5761,7 +5687,8 @@ impl eframe::App for Workspace {
                 self.capture = None;
             }
         }
-        let shortcuts = !ctx.wants_keyboard_input()
+        let shortcuts = self.slide_run.is_none()
+            && !ctx.wants_keyboard_input()
             && self.review_selection.is_none()
             && self.sidecar_review.is_none()
             && !self.sync.choosing
@@ -5794,6 +5721,18 @@ impl eframe::App for Workspace {
             } else if !self.save_error {
                 ctx.request_repaint_after(std::time::Duration::from_millis(420));
             }
+        }
+        if self.slide_run.is_some() {
+            if let Some(s) = self.utility.poll(ctx) {
+                self.status = s;
+            }
+            if (self.utility.busy() || self.exporting)
+                && ctx.input(|i| i.viewport().close_requested())
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            self.play_slides(ctx);
+            return;
         }
         if let Some(path) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
         {
@@ -5924,7 +5863,6 @@ impl eframe::App for Workspace {
         if let Some(s) = self.utility.poll(ctx) {
             self.status = s;
         }
-        self.tick_slides(ctx);
         if self.utility.busy() && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.status = "等待本地导入/打印任务结束后再关闭窗口".into();
@@ -6770,9 +6708,7 @@ impl eframe::App for Workspace {
             self.canvas.as_ref(),
         ) {
             match action {
-                utility::Action::StartSlides { seconds, repeat } => {
-                    self.start_slides(ctx, seconds, repeat)
-                }
+                utility::Action::StartSlides(settings) => self.start_slides(ctx, settings),
                 utility::Action::ShowSubfolders(true) => self.start_subfolders(ctx, false),
                 utility::Action::ShowSubfolders(false) => self.stop_subfolders(),
                 utility::Action::OpenFolder(path) => self.open(path),
