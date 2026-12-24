@@ -52,12 +52,20 @@ try{
  Wait-ForControl 'RAW 显影*';Invoke-Control '编辑(E)';Invoke-Control '连拍审片工作台…'
  Wait-ForControl '组 1 / 1';Wait-ForControl '本组 6 张*'
  Invoke-Control '比较本批';Wait-ForControl '*Burst_004.NEF*已就绪*'
+ Invoke-Control '100% 原尺寸';Wait-ForControl '*Burst_001.NEF*已就绪 100%*';Wait-ForControl '*Burst_004.NEF*已就绪 100%*'
  Invoke-Control '跨批固定当前照片';Wait-ForControl '固定：Burst_001.NEF'
+ Wait-ForControl '*Burst_001.NEF*已就绪 100%*';Wait-ForControl '*Burst_004.NEF*已就绪 100%*'
  Invoke-Control '下一批';Wait-ForControl '当前：Burst_005.NEF'
- Wait-ForControl '*Burst_001.NEF*已就绪*';Wait-ForControl '*Burst_006.NEF*已就绪*'
+ Wait-ForControl '*Burst_001.NEF*已就绪 100%*';Wait-ForControl '*Burst_006.NEF*已就绪 100%*'
+ Invoke-Control '本批联动缩放和平移';Invoke-Control '适合窗口'
+ Wait-ForControl '*Burst_005.NEF*已就绪*';Wait-ForControl '*Burst_001.NEF*已就绪 100%*'
+ if(Find-Control '*Burst_005.NEF*已就绪 100%*'){throw 'Unlinked current photo did not return to fit'}
+ Invoke-Control '将当前换为固定候选';Wait-ForControl '固定：Burst_005.NEF'
+ Wait-ForControl '当前：Burst_001.NEF';Wait-ForControl '*Burst_001.NEF*已就绪 100%*';Wait-ForControl '*Burst_005.NEF*已就绪*'
+ if(Find-Control '*Burst_005.NEF*已就绪 100%*'){throw 'New fixed candidate lost its independent fit viewport'}
  Invoke-Control '取消固定本组';Wait-ForControl '当前：Burst_001.NEF'
  Close-Trial
  if(Test-Path (Join-Path $burst 'NefKon Edits')){throw 'Grouping created edits'}
- Write-Result 'PASS automatic capture-time grouping and pinned comparison of six disposable NEF copies with identical embedded timestamp; no edit records created.'
+ Write-Result 'PASS six disposable NEF copies with identical timestamps: capture-time groups, linked full-resolution comparison across pin and page changes, independent fit/native zoom, candidate promotion with former candidate retained in view; no edit records created.'
 
 }catch{if($proc -and !$proc.HasExited){Get-Controls|ForEach-Object {$_.Current.Name}|Select-String '审片|本组|整组|当前|微调|EV'|Select-Object -First 30|Write-Host};throw}finally{Close-Trial;Write-Host "Evidence: $run"}

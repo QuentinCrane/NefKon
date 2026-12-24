@@ -145,6 +145,37 @@ fn comparison_page(order: &[PathBuf], capacity: usize, page: usize) -> Vec<PathB
         .collect()
 }
 
+// Repeated paths (especially the fixed candidate) retain their own independent
+// viewport. A new path inherits its slot's viewport; linked comparisons always
+// inherit the active viewport, irrespective of slot or page size.
+type PreviousComparison = (bool, Vec<(Option<PathBuf>, PaneView)>, usize);
+fn carry_viewport(
+    prior: Option<&PreviousComparison>,
+    slot: usize,
+    path: Option<&Path>,
+) -> PaneView {
+    let Some((linked, entries, active)) = prior else {
+        return PaneView::default();
+    };
+    let active_view = entries[*active].1;
+    if *linked {
+        return active_view;
+    }
+    path.and_then(|path| entries.iter().find(|(old, _)| old.as_deref() == Some(path)))
+        .or_else(|| entries.get(slot))
+        .map(|(_, view)| *view)
+        .unwrap_or(active_view)
+}
+fn promotion_page(group: &[PathBuf], new: &Path, old: &Path) -> usize {
+    let (order, capacity) = comparison_order(group, Some(new));
+    order
+        .iter()
+        .position(|p| p == old)
+        .and_then(|i| i.checked_sub(1))
+        .map(|i| i / capacity)
+        .unwrap_or(0)
+}
+
 impl Workspace {
     pub(super) fn open_culling(&mut self, ctx: &Context) {
         if self.culling.is_some() {
@@ -214,25 +245,46 @@ impl Workspace {
         if items.is_empty() {
             return;
         }
+        // A burst is compared at the same optical detail across pages. Preserve the
+        // linked viewport (or the individual slot viewport when unlinked) instead
+        // of reconstructing every pane at fit-to-window.
+        let prior = self
+            .compare_view
+            .as_ref()
+            .filter(|v| matches!(v.kind, ViewMode::Two | ViewMode::Four))
+            .map(|v| {
+                let mut positions: Vec<_> =
+                    v.panes.iter().map(|p| (p.path.clone(), p.view)).collect();
+                positions[v.active].1.native = self.native_zoom;
+                positions[v.active].1.zoom = self.zoom;
+                (v.linked, positions, v.active)
+            });
         self.set_view(ViewMode::Single);
         self.marked.clear();
-        self.select(Some(items[0].clone()));
-        if items.len() > 1 {
-            let mode = if items.len() > 2 {
-                ViewMode::Four
-            } else {
-                ViewMode::Two
-            };
-            self.set_view(mode);
-            if let Some(view) = &mut self.compare_view {
-                for (i, p) in view.panes.iter_mut().enumerate() {
-                    *p = ComparePane::for_path(items.get(i).cloned());
-                }
-            }
-            if capacity == 3 {
-                self.activate_comparison_pane(1);
-            }
+        if items.len() == 1 {
+            self.select(Some(items[0].clone()));
+            return;
         }
+        let mode = if items.len() > 2 {
+            ViewMode::Four
+        } else {
+            ViewMode::Two
+        };
+        self.set_view(mode);
+        if let Some(view) = &mut self.compare_view {
+            if let Some((linked, _, _)) = &prior {
+                view.linked = *linked;
+            }
+            for (i, p) in view.panes.iter_mut().enumerate() {
+                let path = items.get(i).cloned();
+                let position = carry_viewport(prior.as_ref(), i, path.as_deref());
+                *p = ComparePane::for_path(path);
+                p.view = position;
+            }
+            view.active = usize::from(capacity == 3);
+        }
+        let active = usize::from(capacity == 3);
+        self.select(Some(items[active].clone()));
     }
     fn cull_apply(
         &mut self,
@@ -319,6 +371,11 @@ impl Workspace {
             ui.horizontal_wrapped(|ui|{
                 if let Some(pin)=s.pinned.as_ref(){
                     ui.label(format!("固定：{}",name(pin)));
+                    if let Some(current)=self.selected.clone().filter(|p|p!=pin&&g.contains(p))
+                        && ui.button("将当前换为固定候选").clicked(){
+                        s.page=promotion_page(g,&current,pin);s.pinned=Some(current);
+                        self.cull_show(g,s.page,s.pinned.as_deref());
+                    }
                     if ui.button("取消固定本组").clicked(){s.pinned=None;s.page=0;self.cull_show(g,0,None);}
                 }else if ui.add_enabled(g.len()>1 && self.selected.as_ref().is_some_and(|p|g.contains(p)),egui::Button::new("跨批固定当前照片")).clicked(){
                     s.pinned=self.selected.clone();s.page=0;self.cull_show(g,0,s.pinned.as_deref());
@@ -333,6 +390,9 @@ impl Workspace {
                 if ui.add_enabled(s.page+1<pages,egui::Button::new("下一批")).clicked(){s.page+=1;self.cull_show(g,s.page,s.pinned.as_deref());}
                 ui.label(format!("批 {} / {}",s.page+1,pages));
             });
+            if let Some(view)=self.compare_view.as_mut().filter(|view|matches!(view.kind,ViewMode::Two|ViewMode::Four)){
+                ui.checkbox(&mut view.linked,"本批联动缩放和平移");
+            }
             ui.separator();ui.strong("1. 整组统一微调");
             ui.horizontal(|ui|{ui.selectable_value(&mut s.relative,true,"相对增量");ui.selectable_value(&mut s.relative,false,"同一绝对值");});
             for (i,(title,range)) in [("曝光 EV",-2.0..=2.0),("阴影",-100.0..=100.0),("亮部",-100.0..=100.0),("对比度",-100.0..=100.0),("冷暖",-100.0..=100.0),("色调",-100.0..=100.0)].into_iter().enumerate(){
@@ -402,6 +462,45 @@ mod tests {
             comparison_order(&group, Some(Path::new("unknown"))),
             (group.to_vec(), 4)
         );
+    }
+    #[test]
+    fn burst_viewports_follow_linked_or_path_and_slot_independently() {
+        let pin = PaneView {
+            native: true,
+            zoom: 1.,
+            offset: vec2(0.1, -0.1),
+        };
+        let second = PaneView {
+            native: false,
+            zoom: 1.5,
+            offset: vec2(-0.2, 0.3),
+        };
+        let old = vec![
+            (Some(PathBuf::from("a")), pin),
+            (Some(PathBuf::from("b")), second),
+        ];
+        let prior = (false, old.clone(), 1);
+        assert_eq!(
+            carry_viewport(Some(&prior), 0, Some(Path::new("b"))),
+            second
+        );
+        assert_eq!(
+            carry_viewport(Some(&prior), 1, Some(Path::new("c"))),
+            second
+        );
+        assert_eq!(carry_viewport(Some(&prior), 2, Some(Path::new("a"))), pin);
+        assert_eq!(
+            carry_viewport(Some(&(true, old, 0)), 1, Some(Path::new("z"))),
+            pin
+        );
+    }
+    #[test]
+    fn promoting_a_new_candidate_brings_the_former_candidate_back_into_view() {
+        let group = ["a", "b", "c", "d", "e", "f", "g", "h"].map(PathBuf::from);
+        let page = promotion_page(&group, Path::new("e"), Path::new("a"));
+        let (order, capacity) = comparison_order(&group, Some(Path::new("e")));
+        assert_eq!(comparison_page(&order, capacity, page)[0], Path::new("e"));
+        assert!(comparison_page(&order, capacity, page).contains(&PathBuf::from("a")));
     }
     #[test]
     fn batch_white_balance_preserves_presets_and_clamps() {

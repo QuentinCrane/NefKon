@@ -6,12 +6,12 @@
 
 [快速上手](docs/GUIDE.md) · [Windows 安装与构建](docs/WINDOWS.md) · [预览版说明](docs/PREVIEW.md) · [反馈问题](https://github.com/QuentinCrane/NefKon/issues)
 
-> **0.1.0-preview.11 · Windows x64**
-> 独立开发的 Rust 桌面应用，选片与编辑流程以尼康 Z30 实测。[相机样片报告](docs/CAMERAS.md)另列出 NEF、NRW 显影结果和失败样片。显影结果与 NX Studio 有明显差异。预览版 11 新增[带拍摄参数的选片样张](docs/PRINTING.md)：先在画面上核对排版，再输出 PDF 或打开 Windows 打印窗口。支持[导入时套用 XMP/IPTC 预设](docs/XMP.md)，导出时可把署名、版权和关键词写入成片。可以[从 RAW 内嵌预览估算机内观感](docs/CAMERA_FIT.md)，或在逐张确认后同步特定 Z30 NEF 旁文件中的曝光、星级和颜色标签。请先用照片和旁文件副本试用。
+> **0.1.0-preview.12 · Windows x64**
+> 独立开发的 Rust 桌面应用，选片与编辑流程以尼康 Z30 实测。[相机样片报告](docs/CAMERAS.md)另列出 NEF、NRW 显影结果和失败样片。显影结果与 NX Studio 有明显差异。预览版 12 在连拍工作台中保留跨批倍率和比较位置，并支持直接替换固定候选。此前新增[带拍摄参数的选片样张](docs/PRINTING.md)：先在画面上核对排版，再输出 PDF 或打开 Windows 打印窗口。支持[导入时套用 XMP/IPTC 预设](docs/XMP.md)，导出时可把署名、版权和关键词写入成片。可以[从 RAW 内嵌预览估算机内观感](docs/CAMERA_FIT.md)，或在逐张确认后同步特定 Z30 NEF 旁文件中的曝光、星级和颜色标签。请先用照片和旁文件副本试用。
 
 ## 一张固定，三张轮换
 
-按 Ctrl 或 Shift 多选 RAW，进入「编辑 → 连拍审片工作台」。选中一张，点「跨批固定当前照片」，再向后翻页。候选留在第一格，其余位置展示下一批照片。开启联动缩放后，拖动一张就能查看各张的相同区域。
+按 Ctrl 或 Shift 多选 RAW，进入「编辑 → 连拍审片工作台」。选中一张，点「跨批固定当前照片」，再向后翻页。候选留在第一格，其余位置展示下一批照片。开启联动缩放后，拖动一张就能查看各张的相同区域；跨批比较会保留倍率和相对查看位置。发现更好的照片时，直接「将当前换为固定候选」，原来固定的照片也会出现在比较画面里。
 
 ![Studio 布局下的四图比较，左侧为目录与胶片条，右侧为调整面板](docs/media/compare.png)
 
@@ -38,7 +38,7 @@
 
 ## 开始试用
 
-已拿到安装包时，运行 `NefKon-0.1.0-preview.11-windows-x64-setup.exe`。便携版解压后打开 `nefkon.exe`。当前仓库提供源码和[打包脚本](scripts/package-windows.ps1)，尚未发布公开二进制下载。
+已拿到安装包时，运行 `NefKon-0.1.0-preview.12-windows-x64-setup.exe`。便携版解压后打开 `nefkon.exe`。当前仓库提供源码和[打包脚本](scripts/package-windows.ps1)，尚未发布公开二进制下载。
 
 本地构建需要 Windows x64、Rust stable MSVC、Visual Studio C++ 构建工具和 Windows SDK。在仓库根目录运行以下命令。
 

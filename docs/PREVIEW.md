@@ -1,10 +1,12 @@
-# NefKon 0.1.0-preview.11
+# NefKon 0.1.0-preview.12
 
 [首页](../README.md) · [安装说明](WINDOWS.md) · [上手指南](GUIDE.md) · [验收台账](PARITY_MATRIX.csv)
 
 Windows x64 本地预览版。版本号描述当前开发阶段，安装包和便携包使用同一次构建的可执行文件。当前没有正式版。
 
 ## 这次可以直接试的功能
+
+- **更顺手的连拍比较**。跨批保留联动倍率及相对查看位置；解除联动时，已有照片保留各自视口，新照片继承其格位。直接把当前照片换为固定候选，原候选自动回到比较页。默认工坊工作区不变。
 
 - **[打印选片样张](PRINTING.md)**。把文件名、机身镜头、曝光信息放在照片下方，用页眉标明拍摄批次，再带着同伴按文件名选片。支持逐页预览、PDF 输出和 Windows 打印入口。
 
@@ -27,14 +29,14 @@ Windows x64 本地预览版。版本号描述当前开发阶段，安装包和�
 
 | 流程 | 实际结果 | 复测入口 |
 | --- | --- | --- |
-| Rust 代码 | 本版 127 项常规测试通过；另用 Microsoft Print to PDF 验证了 Windows 虚拟输出 | [开发与测试](DEVELOPMENT.md) |
+| Rust 代码 | 本版 129 项常规测试通过，含新增连拍视口继承和候选替换；预览版 11 另用 Microsoft Print to PDF 验证了 Windows 虚拟输出 | [开发与测试](DEVELOPMENT.md) |
 | 打印样张 | 桌面生成两页 A4 信息样张及一页 A5 横向目录；重启恢复设置、过密版面禁止输出，重复文件未被覆盖。未测试实体打印 | [打印指南](PRINTING.md) · [回归脚本](../scripts/check-print.ps1) |
 | 真实 NEF | 10 张 Z30 NEF，14 位，采样 5600 × 3728。重复显影像素差为零 | [Z30](../scripts/check-z30.ps1) · [样片统计](../scripts/check-camera-samples.ps1) |
 | 逐张估算 | 10 张本地 Z30 和 8 张可解码的公开样片，预留区色调误差均下降。桌面端撤销、重做、重启及 TIFF 导出通过 | [复测方法](CAMERA_FIT.md) |
 | 公开样片 | 8 份 NEF 或 NRW 独立显影通过，Z8 高效率压缩样片 1 份解码失败 | [逐份结果](CAMERAS.md) |
 | RAW 主流程 | 曝光、评级和标签重启恢复。JPEG 5568 × 3712，RGB16 TIFF 2000 × 1333。模拟一张源文件暂时不可用后仅补导失败项 | [桌面回归](../scripts/check-gui-trial.ps1) |
 | JPEG 与 TIFF | 两种测试图从 600 × 400 旋转到 400 × 600，+1 EV 重启恢复。高级导出读回尺寸和亮度正确，原图哈希未变 | [普通图像](../scripts/check-rgb.ps1) |
-| 审片 | 四张 RAW 相对曝光和评级保存。另用六张同时间副本验证分组、翻页固定和取消固定 | [连拍](../scripts/check-culling.ps1) |
+| 审片 | 四张真实 RAW 副本验证相对曝光和评级保存。六张同时间 NEF 副本验证分组、跨批固定和 100% 原尺寸、独立适窗/原尺寸、候选替换与取消。平移继承由单元测试覆盖，尚未进行物理鼠标的跨批平移对照。 | [连拍](../scripts/check-culling.ps1) |
 | 元数据预设 | 新建、复制、删除及重启后套用。复制两张、跳过重名一张。保留未选署名、中文翻译和未知 XML。并发修改后阻止覆盖 | [预设验证](../scripts/check-xmp-presets.ps1) |
 | XMP 成片 | Windows 解码器读回 JPEG、TIFF 8 位和 16 位中的中文标题、关键词、相机及位深。离线补导沿用排队时标题。单独保留 EXIF 时未写入 XMP | [成片复测](../scripts/check-xmp-delivery.ps1) · [仅 EXIF](../scripts/check-metadata-export.ps1) |
 | 幻灯片 | JPEG 多选跳过中间的 NEF，切换范围后可播放 RAW。实测淡入淡出、推移、擦除、循环、手动翻页、结束重播及退出后保留双图原尺寸。静音 WAV、MP3 测到播放和暂停，未做听感测试 | [幻灯片回归](../scripts/check-slides.ps1) |
