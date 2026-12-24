@@ -146,3 +146,17 @@ Windows 复测入口（使用独立生成的设置和照片副本）：
 .\scripts\check-views.ps1 -ExePath <本轮候选程序>
 .\scripts\check-labels.ps1 -ExePath <本轮候选程序>
 ```
+
+
+## 2026-12-24 · 可选的连拍审片增强
+参考 Lightroom Classic 官方[时间分组](https://helpx.adobe.com/lightroom-classic/desktop/organize-photos-in-lightroom-classic/grouping-photos-stacks.html)、[同步对比](https://helpx.adobe.com/lightroom-classic/desktop/viewing-photos/browse-compare-photos.html)及 Capture One [Cull](https://support.captureone.com/hc/en-us/articles/7185822431645-Culling-images) 的分组、比较和前进，作为独立功能，不替代原工坊布局。
+1. 打开同目录 RAW，可在网格多选或使用后台读取 EXIF 拍摄时间（设定相邻秒数）。
+2. 本组 2–4 张在现有比对器打开，大组每四张一批；本组独立微调可指定相对变化量（保留照片之间原有差异）或绝对参数（统一到指定数值），只应用勾选字段，不覆盖裁剪、旋转、标签或星级。
+3. 点击具体照片决定保留（至少一星）/待删除（-1）/取消标记。保留与待删除会前进；保护照片不允许从工作台标记待删除。不自动删、移动或改写 RAW；真正删除必须另有明确用户操作。原模式仍可用评分/标签筛选。退出恢复进入前的视图。
+4. 可在普通工作区随时关闭该可选窗口；不是默认工具栏改版。现有双/四图链接、焦点显示和 100% 渲染复用。
+
+时间分组只是同机型、同目录、连续 EXIF 时间近邻启发式；多机身同型号等仍需人工复核。画面内容相似度、跨四张固定冠军、快捷键、批量撤销、真正机内连拍标识尚未完成。缓存上限四个 2048 边长的调整后预览（最坏约 64 MiB 像素缓冲，不含临时帧/纹理）；不缓存新的 100% 纹理，命中必须相同文件指纹及调整状态。性能复测：
+```powershell
+.\scripts\benchmark-viewer.ps1 -Baseline <前轮exe> -Candidate <当前exe>
+.\scripts\check-culling.ps1 -ExePath <当前exe>
+```
