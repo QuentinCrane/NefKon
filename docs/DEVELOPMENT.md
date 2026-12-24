@@ -30,6 +30,8 @@ cargo build --workspace --release --locked
 - 可选联合目录对应 DSC_4301.NEF。red.nksc、pink.nksc 和 one.nksc 均为 +1 EV，分别为三星红色、五星粉红和一星粉红。省略可选目录或回传文件时会跳过对应测试。脚本不会调用工坊。
 - 命令行工具的 `nefkon-lab exchange-marks <NEF> <星级> <标签号> <新目录>` 用于制作测试副本。只支持符合条件的现有记录。
 
+拆分改名回归用 PowerShell 运行 `.\scripts\check-pair-rename.ps1 -Source D:\测试\Z30`。需要 DSC_4345 的 NEF、JPG 以及 NKSC_PARAM 中两份同名记录。脚本在临时目录复制四份文件，核对改名、编辑和重启前后的哈希。
+
 ## 显影引擎
 
 默认是完整独立的 Rust 引擎。右侧「显影引擎」可选择独立 Rust 或自动选择；本版本没有注册外部引擎，因此自动选择也会明确标注回退到 Rust，并生成完全相同的结果。“仅已授权外部引擎”在没有扩展时不可用。

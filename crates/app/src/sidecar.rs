@@ -297,7 +297,7 @@ impl Workspace {
 
 #[derive(Default)]
 pub(super) struct Settings {
-    root: Option<PathBuf>,
+    pub(super) root: Option<PathBuf>,
     mode: Option<sync::Mode>,
     pub(super) choosing: bool,
     asked: bool,

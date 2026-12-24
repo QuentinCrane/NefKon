@@ -114,7 +114,11 @@ enum Message {
 }
 enum FileJob {
     Create(PathBuf),
-    Rename(PathBuf),
+    Rename(
+        PathBuf,
+        Result<Box<nefkon_core::nikon::sync::RenamePlan>, String>,
+        bool,
+    ),
     SaveAs(PathBuf, Box<Edits>),
     Copy(Vec<PathBuf>),
 }
@@ -253,9 +257,12 @@ impl Utility {
                 .to_string(),
         });
     }
-    pub fn rename(&mut self, path: &Path) {
+    pub fn rename(&mut self, path: &Path, root: Option<&Path>) {
+        let plan = nefkon_core::nikon::sync::RenamePlan::inspect(root, path)
+            .map(Box::new)
+            .map_err(|e| e.to_string());
         self.files = Some(FileForm {
-            job: FileJob::Rename(path.to_owned()),
+            job: FileJob::Rename(path.to_owned(), plan, false),
             value: path
                 .file_name()
                 .unwrap_or_default()
@@ -920,14 +927,15 @@ impl Utility {
             let mut go = false;
             egui::Window::new(match form.job {
                 FileJob::Create(_) => "新建文件夹",
-                FileJob::Rename(_) => "重命名照片",
+                FileJob::Rename(..) => "重命名照片",
                 FileJob::SaveAs(_, _) => "另存为",
                 FileJob::Copy(_) => "复制选中照片",
             })
             .open(&mut open)
             .default_width(460.)
             .show(ctx, |ui| {
-                match &form.job {
+                let mut allowed = true;
+                match &mut form.job {
                     FileJob::Create(p) => {
                         ui.label(format!("在 {} 下新建", p.display()));
                     }
@@ -935,11 +943,21 @@ impl Utility {
                         ui.label(format!("当前照片 {}", p.display()));
                         ui.weak("输入新文件的完整路径，保留原扩展名。另存原图、当前独立调整和版本记录。保留已有文件及尼康记录。");
                     }
-                    FileJob::Rename(p) => {
+                    FileJob::Rename(p, plan, confirmed) => {
                         ui.label(format!("当前照片 {}", p.display()));
-                        ui.weak(
-                            "明确确认后才进行重命名；保留扩展名与独立记录；尼康原记录存在时拒绝。",
-                        );
+                        ui.weak("仅更改当前照片与其独立记录的文件名。保留原扩展名。同名的其他格式照片保持不变。");
+                        match plan {
+                            Ok(plan) => if let Some(path) = plan.sidecar() {
+                                ui.label(format!("尼康旁文件 {}", path.display()));
+                                ui.weak("请先在尼康工坊保存并切到另一张照片。改名后如需同步，请重新确认关联。");
+                                ui.checkbox(confirmed, "同时重命名这张 NEF 的尼康旁文件");
+                                allowed = *confirmed;
+                            },
+                            Err(e) => {
+                                ui.colored_label(Color32::LIGHT_RED, e.as_str());
+                                allowed = false;
+                            }
+                        }
                     }
                     FileJob::Copy(paths) => {
                         ui.label(format!("复制 {} 张与其独立记录。", paths.len()));
@@ -954,7 +972,7 @@ impl Utility {
                 );
                 go = ui
                     .add_enabled(
-                        !self.busy() && !form.value.trim().is_empty(),
+                        allowed && !self.busy() && !form.value.trim().is_empty(),
                         egui::Button::new("确认文件操作"),
                     )
                     .clicked();
@@ -982,15 +1000,16 @@ impl Utility {
                                 Err(e) => format!("另存为失败，{e}"),
                             };
                     }
-                    FileJob::Rename(source) => {
-                        self.report =
-                            match nefkon_core::file_ops::rename_photo(&source, &form.value) {
-                                Ok(p) => {
-                                    action = Some(Action::SelectFile(p.clone()));
-                                    format!("已重命名：{}", p.display())
-                                }
-                                Err(e) => format!("重命名失败：{e}"),
-                            };
+                    FileJob::Rename(_, plan, confirmed) => {
+                        self.report = match plan.and_then(|p| {
+                            p.commit(&form.value, confirmed).map_err(|e| e.to_string())
+                        }) {
+                            Ok(p) => {
+                                action = Some(Action::SelectFile(p.clone()));
+                                format!("已重命名：{}", p.display())
+                            }
+                            Err(e) => format!("重命名失败：{e}"),
+                        };
                     }
                     FileJob::Copy(paths) => {
                         let target = PathBuf::from(form.value);

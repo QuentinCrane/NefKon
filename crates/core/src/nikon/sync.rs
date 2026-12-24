@@ -204,6 +204,74 @@ pub fn unlink(root: &Path, photo: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Keep the exact pair shown in the confirmation dialog. A rename never
+/// grants automatic write permission for another path.
+pub struct RenamePlan {
+    root: Option<PathBuf>,
+    source: PathBuf,
+    pair: Option<(Snapshot, String)>,
+}
+
+impl RenamePlan {
+    pub fn inspect(root: Option<&Path>, source: &Path) -> Result<Self> {
+        let side = sidecar_for(source).ok_or("无旁文件路径")?;
+        if let Some(dir) = root
+            && linked(dir, source)?
+        {
+            return Err("请先在「核对尼康旁文件」中解除当前照片的同步关联。".into());
+        }
+        let pair = if side.try_exists()? {
+            if root.is_none()
+                || !source
+                    .extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("nef"))
+                || !fs::symlink_metadata(source)?.is_file()
+                || !fs::symlink_metadata(&side)?.is_file()
+                || !fs::symlink_metadata(side.parent().ok_or("无旁文件目录")?)?.is_dir()
+                || crate::photo::read(source)?.model.trim() != "NIKON Z 30"
+            {
+                return Err("此照片带有尼康记录，当前只支持已验证的 Z30 NEF 配对重命名。".into());
+            }
+            let snapshot = Snapshot::open(&side)?;
+            super::exchange::verified_container(&Document::parse(&snapshot.xml)?, &snapshot.xml)?;
+            Some((snapshot, identity(source)?))
+        } else {
+            None
+        };
+        Ok(Self {
+            root: root.map(Path::to_owned),
+            source: source.to_owned(),
+            pair,
+        })
+    }
+
+    pub fn sidecar(&self) -> Option<&Path> {
+        self.pair.as_ref().map(|(packet, _)| packet.path.as_path())
+    }
+
+    pub fn commit(self, new_name: &str, confirmed: bool) -> Result<PathBuf> {
+        crate::file_ops::validate_leaf(new_name)?;
+        let target = self.source.with_file_name(new_name);
+        let _guard = if let Some(root) = self.root.as_deref() {
+            let guard = lock(root)?;
+            if linked(root, &self.source)? || linked(root, &target)? {
+                return Err("原名称或目标名称存在同步关联，请先解除关联或换用新名称。".into());
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        if let Some((packet, expected)) = &self.pair {
+            if !confirmed || identity(&self.source)? != *expected {
+                return Err("尚未确认或照片已经变化，请重新核对。".into());
+            }
+            crate::file_ops::rename_checked(&self.source, new_name, Some(packet))
+        } else {
+            crate::file_ops::rename_photo(&self.source, new_name)
+        }
+    }
+}
+
 impl Agreement {
     fn values(&self) -> Values {
         Values {
@@ -623,6 +691,50 @@ mod tests {
             assert!(hundredths(ev).is_err())
         }
     }
+    #[test]
+    fn rename_needs_fresh_consent_and_moves_only_one_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("settings");
+        let src = dir.path().join("pair.NEF");
+        let jpg = src.with_extension("JPG");
+        let dst = src.with_file_name("only.NEF");
+        let side = sidecar_for(&src).unwrap();
+        let other = sidecar_for(&jpg).unwrap();
+        fs::create_dir_all(side.parent().unwrap()).unwrap();
+        fs::write(&src, b"original").unwrap();
+        fs::write(&jpg, b"jpeg").unwrap();
+        fs::write(&other, b"unrelated").unwrap();
+        let xml = super::super::exchange::tests::sample();
+        fs::write(&side, &xml).unwrap();
+        let inspect = || RenamePlan {
+            root: Some(root.clone()),
+            source: src.clone(),
+            pair: Some((Snapshot::open(&side).unwrap(), identity(&src).unwrap())),
+        };
+        assert!(crate::file_ops::rename_photo(&src, "only.NEF").is_err());
+        assert!(inspect().commit("only.NEF", false).is_err());
+        let plan = inspect();
+        fs::write(&side, format!("{xml} ")).unwrap();
+        assert!(plan.commit("only.NEF", true).is_err());
+        fs::write(&side, &xml).unwrap();
+        let plan = inspect();
+        fs::write(&src, b"changed").unwrap();
+        assert!(plan.commit("only.NEF", true).is_err());
+        fs::write(&src, b"original").unwrap();
+        for path in [&src, &dst] {
+            let plan = inspect();
+            fs::write(record(&root, path).unwrap(), "active").unwrap();
+            assert!(plan.commit("only.NEF", true).is_err());
+            unlink(&root, path).unwrap();
+        }
+        assert_eq!(inspect().commit("only.NEF", true).unwrap(), dst);
+        assert!(!side.exists() && !src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"original");
+        assert_eq!(fs::read_to_string(sidecar_for(&dst).unwrap()).unwrap(), xml);
+        assert_eq!(fs::read(&jpg).unwrap(), b"jpeg");
+        assert_eq!(fs::read(&other).unwrap(), b"unrelated");
+    }
+
     #[test]
     fn unlink_is_scoped_to_one_photo_and_settings_profile() {
         let d = tempfile::tempdir().unwrap();

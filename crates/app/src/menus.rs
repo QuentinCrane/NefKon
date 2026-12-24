@@ -647,7 +647,7 @@ impl Workspace {
             && self.flush()
             && let Some(p) = self.selected.as_deref()
         {
-            self.utility.rename(p);
+            self.utility.rename(p, self.sync.root.as_deref());
         }
     }
 

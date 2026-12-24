@@ -9,7 +9,7 @@ UI07,工作区,全屏、菜单退出与恢复,partial,研究03；官方9,check-v
 UI08,工作区,DPI、中文/快捷键、键鼠行为,partial,研究02/03,check-ui-scale.ps1 实测界面 80% 至 175% 共五档下照片 100% 物理尺寸不变、175% 窄窗面板；快捷键事件单测,所有组件DPI/字体/键鼠/模态行为全覆盖与原厂对照
 UI09,工作区,首选项、工具栏自定义、面板持久布局,partial,研究03；官方窗口/设置,check-menus.ps1 实测工具栏按项隐藏及恢复、相册隐藏、保存后重启；check-reference-ui.ps1 工具栏整体收起及旧版兼容；check-ui-scale.ps1 界面比例即时保存与重启、设置入口恢复推荐比例,原厂全部工具及自定义项、面板尺寸与展开状态持久化、快捷键和主题对照
 BM01,浏览管理,格式、配对与星级/标签交集筛选,partial,研究04,check-reference-ui.ps1 21 张真实副本配对拆分 11/21/11；红标及精确三星 2/1/11；排除四星、哈希不变；同组任意命中、跨组同时满足；九色、未评级和待删除，并测试空结果,机内双格式及 HEIF/NEFX/MPO；原厂所有图标激活色
-BM02,浏览管理,文件夹新建、重命名、打开资源管理器,partial,研究04,file_ops tests；check-utilities.ps1 实机新建目录、改名复制件且配方跟随,文件夹重命名/系统打开未实测；原厂NKSC存在拒绝改名
+BM02,浏览管理,文件夹新建、重命名、打开资源管理器,partial,研究04,file_ops tests；check-utilities.ps1 实机新建目录、改名复制件且配方跟随,文件夹重命名/系统打开未实测；带尼康旁文件的改名限已验证的 Z30 NEF改名
 BM03,浏览管理,完整多选、反选、排序、搜索,partial,研究03/04,check-menus.ps1 按星级、红标、JPEG 选择，多选后翻页清除旧选择，刷新保留递归多选；check-utilities.ps1 搜索与全选；编辑菜单组合选择有命中计数，取消不改选中对象，实测跨组和组内多值；可选连拍审片实现 EXIF 时间近邻临时分组和手选组整组轻调、逐张标记；check-culling.ps1 六张副本跨批固定与取消固定；标签、文件类型、大小和评级排序单测,全部排序、真实 Ctrl/Shift 鼠标组控制、图像内容相似度及原厂实测
 BM04,浏览管理,复制、剪切、粘贴、删除/恢复、保护,partial,研究03,check-utilities.ps1 复制及安全改名；check-albums.ps1 独立保护拒绝重命名；选择保持原件,回收站、剪切、粘贴及系统撤销；保护原始文件
 BM05,浏览管理,相册、序列组、关键照片、语音留言,partial,研究03/04,check-albums.ps1 实际跨目录虚拟相册、两张RAW重启恢复,原厂收藏夹、序列、叠片、语音记录仍缺
@@ -43,7 +43,7 @@ SV01,保存/互通,独立配方、冲突与原片保留,partial,研究07,recipe 
 SV02,保存/互通,NKSC_PARAM 初读取/部分参数,partial,研究07,nikon tests,check-sidecar-review.ps1 实测三字段选择导入、取消与原厂旁文件变化拦截；混合 XMP 选片写回、未知字段和版本差异待验
 SV03,保存/互通,首次两模式选择、原厂双向同步冲突,partial,PLAN；研究07；EXPOSURE_SYNC.md,实机 NX Studio 1.11.0 Z30 NEF 从+1到+0.50再由工坊保存+0.75；check-exposure-sync.ps1 实测两模式、重启、三方冲突、只读失败重试及解除关联；工坊进程重启回读+0.25 EV；check-selection-sync.ps1 对照12份完整旁文件并实测工坊五星粉红回传两星及桌面联合同步,其他字段机型和嵌入保存、断电及并发覆盖防护；未使用专有 SDK
 SV04,保存/互通,RAW内嵌/普通格式保存、Original备份,blocked-evidence,PLAN；官方76,原片不会写入,缺公开安全写入格式、真实副本两端往返
-SV05,保存/互通,另存为、文件移动时配方/附属文件跟随,partial,研究07/计划,check-menus.ps1 中文另存为及后续独立修改；单元测试验证独立配方、XMP、版本、冲突拒绝；check-utilities.ps1 复制改名,原厂全部记录迁移、多文件提交中断恢复、硬件文件系统故障与双向互通
+SV05,保存/互通,另存为、文件移动时配方/附属文件跟随,partial,研究07/计划,check-menus.ps1 中文另存为及后续独立修改；单元测试验证独立配方、XMP、版本、冲突拒绝；check-utilities.ps1 复制改名；check-pair-rename.ps1 拆分并仅改 NEF 及记录后重启核验四份哈希,原厂全部记录迁移、多文件提交中断恢复、硬件文件系统故障与双向互通
 EX01,导出,JPEG、TIFF16、尺寸、LZW、ICC与批量,partial,研究08,check-gui-trial.ps1 RGB16/LZW/ICC；check-metadata-export.ps1 实际两种格式可选标准EXIF，底层41个测试,原厂ICC与原厂像素不一致；原厂完整元数据及色彩管理
 EX02,导出,TIFF8及JPEG质量、长短边、目的地,partial,研究08,check-preferences-export.ps1 TIFF8 2667×2000/压缩1；check-metadata-export.ps1 JPEG与TIFF16可选标准EXIF,完整原厂选项、色彩转换、HEIF及更多标签
 EX03,导出,HEIF HLG/PQ、元数据移除/保留,blocked-evidence,研究08,无,合法编码器、HDR样片及检查器

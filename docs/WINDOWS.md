@@ -41,7 +41,7 @@
 在没有安装 NefKon Preview 的测试账号上运行下列命令。脚本在临时目录中安装、重复安装、运行并卸载程序，检查快捷方式、版本、文件哈希和用户文件。它会短暂注册当前用户的卸载项。可另传 `-PreviousSetup` 验证已知旧包到当前包再返回旧包的安装流程。
 
 ```powershell
-.\scripts\check-windows.ps1 -Setup (Get-Item .\artifacts\windows\NefKon-0.1.0-preview.4-windows-x64-setup.exe).FullName
+.\scripts\check-windows.ps1 -Setup (Get-Item .\artifacts\windows\NefKon-0.1.0-preview.5-windows-x64-setup.exe).FullName
 ```
 
 安装包带有第三方清单与依赖附带的许可文本。公开分发前仍需复核第三方声明、字体、rawler 的源码与重新链接安排，以及正式版验收条件。项目许可留待决定。

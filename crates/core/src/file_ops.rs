@@ -44,6 +44,31 @@ fn metadata(p: &Path) -> Result<PathBuf> {
         .join("NefKon Metadata")
         .join(n))
 }
+// An orphan record can silently supply adjustments to an unrelated photo.
+// Check every destination, including record types absent from the source.
+fn vacant(target: &Path) -> Result<()> {
+    let name = target.file_name().ok_or("missing destination name")?;
+    let versions = target
+        .parent()
+        .ok_or("missing parent")?
+        .join("NefKon Versions")
+        .join(name);
+    for path in [
+        target.to_owned(),
+        recipe::path_for(target)?,
+        metadata(target)?,
+        versions,
+        crate::nikon::sidecar_for(target).ok_or("invalid target")?,
+    ] {
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+            Ok(_) => return Err(format!("目标照片或记录已存在，未覆盖 {}", path.display()).into()),
+        }
+    }
+    Ok(())
+}
+
 fn files(source: &Path, target: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
     if !fs::symlink_metadata(source)?.is_file() {
         return Err("source must be regular photo file".into());
@@ -52,6 +77,7 @@ fn files(source: &Path, target: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
         .parent()
         .ok_or("missing source directory")?
         .canonicalize()?;
+    vacant(target)?;
     let mut pairs = vec![(source.to_owned(), target.to_owned())];
     for (s, t) in [
         (recipe::path_for(source)?, recipe::path_for(target)?),
@@ -126,15 +152,6 @@ pub fn save_as(source: &Path, target: &Path, edits: crate::catalog::Edits) -> Re
     let root = parent.canonicalize()?;
     let dest = root.join(leaf);
     let target_recipe = recipe::path_for(&dest)?;
-    if target_recipe.try_exists()?
-        || metadata(&dest)?.try_exists()?
-        || root.join("NefKon Versions").join(leaf).try_exists()?
-        || crate::nikon::sidecar_for(&dest)
-            .ok_or("invalid target")?
-            .try_exists()?
-    {
-        return Err("existing records belong to a different photo".into());
-    }
     copy_to(
         source,
         &root,
@@ -192,10 +209,15 @@ fn copy_to(
     Ok(target)
 }
 pub fn rename_photo(source: &Path, new_name: &str) -> Result<PathBuf> {
+    rename_checked(source, new_name, None)
+}
+
+pub(crate) fn rename_checked(
+    source: &Path,
+    new_name: &str,
+    sidecar: Option<&crate::nikon::Snapshot>,
+) -> Result<PathBuf> {
     validate_leaf(new_name)?;
-    if recipe::load(source)?.1.is_some_and(|e| e.protected) {
-        return Err("photo has independent protection enabled".into());
-    }
     let target = source.parent().ok_or("missing parent")?.join(new_name);
     if source
         .extension()
@@ -206,12 +228,9 @@ pub fn rename_photo(source: &Path, new_name: &str) -> Result<PathBuf> {
     {
         return Err("rename must retain original extension".into());
     }
-    if let Some(p) = crate::nikon::sidecar_for(source)
-        && p.exists()
-    {
-        return Err(
-            "original Nikon sidecar exists; rename refused to preserve compatibility".into(),
-        );
+    let original = crate::nikon::sidecar_for(source).ok_or("missing sidecar path")?;
+    if sidecar.is_none() && original.try_exists()? {
+        return Err("需单独确认同步重命名尼康旁文件".into());
     }
     let old_lock = recipe::path_for(source)?.with_extension("lock");
     let lock = if old_lock.exists() {
@@ -221,7 +240,31 @@ pub fn rename_photo(source: &Path, new_name: &str) -> Result<PathBuf> {
     } else {
         None
     };
-    let pairs = files(source, &target)?;
+    if recipe::load(source)?.1.is_some_and(|e| e.protected) {
+        return Err("photo has independent protection enabled".into());
+    }
+    let mut pairs = files(source, &target)?;
+    if let Some(record) = sidecar {
+        if !fs::symlink_metadata(&original)?.is_file()
+            || !fs::symlink_metadata(original.parent().ok_or("missing NKSC_PARAM")?)?.is_dir()
+            || original.canonicalize()?.parent()
+                != Some(
+                    source
+                        .parent()
+                        .ok_or("missing parent")?
+                        .canonicalize()?
+                        .join("NKSC_PARAM")
+                        .as_path(),
+                )
+        {
+            return Err("旁文件路径已改变，拒绝重命名".into());
+        }
+        record.check_current()?;
+        pairs.push((
+            original,
+            crate::nikon::sidecar_for(&target).ok_or("invalid destination")?,
+        ));
+    }
     // Atomic no-clobber hard links on the same filesystem. Do not fall back to unsafe overwrite.
     let root = source
         .parent()
@@ -236,7 +279,8 @@ pub fn rename_photo(source: &Path, new_name: &str) -> Result<PathBuf> {
         }
     }
     let mut made: Vec<&Path> = Vec::new();
-    for (s, t) in &pairs {
+    // Publish the new photo after its records. Retire the old photo first.
+    for (s, t) in pairs.iter().rev() {
         if let Err(e) = fs::hard_link(s, t) {
             for p in made.iter().rev() {
                 let _ = fs::remove_file(p);
@@ -306,6 +350,28 @@ mod tests {
         assert!(!orphan.exists());
     }
 
+    #[test]
+    fn orphan_targets_never_attach_to_unrelated_photos() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("first.NEF");
+        let target = dir.path().join("other.NEF");
+        fs::write(&source, b"unchanged").unwrap();
+        for orphan in [
+            recipe::path_for(&target).unwrap(),
+            metadata(&target).unwrap(),
+            crate::nikon::sidecar_for(&target).unwrap(),
+            dir.path().join("NefKon Versions/other.NEF/v1.toml"),
+        ] {
+            fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+            fs::write(&orphan, b"foreign").unwrap();
+            assert!(rename_photo(&source, "other.NEF").is_err());
+            assert!(save_as(&source, &target, Default::default()).is_err());
+            assert_eq!(fs::read(&orphan).unwrap(), b"foreign");
+            assert_eq!(fs::read(&source).unwrap(), b"unchanged");
+            assert!(!target.exists());
+            fs::remove_file(orphan).unwrap();
+        }
+    }
     #[test]
     fn safe_new_copy_rename_records() {
         let d = tempfile::tempdir().unwrap();
