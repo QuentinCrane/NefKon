@@ -28,6 +28,7 @@ try{
  $payload=Join-Path $work.FullName 'NefKon'
  & "$PSScriptRoot\package-portable.ps1" -Destination $payload
  Compress-Archive -LiteralPath $payload -DestinationPath $zip -CompressionLevel Optimal
+ & "$PSScriptRoot\check-portable.ps1" -Archive $zip -CompareBuild $exe.DirectoryName
  $installerPayload=New-Item -ItemType Directory -Path (Join-Path $work.FullName 'setup')
  foreach($name in 'nefkon.exe','nefkon-lab.exe','QuickStart.txt','ThirdPartyNotices.txt'){
   Copy-Item -LiteralPath (Join-Path $payload $name) -Destination $installerPayload

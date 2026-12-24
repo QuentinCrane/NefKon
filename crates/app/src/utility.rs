@@ -16,7 +16,7 @@ use std::{
     thread,
 };
 
-mod journal;
+pub(crate) mod journal;
 
 pub enum Action {
     SelectFile(PathBuf),
@@ -199,7 +199,7 @@ impl Utility {
         if let Some(path) = &self.journal
             && !self.busy()
         {
-            match journal::Journal::restore(path) {
+            match journal::Journal::restore::<ExportQueue>(path) {
                 Ok(queue) => self.pending = queue,
                 Err(e) => {
                     self.journal_error = Some(format!(

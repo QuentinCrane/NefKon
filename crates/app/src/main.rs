@@ -186,6 +186,7 @@ fn main() -> eframe::Result {
                 workspace.load_albums();
                 if workspace.capture.is_none() {
                     workspace.load_sync_mode();
+                    workspace.restore_batch();
                 }
                 workspace
                     .utility
@@ -518,6 +519,7 @@ struct Workspace {
     exporting: bool,
     batch_active: bool,
     pending_batch: Option<jobs::Batch>,
+    batch_error: Option<String>,
     clipboard: Option<Edits>,
     paste_fields: catalog::PasteFields,
     version_name: String,
@@ -1457,6 +1459,7 @@ impl Workspace {
             exporting: false,
             batch_active: false,
             pending_batch: None,
+            batch_error: None,
             clipboard: None,
             paste_fields: Default::default(),
             version_name: String::new(),
@@ -1745,6 +1748,9 @@ impl Workspace {
                 Event::Progress(msg) => self.status = msg,
                 Event::BatchDone(msg, pending) => {
                     self.pending_batch = pending;
+                    if self.batch_path().is_some() {
+                        self.restore_batch();
+                    }
                     self.batch_active = false;
                     self.exporting = false;
                     self.status = msg;
@@ -3044,20 +3050,58 @@ impl Workspace {
         self.nav_path_open = true;
         ctx.memory_mut(|m| m.request_focus(egui::Id::new("directory_entry")));
     }
+    fn batch_path(&self) -> Option<PathBuf> {
+        self.preference_path
+            .as_ref()
+            .map(|p| p.with_file_name("pending-raw.toml"))
+    }
+    fn restore_batch(&mut self) {
+        let Some(path) = self.batch_path() else {
+            return;
+        };
+        self.batch_error = None;
+        match utility::journal::Journal::restore::<jobs::Batch>(&path) {
+            Ok(batch) => self.pending_batch = batch,
+            Err(e) => {
+                self.batch_error = Some(format!(
+                    "无法读取 RAW 导出队列，请先检查 {}。{e}",
+                    path.display()
+                ))
+            }
+        }
+    }
     fn retry_batch_ui(&mut self, ui: &mut Ui) {
+        if let Some(error) = &self.batch_error {
+            ui.colored_label(GOLD, error);
+            if ui.button("重新读取批量队列").clicked() {
+                self.restore_batch();
+            }
+            return;
+        }
+
         let Some(batch) = &self.pending_batch else {
             return;
         };
         let n = batch.items.len();
         ui.label(format!(
-            "上批剩余 {n} 张 · {} · 沿用原目录和调整，关闭程序后清空。",
-            batch.ext
+            "上批剩余 {n} 张 · {} · {} · 沿用原目录和调整。",
+            batch.ext,
+            if batch.edge.is_some() {
+                "长边最多 2000 像素"
+            } else {
+                "原尺寸"
+            }
         ));
+        ui.weak(if self.batch_path().is_some() {
+            "重启后可在「编辑」中继续。如曾异常退出，请先核对最后一张输出。"
+        } else {
+            "仅当前会话可重试，关闭后清空。"
+        });
         ui.collapsing("查看待处理文件", |ui| {
             egui::ScrollArea::vertical()
                 .max_height(140.)
                 .show(ui, |ui| {
-                    for (path, edit) in &batch.items {
+                    for (_, path, edit) in &batch.items {
                         ui.label(format!(
                             "{:+.2} EV  {}",
                             edit.effective().ev,
@@ -3074,11 +3118,17 @@ impl Workspace {
             {
                 self.batch_active = true;
                 self.exporting = true;
-                self.jobs.batch(work);
+                self.jobs.batch(work, self.batch_path(), true);
                 self.status = format!("正在重试 {n} 张 RAW。");
             }
             if ui.button("放弃剩余队列").clicked() {
-                self.pending_batch = None;
+                if let (Some(path), Some(q)) = (self.batch_path(), &self.pending_batch)
+                    && let Err(e) = utility::journal::Journal::discard(&path, q)
+                {
+                    self.batch_error = Some(format!("未清除队列。{e}"));
+                } else {
+                    self.pending_batch = None;
+                }
             }
         });
     }
@@ -5558,7 +5608,7 @@ impl Workspace {
                         .count();
                     ui.label(format!("按当前筛选导出 {n} 张 RAW，使用点击时各自的调整。"));
                     self.retry_batch_ui(ui);
-                    ui.add_enabled_ui(n > 0 && !self.exporting && self.pending_batch.is_none(), |ui| {
+                    ui.add_enabled_ui(n > 0 && !self.exporting && self.pending_batch.is_none() && self.batch_error.is_none(), |ui| {
                         ui.horizontal(|ui| {
                             for (title, ext) in [("批量 JPEG", "jpg"), ("批量 TIFF", "tif")] {
                                 if ui.button(title).clicked() {
@@ -5566,8 +5616,10 @@ impl Workspace {
                                         .visible
                                         .iter()
                                         .filter(|v| decode::is_raw(&v.path))
-                                        .map(|v| {
+                                        .enumerate()
+                                        .map(|(i,v)| {
                                             (
+                                                i+1,
                                                 v.path.clone(),
                                                 if v.path == path {
                                                     edit
@@ -5581,10 +5633,10 @@ impl Workspace {
                                         })
                                         .collect();
                                     self.jobs.batch(jobs::Batch {
-                                        items, ext,
+                                        items, ext:ext.to_owned(),
                                         edge: self.small_export.then_some(2000),
                                         mode: self.mode,
-                                    });
+                                    },self.batch_path(),false);
                                     self.batch_active = true;
                                     self.exporting = true;
                                     self.status = format!("已排入 {n} 张 RAW。");

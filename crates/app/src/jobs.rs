@@ -1,3 +1,4 @@
+use crate::utility::journal::{Journal, Queue};
 use eframe::egui::{ColorImage, Context};
 use nefkon_core::{
     Result,
@@ -51,28 +52,54 @@ pub enum Event {
 
 enum Delivery {
     Single(PathBuf, Box<Edits>, PathBuf, Option<u32>, Mode),
-    Batch(Batch),
+    Batch(Batch, Option<PathBuf>, bool),
 }
 
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Batch {
-    pub items: Vec<(PathBuf, Edits)>,
-    pub ext: &'static str,
+    pub items: Vec<(usize, PathBuf, Edits)>,
+    pub ext: String,
     pub edge: Option<u32>,
     pub mode: Mode,
+}
+
+impl Queue for Batch {
+    fn items_mut(&mut self) -> &mut Vec<(usize, PathBuf, Edits)> {
+        &mut self.items
+    }
+    fn count(&self) -> usize {
+        self.items.len()
+    }
+    fn validate(&self) -> Result<()> {
+        if self.items.is_empty()
+            || !matches!(self.ext.as_str(), "jpg" | "tif")
+            || !matches!(self.edge, None | Some(2000))
+        {
+            return Err("批量导出设置无效".into());
+        }
+        let mut last = 0;
+        for (number, path, edit) in &self.items {
+            if *number <= last || !path.is_absolute() || !decode::is_raw(path) {
+                return Err("批量导出文件顺序或路径无效".into());
+            }
+            last = *number;
+            edit.validate()?;
+        }
+        Ok(())
+    }
 }
 
 impl Batch {
     // Only remove work after a successful write. Preserve the original order
     // and settings even when the active folder changes during a batch.
     fn run(mut self, mut next: impl FnMut(usize, &Path, Edits) -> Option<bool>) -> Option<Self> {
-        let mut index = 0;
         let mut stopped = false;
-        self.items.retain(|(path, edit)| {
+        self.items.retain(|(index, path, edit)| {
             if stopped {
                 return true;
             }
-            index += 1;
-            match next(index, path, *edit) {
+            match next(*index, path, *edit) {
                 Some(ok) => !ok,
                 None => {
                     stopped = true;
@@ -90,6 +117,7 @@ fn retry_omits_successes_and_reuses_failure_and_cancelled_snapshots() {
         items: (1..=5)
             .map(|n| {
                 (
+                    n,
                     PathBuf::from(n.to_string()),
                     Edits {
                         ev: n as f32,
@@ -100,7 +128,7 @@ fn retry_omits_successes_and_reuses_failure_and_cancelled_snapshots() {
             .collect(),
         mode: Mode::Auto,
         edge: Some(2000),
-        ext: "tif",
+        ext: "tif".into(),
     };
     let retry = batch
         .run(|n, _, _| match n {
@@ -109,7 +137,7 @@ fn retry_omits_successes_and_reuses_failure_and_cancelled_snapshots() {
             _ => Some(true),
         })
         .unwrap();
-    assert_eq!((retry.ext, retry.edge), ("tif", Some(2000)));
+    assert_eq!((retry.ext.as_str(), retry.edge), ("tif", Some(2000)));
     assert!(retry.mode == Mode::Auto);
     let mut seen = Vec::new();
     assert!(
@@ -122,6 +150,69 @@ fn retry_omits_successes_and_reuses_failure_and_cancelled_snapshots() {
     );
     assert_eq!(seen, [("2".into(), 2.), ("4".into(), 4.), ("5".into(), 5.)]);
 }
+#[test]
+fn batch_restart_preserves_sequence_without_overwriting_another_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("pending-raw.toml");
+    let batch = Batch {
+        items: (1..=4)
+            .map(|i| {
+                (
+                    i,
+                    tmp.path().join(format!("{i}.NEF")),
+                    Edits {
+                        ev: i as f32,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect(),
+        ext: "jpg".into(),
+        edge: None,
+        mode: Mode::Auto,
+    };
+    let mut journal = Journal::begin(&path, &batch, false).unwrap();
+    journal.complete(1).unwrap();
+    journal.complete(3).unwrap();
+    assert!(Journal::restore::<Batch>(&path).is_err());
+    drop(journal);
+    let rest = Journal::restore::<Batch>(&path).unwrap().unwrap();
+    assert_eq!(
+        rest.items
+            .iter()
+            .map(|(i, _, e)| (*i, e.ev))
+            .collect::<Vec<_>>(),
+        [(2, 2.), (4, 4.)]
+    );
+    assert!(Journal::discard(&path, &batch).is_err());
+    let mut retry = Journal::begin(&path, &rest, true).unwrap();
+    retry.complete(4).unwrap();
+    drop(retry);
+    let final_one = Journal::restore::<Batch>(&path).unwrap().unwrap();
+    assert_eq!(final_one.items.len(), 1);
+    assert_eq!(final_one.items[0].0, 2);
+    Journal::discard(&path, &final_one).unwrap();
+    assert!(!path.exists());
+}
+
+#[test]
+fn reject_untrusted_batch_paths_and_output_settings() {
+    let mut q = Batch {
+        items: vec![(1, PathBuf::from("relative.NEF"), Edits::default())],
+        ext: "tif".into(),
+        edge: None,
+        mode: Mode::Independent,
+    };
+    assert!(q.validate().is_err());
+    q.items[0].1 = std::path::absolute("input.NEF").unwrap();
+    assert!(q.validate().is_ok());
+    q.ext = "../unsafe".into();
+    assert!(q.validate().is_err());
+    q.ext = "jpg".into();
+    q.edge = Some(0);
+    assert!(q.validate().is_err());
+}
+
 pub struct Jobs {
     pub events: Receiver<Event>,
     pub generation: Arc<AtomicU64>,
@@ -548,15 +639,35 @@ impl Jobs {
                     Delivery::Single(path, edit, dest, edge, mode) => {
                         (path, *edit, dest, edge, mode)
                     }
-                    Delivery::Batch(batch) => {
-                        let (ext, edge, mode) = (batch.ext, batch.edge, batch.mode);
+                    Delivery::Batch(batch, path, retry) => {
+                        let mut journal = match path
+                            .as_deref()
+                            .map(|p| Journal::begin(p, &batch, retry))
+                            .transpose()
+                        {
+                            Ok(journal) => journal,
+                            Err(e) => {
+                                publish(
+                                    &ctx,
+                                    &send,
+                                    Event::BatchDone(
+                                        format!("未开始导出，请重新读取批量队列。{e}"),
+                                        None,
+                                    ),
+                                );
+                                continue;
+                            }
+                        };
+                        let mut journal_error = None;
+                        let (ext, edge, mode) = (batch.ext.clone(), batch.edge, batch.mode);
                         let total = batch.items.len();
                         let mut ok = 0;
                         let mut fail = 0;
                         let mut errors = Vec::new();
                         let mut sources = std::collections::BTreeSet::new();
-                        let pending = batch.run(|n, p, e| {
-                            if stop.load(Ordering::Acquire) {
+                        let pending = batch.run(|id, p, e| {
+                            let n = ok + fail + 1;
+                            if journal_error.is_some() || stop.load(Ordering::Acquire) {
                                 return None;
                             }
                             publish(
@@ -570,13 +681,21 @@ impl Jobs {
                                 )),
                             );
                             let r = std::panic::catch_unwind(|| -> Result<String> {
-                                let out = output_path(p, e, ext)?;
+                                let out = output_path(p, e, &ext)?;
                                 save(p, e, &out, edge, mode, &engines)
                             });
                             match r {
                                 Ok(Ok(source)) => {
                                     ok += 1;
                                     sources.insert(source);
+                                    if let Some(j) = journal.as_mut()
+                                        && let Err(err) = j.complete(id)
+                                    {
+                                        journal_error = Some(format!(
+                                            "进度未能确认，请先检查最后一张输出。{err}"
+                                        ));
+                                        return Some(false);
+                                    }
                                     Some(true)
                                 }
                                 result => {
@@ -595,6 +714,16 @@ impl Jobs {
                                 }
                             }
                         });
+                        if pending.is_none()
+                            && let Some(j) = journal.take()
+                            && let Err(err) = j.clear()
+                        {
+                            journal_error = Some(format!("已完成，队列清理失败。{err}"));
+                        }
+                        drop(journal);
+                        if let Some(err) = journal_error {
+                            errors.insert(0, err);
+                        }
                         publish(
                             &ctx,
                             &send,
@@ -636,9 +765,9 @@ impl Jobs {
             export,
         }
     }
-    pub fn batch(&self, batch: Batch) {
+    pub fn batch(&self, batch: Batch, path: Option<PathBuf>, retry: bool) {
         self.cancel.store(false, Ordering::Release);
-        let _ = self.export.send(Delivery::Batch(batch));
+        let _ = self.export.send(Delivery::Batch(batch, path, retry));
     }
     pub fn cancel_batch(&self) {
         self.cancel.store(true, Ordering::Release);

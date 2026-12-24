@@ -32,6 +32,18 @@ cargo build --workspace --release --locked
 
 拆分改名回归用 PowerShell 运行 `.\scripts\check-pair-rename.ps1 -Source D:\测试\Z30`。需要 DSC_4345 的 NEF、JPG 以及 NKSC_PARAM 中两份同名记录。脚本在临时目录复制四份文件，核对改名、编辑和重启前后的哈希。
 
+## 批量队列回归
+
+在本机 samples 目录下准备 DSC_4301、DSC_4333、DSC_4335 和 DSC_4345 的 NEF。以下脚本只操作各自的临时副本。前两次会在首张成片登记后结束自己创建的测试进程，随后重启并手动恢复。普通队列还会在恢复前修改第四张的独立配方，用来验证原排队设置生效。
+
+```powershell
+.\scripts\check-export-recovery.ps1 -RawBatch
+.\scripts\check-export-recovery.ps1
+.\scripts\check-batch-cancel.ps1
+.\scripts\check-export-queue.ps1
+.\scripts\check-gui-trial.ps1
+```
+
 ## 显影引擎
 
 默认是完整独立的 Rust 引擎。右侧「显影引擎」可选择独立 Rust 或自动选择；本版本没有注册外部引擎，因此自动选择也会明确标注回退到 Rust，并生成完全相同的结果。“仅已授权外部引擎”在没有扩展时不可用。

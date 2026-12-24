@@ -1,7 +1,7 @@
-//! The settings directory contains at most one advanced export queue. The
+//! Each export workflow keeps its own queue in the settings directory. The
 //! snapshot is replaced atomically. Each confirmed output costs one log line.
 use super::ExportQueue;
-use nefkon_core::Result;
+use nefkon_core::{Result, catalog::Edits};
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
@@ -12,33 +12,52 @@ use std::{
 const MARKER: &str = "\n# NefKon completed v1\n";
 const LIMIT: u64 = 128 * 1024 * 1024;
 
-pub(super) struct Journal {
+pub(crate) struct Journal {
     path: PathBuf,
     _lock: File,
     log: Option<File>,
 }
 
-fn validate(q: &ExportQueue) -> Result<()> {
-    let f = &q.form;
-    if q.items.is_empty()
-        || f.format > 2
-        || f.resize > 2
-        || !(1..=100).contains(&f.quality)
-        || !(32..=16000).contains(&f.edge)
-        || !Path::new(&f.destination).is_absolute()
-        || !(1..=9_999_999).contains(&f.start)
-    {
-        return Err("invalid export options".into());
+pub(crate) trait Queue: PartialEq + serde::Serialize + serde::de::DeserializeOwned {
+    fn count(&self) -> usize;
+    fn validate(&self) -> Result<()>;
+    fn items_mut(&mut self) -> &mut Vec<(usize, PathBuf, Edits)>;
+}
+
+impl Queue for ExportQueue {
+    fn count(&self) -> usize {
+        self.items.len()
     }
-    let mut previous = 0;
-    for (n, p, e) in &q.items {
-        if *n <= previous || *n < f.start as usize || !p.is_absolute() || p.file_name().is_none() {
-            return Err("invalid export sequence".into());
+    fn items_mut(&mut self) -> &mut Vec<(usize, PathBuf, Edits)> {
+        &mut self.items
+    }
+    fn validate(&self) -> Result<()> {
+        let q = self;
+        let f = &q.form;
+        if q.items.is_empty()
+            || f.format > 2
+            || f.resize > 2
+            || !(1..=100).contains(&f.quality)
+            || !(32..=16000).contains(&f.edge)
+            || !Path::new(&f.destination).is_absolute()
+            || !(1..=9_999_999).contains(&f.start)
+        {
+            return Err("invalid export options".into());
         }
-        previous = *n;
-        e.validate()?;
+        let mut previous = 0;
+        for (n, p, e) in &q.items {
+            if *n <= previous
+                || *n < f.start as usize
+                || !p.is_absolute()
+                || p.file_name().is_none()
+            {
+                return Err("invalid export sequence".into());
+            }
+            previous = *n;
+            e.validate()?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 impl Journal {
@@ -58,7 +77,7 @@ impl Journal {
         })
     }
 
-    fn read(&self) -> Result<Option<ExportQueue>> {
+    fn read<Q: Queue>(&self) -> Result<Option<Q>> {
         if !self.path.try_exists()? {
             return Ok(None);
         }
@@ -72,8 +91,8 @@ impl Journal {
         let (snapshot, log) = text
             .split_once(MARKER)
             .ok_or("incomplete export snapshot")?;
-        let mut q: ExportQueue = toml::from_str(snapshot)?;
-        validate(&q)?;
+        let mut q: Q = toml::from_str(snapshot)?;
+        q.validate()?;
         let mut completed = HashSet::new();
         // Only a full, newline-terminated entry confirms an output. A torn
         // final line cannot mark an unrelated shorter sequence number done.
@@ -90,34 +109,34 @@ impl Journal {
                 return Err("duplicate progress".into());
             }
         }
-        q.items.retain(|(n, _, _)| !completed.remove(n));
+        q.items_mut().retain(|(n, _, _)| !completed.remove(n));
         if !completed.is_empty() {
             return Err("unknown completed item".into());
         }
         Ok(Some(q))
     }
 
-    pub(super) fn restore(path: &Path) -> Result<Option<ExportQueue>> {
+    pub(crate) fn restore<Q: Queue>(path: &Path) -> Result<Option<Q>> {
         if !path.try_exists()? {
             return Ok(None);
         }
         let journal = Self::lock(path)?;
-        let queue = journal.read()?;
-        if queue.as_ref().is_some_and(|q| q.items.is_empty()) {
+        let queue = journal.read::<Q>()?;
+        if queue.as_ref().is_some_and(|q| q.count() == 0) {
             journal.clear()?;
             return Ok(None);
         }
         Ok(queue)
     }
 
-    pub(super) fn begin(path: &Path, queue: &ExportQueue, retry: bool) -> Result<Self> {
-        validate(queue)?;
+    pub(crate) fn begin<Q: Queue>(path: &Path, queue: &Q, retry: bool) -> Result<Self> {
+        queue.validate()?;
         let mut journal = Self::lock(path)?;
-        if journal.read()?.as_ref() != retry.then_some(queue) {
+        if journal.read::<Q>()?.as_ref() != retry.then_some(queue) {
             return Err("队列已在其他窗口更改".into());
         }
         let snapshot = toml::to_string(queue)?;
-        if snapshot.len() + MARKER.len() + queue.items.len() * 32 > LIMIT as usize
+        if snapshot.len() + MARKER.len() + queue.count() * 32 > LIMIT as usize
             || snapshot.contains(MARKER)
         {
             return Err("cannot store export snapshot".into());
@@ -135,20 +154,20 @@ impl Journal {
         Ok(journal)
     }
 
-    pub(super) fn complete(&mut self, n: usize) -> Result<()> {
+    pub(crate) fn complete(&mut self, n: usize) -> Result<()> {
         let log = self.log.as_mut().ok_or("no open export log")?;
         writeln!(log, "# done {n}")?;
         log.sync_all()?;
         Ok(())
     }
-    pub(super) fn clear(mut self) -> Result<()> {
+    pub(crate) fn clear(mut self) -> Result<()> {
         drop(self.log.take());
         fs::remove_file(&self.path)?;
         Ok(())
     }
-    pub(super) fn discard(path: &Path, expected: &ExportQueue) -> Result<()> {
+    pub(crate) fn discard<Q: Queue>(path: &Path, expected: &Q) -> Result<()> {
         let journal = Self::lock(path)?;
-        if journal.read()?.as_ref() != Some(expected) {
+        if journal.read::<Q>()?.as_ref() != Some(expected) {
             return Err("队列已改变".into());
         }
         journal.clear()
@@ -185,14 +204,14 @@ mod tests {
         assert!(Journal::begin(&path, &queue(), true).is_err());
         j.complete(12).unwrap();
         drop(j);
-        let q = Journal::restore(&path).unwrap().unwrap();
+        let q = Journal::restore::<ExportQueue>(&path).unwrap().unwrap();
         assert_eq!(q.items, queue().items[..1]);
         assert!(Journal::discard(&path, &queue()).is_err());
         assert!(Journal::begin(&path, &queue(), false).is_err());
         let mut j = Journal::begin(&path, &q, true).unwrap();
         j.complete(1).unwrap();
         drop(j);
-        assert!(Journal::restore(&path).unwrap().is_none());
+        assert!(Journal::restore::<ExportQueue>(&path).unwrap().is_none());
         assert!(!path.exists());
         assert!(Journal::begin(&path, &q, true).is_err());
     }
@@ -203,10 +222,10 @@ mod tests {
         let mut j = Journal::begin(&path, &queue(), false).unwrap();
         j.log.as_mut().unwrap().write_all(b"# done 1").unwrap();
         drop(j);
-        assert!(Journal::restore(&path).unwrap().unwrap() == queue());
+        assert!(Journal::restore::<ExportQueue>(&path).unwrap().unwrap() == queue());
         Journal::discard(&path, &queue()).unwrap();
         fs::write(&path, "broken").unwrap();
-        assert!(Journal::restore(&path).is_err());
+        assert!(Journal::restore::<ExportQueue>(&path).is_err());
         assert!(Journal::begin(&path, &queue(), false).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "broken");
     }
