@@ -1,16 +1,46 @@
-use crate::{Result, Rgb16};
-use image::{
-    DynamicImage, ImageEncoder,
-    codecs::{jpeg::JpegEncoder, tiff::TiffEncoder},
-};
+use crate::{Result, Rgb16, photo::Photo};
+use image::{DynamicImage, ImageEncoder, codecs::jpeg::JpegEncoder};
 use std::{
-    fs::File,
-    io::{BufWriter, Write},
+    io::{BufWriter, Cursor, Seek, Write},
     path::Path,
 };
+use tiff::{
+    encoder::{
+        Compression, DirectoryEncoder, Rational, TiffEncoder, TiffKindStandard, colortype::RGB16,
+    },
+    tags::Tag,
+};
 
-/// Encode to a newly created file. Never truncate an existing source or export.
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    pub jpeg_quality: u8,
+    pub tiff8: bool,
+    pub lzw: bool,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            jpeg_quality: 95,
+            tiff8: false,
+            lzw: true,
+        }
+    }
+}
+/// Encode to a new file via a private temporary file and no-clobber publication.
 pub fn export(path: &Path, rgb: Rgb16, profile: Option<Vec<u8>>) -> Result<()> {
+    export_with(path, rgb, profile, Options::default())
+}
+pub fn export_with(path: &Path, rgb: Rgb16, profile: Option<Vec<u8>>, opts: Options) -> Result<()> {
+    export_with_metadata(path, rgb, profile, opts, None)
+}
+/// Preserve only an explicit whitelist of ordinary photography EXIF; never copy MakerNote/GPS or serials.
+pub fn export_with_metadata(
+    path: &Path,
+    rgb: Rgb16,
+    profile: Option<Vec<u8>>,
+    opts: Options,
+    metadata: Option<&Photo>,
+) -> Result<()> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -19,34 +49,242 @@ pub fn export(path: &Path, rgb: Rgb16, profile: Option<Vec<u8>>) -> Result<()> {
     if !matches!(ext.as_str(), "tiff" | "tif" | "jpg" | "jpeg") {
         return Err("use .tif or .jpg".into());
     }
-    let mut file = BufWriter::new(File::create_new(path)?);
-    let result = (|| -> Result<()> {
-        let img = DynamicImage::ImageRgb16(rgb);
+    if !(1..=100).contains(&opts.jpeg_quality) {
+        return Err("JPEG quality must be 1..100".into());
+    }
+    if path.exists() {
+        return Err("target already exists".into());
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut file = BufWriter::new(temp.as_file_mut());
         if matches!(ext.as_str(), "jpg" | "jpeg") {
-            let mut enc = JpegEncoder::new_with_quality(&mut file, 95);
+            let img = DynamicImage::ImageRgb16(rgb).into_rgb8();
+            let mut enc = JpegEncoder::new_with_quality(&mut file, opts.jpeg_quality);
             if let Some(icc) = profile {
                 enc.set_icc_profile(icc)?;
             }
-            enc.encode_image(&img.into_rgb8())?;
+            if let Some(meta) = metadata {
+                enc.set_exif_metadata(exif_packet(meta, img.width(), img.height())?)?;
+            }
+            enc.encode_image(&img)?;
         } else {
-            let mut enc = TiffEncoder::new(&mut file);
-            if let Some(icc) = profile {
-                enc.set_icc_profile(icc)?;
+            let mut enc = TiffEncoder::new(&mut file)?.with_compression(if opts.lzw {
+                Compression::Lzw
+            } else {
+                Compression::Uncompressed
+            });
+            let exif = metadata
+                .map(|meta| exif_directory(&mut enc, meta, rgb.width(), rgb.height()))
+                .transpose()?;
+            if opts.tiff8 {
+                let pixels = DynamicImage::ImageRgb16(rgb).into_rgb8();
+                let mut page = enc
+                    .new_image::<tiff::encoder::colortype::RGB8>(pixels.width(), pixels.height())?;
+                page.encoder().write_tag(Tag::Orientation, 1u16)?;
+                if let (Some(meta), Some(offset)) = (metadata, exif) {
+                    root_tags(page.encoder(), meta, offset)?;
+                }
+                if let Some(icc) = profile {
+                    page.encoder().write_tag(Tag::IccProfile, icc.as_slice())?;
+                }
+                page.write_data(pixels.as_raw())?;
+            } else {
+                let mut page = enc.new_image::<RGB16>(rgb.width(), rgb.height())?;
+                page.encoder().write_tag(Tag::Orientation, 1u16)?;
+                if let (Some(meta), Some(offset)) = (metadata, exif) {
+                    root_tags(page.encoder(), meta, offset)?;
+                }
+                if let Some(icc) = profile {
+                    page.encoder().write_tag(Tag::IccProfile, icc.as_slice())?;
+                }
+                page.write_data(rgb.as_raw())?;
             }
-            enc.write_image(
-                img.as_bytes(),
-                img.width(),
-                img.height(),
-                image::ExtendedColorType::Rgb16,
-            )?;
         }
         file.flush()?;
-        file.get_ref().sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-    if result.is_err() {
-        let _ = std::fs::remove_file(path);
     }
-    result
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(path)?;
+    Ok(())
+}
+
+fn rational(x: f64) -> Option<Rational> {
+    if !x.is_finite() || !(0.0..=1_000_000.).contains(&x) {
+        return None;
+    }
+    let d = (1_000_000u32)
+        .min((f64::from(u32::MAX) / x.max(1.)).floor() as u32)
+        .max(1);
+    let n = (x * f64::from(d)).round() as u32;
+    Some(Rational { n, d })
+}
+fn ascii_text(s: &str) -> bool {
+    !s.is_empty() && s.is_ascii() && !s.contains('\0')
+}
+fn exif_directory<W: Write + Seek>(
+    enc: &mut TiffEncoder<W>,
+    m: &Photo,
+    w: u32,
+    h: u32,
+) -> Result<u32> {
+    let mut d = enc.extra_directory()?;
+    for (tag, v) in [(0x829a, m.shutter), (0x829d, m.aperture), (0x920a, m.focal)] {
+        if let Some(r) = v.and_then(rational) {
+            d.write_tag(Tag::Unknown(tag), r)?;
+        }
+    }
+    if let Some(iso) = m.iso
+        && let Ok(v) = u16::try_from(iso)
+    {
+        d.write_tag(Tag::Unknown(0x8827), v)?;
+    }
+    if ascii_text(&m.time) {
+        d.write_tag(Tag::Unknown(0x9003), m.time.as_str())?;
+    }
+    if ascii_text(&m.lens) {
+        d.write_tag(Tag::Unknown(0xa434), m.lens.as_str())?;
+    }
+    d.write_tag(Tag::Unknown(0xa002), w)?;
+    d.write_tag(Tag::Unknown(0xa003), h)?;
+    Ok(d.finish_with_offsets()?.offset)
+}
+fn root_tags<W: Write + Seek>(
+    d: &mut DirectoryEncoder<'_, W, TiffKindStandard>,
+    m: &Photo,
+    exif: u32,
+) -> Result<()> {
+    d.write_tag(Tag::ExifDirectory, exif)?;
+    if ascii_text(&m.make) {
+        d.write_tag(Tag::Make, m.make.as_str())?;
+    }
+    if ascii_text(&m.model) {
+        d.write_tag(Tag::Model, m.model.as_str())?;
+    }
+    d.write_tag(Tag::Software, "NefKon")?;
+    Ok(())
+}
+fn exif_packet(meta: &Photo, w: u32, h: u32) -> Result<Vec<u8>> {
+    let mut data = Cursor::new(Vec::new());
+    let mut enc = TiffEncoder::new(&mut data)?;
+    let offset = exif_directory(&mut enc, meta, w, h)?;
+    let mut root = enc.image_directory()?;
+    root.write_tag(Tag::Orientation, 1u16)?;
+    root_tags(&mut root, meta, offset)?;
+    root.finish()?;
+    Ok(data.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn whitelisted_exif_survives_jpeg_and_tiff_and_can_be_omitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = Photo {
+            make: "NIKON CORPORATION".into(),
+            model: "NIKON Z 30".into(),
+            lens: "NIKKOR Z DX 16-50mm f/3.5-6.3 VR".into(),
+            time: "2026:12:24 09:00:01".into(),
+            iso: Some(200),
+            shutter: Some(1. / 125.),
+            aperture: Some(5.6),
+            focal: Some(35.),
+            orientation: 6,
+            focus: Some(crate::photo::Focus {
+                frame: [100, 100],
+                center: [50, 50],
+                size: [20, 20],
+            }),
+        };
+        let pixels = Rgb16::from_fn(800, 600, |x, y| {
+            image::Rgb([(x * 97) as u16, (y * 117) as u16, ((x + y) * 57) as u16])
+        });
+        for ext in ["jpg", "tif"] {
+            let path = dir.path().join(format!("metadata.{ext}"));
+            export_with_metadata(
+                &path,
+                pixels.clone(),
+                None,
+                Options {
+                    lzw: false,
+                    ..Default::default()
+                },
+                Some(&meta),
+            )
+            .unwrap();
+            let p = crate::photo::read(&path).unwrap();
+            assert_eq!(p.make, meta.make);
+            assert_eq!(p.model, meta.model);
+            assert_eq!(p.lens, meta.lens);
+            assert_eq!(p.time, meta.time);
+            assert_eq!(p.iso, meta.iso);
+            assert_eq!(p.shutter, meta.shutter);
+            assert_eq!(p.aperture, meta.aperture);
+            assert_eq!(p.focal, meta.focal);
+            assert_eq!(p.orientation, 1);
+            assert!(p.focus.is_none());
+            let no = dir.path().join(format!("no-metadata.{ext}"));
+            export(&no, pixels.clone(), None).unwrap();
+            assert!(crate::photo::read(&no).map_or_else(|_| true, |p| p.model.is_empty()));
+        }
+    }
+    #[test]
+    fn tiff8_uncompressed_and_quality() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("rgb8.tif");
+        let pixels = Rgb16::from_pixel(8, 5, image::Rgb([0, 32768, 65535]));
+        export_with(
+            &p,
+            pixels.clone(),
+            None,
+            Options {
+                tiff8: true,
+                lzw: false,
+                jpeg_quality: 80,
+            },
+        )
+        .unwrap();
+        let mut dec = tiff::decoder::Decoder::new(std::fs::File::open(&p).unwrap()).unwrap();
+        assert_eq!(dec.colortype().unwrap(), tiff::ColorType::RGB(8));
+        assert_eq!(dec.get_tag_u32(Tag::Compression).unwrap(), 1);
+        assert!(matches!(
+            dec.read_image().unwrap(),
+            tiff::decoder::DecodingResult::U8(_)
+        ));
+        let jpg = d.path().join("jpg.jpg");
+        export_with(
+            &jpg,
+            pixels,
+            None,
+            Options {
+                jpeg_quality: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(jpg.is_file());
+    }
+    #[test]
+    fn retains_low_bits_and_never_replaces_an_export() {
+        let path = std::env::temp_dir().join(format!(
+            "nefkon-tiff-{}-{:?}.tif",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pixels = Rgb16::from_pixel(5, 7, image::Rgb([1, 32769, 65534]));
+        export(&path, pixels.clone(), None).unwrap();
+        assert!(export(&path, Rgb16::new(1, 1), None).is_err());
+        let check = crate::verify::Reference::open(&path).unwrap();
+        assert_eq!(check.compression, 5);
+        assert_eq!(check.pixels, pixels);
+        assert!(check.icc.is_none());
+        std::fs::remove_file(&path).unwrap();
+    }
 }

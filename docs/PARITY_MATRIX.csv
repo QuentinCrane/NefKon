@@ -1,0 +1,61 @@
+id,area,feature,status,reference,evidence,next
+UI01,工作区,菜单及顶部命令条,partial,研究03；官方菜单78-85,Studio现代单行查看、筛选和排序菜单、放大缩小/源倍率、独立图标状态；check-studio-ui.ps1实际操作,完整原厂工具栏专有命令/设计差距；Classic和Studio有意外观区别
+UI02,工作区,导航窗与目录树/收藏夹,partial,研究02/04,现代左右栏默认16.7%、实际中点折叠、路径可收起、全行目录树选择；真实窗口测试,原厂树展开/折叠与收藏细节、个别图标缺字及目录树排序
+UI03,工作区,六视图与四图焦点,partial,研究03；官方7/12,六模式原验收；check-studio-ui.ps1 实际13%源图比例和单图100%物理源纹理/返适窗,比较模式原尺寸多图联动，原厂缩放定义/全快捷键不完全一致
+UI04,工作区,左/下胶片缩略条,partial,研究02/03；2048参考,用户最新2048同状态，胶片现代约301px，参考302px；两侧341/342px vs参考343/343px,精确位置/滚动/选中/拖拽，所有分辨率和DPI对照
+UI05,工作区,直方图、调整/信息/XMP标签,partial,研究05；官方20,现代可收起工具搜索20类、分组自动展开；真实RGB/元数据；新版真实源信息卡；check-studio-ui.ps1,所有原厂组件细节与专有元数据算法
+UI06,工作区,快速底栏、评级、RGB读数及焦点,partial,研究03/04；官方11,同一普通底条显示快速工具/评级/RGB/独立状态；实际真实焦点、网格、原尺寸测试,评级和工具位置、完整状态图标/原厂ICC显示
+UI07,工作区,全屏、菜单退出与恢复,partial,研究03；官方9,check-views.ps1,正常切换；Esc所有输入焦点、双屏待测
+UI08,工作区,DPI、中文/快捷键、键鼠行为,partial,研究02/03,43 tests含原生pointer/键盘/double click；Windows GUI实际精确值、+/-复位和主题切换,所有组件DPI/字体/键鼠/模态行为全覆盖与原厂对照
+UI09,工作区,首选项、工具栏自定义、面板持久布局,partial,研究03；官方窗口/设置,preferences tests; check-preferences-export.ps1 独立 settings-dir 重启显示焦点状态,独立配置与收藏；原厂全部快捷键、主题、工具栏自定义和双向偏好不一致
+BM01,浏览管理,格式、配对与星级/标签交集筛选,partial,研究04,catalog tests；JPEG筛选支持拆配对、NEF/NRW/PNG/TIFF格式及评级,HEIF/NEFX/MPO、视频/语音、多规格配对未证
+BM02,浏览管理,文件夹新建、重命名、打开资源管理器,partial,研究04,file_ops tests；check-utilities.ps1 实机新建目录、改名复制件且配方跟随,文件夹重命名/系统打开未实测；原厂NKSC存在拒绝改名
+BM03,浏览管理,完整多选、反选、排序、搜索,partial,研究03/04,catalog tests；check-utilities.ps1 全选、批量标星、名称搜索,多条件完整对照和真实Ctrl/Shift鼠标组控制待系统验收
+BM04,浏览管理,复制、剪切、粘贴、删除/恢复、保护,partial,研究03,check-utilities.ps1 复制及安全改名；check-albums.ps1 独立保护拒绝重命名；选择保持原件,回收站、剪切、粘贴及系统撤销；保护原始文件
+BM05,浏览管理,相册、序列组、关键照片、语音留言,partial,研究03/04,check-albums.ps1 实际跨目录虚拟相册、两张RAW重启恢复,原厂收藏夹、序列、叠片、语音记录仍缺
+AF01,元数据,标准 EXIF、机身镜头拍摄信息,partial,研究04/05,check-z30.ps1；check-metadata-export.ps1真实GUI JPEG/TIFF16八项白名单往返保留；原始RAW哈希不变,其他机型标准字段、原厂专用字段及更多元数据
+AF02,元数据,真实 AFInfo2 对焦、旋转裁切映射,partial,用户2048参考；研究05,check-editor-focus.ps1 实际原厂AFInfo2 Z30；check-editor-geometry.ps1 真实对焦中心与透视径向坐标映射,各机型不同AFInfo2版本、AF阵列与原厂全部状态
+AF03,元数据,XMP/IPTC 本地读写、预设,partial,研究03/04；官方元数据,xmp::tests; check-utilities.ps1 真实GUI独立副本保留未知字节字段/属性/语言,17个标准字段；复杂多值原有结构拒绝更改，完整扩展/预设/嵌入和互通待证
+AF04,元数据,GPS、方向、声音、视频信息,partial,研究03/04,check-local-location-video.ps1真实GUI合成GPS显式披露、正负经纬度正确；MP4视频时长尺寸读取,真实机型GPS、完整连拍和Nikon MakerNote/视频元数据；本机不默认导出GPS
+ED01,编辑,高级优化校准外观/数值/精确次序,partial,研究05/06；原图,EDITOR_COMPONENTS.md,独立风格、值域及旁路；原厂效果不等
+ED02,编辑,原始/自动/多种白平衡预设、色温及灰点,partial,研究05,check-editor-advanced.ps1：独立3000K预设、组旁路和全尺寸输出,原厂各机型预设/灰点/机内色温与效果未一致
+ED03,编辑,曝光、范围、步进、回退组,partial,研究05,check-gui-trial.ps1; tests,0±EV独立算法，原厂色调未一致
+ED04,编辑,动态D-Lighting,partial,研究05,check-editor-local.ps1：独立动态范围实际写入及RGB16导出,独立明暗部提升/压缩，不是原厂 D-Lighting
+ED05,编辑,亮度/阴影/亮部/饱和度、去雾,partial,研究05,render tests; check-gui-trial.ps1,独立算子与原厂色彩未匹配
+ED06,编辑,色阶和 RGB/各色任意点曲线、开关,partial,研究05 CURVE-001,check-editor-advanced.ps1：两条自由曲线节点实际持久化及RGB16导出,任意节点最多8、独立线性插值；原厂样条与交互精确未验
+ED07,编辑,LCH 色明度/色度/色相、颜色增强,partial,研究05,独立 CIE Lab/LCh 真浮点变换；check-editor-geometry.ps1,原厂 LCH 曲线精确算法及控制外观/交互
+ED08,编辑,人像增强、皮肤柔化/色调,partial,研究05,独立肤色范围平滑与色调；check-editor-geometry.ps1,人脸识别、原厂肖像算法/参数未验证
+ED09,编辑,锐化、清晰度、降噪、颗粒,partial,研究05,check-editor-local.ps1：独立颗粒及种子，重复全尺寸导出逐像素零差自身,原厂颗粒模型/预览与全尺寸尺度差异待验
+ED10,编辑,修复画笔/局部控制点,partial,研究05；local-point-after-restart,check-editor-local.ps1 8局部控制点；check-editor-geometry.ps1 8独立克隆修复斑点,原厂 U Point、智能修补及精准行为/计算仍未匹配
+ED11,编辑,自由裁切、尺寸、比例、开关/重选,partial,研究05 CROP-001,check-editor-local.ps1 1:1比例、旁路后保留矩形并恢复原尺寸；check-gui-trial.ps1,原厂完整自由裁剪/精确像素边界与交互未一致
+ED12,编辑,矫正、旋转、无图像区域、透视,partial,研究05,check-editor-focus.ps1；check-editor-geometry.ps1 手动投影、旋转、径向校准真实生效,原厂自动水平/透视、边缘状态及计算
+ED13,编辑,镜头、相机、暗角、失真与色差,partial,研究05/06,check-editor-geometry.ps1 独立手动畸变、暗角和透视；真实焦点映射,原厂自动镜头校准数据库、像差、镜头和机型参数
+ED14,编辑,负片转换,partial,研究05/计划,check-editor-local.ps1 独立负片：真实GUI设置和RGB16输出,原厂负片基色、相机配置、色彩校准未复现
+ED15,编辑,变更记录、历史、保存后可逆,partial,研究07,原始文件不动；check-editor-advanced.ps1；独立具名版本重启恢复，焦点训练与撤销重做,原厂历史浏览、版本互通与嵌入记录
+ED16,编辑,复制调整、单/多选与NKA预设,partial,研究05 BATCH-001,check-albums.ps1 实际多选粘贴+.75EV且保留星标及标签保护；check-gui-trial.ps1,Nikon NKA 互通、选定参数和原厂预设
+RA01,显影,嵌入预览而非伪 RAW、真实16位渲染,partial,研究05/08,check-z30.ps1; check-gui-trial.ps1,独立 Z30 RAW 路径，更多规格未验
+RA02,显影,全部支持机型/全部NEF、NRW有效规格,blocked-evidence,官方1.11机型支持表；PLAN,仅 Z30 样片 10 张,缺各机型各规格真实未改样片及原厂参考输出
+RA03,显影,HDR、HLG、PQ 与灵活色彩 FC,blocked-evidence,研究05/06；官方格式,HDR按钮禁用,缺真实样片、公开或授权算法；不伪造原厂
+RA04,显影,原厂优化校准色彩、传感器和独立引擎,blocked-authorization,研究06；Nikon SDK条款；PLAN,docs/ENGINE_PROVIDER.md; 未注册外部引擎,只有独立算法及公开资料；须合法算法许可或可重复外部对照
+RA05,显影,原尺寸RGB16逐像素完全一致,blocked-evidence,PLAN 0差正式门槛,原厂双EV最终回归：0 EV 20668416/20668416像素不同(max56996)，+1 EV 20668413(max61628)；独立两次自一致不是原厂一致,获得合法原厂显影/ICC与各机型参照；形式门槛失败
+RA06,显影,像素位移合并生成NEFX、缺帧及输入组,blocked-evidence,原厂官方53；研究03,无真实序列,支持机型真实像素位移序列与公开格式/参照缺
+SV01,保存/互通,独立配方、冲突与原片保留,partial,研究07,recipe tests; check-gui-trial.ps1,独立锁及原子写、重启验证；跨文件迁移未完整
+SV02,保存/互通,NKSC_PARAM 初读取/部分参数,partial,研究07,nikon tests,独立读取少数字段；未知字段、写回、版本差异未授权验证
+SV03,保存/互通,首次两模式选择、原厂双向同步冲突,blocked-authorization,PLAN；研究07；SDK许可,独立模式仅；没有原厂写入,未公开格式、需合法无损读写规范及原厂往返证据
+SV04,保存/互通,RAW内嵌/普通格式保存、Original备份,blocked-evidence,PLAN；官方76,原片不会写入,缺公开安全写入格式、真实副本两端往返
+SV05,保存/互通,另存为、文件移动时配方/附属文件跟随,partial,研究07/计划,独立配方、XMP及具名版本随复制/改名；check-utilities.ps1 与单元测试；原厂侧车存在时拒绝改名,原厂全部独立记录迁移，硬件文件系统故障与双向互通
+EX01,导出,JPEG、TIFF16、尺寸、LZW、ICC与批量,partial,研究08,check-gui-trial.ps1 RGB16/LZW/ICC；check-metadata-export.ps1 实际两种格式可选标准EXIF，底层41个测试,原厂ICC与原厂像素不一致；原厂完整元数据及色彩管理
+EX02,导出,TIFF8及JPEG质量、长短边、目的地,partial,研究08,check-preferences-export.ps1 TIFF8 2667×2000/压缩1；check-metadata-export.ps1 JPEG与TIFF16可选标准EXIF,完整原厂选项、色彩转换、HEIF及更多标签
+EX03,导出,HEIF HLG/PQ、元数据移除/保留,blocked-evidence,研究08,无,合法编码器、HDR样片及检查器
+EX04,导出,导出命名、递归、失败取消和重试,partial,研究08,check-gui-trial.ps1；check-preferences-export.ps1 高级独立路径与前缀、无覆盖,原厂递归、取消、更多模板和故障恢复未齐全
+IO01,独立入口,传输照片/设备导入,partial,研究03/08；官方File,ingest tests; check-utilities.ps1 实机2复制/1冲突/0错误且hash不变,独立目录复制实测；相机直接设备、传输自动规则及取消待验证
+IO02,独立入口,幻灯片/间隔/循环/键鼠退出,partial,研究03；官方图像菜单,check-utilities.ps1 实机开始/暂停/继续/定时全屏/退出,独立实机；原厂全部设置、转场、多选播放语义待对照
+IO03,独立入口,页面设置/打印预览/打印,partial,研究03；官方打印,printing tests; check-utilities.ps1 实机两张A4 PDF,PDF预览/输出真实；系统纸质打印、页码/文字配置和原厂色彩未验证
+IO04,独立入口,打开方式/资源管理器/外部编辑,partial,研究03,菜单及顶部打开资源管理器入口；未进行真实第三方应用启动,外部应用、系统关联、相机链路和错误流程尚未证
+IO05,独立入口,优化校准工具/远控/传输后自动应用,blocked-evidence,研究03；官方File,无,对应硬件、外部应用及安全验证缺
+IO06,独立入口,编辑视频/AF降噪/语音留言,partial,研究03；官方Image,check-local-location-video.ps1实际H264元数据GUI：2.000秒320×240；系统播放器显式入口未实际外启,内置视频播放与剪辑、原厂AF视频和机型专用文件、真实各格式参照
+PF01,性能,30次冷/热启动、预览、滑动、导出统计,partial,研究09；PLAN,nefkon-lab bench 30 Z30：prepare p50=351.526/p95=405.211ms，cached preview p50=72.776/p95=74.990ms，cached RGB16 p50=655.706/p95=682.804ms,未测 GUI 端到端、真实冷缓存、显存/内存峰值、千张目录及全尺寸编码；不能作原厂性能一致结论
+PF02,性能,Arc/RTX4060/CPU路径、GPU像素验收,blocked-evidence,PLAN,CPU独立+WGPU画布；无完整GPU对照,独立驱动环境与适用机型基准
+PF03,可靠性,导入/保存/重名/写保护/异常退出,partial,PLAN；研究07/08,配方冲突、独立导出临时文件不覆写、导入冲突、XMP另存、复制改名、首选项重启测试,系统写满/断电/应用崩溃恢复、原厂两端互通未覆盖
+PK01,发布,Windows安装、升级、回退、干净电脑,partial,PLAN,portable-trial-20261224-final/nefkon.exe 真正独立目录启动并通过两项GUI回归，SHA256与链接产物一致,独立便携验收、完整许可证与notice、签名/正式安装器及原厂严格门槛
+PK02,正式门槛,全部适用项证据、零差与双向同步,blocked-evidence,PLAN,状态矩阵与当前显著缺口,任何partial/missing/blocked均不允许正式发布

@@ -4,18 +4,309 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Copy, Default, PartialEq, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LocalPoint {
+    pub active: bool,
+    pub position: [f32; 2],
+    pub radius: f32,
+    pub ev: f32,
+    pub saturation: f32,
+}
+#[derive(Clone, Copy, Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FreeCurve {
+    pub active: bool,
+    pub count: u8,
+    pub nodes: [[f32; 2]; 8],
+}
+impl FreeCurve {
+    pub fn valid(&self) -> bool {
+        if self.count > 8 {
+            return false;
+        }
+        let n = &self.nodes[..self.count as usize];
+        n.iter()
+            .all(|[x, y]| (0.005..=0.995).contains(x) && (0.0..=1.).contains(y))
+            && n.windows(2).all(|w| w[1][0] - w[0][0] >= 0.0049)
+    }
+    pub fn insert(&mut self, node: [f32; 2]) -> Option<usize> {
+        if self.count >= 8 || !(0.005..=0.995).contains(&node[0]) || !(0.0..=1.).contains(&node[1])
+        {
+            return None;
+        }
+        let n = self.count as usize;
+        let i = self.nodes[..n].partition_point(|p| p[0] < node[0]);
+        if (i > 0 && node[0] - self.nodes[i - 1][0] < 0.005)
+            || (i < n && self.nodes[i][0] - node[0] < 0.005)
+        {
+            return None;
+        }
+        self.nodes.copy_within(i..n, i + 1);
+        self.nodes[i] = node;
+        self.count += 1;
+        Some(i)
+    }
+    pub fn move_node(&mut self, i: usize, node: [f32; 2]) {
+        if i >= self.count as usize {
+            return;
+        }
+        let lo = if i == 0 {
+            0.005
+        } else {
+            self.nodes[i - 1][0] + 0.005
+        };
+        let hi = if i + 1 == self.count as usize {
+            0.995
+        } else {
+            self.nodes[i + 1][0] - 0.005
+        };
+        if lo <= hi {
+            self.nodes[i] = [node[0].clamp(lo, hi), node[1].clamp(0., 1.)];
+        }
+    }
+    pub fn remove(&mut self, i: usize) {
+        if i < self.count as usize {
+            let n = self.count as usize;
+            self.nodes.copy_within(i + 1..n, i);
+            self.nodes[n - 1] = [0.; 2];
+            self.count -= 1;
+        }
+    }
+}
+#[derive(Clone, Copy, Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClonePatch {
+    pub active: bool,
+    pub source: [f32; 2],
+    pub target: [f32; 2],
+    pub radius: f32,
+}
+#[derive(Clone, Copy, Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Edits {
     pub rating: u8,
     pub red: bool,
+    pub protected: bool,
     pub ev: f32,
+    pub warmth: f32,
+    pub wb_preset: u8,
+    pub wb_kelvin: u16,
+    pub tint: f32,
+    pub mid: f32,
+    pub shadows: f32,
+    pub highlights: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub bypass: bool,
+    /// Individual independent panel bypass flags: optimization, white balance, exposure.
+    pub disabled_groups: u8,
+    /// Independent styles: 0 original, 1 soft, 2 vivid-style, 3 monochrome.
+    pub style: u8,
+    pub brightness: f32,
+    pub dehaze: f32,
+    pub hue: f32,
+    pub color_boost: f32,
+    pub lch: [f32; 3],
+    pub skin_softness: f32,
+    pub skin_tone: f32,
+    pub patches: [ClonePatch; 8],
+    pub denoise: f32,
+    pub sharpness: f32,
+    pub quick_sharp: f32,
+    pub mid_sharp: f32,
+    pub clarity: f32,
+    pub dynamic_tone: f32,
+    pub grain: f32,
+    pub grain_seed: u32,
+    pub negative: bool,
+    pub local: [LocalPoint; 8],
+    pub turns: u8,
+    pub straighten: f32,
+    pub perspective: [f32; 2],
+    pub distortion: f32,
+    pub vignette: f32,
+    /// Black/white insets and RGB/master point deltas at 25/50/75%.
+    pub levels: [f32; 2],
+    /// Signed independent black and white endpoint controls, normalized -1..=1.
+    pub tone_ends: [f32; 2],
+    pub curves: [[f32; 3]; 4],
+    pub free_curves: [FreeCurve; 4],
+    /// Fractional left/top/right/bottom insets in display orientation.
+    pub crop: [f32; 4],
+}
+impl Edits {
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.rating > 5
+            || !(-5.0..=5.0).contains(&self.ev)
+            || [
+                self.warmth,
+                self.tint,
+                self.mid,
+                self.shadows,
+                self.highlights,
+                self.contrast,
+                self.saturation,
+                self.brightness,
+                self.dehaze,
+                self.color_boost,
+                self.denoise,
+                self.clarity,
+                self.quick_sharp,
+                self.mid_sharp,
+            ]
+            .iter()
+            .any(|v| !(-1.0..=1.0).contains(v))
+            || !(-1.0..=3.0).contains(&self.sharpness)
+            || self.tone_ends.iter().any(|v| !(-1.0..=1.0).contains(v))
+            || self.disabled_groups & !63 != 0
+            || !(0.0..=1.).contains(&self.dynamic_tone)
+            || !(0.0..=1.).contains(&self.grain)
+            || self.local.iter().any(|p| {
+                p.active
+                    && (!p.position.iter().all(|v| (0.0..=1.).contains(v))
+                        || !(0.01..=0.5).contains(&p.radius)
+                        || !(-3.0..=3.).contains(&p.ev)
+                        || !(-1.0..=1.).contains(&p.saturation))
+            })
+            || self.lch.iter().any(|v| !(-1.0..=1.).contains(v))
+            || !(0.0..=1.).contains(&self.skin_softness)
+            || !(-1.0..=1.).contains(&self.skin_tone)
+            || self.patches.iter().any(|p| {
+                p.active
+                    && (!p
+                        .source
+                        .iter()
+                        .chain(p.target.iter())
+                        .all(|v| (0.0..=1.).contains(v))
+                        || !(0.01..=0.25).contains(&p.radius))
+            })
+            || self.wb_preset > 7
+            || (self.wb_kelvin != 0 && !(2500..=10000).contains(&self.wb_kelvin))
+            || self.free_curves.iter().any(|c| !c.valid())
+            || self.style > 3
+            || self.turns > 3
+            || !(-180.0..=180.).contains(&self.hue)
+            || !(-15.0..=15.).contains(&self.straighten)
+            || self.perspective.iter().any(|v| !(-1.0..=1.).contains(v))
+            || !(-1.0..=1.).contains(&self.distortion)
+            || !(-1.0..=1.).contains(&self.vignette)
+            || self.levels.iter().any(|v| !(0.0..=0.49).contains(v))
+            || self
+                .curves
+                .iter()
+                .flatten()
+                .any(|v| !(-0.25..=0.25).contains(v))
+            || self.crop.iter().any(|v| !(0.0..=0.95).contains(v))
+            || self.crop[0] + self.crop[2] > 0.96
+            || self.crop[1] + self.crop[3] > 0.96
+        {
+            return Err("invalid or out-of-range adjustment".into());
+        }
+        Ok(())
+    }
+    pub fn effective(&self) -> Self {
+        if self.bypass {
+            Self {
+                rating: self.rating,
+                red: self.red,
+                protected: self.protected,
+                ..Default::default()
+            }
+        } else {
+            let mut e = *self;
+            if e.disabled_groups & 1 != 0 {
+                e.style = 0;
+                e.quick_sharp = 0.;
+                e.sharpness = 0.;
+                e.mid_sharp = 0.;
+                e.clarity = 0.;
+                e.contrast = 0.;
+                e.highlights = 0.;
+                e.shadows = 0.;
+                e.tone_ends = [0.; 2];
+            }
+            if e.disabled_groups & 2 != 0 {
+                e.warmth = 0.;
+                e.tint = 0.;
+                e.wb_kelvin = 0;
+                e.wb_preset = 0;
+            }
+            if e.disabled_groups & 4 != 0 {
+                e.ev = 0.;
+            }
+            if e.disabled_groups & 8 != 0 {
+                e.curves = [[0.; 3]; 4];
+                e.free_curves = [FreeCurve::default(); 4];
+            }
+            if e.disabled_groups & 16 != 0 {
+                e.crop = [0.; 4];
+            }
+            if e.disabled_groups & 32 != 0 {
+                e.local = [LocalPoint::default(); 8];
+            }
+            e.disabled_groups = 0;
+            e
+        }
+    }
+    pub fn appearance(&self) -> Self {
+        Self {
+            rating: 0,
+            red: false,
+            protected: false,
+            ..*self
+        }
+    }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum FileFormat {
+    #[default]
+    All,
+    Raw,
+    Jpeg,
+    Tiff,
+    Png,
+}
+impl FileFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部格式",
+            Self::Raw => "NEF / NRW",
+            Self::Jpeg => "JPEG",
+            Self::Tiff => "TIFF",
+            Self::Png => "PNG",
+        }
+    }
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Sort {
+    #[default]
+    NameAsc,
+    NameDesc,
+    Newest,
+    Oldest,
+    Rating,
+}
+impl Sort {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NameAsc => "文件名升序",
+            Self::NameDesc => "文件名降序",
+            Self::Newest => "修改时间降序",
+            Self::Oldest => "修改时间升序",
+            Self::Rating => "评级降序",
+        }
+    }
+}
 #[derive(Clone, Default)]
 pub struct Filter {
     pub pair: bool,
     pub red: bool,
     pub stars: Option<u8>,
+    pub format: FileFormat,
+    pub search: String,
+    pub sort: Sort,
 }
 
 #[derive(Debug, PartialEq)]
@@ -32,7 +323,7 @@ pub fn scan(dir: &Path) -> Result<Vec<PathBuf>> {
             continue;
         }
         let path = entry.path();
-        if is_raw(&path) || is_jpeg(&path) || has_extension(&path, &["tiff", "tif"]) {
+        if is_raw(&path) || is_jpeg(&path) || has_extension(&path, &["tiff", "tif", "png"]) {
             files.push(path);
         }
     }
@@ -50,7 +341,7 @@ fn is_jpeg(path: &Path) -> bool {
 pub fn visible(files: &[PathBuf], edits: &HashMap<PathBuf, Edits>, filter: &Filter) -> Vec<Item> {
     // Only merge unambiguous pairs within a single folder. Keep both identities.
     let mut groups = HashMap::<_, (Vec<&PathBuf>, Vec<&PathBuf>)>::new();
-    if filter.pair {
+    if filter.pair && filter.format != FileFormat::Jpeg {
         for file in files {
             if let Some(stem) = file.file_stem() {
                 let pair = groups
@@ -72,10 +363,28 @@ pub fn visible(files: &[PathBuf], edits: &HashMap<PathBuf, Edits>, filter: &Filt
             hidden.insert(*jpg);
         }
     }
-    files
+    let query = filter.search.trim().to_lowercase();
+    let mut result: Vec<Item> = files
         .iter()
         .filter(|file| !hidden.contains(*file))
         .filter_map(|file| {
+            let match_type = match filter.format {
+                FileFormat::All => true,
+                FileFormat::Raw => is_raw(file),
+                FileFormat::Jpeg => is_jpeg(file),
+                FileFormat::Tiff => has_extension(file, &["tif", "tiff"]),
+                FileFormat::Png => has_extension(file, &["png"]),
+            };
+            if !match_type
+                || !file
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .contains(&query)
+            {
+                return None;
+            }
             let e = edits.get(file).copied().unwrap_or_default();
             if filter.red && !e.red || filter.stars.is_some_and(|s| s != e.rating) {
                 return None;
@@ -85,7 +394,37 @@ pub fn visible(files: &[PathBuf], edits: &HashMap<PathBuf, Edits>, filter: &Filt
                 jpeg: matches.get(file).map(|p| (*p).clone()),
             })
         })
-        .collect()
+        .collect();
+    let name_key = |i: &Item| {
+        i.path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase()
+    };
+    match filter.sort {
+        Sort::NameAsc => result.sort_by_key(name_key),
+        Sort::NameDesc => result.sort_by_key(|i| std::cmp::Reverse(name_key(i))),
+        Sort::Rating => result.sort_by_key(|i| {
+            (
+                std::cmp::Reverse(edits.get(&i.path).map(|e| e.rating).unwrap_or(0)),
+                name_key(i),
+            )
+        }),
+        Sort::Newest => result.sort_by_cached_key(|i| {
+            (
+                std::cmp::Reverse(std::fs::metadata(&i.path).and_then(|m| m.modified()).ok()),
+                name_key(i),
+            )
+        }),
+        Sort::Oldest => result.sort_by_cached_key(|i| {
+            (
+                std::fs::metadata(&i.path).and_then(|m| m.modified()).ok(),
+                name_key(i),
+            )
+        }),
+    }
+    result
 }
 
 #[cfg(test)]
@@ -112,7 +451,7 @@ mod tests {
                 Edits {
                     red: true,
                     rating: 3,
-                    ev: 0.,
+                    ..Default::default()
                 },
             ),
         ]);
@@ -128,6 +467,32 @@ mod tests {
         let keep = visible(&paths, &edits, &f);
         assert_eq!(keep.len(), 1);
         assert_eq!(keep[0].path, Path::new("4345.NEF"));
+    }
+    #[test]
+    fn filter_format_search_and_sort() {
+        let files: Vec<PathBuf> = ["A.NEF", "A.JPG", "B.PNG", "C.jpg"]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        let e = HashMap::new();
+        let f = Filter {
+            pair: true,
+            format: FileFormat::Jpeg,
+            sort: Sort::NameDesc,
+            ..Default::default()
+        };
+        assert_eq!(
+            visible(&files, &e, &f)
+                .iter()
+                .map(|i| i.path.to_string_lossy().to_string())
+                .collect::<Vec<_>>(),
+            ["C.jpg", "A.JPG"]
+        );
+        let f = Filter {
+            search: "a".into(),
+            ..f
+        };
+        assert_eq!(visible(&files, &e, &f).len(), 1);
     }
     #[test]
     fn no_ambiguous_merge() {

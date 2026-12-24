@@ -1,0 +1,263 @@
+//! Reversible photo/independent-record file operations with no-overwrite semantics.
+use crate::{Result, recipe};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+};
+pub fn validate_leaf(s: &str) -> Result<()> {
+    if s.is_empty()
+        || s == "."
+        || s == ".."
+        || s.ends_with(['.', ' '])
+        || s.chars()
+            .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+    {
+        return Err("invalid file/folder name".into());
+    }
+    let base = s
+        .split('.')
+        .next()
+        .unwrap_or(s)
+        .trim_end()
+        .to_ascii_uppercase();
+    if matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (base.len() == 4
+            && (base.starts_with("COM") || base.starts_with("LPT"))
+            && base.as_bytes()[3].is_ascii_digit())
+    {
+        return Err("reserved Windows name".into());
+    }
+    Ok(())
+}
+pub fn new_folder(parent: &Path, name: &str) -> Result<PathBuf> {
+    validate_leaf(name)?;
+    let p = parent.join(name);
+    fs::create_dir(&p)?;
+    Ok(p)
+}
+fn metadata(p: &Path) -> Result<PathBuf> {
+    let mut n = p.file_name().ok_or("missing photo name")?.to_owned();
+    n.push(".xmp");
+    Ok(p.parent()
+        .ok_or("missing parent")?
+        .join("NefKon Metadata")
+        .join(n))
+}
+fn files(source: &Path, target: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
+    if !fs::symlink_metadata(source)?.is_file() {
+        return Err("source must be regular photo file".into());
+    }
+    let root = source
+        .parent()
+        .ok_or("missing source directory")?
+        .canonicalize()?;
+    let mut pairs = vec![(source.to_owned(), target.to_owned())];
+    for (s, t) in [
+        (recipe::path_for(source)?, recipe::path_for(target)?),
+        (metadata(source)?, metadata(target)?),
+    ] {
+        if s.try_exists()? {
+            if !fs::symlink_metadata(&s)?.is_file() || !s.canonicalize()?.starts_with(&root) {
+                return Err("record is a link or outside photo directory".into());
+            }
+            pairs.push((s, t));
+        }
+    }
+    let source_versions = source
+        .parent()
+        .ok_or("missing source dir")?
+        .join("NefKon Versions")
+        .join(source.file_name().ok_or("missing name")?);
+    let target_versions = target
+        .parent()
+        .ok_or("missing target dir")?
+        .join("NefKon Versions")
+        .join(target.file_name().ok_or("missing name")?);
+    if source_versions.exists() {
+        if !source_versions.canonicalize()?.starts_with(&root) {
+            return Err("version folder redirects outside photo directory".into());
+        }
+        if target_versions.exists() {
+            return Err("target version directory already exists".into());
+        }
+        for e in fs::read_dir(&source_versions)? {
+            let e = e?;
+            if e.file_type()?.is_file() && e.path().extension().is_some_and(|v| v == "toml") {
+                pairs.push((e.path(), target_versions.join(e.file_name())));
+            } else {
+                return Err("unknown version directory entry; preserve original".into());
+            }
+        }
+    }
+    if pairs.iter().any(|(_, t)| t.exists()) {
+        return Err("target photo or independent record already exists".into());
+    }
+    Ok(pairs)
+}
+pub fn copy_photo(source: &Path, dest: &Path) -> Result<PathBuf> {
+    if !dest.is_dir() {
+        return Err("select existing target folder".into());
+    }
+    let root = dest.canonicalize()?;
+    let target = root.join(source.file_name().ok_or("missing filename")?);
+    let pairs = files(source, &target)?;
+    let mut completed = Vec::new();
+    for (s, t) in pairs {
+        let r = (|| -> Result<()> {
+            let parent = t.parent().ok_or("missing target parent")?;
+            fs::create_dir_all(parent)?;
+            if !parent.canonicalize()?.starts_with(&root) {
+                return Err("target records redirect outside selected folder".into());
+            }
+            let mut file = tempfile::NamedTempFile::new_in(parent)?;
+            std::io::copy(&mut File::open(&s)?, &mut file)?;
+            file.flush()?;
+            file.as_file().sync_all()?;
+            file.persist_noclobber(&t)?;
+            Ok(())
+        })();
+        if let Err(e) = r {
+            return Err(format!(
+                "copy failed after {} new files (existing copies retained): {e}",
+                completed.len()
+            )
+            .into());
+        }
+        completed.push(t);
+    }
+    Ok(target)
+}
+pub fn rename_photo(source: &Path, new_name: &str) -> Result<PathBuf> {
+    validate_leaf(new_name)?;
+    if recipe::load(source)?.1.is_some_and(|e| e.protected) {
+        return Err("photo has independent protection enabled".into());
+    }
+    let target = source.parent().ok_or("missing parent")?.join(new_name);
+    if source
+        .extension()
+        .map(|v| v.to_string_lossy().to_lowercase())
+        != target
+            .extension()
+            .map(|v| v.to_string_lossy().to_lowercase())
+    {
+        return Err("rename must retain original extension".into());
+    }
+    if let Some(p) = crate::nikon::sidecar_for(source)
+        && p.exists()
+    {
+        return Err(
+            "original Nikon sidecar exists; rename refused to preserve compatibility".into(),
+        );
+    }
+    let old_lock = recipe::path_for(source)?.with_extension("lock");
+    let lock = if old_lock.exists() {
+        let f = OpenOptions::new().read(true).write(true).open(&old_lock)?;
+        f.try_lock().map_err(|_| "independent recipe busy")?;
+        Some(f)
+    } else {
+        None
+    };
+    let pairs = files(source, &target)?;
+    // Atomic no-clobber hard links on the same filesystem. Do not fall back to unsafe overwrite.
+    let root = source
+        .parent()
+        .ok_or("missing photo directory")?
+        .canonicalize()?;
+    // Preflight every destination before linking any bytes, so directory errors cannot leave aliases.
+    for (_, t) in &pairs {
+        let parent = t.parent().ok_or("missing renamed record directory")?;
+        fs::create_dir_all(parent)?;
+        if !parent.canonicalize()?.starts_with(&root) {
+            return Err("rename record path redirects outside photo folder".into());
+        }
+    }
+    let mut made: Vec<&Path> = Vec::new();
+    for (s, t) in &pairs {
+        if let Err(e) = fs::hard_link(s, t) {
+            for p in made.iter().rev() {
+                let _ = fs::remove_file(p);
+            }
+            return Err(format!("rename cannot safely create target link: {e}").into());
+        }
+        made.push(t);
+    }
+    // New links already hold every byte. If an unlink fails, keep new links and restore missing old links.
+    let mut removed: Vec<(&Path, &Path)> = Vec::new();
+    for (s, t) in &pairs {
+        if let Err(e) = fs::remove_file(s) {
+            let mut restored = true;
+            for (old, new) in removed.iter().rev() {
+                restored &= fs::hard_link(new, old).is_ok();
+            }
+            if restored {
+                for dest in made.iter().rev() {
+                    let _ = fs::remove_file(dest);
+                }
+            }
+            return Err(format!(
+                "rename incomplete; data preserved in linked paths; restoration {restored}: {e}"
+            )
+            .into());
+        }
+        removed.push((s, t));
+    }
+    drop(lock);
+    Ok(target)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn safe_new_copy_rename_records() {
+        let d = tempfile::tempdir().unwrap();
+        let from = new_folder(d.path(), "source").unwrap();
+        let to = new_folder(d.path(), "target").unwrap();
+        assert!(new_folder(d.path(), "CON").is_err());
+        assert!(new_folder(d.path(), "source").is_err());
+        let old = from.join("a.NEF");
+        fs::write(&old, b"original").unwrap();
+        let side = recipe::path_for(&old).unwrap();
+        fs::create_dir_all(side.parent().unwrap()).unwrap();
+        let (snap, _) = recipe::load(&old).unwrap();
+        recipe::save(
+            &old,
+            &snap,
+            crate::catalog::Edits {
+                ev: 0.5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let recipe_bytes = fs::read(&side).unwrap();
+        let x = metadata(&old).unwrap();
+        fs::create_dir_all(x.parent().unwrap()).unwrap();
+        fs::write(&x, b"metadata").unwrap();
+        let copied = copy_photo(&old, &to).unwrap();
+        assert_eq!(fs::read(&copied).unwrap(), b"original");
+        assert_eq!(
+            fs::read(recipe::path_for(&copied).unwrap()).unwrap(),
+            recipe_bytes
+        );
+        assert_eq!(fs::read(metadata(&copied).unwrap()).unwrap(), b"metadata");
+        assert!(copy_photo(&old, &to).is_err());
+        assert_eq!(fs::read(&old).unwrap(), b"original");
+        assert!(rename_photo(&copied, "bad.jpg").is_err());
+        let (snap, old_edit) = recipe::load(&copied).unwrap();
+        let mut edit = old_edit.unwrap();
+        edit.protected = true;
+        let snap = recipe::save(&copied, &snap, edit).unwrap();
+        assert!(rename_photo(&copied, "protected.NEF").is_err());
+        edit.protected = false;
+        recipe::save(&copied, &snap, edit).unwrap();
+        let target = rename_photo(&copied, "renamed.NEF").unwrap();
+        assert!(!copied.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        assert_eq!(
+            fs::read(recipe::path_for(&target).unwrap()).unwrap(),
+            recipe_bytes
+        );
+        assert_eq!(fs::read(metadata(&target).unwrap()).unwrap(), b"metadata");
+        assert!(old.exists());
+    }
+}

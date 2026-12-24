@@ -24,3 +24,6 @@
 | [darktable camera-support](https://github.com/darktable-org/camera-support) 与 [img2nef](https://github.com/horshack-dpreview/img2nef) | 机型清单生成与合成 NEF 测试 | 合成图只定位算法差异，机型验收需要真实 RAW。 |
 
 外部项目列入对照清单不代表其代码或素材已引入。引入新依赖前登记版本、许可证、来源和可复现测试。第三方预设、镜头数据库、色彩配置及相机样本各自核验。没有项目级授权时保留外部链接。
+
+### 本轮实际使用的公开规格
+[ExifTool Nikon AFInfo2V0300 字段表](https://exiftool.org/TagNames/Nikon.html#AFInfo2V0300) 给出了 AF 记录的参考画幅、中心坐标和区域宽高。此版只读已识别的明文字段，不使用 ExifTool 二进制或拷贝其实现；用本机 Z30 的 10 个 NEF 和方向映射测试核对。它解决的是元数据定位，不是工坊的色彩显影一致性。

@@ -1,5 +1,11 @@
 use eframe::egui::{ColorImage, Context};
-use nefkon_core::{Result, decode, output, render};
+use nefkon_core::{
+    Result,
+    catalog::Edits,
+    decode,
+    engine::{self, Mode, Quality, Registry},
+    output, render,
+};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -13,24 +19,34 @@ use std::{
 pub struct Request {
     pub id: u64,
     pub path: PathBuf,
-    pub ev: f32,
+    pub edit: Edits,
     pub embedded: bool,
+    pub full_pixels: bool,
+    pub mode: Mode,
 }
 
 pub enum Event {
-    Preview(u64, ColorImage, String),
+    Preview(u64, ColorImage, String, Box<Edits>),
     Failed(u64, String),
     Thumb(PathBuf, ColorImage),
+    Progress(String),
     Export(String),
+    Comparison(u64, std::result::Result<(ColorImage, String), String>),
 }
 
+enum Delivery {
+    Single(PathBuf, Box<Edits>, PathBuf, Option<u32>, Mode),
+    Batch(Vec<(PathBuf, Edits)>, &'static str, Option<u32>, Mode),
+}
 pub struct Jobs {
     pub events: Receiver<Event>,
     pub generation: Arc<AtomicU64>,
     pub preview: Sender<Request>,
+    pub comparison: Sender<Request>,
     thumbs: Sender<(u64, PathBuf)>,
     folder: Arc<AtomicU64>,
-    export: Sender<(PathBuf, f32, PathBuf)>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    export: Sender<Delivery>,
 }
 
 fn publish(ctx: &Context, tx: &Sender<Event>, event: Event) {
@@ -47,8 +63,10 @@ fn to_color(image: &image::DynamicImage) -> ColorImage {
 #[derive(Default)]
 struct Cache {
     file: PathBuf,
-    data: Option<render::LinearRgb>,
+    data: Option<Box<dyn engine::Prepared>>,
+    provider: Option<&'static str>,
     info: String,
+    full_pixels: bool,
 }
 
 impl Cache {
@@ -58,9 +76,20 @@ impl Cache {
         tx: &Sender<Event>,
         ctx: &Context,
         active: &AtomicU64,
+        engines: &Registry,
     ) -> Result<()> {
         let raw = decode::is_raw(&r.path);
-        if r.path != self.file || !raw || r.embedded {
+        let choice = if raw && !r.embedded {
+            Some(engines.select(r.mode, &r.path, &r.edit)?)
+        } else {
+            None
+        };
+        if r.path != self.file
+            || !raw
+            || r.embedded
+            || r.full_pixels != self.full_pixels
+            || choice.as_ref().map(|c| c.source.provider) != self.provider
+        {
             self.data = None;
             self.file = PathBuf::new();
             let embedded = decode::preview(&r.path);
@@ -74,7 +103,27 @@ impl Cache {
                     publish(
                         ctx,
                         tx,
-                        Event::Preview(r.id, to_color(&img.thumbnail(2048, 2048)), info),
+                        Event::Preview(
+                            r.id,
+                            {
+                                let max =
+                                    ctx.input(|i| i.raw.max_texture_side.unwrap_or(8192)) as u32;
+                                if r.full_pixels && img.width().max(img.height()) <= max {
+                                    to_color(&img)
+                                } else {
+                                    to_color(&img.thumbnail(2048.min(max), 2048.min(max)))
+                                }
+                            },
+                            if r.full_pixels
+                                && img.width().max(img.height())
+                                    <= ctx.input(|i| i.raw.max_texture_side.unwrap_or(8192)) as u32
+                            {
+                                format!("{info} [原尺寸纹理]")
+                            } else {
+                                info
+                            },
+                            Box::default(),
+                        ),
                     );
                 }
                 Err(e) if !raw || r.embedded => return Err(e),
@@ -83,54 +132,113 @@ impl Cache {
             if !raw || r.embedded || active.load(Ordering::Acquire) != r.id {
                 return Ok(());
             }
-            let sensor = decode::sensor(&r.path)?;
+            let Some(c) = &choice else { return Ok(()) };
+            let prepared = c.prepare(
+                &r.path,
+                if r.full_pixels {
+                    Quality::Full
+                } else {
+                    Quality::Preview(2048)
+                },
+            )?;
             if active.load(Ordering::Acquire) != r.id {
                 return Ok(());
             }
-            let bits = decode::sensor_tags(&r.path)
-                .map(|(v, _)| format!("{v} bit"))
-                .unwrap_or_default();
-            self.info = format!(
-                "{}   {} × {}   {bits}",
-                sensor.clean_model, sensor.width, sensor.height
-            );
-            self.data = Some(render::develop(&sensor)?.preview(2048));
+            self.info = prepared.description().to_owned();
+            self.provider = Some(c.source.provider);
+            self.data = Some(prepared);
             self.file = r.path.clone();
+            self.full_pixels = r.full_pixels;
         }
         if let Some(data) = &self.data
             && active.load(Ordering::Acquire) == r.id
         {
-            let rgb = data.render(r.ev)?;
-            let info = format!("RAW 显影 · 实验    {}    {:+.2} EV", self.info, r.ev);
+            let rgb = data.render(&r.edit)?;
+            let source = choice
+                .as_ref()
+                .map(|c| c.source.label())
+                .unwrap_or_default();
+            let limit = ctx.input(|i| i.raw.max_texture_side.unwrap_or(8192)) as u32;
+            let ready = r.full_pixels && rgb.width().max(rgb.height()) <= limit;
+            let info = format!(
+                "RAW 显影 · 实验    {}    {:+.2} EV   [{source}]{}",
+                self.info,
+                r.edit.effective().ev,
+                if ready {
+                    format!(" [原尺寸纹理] {}×{}", rgb.width(), rgb.height())
+                } else if r.full_pixels {
+                    " [原尺寸纹理受限制]".into()
+                } else {
+                    String::new()
+                }
+            );
             publish(
                 ctx,
                 tx,
-                Event::Preview(r.id, to_color(&image::DynamicImage::ImageRgb16(rgb)), info),
+                Event::Preview(
+                    r.id,
+                    {
+                        let img = image::DynamicImage::ImageRgb16(rgb);
+                        if img.width().max(img.height()) > limit {
+                            to_color(&img.thumbnail(limit, limit))
+                        } else {
+                            to_color(&img)
+                        }
+                    },
+                    info,
+                    Box::new(r.edit.effective()),
+                ),
             );
         }
         Ok(())
     }
 }
 
-fn save(source: &Path, ev: f32, dest: &Path) -> Result<()> {
-    let raw = decode::sensor(source)?;
-    let pixels = render::develop(&raw)?.render(ev)?;
+pub fn output_path(path: &Path, e: Edits, ext: &str) -> Result<PathBuf> {
+    let dir = path
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join("NefKon Exports");
+    std::fs::create_dir_all(&dir)?;
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let base = format!("{stem}_{:+.2}EV", e.effective().ev);
+    let mut out = dir.join(format!("{base}.{ext}"));
+    for i in 2.. {
+        if !out.try_exists()? {
+            break;
+        }
+        out = dir.join(format!("{base}_{i}.{ext}"));
+    }
+    Ok(out)
+}
+fn save(
+    source: &Path,
+    edit: Edits,
+    dest: &Path,
+    edge: Option<u32>,
+    mode: Mode,
+    engines: &Registry,
+) -> Result<String> {
+    let selected = engines.select(mode, source, &edit)?;
+    let pixels = selected.prepare(source, Quality::Full)?.render(&edit)?;
     let profile = std::env::var_os("WINDIR")
         .map(PathBuf::from)
         .map(|dir| dir.join("System32/spool/drivers/color/sRGB Color Space Profile.icm"))
         .map(std::fs::read)
         .transpose()?;
-    output::export(dest, pixels, profile)
+    output::export(dest, render::limit_edge(pixels, edge)?, profile)?;
+    Ok(selected.source.label())
 }
 
 impl Jobs {
-    pub fn start(context: &Context) -> Self {
+    pub fn start(context: &Context, engines: Registry) -> Self {
         let (send, events) = mpsc::channel();
         let (preview, requests) = mpsc::channel::<Request>();
         let generation = Arc::new(AtomicU64::new(0));
         let active = generation.clone();
         let ctx = context.clone();
         let tx = send.clone();
+        let preview_engines = engines.clone();
         thread::spawn(move || {
             let mut cache = Cache::default();
             for r in requests {
@@ -138,7 +246,7 @@ impl Jobs {
                     continue;
                 }
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    cache.display(&r, &tx, &ctx, &active)
+                    cache.display(&r, &tx, &ctx, &active, &preview_engines)
                 })) {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => publish(&ctx, &tx, Event::Failed(r.id, e.to_string())),
@@ -147,6 +255,41 @@ impl Jobs {
                         publish(&ctx, &tx, Event::Failed(r.id, "解码失败".into()));
                     }
                 }
+            }
+        });
+        let (comparison, compare_requests) = mpsc::channel::<Request>();
+        let compare_engines = engines.clone();
+        let tx = send.clone();
+        let ctx = context.clone();
+        thread::spawn(move || {
+            for r in compare_requests {
+                let result = std::panic::catch_unwind(|| -> Result<(ColorImage, String)> {
+                    if !decode::is_raw(&r.path) || r.embedded {
+                        let img = decode::preview(&r.path)?;
+                        return Ok((
+                            to_color(&img.thumbnail(2048, 2048)),
+                            if decode::is_raw(&r.path) {
+                                "内嵌预览"
+                            } else {
+                                "图像"
+                            }
+                            .into(),
+                        ));
+                    }
+                    let choice = compare_engines.select(r.mode, &r.path, &r.edit)?;
+                    let prepared = choice.prepare(&r.path, Quality::Preview(2048))?;
+                    let rendered = prepared.render(&r.edit)?;
+                    Ok((
+                        to_color(&image::DynamicImage::ImageRgb16(rendered)),
+                        choice.source.label(),
+                    ))
+                });
+                let value = match result {
+                    Ok(Ok(v)) => Ok(v),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(_) => Err("对比显影异常".into()),
+                };
+                publish(&ctx, &tx, Event::Comparison(r.id, value));
             }
         });
         let (thumbs, queue) = mpsc::channel::<(u64, PathBuf)>();
@@ -170,12 +313,81 @@ impl Jobs {
                 }
             }
         });
-        let (export, queue) = mpsc::channel::<(PathBuf, f32, PathBuf)>();
+        let (export, queue) = mpsc::channel::<Delivery>();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = cancel.clone();
         let ctx = context.clone();
         thread::spawn(move || {
-            for (path, ev, dest) in queue {
-                let message = match std::panic::catch_unwind(|| save(&path, ev, &dest)) {
-                    Ok(Ok(())) => format!("已导出 {:+.2} EV   {}", ev, dest.display()),
+            for job in queue {
+                let (path, edit, dest, edge, mode) = match job {
+                    Delivery::Single(path, edit, dest, edge, mode) => {
+                        (path, *edit, dest, edge, mode)
+                    }
+                    Delivery::Batch(items, ext, edge, mode) => {
+                        let total = items.len();
+                        let mut ok = 0;
+                        let mut fail = 0;
+                        let mut errors = Vec::new();
+                        let mut sources = std::collections::BTreeSet::new();
+                        for (n, (p, e)) in items.iter().enumerate() {
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            publish(
+                                &ctx,
+                                &send,
+                                Event::Progress(format!(
+                                    "批量导出 {}/{} · {}",
+                                    n + 1,
+                                    total,
+                                    p.file_name().unwrap_or_default().to_string_lossy()
+                                )),
+                            );
+                            let r = std::panic::catch_unwind(|| -> Result<String> {
+                                let out = output_path(p, *e, ext)?;
+                                save(p, *e, &out, edge, mode, &engines)
+                            });
+                            match r {
+                                Ok(Ok(source)) => {
+                                    ok += 1;
+                                    sources.insert(source);
+                                }
+                                result => {
+                                    fail += 1;
+                                    if errors.len() < 3 {
+                                        let why = match result {
+                                            Ok(Err(e)) => e.to_string(),
+                                            _ => "解码异常".into(),
+                                        };
+                                        errors.push(format!(
+                                            "{}: {why}",
+                                            p.file_name().unwrap_or_default().to_string_lossy()
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        publish(
+                            &ctx,
+                            &send,
+                            Event::Export(format!(
+                                "批量结束：成功 {ok}，失败 {fail}，未执行 {}。{} [{}]",
+                                total - ok - fail,
+                                errors.join("；"),
+                                sources.into_iter().collect::<Vec<_>>().join("; ")
+                            )),
+                        );
+                        continue;
+                    }
+                };
+                let message = match std::panic::catch_unwind(|| {
+                    save(&path, edit, &dest, edge, mode, &engines)
+                }) {
+                    Ok(Ok(source)) => format!(
+                        "已导出 {:+.2} EV   {}   [{source}]",
+                        edit.effective().ev,
+                        dest.display()
+                    ),
                     Ok(Err(e)) => format!("导出失败   {e}"),
                     Err(_) => "导出失败，解码异常".into(),
                 };
@@ -186,10 +398,25 @@ impl Jobs {
             events,
             generation,
             preview,
+            comparison,
             thumbs,
             folder,
+            cancel,
             export,
         }
+    }
+    pub fn batch(
+        &self,
+        items: Vec<(PathBuf, Edits)>,
+        ext: &'static str,
+        edge: Option<u32>,
+        mode: Mode,
+    ) {
+        self.cancel.store(false, Ordering::Release);
+        let _ = self.export.send(Delivery::Batch(items, ext, edge, mode));
+    }
+    pub fn cancel_batch(&self) {
+        self.cancel.store(true, Ordering::Release);
     }
     pub fn folder(&self, files: &[PathBuf]) {
         let id = self.folder.fetch_add(1, Ordering::AcqRel) + 1;
@@ -197,7 +424,9 @@ impl Jobs {
             let _ = self.thumbs.send((id, path.clone()));
         }
     }
-    pub fn export(&self, path: PathBuf, ev: f32, dest: PathBuf) {
-        let _ = self.export.send((path, ev, dest));
+    pub fn export(&self, path: PathBuf, edit: Edits, dest: PathBuf, edge: Option<u32>, mode: Mode) {
+        let _ = self
+            .export
+            .send(Delivery::Single(path, Box::new(edit), dest, edge, mode));
     }
 }

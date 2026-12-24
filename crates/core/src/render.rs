@@ -1,4 +1,4 @@
-use crate::{Result, Rgb16};
+use crate::{Result, Rgb16, catalog::Edits};
 use rawler::{
     RawImage,
     imgop::develop::{Intermediate, ProcessingStep, RawDevelop},
@@ -38,6 +38,520 @@ fn srgb(linear: f32) -> u16 {
     (encoded * 65535.0).round() as u16
 }
 
+/// Resize at delivery only; do not upscale or change the original recipe.
+pub fn limit_edge(img: Rgb16, edge: Option<u32>) -> Result<Rgb16> {
+    let Some(limit) = edge else { return Ok(img) };
+    if limit == 0 {
+        return Err("zero export size".into());
+    }
+    let (w, h) = img.dimensions();
+    let longest = w.max(h);
+    if longest <= limit {
+        return Ok(img);
+    }
+    let scale = |n: u32| {
+        ((u64::from(n) * u64::from(limit) + u64::from(longest / 2)) / u64::from(longest)).max(1)
+            as u32
+    };
+    Ok(image::imageops::resize(
+        &img,
+        scale(w),
+        scale(h),
+        image::imageops::FilterType::Lanczos3,
+    ))
+}
+/// Limit short or long edge at delivery, retaining aspect and never upscaling.
+pub fn limit_delivery(img: Rgb16, limit: Option<u32>, short: bool) -> Result<Rgb16> {
+    if !short {
+        return limit_edge(img, limit);
+    }
+    let Some(n) = limit else {
+        return Ok(img);
+    };
+    if n == 0 {
+        return Err("zero export size".into());
+    }
+    let (w, h) = img.dimensions();
+    let small = w.min(h);
+    if small <= n {
+        return Ok(img);
+    }
+    let scale = |v: u32| {
+        ((u64::from(v) * u64::from(n) + u64::from(small / 2)) / u64::from(small)).max(1) as u32
+    };
+    Ok(image::imageops::resize(
+        &img,
+        scale(w),
+        scale(h),
+        image::imageops::FilterType::Lanczos3,
+    ))
+}
+/// Independent display-referred tonal shaping. Not a Nikon curve or recovered sensor highlights.
+fn extra_tone(rgb: [u16; 3], e: &Edits) -> [u16; 3] {
+    if e.shadows == 0.
+        && e.highlights == 0.
+        && e.contrast == 0.
+        && e.saturation == 0.
+        && e.style == 0
+        && e.brightness == 0.
+        && e.dehaze == 0.
+        && e.hue == 0.
+        && e.color_boost == 0.
+        && e.dynamic_tone == 0.
+        && !e.negative
+    {
+        return rgb;
+    }
+    let shape = |c: u16| {
+        let x = c as f32 / 65535.;
+        let x = if e.negative { 1. - x } else { x };
+        let low = if x <= 0.5 { 4. * x * (1. - 2. * x) } else { 0. };
+        let h = 1. - x;
+        let high = if h <= 0.5 { 4. * h * (1. - 2. * h) } else { 0. };
+        let contrast = e.contrast
+            + match e.style {
+                1 => -0.16,
+                2 => 0.20,
+                _ => 0.,
+            };
+        let y = x
+            + 0.18 * (e.shadows * low + e.highlights * high)
+            + e.brightness * 0.20 * 4. * x * (1. - x)
+            + e.dynamic_tone * 0.18 * (low - high);
+        let y = if e.dehaze == 0. {
+            y
+        } else {
+            (y - e.dehaze * 0.07) / (1. - e.dehaze * 0.07)
+        };
+        ((y - 0.5) * (contrast * 0.65).exp2() + 0.5).clamp(0., 1.)
+    };
+    let [r, g, b] = rgb.map(shape);
+    let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let spread = r.max(g).max(b) - r.min(g).min(b);
+    let k = if e.style == 3 {
+        0.
+    } else {
+        1. + e.saturation
+            + e.color_boost * (1. - spread) * 0.5
+            + if e.style == 2 { 0.22 } else { 0. }
+    };
+    let mut out = [r, g, b].map(|x| (l + k * (x - l)).clamp(0., 1.));
+    if e.hue != 0. {
+        // Generic rotation in an opponent-color plane, not Nikon LCH.
+        let [r, g, b] = out;
+        let y = (r + g + b) / 3.;
+        let u = (r - g) * 0.70710677;
+        let v = (r + g - 2. * b) * 0.4082483;
+        let (s, c) = e.hue.to_radians().sin_cos();
+        let uu = c * u - s * v;
+        let vv = s * u + c * v;
+        out = [
+            y + uu * 0.70710677 + vv * 0.4082483,
+            y - uu * 0.70710677 + vv * 0.4082483,
+            y - vv * 0.8164966,
+        ];
+    }
+    out.map(|x| (x.clamp(0., 1.) * 65535.).round() as u16)
+}
+fn lch_adjust(rgb: [u16; 3], a: [f32; 3]) -> [u16; 3] {
+    if a == [0.; 3] {
+        return rgb;
+    }
+    let lin = |v: u16| {
+        let v = v as f32 / 65535.;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let [r, g, b] = rgb.map(lin);
+    let x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047;
+    let y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b;
+    let z = (0.0193339 * r + 0.119_192 * g + 0.9503041 * b) / 1.08883;
+    let f = |v: f32| {
+        if v > 0.008856451 {
+            v.cbrt()
+        } else {
+            (903.2963 * v + 16.) / 116.
+        }
+    };
+    let (fx, fy, fz) = (f(x), f(y), f(z));
+    let l = (116. * fy - 16. + a[0] * 25.).clamp(0., 100.);
+    let aa = 500. * (fx - fy);
+    let bb = 200. * (fy - fz);
+    let c = (aa * aa + bb * bb).sqrt() * (1. + a[1]);
+    let h = bb.atan2(aa) + a[2] * std::f32::consts::PI;
+    let (sin, cos) = h.sin_cos();
+    let fy = (l + 16.) / 116.;
+    let fx = fy + c * cos / 500.;
+    let fz = fy - c * sin / 200.;
+    let inv = |v: f32| {
+        if v * v * v > 0.008856451 {
+            v * v * v
+        } else {
+            (116. * v - 16.) / 903.2963
+        }
+    };
+    let x = 0.95047 * inv(fx);
+    let y = inv(fy);
+    let z = 1.08883 * inv(fz);
+    [
+        3.2404542 * x - 1.5371385 * y - 0.4985314 * z,
+        -0.969266 * x + 1.8760108 * y + 0.041556 * z,
+        0.0556434 * x - 0.2040259 * y + 1.0572252 * z,
+    ]
+    .map(srgb)
+}
+fn curve_value(x: f32, points: [f32; 3]) -> f32 {
+    let anchors = [0., 0.25 + points[0], 0.5 + points[1], 0.75 + points[2], 1.];
+    let u = x.clamp(0., 1.) * 4.;
+    let i = (u.floor() as usize).min(3);
+    let f = u - i as f32;
+    (anchors[i] * (1. - f) + anchors[i + 1] * f).clamp(0., 1.)
+}
+fn signed_endpoints(x: f32, ends: [f32; 2]) -> f32 {
+    let [black, white] = ends.map(|v| v * 0.24);
+    let a = (-black).max(0.);
+    let b = 1. - white.max(0.);
+    let low = black.max(0.);
+    let high = 1. + white.min(0.);
+    low + ((x - a) / (b - a)).clamp(0., 1.) * (high - low)
+}
+fn free_curve_value(x: f32, c: &crate::catalog::FreeCurve) -> f32 {
+    let mut prev = [0., 0.];
+    for p in c.nodes[..c.count as usize]
+        .iter()
+        .copied()
+        .chain([[1., 1.]])
+    {
+        if x <= p[0] {
+            let t = (x - prev[0]) / (p[0] - prev[0]);
+            return (prev[1] + t * (p[1] - prev[1])).clamp(0., 1.);
+        }
+        prev = p;
+    }
+    1.
+}
+fn curve_tables(e: &Edits) -> Option<[Vec<u16>; 4]> {
+    if e.levels == [0.; 2]
+        && e.tone_ends == [0.; 2]
+        && e.curves == [[0.; 3]; 4]
+        && !e.free_curves.iter().any(|c| c.active)
+    {
+        return None;
+    }
+    Some(std::array::from_fn(|i| {
+        (0..=65535u32)
+            .map(|j| {
+                let x = j as f32 / 65535.;
+                let y = if i == 0 {
+                    signed_endpoints(
+                        ((x - e.levels[0]) / (1. - e.levels[0] - e.levels[1])).clamp(0., 1.),
+                        e.tone_ends,
+                    )
+                } else {
+                    x
+                };
+                (if e.free_curves[i].active {
+                    free_curve_value(y, &e.free_curves[i])
+                } else {
+                    curve_value(y, e.curves[i])
+                } * 65535.)
+                    .round() as u16
+            })
+            .collect()
+    }))
+}
+fn detail(mut img: Rgb16, e: &Edits) -> Rgb16 {
+    for (sigma, amount, sharpen) in [
+        (1.25, e.denoise, false),
+        (1.25, e.sharpness, true),
+        (2.4, e.mid_sharp * 0.55, true),
+        (0.8, e.quick_sharp * 0.6, true),
+        (4.0, e.clarity * 0.55, true),
+    ] {
+        if amount == 0. {
+            continue;
+        }
+        let blur = image::imageops::blur(&img, sigma);
+        for (p, b) in img.pixels_mut().zip(blur.pixels()) {
+            for c in 0..3 {
+                let old = p[c] as f32;
+                let diffuse = b[c] as f32;
+                let v = if sharpen {
+                    old + amount * (old - diffuse)
+                } else {
+                    old + (diffuse - old) * amount.max(0.)
+                };
+                p[c] = v.clamp(0., 65535.).round() as u16;
+            }
+        }
+    }
+    img
+}
+/// Map a post-crop display point to its pre-manual-geometry, EXIF-oriented image position.
+/// The displayed aspect is width/height after cropping.
+pub fn local_position(
+    point: [f32; 2],
+    edits: &Edits,
+    display_aspect: f32,
+    inverse: bool,
+) -> Option<[f32; 2]> {
+    let e = edits.effective();
+    if !display_aspect.is_finite() || display_aspect <= 0. {
+        return None;
+    }
+    let [l, t, r, b] = e.crop;
+    let cw = 1. - l - r;
+    let ch = 1. - t - b;
+    let fw = display_aspect * ch / cw;
+    let fh = 1.;
+    let (s, c) = e.straighten.to_radians().sin_cos();
+    let (mut u, mut v) = (point[0], point[1]);
+    if inverse {
+        u = l + u * cw;
+        v = t + v * ch;
+        [u, v] = crate::photo::manual_geometry([u, v], &e, true);
+        let x = (u - 0.5) * fw;
+        let y = (v - 0.5) * fh;
+        u = (c * x + s * y) / fw + 0.5;
+        v = (-s * x + c * y) / fh + 0.5;
+        for _ in 0..e.turns {
+            (u, v) = (v, 1. - u);
+        }
+    } else {
+        for _ in 0..e.turns {
+            (u, v) = (1. - v, u);
+        }
+        let x = (u - 0.5) * fw;
+        let y = (v - 0.5) * fh;
+        [u, v] = crate::photo::manual_geometry(
+            [(c * x - s * y) / fw + 0.5, (s * x + c * y) / fh + 0.5],
+            &e,
+            false,
+        );
+        u = (u - l) / cw;
+        v = (v - t) / ch;
+    }
+    ((0.0..=1.).contains(&u) && (0.0..=1.).contains(&v)).then_some([u, v])
+}
+fn local_color(img: &mut Rgb16, e: &Edits) {
+    let (w, h) = img.dimensions();
+    for p in e
+        .local
+        .iter()
+        .filter(|p| p.active && (p.ev != 0. || p.saturation != 0.))
+    {
+        let cx = p.position[0] * w.saturating_sub(1) as f32;
+        let cy = p.position[1] * h.saturating_sub(1) as f32;
+        let radius = p.radius * w.min(h) as f32;
+        let x0 = (cx - radius).floor().max(0.) as u32;
+        let x1 = ((cx + radius).ceil() as u32).min(w - 1);
+        let y0 = (cy - radius).floor().max(0.) as u32;
+        let y1 = ((cy + radius).ceil() as u32).min(h - 1);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt() / radius;
+                if d >= 1. {
+                    continue;
+                }
+                let k = 1. - d * d * (3. - 2. * d);
+                let gain = (p.ev * k / 2.2).exp2();
+                let rgb = &mut img[(x, y)];
+                let mut out = rgb.0.map(|v| v as f32 / 65535. * gain);
+                let l = 0.2126 * out[0] + 0.7152 * out[1] + 0.0722 * out[2];
+                out = out.map(|v| l + (v - l) * (1. + p.saturation * k));
+                *rgb = image::Rgb(out.map(|v| (v.clamp(0., 1.) * 65535.).round() as u16));
+            }
+        }
+    }
+}
+fn clone_patches(img: &mut Rgb16, e: &Edits) {
+    if !e.patches.iter().any(|p| p.active) {
+        return;
+    }
+    let original = img.clone();
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return;
+    }
+    for p in e.patches.iter().filter(|p| p.active) {
+        let tx = p.target[0] * w.saturating_sub(1) as f32;
+        let ty = p.target[1] * h.saturating_sub(1) as f32;
+        let sx = p.source[0] * w.saturating_sub(1) as f32;
+        let sy = p.source[1] * h.saturating_sub(1) as f32;
+        let rad = p.radius * w.min(h) as f32;
+        let x0 = (tx - rad).floor().max(0.) as u32;
+        let x1 = ((tx + rad).ceil() as u32).min(w - 1);
+        let y0 = (ty - rad).floor().max(0.) as u32;
+        let y1 = ((ty + rad).ceil() as u32).min(h - 1);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let dx = x as f32 - tx;
+                let dy = y as f32 - ty;
+                let d = (dx * dx + dy * dy).sqrt() / rad;
+                if d >= 1. {
+                    continue;
+                }
+                let xx = (sx + dx).round();
+                let yy = (sy + dy).round();
+                if xx < 0. || xx >= w as f32 || yy < 0. || yy >= h as f32 {
+                    continue;
+                }
+                let k = 1. - d * d * (3. - 2. * d);
+                let old = img[(x, y)];
+                let sample = original[(xx as u32, yy as u32)];
+                img[(x, y)] = image::Rgb(std::array::from_fn(|i| {
+                    (old[i] as f32 * (1. - k) + sample[i] as f32 * k).round() as u16
+                }));
+            }
+        }
+    }
+}
+fn skin_adjust(img: &mut Rgb16, e: &Edits) {
+    if e.skin_softness == 0. && e.skin_tone == 0. {
+        return;
+    }
+    let smooth = if e.skin_softness > 0. {
+        Some(image::imageops::blur(img, 2.5))
+    } else {
+        None
+    };
+    for (x, y, p) in img.enumerate_pixels_mut() {
+        let [r, g, b] = p.0.map(|v| v as f32 / 65535.);
+        let yv = 0.299 * r + 0.587 * g + 0.114 * b;
+        let cb = 0.5 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+        let cr = 0.5 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+        if !(0.28..=0.6).contains(&cb) || !(0.48..=0.7).contains(&cr) || yv < 0.08 || r < g {
+            continue;
+        }
+        let w = ((cr - 0.48) / 0.12).clamp(0., 1.)
+            * ((0.68 - cr) / 0.1).clamp(0., 1.)
+            * ((0.6 - cb) / 0.15).clamp(0., 1.);
+        if let Some(s) = &smooth {
+            let q = s[(x, y)];
+            for i in 0..3 {
+                let k = e.skin_softness * w * 0.7;
+                p[i] = (p[i] as f32 * (1. - k) + q[i] as f32 * k).round() as u16;
+            }
+        }
+        let gain = 1. + e.skin_tone * w * 0.15;
+        p[0] = (p[0] as f32 * gain).clamp(0., 65535.).round() as u16;
+        p[2] = (p[2] as f32 * (2. - gain)).clamp(0., 65535.).round() as u16;
+    }
+}
+fn vignette(img: &mut Rgb16, e: &Edits) {
+    if e.vignette == 0. {
+        return;
+    }
+    let (w, h) = img.dimensions();
+    for (x, y, p) in img.enumerate_pixels_mut() {
+        let nx = 2. * x as f32 / w.max(1) as f32 - 1.;
+        let ny = 2. * y as f32 / h.max(1) as f32 - 1.;
+        let gain = (e.vignette * (nx * nx + ny * ny) / 2.).exp2();
+        for v in &mut p.0 {
+            *v = (*v as f32 * gain).clamp(0., 65535.).round() as u16;
+        }
+    }
+}
+fn warp_geometry(img: &Rgb16, e: &Edits) -> Rgb16 {
+    let (w, h) = img.dimensions();
+    Rgb16::from_fn(w, h, |x, y| {
+        let [u, v] = crate::photo::manual_geometry(
+            [
+                x as f32 / w.saturating_sub(1).max(1) as f32,
+                y as f32 / h.saturating_sub(1).max(1) as f32,
+            ],
+            e,
+            true,
+        );
+        if !(0.0..=1.).contains(&u) || !(0.0..=1.).contains(&v) {
+            return image::Rgb([0; 3]);
+        }
+        let ix = u * w.saturating_sub(1) as f32;
+        let iy = v * h.saturating_sub(1) as f32;
+        let x0 = ix.floor() as u32;
+        let x1 = (x0 + 1).min(w - 1);
+        let y0 = iy.floor() as u32;
+        let y1 = (y0 + 1).min(h - 1);
+        let fx = ix - x0 as f32;
+        let fy = iy - y0 as f32;
+        image::Rgb(std::array::from_fn(|i| {
+            let a = img[(x0, y0)][i] as f32 * (1. - fx) + img[(x1, y0)][i] as f32 * fx;
+            let b = img[(x0, y1)][i] as f32 * (1. - fx) + img[(x1, y1)][i] as f32 * fx;
+            (a * (1. - fy) + b * fy).round() as u16
+        }))
+    })
+}
+fn film_grain(img: &mut Rgb16, e: &Edits) {
+    if e.grain == 0. {
+        return;
+    }
+    for (x, y, p) in img.enumerate_pixels_mut() {
+        let mut h = x.wrapping_mul(0x9e3779b9) ^ y.wrapping_mul(0x85ebca6b) ^ e.grain_seed;
+        h ^= h >> 16;
+        h = h.wrapping_mul(0x7feb352d);
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x846ca68b);
+        h ^= h >> 16;
+        let noise = (h as f32 / u32::MAX as f32 - 0.5) * 5000. * e.grain;
+        for c in &mut p.0 {
+            *c = (*c as f32 + noise).clamp(0., 65535.).round() as u16;
+        }
+    }
+}
+/// Clockwise rotation around frame center, same canvas size and black outside data.
+fn straighten(img: &Rgb16, angle: f32) -> Rgb16 {
+    if angle == 0. {
+        return img.clone();
+    }
+    let (w, h) = img.dimensions();
+    let (s, c) = angle.to_radians().sin_cos();
+    let cx = (w as f32 - 1.) / 2.;
+    let cy = (h as f32 - 1.) / 2.;
+    Rgb16::from_fn(w, h, |x, y| {
+        let dx = x as f32 - cx;
+        let dy = y as f32 - cy;
+        let ix = c * dx + s * dy + cx;
+        let iy = -s * dx + c * dy + cy;
+        if ix < 0. || iy < 0. || ix > w as f32 - 1. || iy > h as f32 - 1. {
+            return image::Rgb([0; 3]);
+        }
+        let x0 = ix.floor() as u32;
+        let y0 = iy.floor() as u32;
+        let x1 = (x0 + 1).min(w - 1);
+        let y1 = (y0 + 1).min(h - 1);
+        let fx = ix - x0 as f32;
+        let fy = iy - y0 as f32;
+        image::Rgb(std::array::from_fn(|i| {
+            let a = img[(x0, y0)][i] as f32 * (1. - fx) + img[(x1, y0)][i] as f32 * fx;
+            let b = img[(x0, y1)][i] as f32 * (1. - fx) + img[(x1, y1)][i] as f32 * fx;
+            (a * (1. - fy) + b * fy).round() as u16
+        }))
+    })
+}
+/// Approximate gray point balance using non-clipped 8-bit preview samples.
+pub fn gray_balance(rgb: [u8; 3], warmth: f32, tint: f32) -> Option<(f32, f32)> {
+    if rgb.iter().any(|v| *v < 8 || *v > 247) {
+        return None;
+    }
+    let inv = |x: u8| {
+        let v = f32::from(x) / 255.;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let [r, g, b] = rgb.map(inv);
+    let dr = (g / r).log2();
+    let db = (g / b).log2();
+    Some((
+        (warmth + (dr - db) / 1.3).clamp(-1., 1.),
+        (tint + (dr + db) / 1.2).clamp(-1., 1.),
+    ))
+}
 impl LinearRgb {
     pub fn preview(&self, long_edge: u32) -> Self {
         let step = self
@@ -62,28 +576,309 @@ impl LinearRgb {
     }
 
     pub fn render(&self, ev: f32) -> Result<Rgb16> {
-        if !ev.is_finite() || !(-5.0..=5.0).contains(&ev) {
-            return Err("exposure outside experimental -5..5 EV range".into());
-        }
-        let gain = ev.exp2();
+        self.render_edits(&Edits {
+            ev,
+            ..Default::default()
+        })
+    }
+    pub fn render_edits(&self, e: &Edits) -> Result<Rgb16> {
+        e.validate()?;
+        let effective = e.effective();
+        let e = &effective;
+        let tables = curve_tables(e);
+        let gain = e.ev.exp2();
+        let warmth = e.warmth
+            + if e.wb_kelvin == 0 {
+                0.
+            } else {
+                ((1. / 5500. - 1. / e.wb_kelvin as f32) * 1.0e6 / 180.).clamp(-1., 1.)
+            };
+        let gains = [
+            (warmth * 0.65 + e.tint * 0.2).exp2() * gain,
+            (-e.tint * 0.4).exp2() * gain,
+            (-warmth * 0.65 + e.tint * 0.2).exp2() * gain,
+        ];
+        let middle = 0.5 + e.mid * 0.4;
         let mut samples = Vec::with_capacity(self.pixels.len() * 3);
         for rgb in &self.pixels {
             if !rgb.iter().all(|v| v.is_finite()) {
                 return Err("non-finite linear sample".into());
             }
-            samples.extend(rgb.map(|c| srgb(c * gain)));
+            let mut out = [0u16; 3];
+            for i in 0..3 {
+                let encoded = srgb(rgb[i] * gains[i]);
+                out[i] = if e.mid == 0. {
+                    encoded
+                } else {
+                    let x = encoded as f32 / 65535.;
+                    let y = if x <= 0.5 {
+                        x * 2. * middle
+                    } else {
+                        middle + (x - 0.5) * 2. * (1. - middle)
+                    };
+                    (y * 65535.).round() as u16
+                };
+            }
+            out = lch_adjust(extra_tone(out, e), e.lch);
+            if let Some(t) = &tables {
+                for i in 0..3 {
+                    out[i] = t[i + 1][t[0][out[i] as usize] as usize];
+                }
+            }
+            samples.extend(out);
         }
         let pixels =
             Rgb16::from_raw(self.width, self.height, samples).ok_or("invalid RGB dimensions")?;
         let mut out = image::DynamicImage::ImageRgb16(pixels);
         out.apply_orientation(self.orientation);
-        Ok(out.into_rgb16())
+        let mut oriented = out.into_rgb16();
+        clone_patches(&mut oriented, e);
+        skin_adjust(&mut oriented, e);
+        vignette(&mut oriented, e);
+        local_color(&mut oriented, e);
+        let mut img = detail(oriented, e);
+        film_grain(&mut img, e);
+        img = match e.turns {
+            1 => image::imageops::rotate90(&img),
+            2 => image::imageops::rotate180(&img),
+            3 => image::imageops::rotate270(&img),
+            _ => img,
+        };
+        if e.straighten != 0. {
+            img = straighten(&img, e.straighten);
+        }
+        if e.perspective != [0.; 2] || e.distortion != 0. {
+            img = warp_geometry(&img, e);
+        }
+        if e.crop == [0.; 4] {
+            return Ok(img);
+        }
+        let (w, h) = img.dimensions();
+        let [left, top, right, bottom] = e.crop;
+        let x = ((w as f32 * left).floor() as u32).min(w - 1);
+        let y = ((h as f32 * top).floor() as u32).min(h - 1);
+        let cw = (w - x)
+            .saturating_sub((w as f32 * right).floor() as u32)
+            .max(1);
+        let ch = (h - y)
+            .saturating_sub((h as f32 * bottom).floor() as u32)
+            .max(1);
+        Ok(image::imageops::crop_imm(&img, x, y, cw, ch).to_image())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn independent_lch_clone_and_skin() {
+        let rgb = [41000, 24000, 16000];
+        assert_eq!(lch_adjust(rgb, [0.; 3]), rgb);
+        assert_ne!(lch_adjust(rgb, [0.1, 0.2, 0.3]), rgb);
+        let mut img = Rgb16::from_fn(21, 21, |x, _| image::Rgb([x as u16 * 2000; 3]));
+        let mut e = Edits::default();
+        e.patches[0] = crate::catalog::ClonePatch {
+            active: true,
+            source: [0.2, 0.5],
+            target: [0.8, 0.5],
+            radius: 0.1,
+        };
+        clone_patches(&mut img, &e);
+        assert_eq!(img[(16, 10)], image::Rgb([8000; 3]));
+        assert_eq!(img[(0, 0)], image::Rgb([0; 3]));
+        let mut skin = Rgb16::from_pixel(5, 5, image::Rgb([46000, 30000, 24000]));
+        e.skin_tone = 1.;
+        skin_adjust(&mut skin, &e);
+        assert!(skin[(2, 2)][0] > 46000);
+    }
+    #[test]
+    fn manual_geometry_roundtrip_and_black_outside() {
+        let e = Edits {
+            perspective: [0.6, -0.3],
+            distortion: 0.5,
+            vignette: 0.3,
+            ..Default::default()
+        };
+        let p = [0.4, 0.6];
+        let q = crate::photo::manual_geometry(p, &e, false);
+        let r = crate::photo::manual_geometry(q, &e, true);
+        assert!((r[0] - p[0]).abs() < 0.00001 && (r[1] - p[1]).abs() < 0.00001);
+        let mut img = Rgb16::from_pixel(32, 24, image::Rgb([15000; 3]));
+        vignette(&mut img, &e);
+        assert!(img[(0, 0)][0] > 15000);
+        let warped = warp_geometry(&img, &e);
+        assert_eq!(warped.dimensions(), img.dimensions());
+        assert!(warped.pixels().any(|p| p[0] == 0));
+    }
+    #[test]
+    fn free_curve_insert_move_remove_and_wb_bypass() {
+        let mut c = crate::catalog::FreeCurve {
+            active: true,
+            ..Default::default()
+        };
+        c.insert([0.4, 0.8]).unwrap();
+        c.insert([0.2, 0.3]).unwrap();
+        assert!(c.valid());
+        assert!((free_curve_value(0.3, &c) - 0.55).abs() < 0.0001);
+        c.move_node(0, [0.8, 0.1]);
+        assert!(c.valid());
+        c.remove(1);
+        assert_eq!(c.count, 1);
+        let e = Edits {
+            wb_preset: 2,
+            wb_kelvin: 3000,
+            disabled_groups: 2,
+            ..Default::default()
+        };
+        assert_eq!(e.effective().wb_kelvin, 0);
+        assert_eq!(e.wb_kelvin, 3000);
+    }
+    #[test]
+    fn independent_local_and_grain_and_crop_switch() {
+        use crate::catalog::LocalPoint;
+        let mut image = Rgb16::from_pixel(21, 21, image::Rgb([18000; 3]));
+        let mut e = Edits {
+            crop: [0.1, 0.05, 0.08, 0.02],
+            turns: 1,
+            straighten: 8.,
+            ..Default::default()
+        };
+        let p = [0.4, 0.55];
+        let shown = local_position(p, &e, 0.8, false).unwrap();
+        let back = local_position(shown, &e, 0.8, true).unwrap();
+        assert!((back[0] - p[0]).abs() < 0.0001 && (back[1] - p[1]).abs() < 0.0001);
+        e.local[0] = LocalPoint {
+            active: true,
+            position: [0.5, 0.5],
+            radius: 0.3,
+            ev: 1.,
+            saturation: 0.,
+        };
+        local_color(&mut image, &e);
+        assert!(image[(10, 10)][0] > 18000);
+        assert_eq!(image[(0, 0)][0], 18000);
+        e.grain = 0.5;
+        let mut b = image.clone();
+        film_grain(&mut image, &e);
+        film_grain(&mut b, &e);
+        assert_eq!(image, b);
+        e.disabled_groups = 16 | 32;
+        assert_eq!(e.effective().crop, [0.; 4]);
+        assert!(!e.effective().local[0].active);
+        assert!(e.local[0].active);
+        assert_eq!(
+            extra_tone(
+                [0; 3],
+                &Edits {
+                    negative: true,
+                    ..Default::default()
+                }
+            ),
+            [65535; 3]
+        );
+    }
+    #[test]
+    fn independent_signed_endpoints_and_group_bypass() {
+        assert_eq!(signed_endpoints(0.5, [0., 0.]), 0.5);
+        assert!(signed_endpoints(0., [1., 0.]) > 0.2);
+        assert_eq!(signed_endpoints(0.2, [-1., 0.]), 0.);
+        assert_eq!(signed_endpoints(0.8, [0., 1.]), 1.);
+        assert!(signed_endpoints(1., [0., -1.]) < 0.8);
+        let e = Edits {
+            tone_ends: [0.5, -0.5],
+            contrast: 0.3,
+            ev: 1.,
+            warmth: -0.4,
+            disabled_groups: 1 | 4,
+            ..Default::default()
+        };
+        let shown = e.effective();
+        assert_eq!(shown.tone_ends, [0.; 2]);
+        assert_eq!(shown.ev, 0.);
+        assert_eq!(shown.warmth, -0.4);
+        assert_eq!(e.ev, 1.);
+        assert_eq!(e.tone_ends, [0.5, -0.5]);
+    }
+    #[test]
+    fn color_curve_gray_and_geometry() {
+        let lut = curve_tables(&Edits {
+            curves: [[0., 0., 0.], [0., -0.2, 0.], [0.; 3], [0.; 3]],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(lut[1][32768] < 24000);
+        assert_eq!(lut[2][32768], 32768);
+        let g = gray_balance([100, 128, 140], 0., 0.).unwrap();
+        assert!(g.0 > 0.);
+        assert!(gray_balance([0, 99, 128], 0., 0.).is_none());
+        let l = LinearRgb {
+            orientation: image::metadata::Orientation::NoTransforms,
+            width: 4,
+            height: 2,
+            pixels: vec![[0.5; 3]; 8],
+        };
+        let raw = l.render(0.).unwrap();
+        let changed = l
+            .render_edits(&Edits {
+                turns: 1,
+                ev: 1.,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(changed.dimensions(), (2, 4));
+        assert_ne!(changed.as_raw(), raw.as_raw());
+        let bypass = l
+            .render_edits(&Edits {
+                turns: 1,
+                ev: 1.,
+                bypass: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(bypass, raw);
+    }
+    #[test]
+    fn extra_independent_tones_and_saturation() {
+        let raw = [10000, 40000, 55000];
+        let zero = Edits::default();
+        assert_eq!(extra_tone(raw, &zero), raw);
+        let b = extra_tone(
+            raw,
+            &Edits {
+                saturation: -1.,
+                ..zero
+            },
+        );
+        assert_eq!(b[0], b[1]);
+        assert_eq!(b[1], b[2]);
+        assert!(
+            extra_tone(
+                [16384; 3],
+                &Edits {
+                    shadows: 1.,
+                    ..zero
+                }
+            )[0] > 16384
+        );
+        assert!(
+            extra_tone(
+                [49152; 3],
+                &Edits {
+                    highlights: -1.,
+                    ..zero
+                }
+            )[0] < 49152
+        );
+        assert!(
+            extra_tone(
+                [16384; 3],
+                &Edits {
+                    contrast: 1.,
+                    ..zero
+                }
+            )[0] < 16384
+        );
+    }
     #[test]
     fn gain_precedes_transfer_and_does_not_accumulate() {
         let linear = LinearRgb {
@@ -97,6 +892,35 @@ mod tests {
         assert!(linear.render(f32::NAN).is_err());
     }
 
+    #[test]
+    fn corrections_and_oriented_crop() {
+        let d = LinearRgb {
+            orientation: image::metadata::Orientation::Rotate90,
+            width: 4,
+            height: 2,
+            pixels: vec![[0.1; 3]; 8],
+        };
+        let e = Edits {
+            warmth: 0.5,
+            tint: 0.1,
+            mid: 0.4,
+            crop: [0., 0.25, 0., 0.25],
+            ..Default::default()
+        };
+        let a = d.render_edits(&e).unwrap();
+        assert_eq!(a.dimensions(), (2, 2));
+        let [r, g, b] = a[(0, 0)].0;
+        assert!(r > g && g > b);
+        assert!(g > d.render(0.).unwrap()[(0, 0)].0[1]);
+        assert_eq!(d.preview(10).render_edits(&e).unwrap(), a);
+        assert!(
+            d.render_edits(&Edits {
+                crop: [f32::NAN; 4],
+                ..e
+            })
+            .is_err()
+        );
+    }
     #[test]
     fn portrait_matches_preview_and_export() {
         let linear = LinearRgb {
