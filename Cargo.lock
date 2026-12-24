@@ -2189,6 +2189,7 @@ dependencies = [
  "eframe",
  "image",
  "nefkon-core",
+ "nefkon-desktop",
 ]
 
 [[package]]
@@ -2205,6 +2206,10 @@ dependencies = [
  "tiff",
  "toml",
 ]
+
+[[package]]
+name = "nefkon-desktop"
+version = "0.1.0-dev"
 
 [[package]]
 name = "no_std_io2"

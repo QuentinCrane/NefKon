@@ -8,6 +8,7 @@ mod cull;
 mod folder_tree;
 mod jobs;
 mod menus;
+mod monitors;
 mod review;
 mod shooting;
 mod ui_scale;
@@ -96,6 +97,7 @@ fn main() -> eframe::Result {
             let mut capture = None;
             let mut capture_size = None;
             let mut capture_file_menu = false;
+            let mut restore_monitors = false;
             let mut settings_dir = None;
             let mut first = None;
             let mut appearance = Appearance::Reference;
@@ -138,6 +140,8 @@ fn main() -> eframe::Result {
                     capture_size = size
                         .split_once('x')
                         .and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)));
+                } else if arg == "--restore-multi-layout" {
+                    restore_monitors = true;
                 } else if arg == "--settings-dir" {
                     settings_dir = args.next().map(PathBuf::from);
                 } else if arg == "--capture-file-menu" {
@@ -185,7 +189,12 @@ fn main() -> eframe::Result {
                 workspace.fixed_zoom_percent = startup_percent;
             }
             workspace.startup_full = full;
-            Ok(Box::new(workspace))
+            Ok({
+                if restore_monitors {
+                    workspace.queue_restore();
+                }
+                Box::new(workspace)
+            })
         }),
     )
 }
@@ -479,6 +488,7 @@ struct Workspace {
     preference_dialog: bool,
     review_selection: Option<Filter>,
     culling: Option<cull::Session>,
+    monitors: monitors::Desktop,
     album_book: nefkon_core::albums::Book,
     album_name: String,
     active_album: Option<String>,
@@ -1409,6 +1419,7 @@ impl Workspace {
             preference_dialog: false,
             review_selection: None,
             culling: None,
+            monitors: monitors::Desktop::default(),
             album_book: Default::default(),
             album_name: String::new(),
             active_album: None,
@@ -1880,7 +1891,7 @@ impl Workspace {
         self.marked.clear();
         self.select(path);
     }
-    fn compare_area(&mut self, ui: &mut Ui) {
+    fn compare_area(&mut self, ui: &mut Ui, only: Option<usize>) {
         let Some(view) = self.compare_view.as_ref() else {
             return;
         };
@@ -1888,20 +1899,31 @@ impl Workspace {
         let available = ui.available_size().max(vec2(1., 1.));
         let (area, _) = ui.allocate_exact_size(available, egui::Sense::hover());
         let rows = if n == 4 { 2 } else { 1 };
-        let cell = vec2(
-            (area.width() - 4.) / 2.,
-            (area.height() - 4. * (rows as f32 - 1.)) / rows as f32,
-        );
+        let cell = if only.is_some() {
+            area.size()
+        } else {
+            vec2(
+                (area.width() - 4.) / 2.,
+                (area.height() - 4. * (rows as f32 - 1.)) / rows as f32,
+            )
+        };
         let mut activated = None;
         let mut drag = None;
         for i in 0..n {
+            if only.is_some_and(|k| k != i) {
+                continue;
+            }
             let pane = &view.panes[i];
             let active = i == view.active;
-            let top = area.min
-                + vec2(
-                    (i % 2) as f32 * (cell.x + 4.),
-                    (i / 2) as f32 * (cell.y + 4.),
-                );
+            let top = if only.is_some() {
+                area.min
+            } else {
+                area.min
+                    + vec2(
+                        (i % 2) as f32 * (cell.x + 4.),
+                        (i / 2) as f32 * (cell.y + 4.),
+                    )
+            };
             let rect = egui::Rect::from_min_size(top, cell);
             let header = egui::Rect::from_min_size(top, vec2(cell.x, 26.));
             let content = egui::Rect::from_min_max(header.left_bottom(), rect.max);
@@ -5872,9 +5894,12 @@ impl eframe::App for Workspace {
             if !floating {
                 self.floating_panel = None;
             }
-            let navigation =
-                !floating && self.show_navigation && (!single_side || !self.show_inspector);
-            let inspector = !floating && self.show_inspector;
+            let inspector =
+                !floating && self.show_inspector && !self.monitors.open(monitors::Role::Inspector);
+            let navigation = !floating
+                && self.show_navigation
+                && !self.monitors.open(monitors::Role::Browser)
+                && (!single_side || !inspector);
             if inspector {
                 let side = egui::SidePanel::right("adjust")
                     .default_width((width * right_ratio).clamp(
@@ -6249,7 +6274,11 @@ impl eframe::App for Workspace {
             } else {
                 ctx.available_rect().height() >= 250.
             };
-            if !self.grid && self.show_strip && strip_fits {
+            if !self.grid
+                && self.show_strip
+                && strip_fits
+                && !self.monitors.open(monitors::Role::Browser)
+            {
                 if self.strip_vertical {
                     egui::SidePanel::left("film_side")
                         .exact_width(
@@ -6316,7 +6345,12 @@ impl eframe::App for Workspace {
                     );
                 } else if self.compare_view.is_some() {
                     self.comparison_update(ctx);
-                    self.compare_area(ui);
+                    self.compare_area(
+                        ui,
+                        self.monitors
+                            .split_compare(self.current_view())
+                            .then_some(0),
+                    );
                 } else if let Some((label, reference)) = &self.reference {
                     ui.columns(2, |cols| {
                         let render_pane = |ui: &mut Ui, t: &TextureHandle, label: &str| {
@@ -6528,6 +6562,7 @@ impl eframe::App for Workspace {
         }
         self.show_review_selection(ctx);
         self.culling_window(ctx);
+        self.desktop_windows(ctx);
         if self.export_dialog {
             let mut visible = true;
             let mut chosen = None;
@@ -6707,7 +6742,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| ws.compare_area(ui));
+                    egui::CentralPanel::default().show(ctx, |ui| ws.compare_area(ui, None));
                 },
             );
         };

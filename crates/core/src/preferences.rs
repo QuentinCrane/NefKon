@@ -23,6 +23,18 @@ pub enum CommandIcon {
     PictureControl,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorRole {
+    Inspector,
+    Browser,
+    Compare,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MonitorPanel {
+    pub role: MonitorRole,
+    pub rect: [i32; 4],
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preferences {
@@ -45,6 +57,7 @@ pub struct Preferences {
     pub thumb_size: f32,
     pub automatic_engine: bool,
     pub favorites: Vec<PathBuf>,
+    pub monitor_panels: Vec<MonitorPanel>,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -68,6 +81,7 @@ impl Default for Preferences {
             thumb_size: 168.,
             automatic_engine: false,
             favorites: vec![],
+            monitor_panels: Vec::new(),
         }
     }
 }
@@ -77,6 +91,15 @@ impl Preferences {
             || !(MIN_UI_SCALE..=MAX_UI_SCALE).contains(&self.ui_scale_percent)
             || !(90.0..=250.).contains(&self.thumb_size)
             || self.favorites.len() > 1000
+            || self.monitor_panels.len() > 3
+            || self.monitor_panels.iter().any(|p| {
+                p.rect[2] < 100
+                    || p.rect[3] < 100
+                    || p.rect[2] > 20000
+                    || p.rect[3] > 20000
+                    || p.rect[0].unsigned_abs() > 100000
+                    || p.rect[1].unsigned_abs() > 100000
+            })
         {
             return Err("unsupported independent preferences".into());
         }
@@ -108,6 +131,14 @@ pub fn save(path: &Path, p: &Preferences) -> Result<()> {
     write_preferences(path, |_| p.clone()).map(|_| ())
 }
 
+pub fn update_monitors(path: &Path, panels: Vec<MonitorPanel>) -> Result<()> {
+    write_preferences(path, |mut p| {
+        p.monitor_panels = panels;
+        p
+    })
+    .map(|_| ())
+}
+
 /// Save only toolbar presentation; preserve unrelated settings on disk.
 pub fn update_toolbar(path: &Path, shown: bool, icons_only: bool) -> Result<()> {
     write_preferences(path, |mut p| {
@@ -132,6 +163,7 @@ pub fn save_options(path: &Path, mut options: Preferences) -> Result<Vec<PathBuf
     let saved = write_preferences(path, |current| {
         options.favorites = current.favorites;
         options.ui_scale_percent = current.ui_scale_percent;
+        options.monitor_panels = current.monitor_panels;
         options
     })?;
     Ok(saved.favorites)
@@ -182,6 +214,25 @@ fn write_preferences(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn monitor_layout_roundtrip_survives_other_option_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.toml");
+        let panels = vec![
+            MonitorPanel {
+                role: MonitorRole::Inspector,
+                rect: [-865, 564, 522, 681],
+            },
+            MonitorPanel {
+                role: MonitorRole::Browser,
+                rect: [3546, 943, 1757, 1356],
+            },
+        ];
+        update_monitors(&path, panels.clone()).unwrap();
+        assert_eq!(load(&path).unwrap().monitor_panels, panels);
+        save_options(&path, Preferences::default()).unwrap();
+        assert_eq!(load(&path).unwrap().monitor_panels, panels);
+    }
     #[test]
     fn previous_settings_keep_toolbar_visible_until_explicitly_hidden() {
         let old: Preferences = toml::from_str("version = 1\nshow_focus = false").unwrap();

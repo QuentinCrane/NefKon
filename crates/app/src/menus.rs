@@ -178,6 +178,8 @@ impl Workspace {
     }
 
     fn window_menu(&mut self, ctx: &Context, ui: &mut Ui) {
+        self.desktop_menu(ui);
+        ui.separator();
         if ui_scale::floating_panels(ctx) {
             for (panel, label) in [
                 (FloatingPanel::Navigation, "显示浏览器板块"),
