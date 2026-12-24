@@ -2,13 +2,21 @@
 
 目标仍是 NX Studio 1.11.0 的全功能、机型和 RAW 规格、双向编辑以及同设置下原尺寸 RGB16 TIFF 逐像素零误差。**正式版：未通过。** 不以软件能启动、视觉接近或参考图自比较替代这些条件。
 
-## 最新进度 · 2026-12-24 菜单、递归浏览与另存为
+## 最新进度 · 2026-12-24 整体界面缩放
+
+- 实现提交 `4cac934`。默认界面比例改为 125%，旧设置缺少比例字段时也使用该值。右上角比例菜单可选 80% 至 175% 共 12 档。Ctrl 加号和 Ctrl 减号逐档调整，Ctrl+0 回到 100%。改动立即保存。照片倍率仍可独立选择。小窗口下可用两侧箭头切换面板。
+- 在 Windows 125% 显示比例下，`check-ui-scale.ps1` 验证了重启恢复、选项恢复推荐值、紧凑面板和三种入口。文件菜单按钮在界面 100%、125%、175% 时分别宽 62、78、109 像素。1920×1080 客户区下实测五档，照片倍率 100% 时 304×184 测试图始终占 304×184 个物理像素。测试图哈希未变，无新配方。应用快捷键用合成按键事件验证。尚未验证多屏移动、不同系统 DPI 和所有窗口组合。
+- 修复放大后启动时目录树定位失准和极窄窗口底栏重叠。59 项 Rust 测试、格式及严格 Clippy 通过。Windows 回归通过 `check-menus`、`check-albums`、`check-utilities`、`check-reference-ui`、`check-views`、`check-studio-ui` 和新增的 `check-ui-scale`。可复测步骤见[工作区记录](WORKSPACES.md)。
+- 界面 100% 下再次对照单图工作区的 13 个边界与空目录文件菜单的 10 条分隔线，指定坐标偏差均为零。新增缩放入口、默认比例与窄窗布局是自主调整。九色标签、各级菜单及全部控件的原厂对照仍待完成。本轮未重跑 RGB16 原厂比对。严格验收仍有 49 项部分实现、9 项待补证据、2 项受授权条件限制。
+- 试用包 `artifacts/ui-scale-20261224`，主程序 SHA-256 为 `EA316658B1BA68DA718806683C66EDE1B4C4B7E1CFD511B9724147F6DB9B9852`。本机临时目录证据为 `NefKon-scale/39eadd51d3e04723b03ba126c714385d`、`NefKon-ui-reference-20261224/scale-final.log`、`NefKon-ui-reference-20261224/ui-scale125-compare100.png`、`NefKon-menu-landmarks/0149ea8795a943dcbb1cf8e66bf0853c/frame.png`。
+
+## 前轮 · 2026-12-24 菜单、递归浏览与另存为
 
 - 实现提交 `ecc31d4` 和 `0932912`。浏览器支持按需递归扫描、前进后退、跨重启收藏。编辑菜单支持按文件类型、准确星级、红标状态选片。多张 RAW 可批量旋转。窗口菜单支持按项隐藏工具和独立显示各板块。原厂工具尚未实现的入口保持禁用。
 - 另存为使用新路径，不覆盖已有文件。两张 RAW、两张 JPEG 的实机回归中，跨目录同名照片未误配对，刷新后多选保留。另存的 NEF 字节保持不变，副本继承四星和 180° 旋转，再改为一星后原件仍为四星。独立 XMP、具名版本及目标冲突另有单元测试。未验证尼康旁文件写回或多文件提交断电恢复。
 - 56 项 Rust 测试、格式、严格 Clippy 通过。Windows 顺序实测 `check-menus`、`check-albums`、`check-utilities`、`check-reference-ui`、`check-views` 和 `check-studio-ui` 全部通过。实际菜单操作通过 Windows UI 自动化调用，未逐一注入物理键盘快捷键。
 - [界面对照](WORKSPACES.md)中，125% 下空目录的文件菜单 10 条分隔线中心、指定单图状态的 13 个边界偏差分别为零。字体、灰显状态、缩放语义和显影颜色仍有差异。未重跑原厂 RGB16 像素比对。严格验收仍有 49 项部分实现、9 项待补证据、2 项受授权条件限制。
-- 最新 Windows 本地试用包为 `artifacts/menus-save-as-20261224`，主程序 SHA-256 为 `18B9FFC32C15663F4F25DC859ED596C2AA9E11602055BB3E623DF072978D05A3`。本机临时目录中留存 `NefKon-menu/50bfb6ba405d4b8fa566bf68a740775c/results.txt`、`NefKon-menu-landmarks/70acdf25e31648d187076504f010516f/frame.png` 与 `NefKon-ui-reference-20261224/menu-final.png`。
+- 该轮 Windows 本地试用包为 `artifacts/menus-save-as-20261224`，主程序 SHA-256 为 `18B9FFC32C15663F4F25DC859ED596C2AA9E11602055BB3E623DF072978D05A3`。本机临时目录中留存 `NefKon-menu/50bfb6ba405d4b8fa566bf68a740775c/results.txt`、`NefKon-menu-landmarks/70acdf25e31648d187076504f010516f/frame.png` 与 `NefKon-ui-reference-20261224/menu-final.png`。
 
 ## 前轮 · 2026-12-24 多级目录树
 
