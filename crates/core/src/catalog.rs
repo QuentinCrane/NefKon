@@ -85,8 +85,10 @@ pub struct ClonePatch {
 #[derive(Clone, Copy, Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Edits {
-    pub rating: u8,
-    pub red: bool,
+    /// -1 = candidate for deletion (metadata only), 0 = unrated, 1..=5 = stars.
+    pub rating: i8,
+    /// 0 = no label, 1..=9 = numbered label.
+    pub label: u8,
     pub protected: bool,
     pub ev: f32,
     pub warmth: f32,
@@ -144,7 +146,8 @@ impl Edits {
     }
 
     pub fn validate(&self) -> crate::Result<()> {
-        if self.rating > 5
+        if !(-1..=5).contains(&self.rating)
+            || self.label > 9
             || !(-5.0..=5.0).contains(&self.ev)
             || [
                 self.warmth,
@@ -216,7 +219,7 @@ impl Edits {
         if self.bypass {
             Self {
                 rating: self.rating,
-                red: self.red,
+                label: self.label,
                 protected: self.protected,
                 ..Default::default()
             }
@@ -259,7 +262,7 @@ impl Edits {
     pub fn appearance(&self) -> Self {
         Self {
             rating: 0,
-            red: false,
+            label: 0,
             protected: false,
             ..*self
         }
@@ -319,11 +322,37 @@ impl Sort {
 #[derive(Clone, Default)]
 pub struct Filter {
     pub pair: bool,
-    pub red: bool,
-    pub stars: Option<u8>,
+    pub labels: [bool; 10],
+    /// Index 0 is reject, index 1 is unrated and indices 2..=6 are 1..=5 stars.
+    pub ratings: [bool; 7],
+    pub protected: Option<bool>,
     pub format: FileFormat,
     pub search: String,
     pub sort: Sort,
+}
+
+impl Filter {
+    pub fn clear(&mut self) {
+        *self = Self {
+            pair: self.pair,
+            sort: self.sort,
+            ..Default::default()
+        };
+    }
+    pub fn active(&self) -> bool {
+        self.labels.contains(&true)
+            || self.ratings.contains(&true)
+            || self.protected.is_some()
+            || self.format != FileFormat::All
+            || !self.search.is_empty()
+    }
+    fn matches_review(&self, e: &Edits) -> bool {
+        let rating = usize::try_from(i16::from(e.rating) + 1).ok();
+        (!self.ratings.contains(&true) || rating.and_then(|i| self.ratings.get(i)) == Some(&true))
+            && (!self.labels.contains(&true)
+                || self.labels.get(usize::from(e.label)) == Some(&true))
+            && self.protected.is_none_or(|p| e.protected == p)
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -396,7 +425,7 @@ pub fn visible(files: &[PathBuf], edits: &HashMap<PathBuf, Edits>, filter: &Filt
                 return None;
             }
             let e = edits.get(file).copied().unwrap_or_default();
-            if filter.red && !e.red || filter.stars.is_some_and(|s| s != e.rating) {
+            if !filter.matches_review(&e) {
                 return None;
             }
             Some(Item {
@@ -445,7 +474,7 @@ mod tests {
         let original = Edits {
             crop: [0.1, 0.2, 0.3, 0.4],
             rating: 3,
-            red: true,
+            label: 1,
             protected: true,
             ..Default::default()
         };
@@ -471,14 +500,14 @@ mod tests {
             (
                 "4335.NEF".into(),
                 Edits {
-                    red: true,
+                    label: 1,
                     ..Default::default()
                 },
             ),
             (
                 "4345.NEF".into(),
                 Edits {
-                    red: true,
+                    label: 1,
                     rating: 3,
                     ..Default::default()
                 },
@@ -490,13 +519,71 @@ mod tests {
         let all = visible(&paths, &edits, &f);
         assert_eq!(all.len(), 11);
         assert_eq!(all.iter().filter(|v| v.jpeg.is_some()).count(), 10);
-        f.red = true;
+        f.labels[1] = true;
         assert_eq!(visible(&paths, &edits, &f).len(), 2);
-        f.stars = Some(3);
+        f.ratings[4] = true;
         let keep = visible(&paths, &edits, &f);
         assert_eq!(keep.len(), 1);
         assert_eq!(keep[0].path, Path::new("4345.NEF"));
     }
+    #[test]
+    fn review_filter_union_intersection_and_clear() {
+        let mut filter = Filter {
+            pair: true,
+            sort: Sort::Rating,
+            ..Default::default()
+        };
+        filter.labels[0] = true;
+        filter.labels[9] = true;
+        filter.ratings[0] = true;
+        filter.ratings[5] = true;
+        filter.protected = Some(false);
+        for label in 0..=9 {
+            for rating in -1..=5 {
+                for protected in [true, false] {
+                    let e = Edits {
+                        label,
+                        rating,
+                        protected,
+                        ..Default::default()
+                    };
+                    assert_eq!(
+                        filter.matches_review(&e),
+                        matches!(label, 0 | 9) && matches!(rating, -1 | 4) && !protected
+                    );
+                }
+            }
+        }
+        assert!(filter.active());
+        filter.clear();
+        assert!(filter.pair && filter.sort == Sort::Rating && !filter.active());
+        let e = Edits {
+            label: 8,
+            rating: -1,
+            protected: true,
+            bypass: true,
+            ev: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(
+            e.effective(),
+            Edits {
+                label: 8,
+                rating: -1,
+                protected: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            e.appearance(),
+            Edits {
+                ev: 0.5,
+                bypass: true,
+                ..Default::default()
+            }
+        );
+    }
+
     #[test]
     fn filter_format_search_and_sort() {
         let files: Vec<PathBuf> = ["A.NEF", "A.JPG", "B.PNG", "C.jpg"]

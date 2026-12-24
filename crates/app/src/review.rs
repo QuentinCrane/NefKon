@@ -1,0 +1,467 @@
+//! Rating and label controls shared by the viewer, thumbnails and inspector.
+use super::*;
+use egui::{Align2, FontId, Rect, Response, Sense, StrokeKind};
+
+pub(super) const LABELS: [&str; 10] = [
+    "无标签",
+    "红色",
+    "橙色",
+    "黄色",
+    "绿色",
+    "青色",
+    "蓝色",
+    "紫色",
+    "品红色",
+    "粉红色",
+];
+const COLORS: [[u8; 3]; 10] = [
+    [86, 86, 86],
+    [208, 2, 27],
+    [223, 88, 45],
+    [240, 169, 13],
+    [98, 166, 18],
+    [25, 162, 204],
+    [26, 100, 198],
+    [85, 67, 171],
+    [173, 36, 151],
+    [223, 76, 126],
+];
+// Inactive swatches sampled from the local filter-bar reference.
+const DIM: [[u8; 3]; 10] = [
+    [86, 86, 86],
+    [87, 21, 30],
+    [91, 52, 41],
+    [97, 66, 14],
+    [50, 83, 13],
+    [37, 74, 97],
+    [29, 57, 89],
+    [36, 36, 62],
+    [68, 25, 61],
+    [86, 42, 63],
+];
+pub(super) const RATINGS: [&str; 7] = ["待删除", "未评级", "一星", "二星", "三星", "四星", "五星"];
+
+#[derive(Clone, Copy)]
+pub(super) enum Change {
+    Rating(i8),
+    Label(u8),
+    Protect(bool),
+}
+impl Change {
+    pub(super) fn apply(self, edit: &mut Edits) {
+        match self {
+            Self::Rating(v) => edit.rating = v,
+            Self::Label(v) => edit.label = v,
+            Self::Protect(v) => edit.protected = v,
+        }
+    }
+}
+
+fn activated(r: &Response) -> bool {
+    r.clicked() && components::first_action(&r.ctx, r.id)
+}
+
+fn tile(ui: &Ui, r: &Response, n: u8, dim: bool, selected: bool) {
+    let [red, green, blue] = if dim && !r.hovered() { DIM } else { COLORS }[n as usize];
+    let p = ui.painter();
+    let rect = Rect::from_center_size(
+        r.rect.center(),
+        Vec2::splat(r.rect.width().min(r.rect.height()).min(16.)),
+    );
+    p.rect_filled(rect, 1., Color32::from_rgb(red, green, blue));
+    if selected || r.hovered() || r.has_focus() {
+        p.rect_stroke(rect, 1., (1., Color32::WHITE), StrokeKind::Inside);
+    }
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        n.to_string(),
+        FontId::proportional(10.5),
+        if dim && !r.hovered() {
+            Color32::from_gray(160)
+        } else {
+            Color32::WHITE
+        },
+    );
+}
+
+fn choose(ui: &mut Ui, value: u8) -> Option<Change> {
+    let mut change = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 1.;
+        for n in 0..=9 {
+            let r = chrome::hit(
+                ui,
+                &format!("标签 {n} {}", LABELS[n as usize]),
+                Vec2::splat(18.),
+                n == value,
+            );
+            tile(ui, &r, n, false, n == value);
+            if activated(&r) {
+                change = Some(Change::Label(n));
+            }
+        }
+    });
+    change
+}
+
+fn picker(ui: &Ui, r: &Response, value: u8, visible: bool) -> Option<Change> {
+    let mut change = None;
+    let pop = egui::Popup::menu(r).show(|ui| {
+        if let Some(v) = choose(ui, value) {
+            change = Some(v);
+            ui.close();
+        }
+    });
+    if visible || pop.is_some() || r.has_focus() {
+        tile(ui, r, value, false, false);
+    }
+    change
+}
+
+fn bin(p: &egui::Painter, m: egui::Pos2, color: Color32) {
+    p.rect_filled(
+        Rect::from_center_size(m + vec2(0., 1.), vec2(8., 10.)),
+        1.,
+        color,
+    );
+    p.line_segment([m + vec2(-5., -5.5), m + vec2(5., -5.5)], (1., color));
+    p.line_segment([m + vec2(-1., -7.), m + vec2(1., -7.)], (1., color));
+    p.text(
+        m + vec2(0., 1.),
+        Align2::CENTER_CENTER,
+        "★",
+        FontId::proportional(7.),
+        FIELD,
+    );
+}
+fn star(ui: &Ui, r: &Response, value: i8, target: i8, visible: bool) -> Option<Change> {
+    let lit = if target < 0 {
+        value < 0
+    } else {
+        value >= target
+    };
+    if visible || r.has_focus() {
+        let c = if r.hovered() || r.has_focus() {
+            GOLD
+        } else if lit {
+            Color32::WHITE
+        } else {
+            Color32::from_gray(99)
+        };
+        if target < 0 {
+            bin(ui.painter(), r.rect.center(), c);
+        } else {
+            ui.painter().text(
+                r.rect.center(),
+                Align2::CENTER_CENTER,
+                "★",
+                FontId::proportional(12.),
+                c,
+            );
+        }
+    }
+    activated(r).then_some(Change::Rating(if value == target { 0 } else { target }))
+}
+
+pub(super) fn controls(ui: &mut Ui, e: Edits, inspector: bool) -> Option<Change> {
+    let mut change = None;
+    let prefix = if inspector { "面板" } else { "" };
+    for n in [-1, 1, 2, 3, 4, 5] {
+        let name = if n < 0 {
+            format!("{prefix}标记待删除")
+        } else {
+            format!("{prefix}{n}★")
+        };
+        let r = chrome::hit(
+            ui,
+            &name,
+            vec2(15., 21.),
+            if n < 0 { e.rating < 0 } else { e.rating >= n },
+        );
+        change = star(ui, &r, e.rating, n, true).or(change);
+    }
+    ui.add_space(4.);
+    let label = chrome::hit(
+        ui,
+        &format!("{prefix}选择颜色标签"),
+        vec2(18., 21.),
+        e.label > 0,
+    );
+    picker(ui, &label, e.label, true).or(change)
+}
+
+pub(super) fn thumbnail(
+    ui: &Ui,
+    parent: &Response,
+    area: Rect,
+    path: &Path,
+    e: Edits,
+) -> Option<Change> {
+    let id = parent.id.with(path);
+    let hover = parent.contains_pointer() || ui.rect_contains_pointer(area);
+    let touch = |rect: Rect, index: i8, title: &str| {
+        let r = ui.interact(rect, id.with(index), Sense::click());
+        r.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                true,
+                format!("{} {title}", name(path)),
+            )
+        });
+        r.on_hover_text(title)
+    };
+    let label = touch(
+        Rect::from_center_size(area.right_center() - vec2(8., 0.), Vec2::splat(16.)),
+        0,
+        "选择颜色标签",
+    );
+    let mut result = picker(ui, &label, e.label, hover || e.label > 0);
+    let spacing = ((area.width() - 19.) / 6.).clamp(8., 14.);
+    for (idx, n) in [-1, 1, 2, 3, 4, 5].into_iter().enumerate() {
+        let center = area.left_center() + vec2(spacing * (idx as f32 + 0.5), 0.);
+        let caption = if n < 0 {
+            "标记待删除".into()
+        } else {
+            format!("{n}★")
+        };
+        let r = touch(
+            Rect::from_center_size(center, vec2(spacing, 16.)),
+            n,
+            &caption,
+        );
+        let visible = hover || (n < 0 && e.rating < 0) || (n > 0 && e.rating >= n);
+        result = star(ui, &r, e.rating, n, visible).or(result);
+    }
+    result
+}
+
+impl Workspace {
+    pub(super) fn apply_review(&mut self, ctx: &Context, change: Change) {
+        let paths = if matches!(self.current_view(), ViewMode::Two | ViewMode::Four) {
+            self.selected.iter().cloned().collect()
+        } else {
+            self.marked_paths()
+        };
+        let mut any = false;
+        for path in paths {
+            let before = self.edits.get(&path).copied().unwrap_or_default();
+            let mut after = before;
+            change.apply(&mut after);
+            if after != before {
+                self.history
+                    .entry(path.clone())
+                    .or_default()
+                    .push(before, false);
+                self.edits.insert(path.clone(), after);
+                self.dirty.insert(path);
+                any = true;
+            }
+        }
+        if any {
+            self.changed = std::time::Instant::now();
+            self.save_error = false;
+            self.refresh();
+            ctx.request_repaint_after(std::time::Duration::from_millis(450));
+        }
+    }
+    pub(super) fn inspector_review(&mut self, ui: &mut Ui, e: Edits) -> bool {
+        let action = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.;
+                let action = controls(ui, e, true);
+                ui.add_space(5.);
+                ui.weak(LABELS[e.label as usize]);
+                action
+            })
+            .inner;
+        if let Some(change) = action {
+            self.apply_review(ui.ctx(), change);
+            return true;
+        }
+        false
+    }
+}
+
+pub(super) fn menu_filters(ui: &mut Ui, f: &mut Filter) -> bool {
+    let mut changed = false;
+    ui.menu_button("颜色标签", |ui| {
+        for (flag, label) in f.labels.iter_mut().zip(LABELS) {
+            changed |= ui.checkbox(flag, label).changed();
+        }
+    });
+    for (i, flag) in f.ratings.iter_mut().enumerate() {
+        let caption = if i > 1 {
+            format!("{} 星", i - 1)
+        } else {
+            RATINGS[i].into()
+        };
+        changed |= ui.checkbox(flag, caption).changed();
+    }
+    ui.menu_button("保护状态", |ui| {
+        for (value, label) in [
+            (None, "全部"),
+            (Some(true), "已保护"),
+            (Some(false), "未保护"),
+        ] {
+            changed |= ui
+                .selectable_value(&mut f.protected, value, label)
+                .changed();
+        }
+    });
+    changed
+}
+
+fn filter_buttons(ui: &mut Ui, f: &mut Filter) -> bool {
+    let mut changed = false;
+    for (i, flag) in f.ratings.iter_mut().enumerate() {
+        let r = chrome::hit(ui, &format!("筛选{}", RATINGS[i]), vec2(20.25, 22.), *flag);
+        let m = r.rect.center();
+        let color = if *flag || r.hovered() {
+            Color32::WHITE
+        } else {
+            Color32::from_gray(116)
+        };
+        if i == 0 {
+            bin(ui.painter(), m, color);
+        } else {
+            ui.painter().text(
+                m - vec2(3., 0.),
+                Align2::CENTER_CENTER,
+                "★",
+                FontId::proportional(12.),
+                color,
+            );
+            ui.painter().text(
+                m + vec2(5., 0.),
+                Align2::CENTER_CENTER,
+                (i - 1).to_string(),
+                FontId::proportional(10.),
+                color,
+            );
+        }
+        if activated(&r) {
+            *flag = !*flag;
+            changed = true;
+        }
+    }
+    ui.add_space(9.);
+    for (n, flag) in f.labels.iter_mut().enumerate() {
+        let r = chrome::hit(
+            ui,
+            &format!("筛选标签 {n} {}", LABELS[n]),
+            vec2(17.3, 22.),
+            *flag,
+        );
+        tile(ui, &r, n as u8, !*flag, *flag && n == 0);
+        if activated(&r) {
+            *flag = !*flag;
+            changed = true;
+        }
+    }
+    ui.add_space(11.);
+    for (value, caption) in [(false, "筛选未保护"), (true, "筛选已保护")] {
+        let selected = f.protected == Some(value);
+        let r = chrome::hit(ui, caption, vec2(22., 22.), selected);
+        let c = if selected || r.hovered() {
+            Color32::WHITE
+        } else {
+            Color32::GRAY
+        };
+        let m = r.rect.center();
+        let p = ui.painter();
+        p.circle_stroke(m - vec2(3., 0.), 3., (1.7, c));
+        p.line_segment([m, m + vec2(7., 0.)], (1.7, c));
+        p.line_segment([m + vec2(5., 0.), m + vec2(5., 3.)], (1.7, c));
+        if !value {
+            p.line_segment([m - vec2(6., 6.), m + vec2(6., 6.)], (1.5, c));
+        }
+        if activated(&r) {
+            f.protected = (!selected).then_some(value);
+            changed = true;
+        }
+    }
+    changed
+}
+
+impl Workspace {
+    pub(super) fn review_filters(&mut self, ui: &mut Ui) {
+        let mut changed = false;
+        let f = &mut self.filter;
+        egui::Frame::new()
+            .fill(Color32::from_gray(35))
+            .stroke((1., DIVIDER))
+            .inner_margin(egui::Margin::symmetric(7, 5))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.;
+                    let close = chrome::hit(ui, "关闭筛选栏", vec2(20., 22.), false);
+                    chrome::triangle(
+                        ui.painter(),
+                        close.rect.center(),
+                        true,
+                        true,
+                        Color32::LIGHT_GRAY,
+                    );
+                    if activated(&close) {
+                        self.filter_open = false;
+                        f.clear();
+                        changed = true;
+                    }
+                    ui.add_space(5.);
+                    changed |= filter_buttons(ui, f);
+                    ui.add_space(9.);
+                    let old = f.format;
+                    egui::ComboBox::from_id_salt("filter-format")
+                        .width(92.)
+                        .selected_text(if f.format == catalog::FileFormat::All {
+                            "所有格式"
+                        } else {
+                            f.format.label()
+                        })
+                        .show_ui(ui, |ui| {
+                            use catalog::FileFormat::*;
+                            for format in [All, Raw, Jpeg, Tiff, Png] {
+                                ui.selectable_value(
+                                    &mut f.format,
+                                    format,
+                                    if format == All {
+                                        "所有格式"
+                                    } else {
+                                        format.label()
+                                    },
+                                );
+                            }
+                        });
+                    changed |= old != f.format;
+                    ui.add_space(9.);
+                    let old = f.search.clone();
+                    ui.allocate_ui(vec2(135., 22.), |ui| {
+                        utility::text_input(
+                            ui,
+                            ui.make_persistent_id("photo_search"),
+                            "搜索文件名",
+                            &mut f.search,
+                        );
+                    });
+                    changed |= old != f.search;
+                    ui.add_space((ui.available_width() - 48.).max(5.));
+                    let clear = ui.add_enabled(
+                        f.active(),
+                        egui::Button::new("清除").min_size(vec2(45., 21.)),
+                    );
+                    clear.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, f.active(), "清除筛选")
+                    });
+                    if activated(&clear) {
+                        f.clear();
+                        changed = true;
+                    }
+                });
+            });
+        if changed {
+            self.refresh();
+        }
+    }
+}

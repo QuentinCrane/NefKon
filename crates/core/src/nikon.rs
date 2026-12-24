@@ -28,16 +28,22 @@ pub fn sidecar_for(photo: &Path) -> Option<std::path::PathBuf> {
 
 impl Fields {
     /// Observed on the 1.11.0 Z30 copies. Preserve both sets of original values.
-    pub fn selection(&self) -> (Option<u8>, bool) {
-        let stars = self
-            .xmp_rating
-            .and_then(|r| u8::try_from(r).ok())
-            .filter(|v| *v <= 5);
-        let red = self
-            .xmp_label
-            .as_deref()
-            .is_some_and(|s| s == "红色" || s.eq_ignore_ascii_case("red"));
-        (stars, red)
+    pub fn selection(&self) -> (Option<i8>, u8) {
+        let rating = self.xmp_rating.filter(|v| (-1..=5).contains(v));
+        let value = self.xmp_label.as_deref().unwrap_or_default().trim();
+        let label = match value.to_ascii_lowercase().as_str() {
+            "red" | "红色" => 1,
+            "orange" | "橙色" => 2,
+            "yellow" | "黄色" => 3,
+            "green" | "绿色" => 4,
+            "cyan" | "青色" => 5,
+            "blue" | "蓝色" => 6,
+            "purple" | "紫色" => 7,
+            "magenta" | "品红色" | "洋红色" => 8,
+            "pink" | "粉红色" | "粉色" => 9,
+            _ => 0,
+        };
+        (rating, label)
     }
 }
 
@@ -142,6 +148,30 @@ fn parse(xml: &str) -> Result<Fields> {
 mod tests {
     use super::*;
     #[test]
+    fn recognized_labels_and_rejection_are_separate_from_raw_fields() {
+        for (name, id) in [
+            ("Red", 1),
+            ("橙色", 2),
+            ("Yellow", 3),
+            ("Green", 4),
+            ("CYAN", 5),
+            ("蓝色", 6),
+            ("purple", 7),
+            ("Magenta", 8),
+            ("pink", 9),
+            ("Custom", 0),
+        ] {
+            let f = Fields {
+                xmp_rating: Some(-1),
+                xmp_label: Some(name.into()),
+                label: Some(1),
+                ..Default::default()
+            };
+            assert_eq!(f.selection(), (Some(-1), id));
+            assert_eq!(f.xmp_label.as_deref(), Some(name));
+        }
+    }
+    #[test]
     fn nested_edits_and_namespace() {
         let s = format!(
             r#"<x xmlns:t="{NINE}"><t:Rating>3</t:Rating><t:Label>1</t:Label>
@@ -177,7 +207,7 @@ mod tests {
         </r:value></a:XMLPackets></x>"#
         );
         let info = parse(&text).unwrap();
-        assert_eq!(info.selection(), (Some(3), true));
+        assert_eq!(info.selection(), (Some(3), 1));
         assert_eq!((info.rating, info.label), (Some(0), Some(0)));
         assert!(parse(&text.replace(&payload, "!")).is_err());
     }

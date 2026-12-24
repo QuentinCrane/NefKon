@@ -1,12 +1,11 @@
 [CmdletBinding()]
-param([string]$Source=(Join-Path $PSScriptRoot '..\samples'),[string]$WorkRoot=(Join-Path ([System.IO.Path]::GetTempPath()) 'NefKon-acceptance'))
+param([string]$ExePath=(Join-Path $PSScriptRoot '..\target\release\nefkon.exe'),[string]$Source=(Join-Path $PSScriptRoot '..\samples'),[string]$WorkRoot=(Join-Path ([System.IO.Path]::GetTempPath()) 'NefKon-acceptance'))
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Drawing
-$repo=Split-Path $PSScriptRoot -Parent
-$exe=(Resolve-Path (Join-Path $repo 'target\release\nefkon.exe')).Path
-$lab=(Resolve-Path (Join-Path $repo 'target\release\nefkon-lab.exe')).Path
+$exe=(Resolve-Path -LiteralPath $ExePath).Path
+$lab=(Resolve-Path (Join-Path (Split-Path $exe) 'nefkon-lab.exe')).Path
 $d=Join-Path $WorkRoot ([guid]::NewGuid().ToString('N'))
 $inputFolder=New-Item -ItemType Directory -Path (Join-Path $d 'input')
 foreach($name in 'DSC_4301.NEF','DSC_4345.NEF'){Copy-Item -LiteralPath (Join-Path $Source $name) -Destination $inputFolder}
@@ -27,7 +26,7 @@ function waitfor([scriptblock]$check,[string]$message){
  throw "Timeout: $message"
 }
 function startapp {
- $script:proc=Start-Process -FilePath $exe -ArgumentList ('--engine=auto "'+$raw+'"') -WindowStyle Hidden -PassThru
+ $script:proc=Start-Process -FilePath $exe -ArgumentList ('--ui=classic --engine=auto --settings-dir "'+(Join-Path $d 'settings')+'" "'+$raw+'"') -WindowStyle Hidden -PassThru
  waitfor { $script:proc.Refresh();$script:proc.MainWindowHandle -and (find '高级设定') } 'NefKon window';click '高级设定'
  waitfor { controls |Where-Object {$_.Current.Name -like 'RAW 显影*rust*no alternate provider registered*'} } 'explicit Rust fallback in auto mode'
 }
@@ -53,8 +52,8 @@ try {
  click '⚙';waitfor {find '显示相机记录的对焦区域'} 'documented AF region';click '⚙'
  slider 'EV' 1
  click '3★'
- toggle '红色标签'
- waitfor { $t=Get-Content $recipe -Raw; $t -match 'rating = 3' -and $t -match 'ev = 1.0' -and $t -match 'red = true' } 'three independent recipe fields'
+ click '选择颜色标签';click '标签 1 红色'
+ waitfor { $t=Get-Content $recipe -Raw; $t -match 'rating = 3' -and $t -match 'ev = 1.0' -and $t -match 'label = 1' } 'three independent recipe fields'
  stopapp;startapp
  waitfor {find '+1.00 EV'} 'reopened +1 EV'
  note 'PASS: desktop automatic engine mode explicitly fell back to Rust.'

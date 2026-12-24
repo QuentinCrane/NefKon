@@ -61,9 +61,9 @@ try{
     Assert-Record $raw 'turns = 2'
     Assert-Record $left 'turns = 2'
     Invoke-Menu '显示(V)' '下一项*'
-    Invoke-Control '红点'
-    Assert-Record $raw 'red = true'
-    Assert-Record $left 'red = false'
+    Set-PhotoLabel 1
+    Assert-Record $raw 'label = 1'
+    Assert-Record $left 'label = 0'
     Invoke-Menu '编辑(E)' '按标签选择' '红色'
     Invoke-Control '4★'
     Assert-Record $raw 'rating = 4'

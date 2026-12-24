@@ -222,13 +222,8 @@ pub fn film(ui: &mut Ui, on: bool) -> bool {
     );
     r.clicked()
 }
-pub enum Review {
-    Stars(u8),
-    Label,
-    Protect,
-}
-
-pub fn review(ui: &mut Ui, edit: Edits, rgb: Option<[u8; 3]>) -> Option<Review> {
+use super::review::{self, Change};
+pub fn review(ui: &mut Ui, edit: Edits, rgb: Option<[u8; 3]>) -> Option<Change> {
     let mut action = None;
     egui::Frame::new()
         .fill(Color32::from_gray(25))
@@ -237,65 +232,7 @@ pub fn review(ui: &mut Ui, edit: Edits, rgb: Option<[u8; 3]>) -> Option<Review> 
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 0.;
             let c = Color32::from_gray(99);
-            for i in 0..=5 {
-                let label = if i == 0 {
-                    "清除当前评级".into()
-                } else {
-                    format!("{i}★")
-                };
-                let r = hit(ui, &label, vec2(15., 21.), i > 0 && edit.rating >= i);
-                let center = r.rect.center();
-                let p = ui.painter();
-                if i == 0 {
-                    p.rect_filled(
-                        Rect::from_center_size(center + vec2(0., 1.), vec2(7., 9.)),
-                        1.,
-                        c,
-                    );
-                    p.line_segment([center + vec2(-5., -5.), center + vec2(5., -5.)], (1., c));
-                    p.line_segment([center + vec2(-1., -7.), center + vec2(1., -7.)], (1., c));
-                    p.text(
-                        center + vec2(0., 1.),
-                        egui::Align2::CENTER_CENTER,
-                        "★",
-                        egui::FontId::proportional(6.),
-                        PANEL,
-                    );
-                } else {
-                    p.text(
-                        center,
-                        egui::Align2::CENTER_CENTER,
-                        "★",
-                        egui::FontId::proportional(12.),
-                        if edit.rating >= i { GOLD } else { c },
-                    );
-                }
-                if r.clicked() {
-                    action = Some(Review::Stars(i));
-                }
-            }
-            ui.add_space(4.);
-            let label = hit(ui, "红点", vec2(18., 21.), edit.red);
-            let p = ui.painter();
-            p.rect_filled(
-                Rect::from_center_size(label.rect.center(), Vec2::splat(15.)),
-                1.,
-                if edit.red {
-                    Color32::from_rgb(186, 49, 47)
-                } else {
-                    c
-                },
-            );
-            p.text(
-                label.rect.center(),
-                egui::Align2::CENTER_CENTER,
-                if edit.red { "1" } else { "0" },
-                egui::FontId::proportional(10.),
-                Color32::LIGHT_GRAY,
-            );
-            if label.clicked() {
-                action = Some(Review::Label);
-            }
+            action = review::controls(ui, edit, false);
             let lock = hit(ui, "切换照片保护", vec2(19., 21.), edit.protected);
             let p = ui.painter();
             let m = lock.rect.center();
@@ -311,7 +248,7 @@ pub fn review(ui: &mut Ui, edit: Edits, rgb: Option<[u8; 3]>) -> Option<Review> 
             p.line_segment([m - vec2(1., 0.), m + vec2(5., 0.)], (1., PANEL));
             p.line_segment([m + vec2(4., 0.), m + vec2(4., 3.)], (1., PANEL));
             if lock.clicked() {
-                action = Some(Review::Protect);
+                action = Some(Change::Protect(!edit.protected));
             }
             ui.separator();
             let (r, response) = ui.allocate_exact_size(vec2(117., 21.), egui::Sense::hover());

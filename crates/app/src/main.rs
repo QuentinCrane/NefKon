@@ -7,6 +7,7 @@ mod components;
 mod folder_tree;
 mod jobs;
 mod menus;
+mod review;
 mod shooting;
 mod ui_scale;
 use nefkon_core::preferences::CommandIcon;
@@ -434,6 +435,7 @@ struct Workspace {
     changed: std::time::Instant,
     save_error: bool,
     filter: Filter,
+    filter_open: bool,
     meta: Option<nefkon_core::photo::Photo>,
     show_focus: bool,
     shown_edits: Edits,
@@ -1251,6 +1253,7 @@ impl Workspace {
             small_export: false,
             changed: std::time::Instant::now(),
             save_error: false,
+            filter_open: false,
             filter: Filter {
                 pair: true,
                 ..Default::default()
@@ -1381,10 +1384,7 @@ impl Workspace {
                 self.info.clear();
                 self.histogram = [[0; 256]; 3];
                 browser::Photos::read(files).apply(self);
-                self.filter.red = false;
-                self.filter.stars = None;
-                self.filter.search.clear();
-                self.filter.format = catalog::FileFormat::All;
+                self.filter.clear();
                 self.select(None);
                 self.refresh();
                 if let Some(n) = file {
@@ -2503,36 +2503,6 @@ impl Workspace {
             }
         }
     }
-    fn set_review(&mut self, ctx: &Context, rating: Option<u8>, red: Option<bool>) {
-        let paths = self.marked_paths();
-        let mut any = false;
-        for path in paths {
-            let before = self.edits.get(&path).copied().unwrap_or_default();
-            let mut changed = before;
-            if let Some(v) = rating {
-                changed.rating = v;
-            }
-            if let Some(v) = red {
-                changed.red = v;
-            }
-            if changed != before {
-                self.history
-                    .entry(path.clone())
-                    .or_default()
-                    .push(before, false);
-                self.edits.insert(path.clone(), changed);
-                self.dirty.insert(path);
-                any = true;
-            }
-        }
-        if any {
-            self.changed = std::time::Instant::now();
-            self.save_error = false;
-            self.refresh();
-            ctx.request_repaint_after(std::time::Duration::from_millis(450));
-        }
-    }
-
     fn review_bar(&mut self, ui: &mut Ui, ctx: &Context, i: usize, compact: bool) {
         let edit = self
             .selected
@@ -2545,11 +2515,8 @@ impl Workspace {
                 chrome::review(ui, edit, self.cursor_rgb)
             })
             .inner;
-        match review {
-            Some(chrome::Review::Stars(n)) => self.set_review(ctx, Some(n), None),
-            Some(chrome::Review::Label) => self.set_review(ctx, None, Some(!edit.red)),
-            Some(chrome::Review::Protect) => self.set_protected(ctx, !edit.protected),
-            None => {}
+        if let Some(change) = review {
+            self.apply_review(ctx, change);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if chrome::arrow(ui, "下一项", false, i < self.visible.len()) {
@@ -2663,31 +2630,12 @@ impl Workspace {
         self.info.clear();
         self.status = format!("相册：{name}，{} 张可访问照片", files.len());
         browser::Photos::read(files).apply(self);
-        self.filter.search.clear();
-        self.filter.red = false;
-        self.filter.stars = None;
-        self.filter.format = catalog::FileFormat::All;
+        self.filter.clear();
         self.select(None);
         self.refresh();
     }
     fn set_protected(&mut self, ctx: &Context, value: bool) {
-        let paths = self.marked_paths();
-        for p in paths {
-            let before = self.edits.get(&p).copied().unwrap_or_default();
-            let mut e = before;
-            e.protected = value;
-            if e != before {
-                self.history
-                    .entry(p.clone())
-                    .or_default()
-                    .push(before, false);
-                self.edits.insert(p.clone(), e);
-                self.dirty.insert(p);
-            }
-        }
-        self.changed = std::time::Instant::now();
-        self.save_error = false;
-        ctx.request_repaint_after(std::time::Duration::from_millis(450));
+        self.apply_review(ctx, review::Change::Protect(value));
     }
     fn paste_adjustments(&mut self, ctx: &Context) {
         let Some(clip) = self.clipboard else {
@@ -2701,7 +2649,7 @@ impl Workspace {
             let before = self.edits.get(&path).copied().unwrap_or_default();
             let e = Edits {
                 rating: before.rating,
-                red: before.red,
+                label: before.label,
                 protected: before.protected,
                 ..clip
             };
@@ -3337,69 +3285,20 @@ impl Workspace {
         }
     }
     fn filter_row(&mut self, ui: &mut Ui, reference: bool) {
-        let mut changed = false;
         if reference {
             ui.add_space(13.);
         }
-        let filter = ui.menu_button(if reference { "   " } else { "筛选与排序" }, |ui| {
-            changed |= ui
-                .checkbox(&mut self.filter.pair, "合并 RAW + JPEG")
-                .changed();
-            changed |= ui.checkbox(&mut self.filter.red, "红标").changed();
-            changed |= ui
-                .selectable_value(&mut self.filter.stars, Some(3), "三星")
-                .clicked();
-            if ui.button("清除筛选").clicked() {
-                self.filter.stars = None;
-                self.filter.red = false;
-                self.filter.search.clear();
-                self.filter.format = catalog::FileFormat::All;
-                changed = true;
+        let button = ui.button(if reference { "   " } else { "筛选与排序" });
+        if button.clicked() && components::first_action(ui.ctx(), button.id) {
+            self.filter_open = !self.filter_open;
+            if !self.filter_open {
+                self.clear_filters();
             }
-            let prior = self.filter.format;
-            egui::ComboBox::from_id_salt("studio-format-filter")
-                .selected_text(self.filter.format.label())
-                .show_ui(ui, |ui| {
-                    for f in [
-                        catalog::FileFormat::All,
-                        catalog::FileFormat::Raw,
-                        catalog::FileFormat::Jpeg,
-                        catalog::FileFormat::Tiff,
-                        catalog::FileFormat::Png,
-                    ] {
-                        ui.selectable_value(&mut self.filter.format, f, f.label());
-                    }
-                });
-            changed |= prior != self.filter.format;
-            let old = self.filter.search.clone();
-            utility::text_input(
-                ui,
-                ui.make_persistent_id("photo_search"),
-                "搜索文件名",
-                &mut self.filter.search,
-            );
-            changed |= old != self.filter.search;
-            ui.label(format!(
-                "{} 项 / {} 文件 · 已选 {} 张",
-                self.visible.len(),
-                self.files.len(),
-                self.marked_paths().len()
-            ));
-            if ui.button("关闭筛选菜单").clicked() {
-                ui.close();
-            }
-        });
+        }
         if reference {
             ui.add_space(9.);
-            chrome::filter(
-                ui,
-                &filter.response,
-                self.filter.red
-                    || self.filter.stars.is_some()
-                    || !self.filter.search.is_empty()
-                    || self.filter.format != catalog::FileFormat::All,
-            );
-            filter.response.on_hover_text("筛选与排序");
+            chrome::filter(ui, &button, self.filter_open || self.filter.active());
+            button.on_hover_text("筛选与排序");
         }
         let old = self.filter.sort;
         egui::ComboBox::from_id_salt("studio-sort")
@@ -3424,8 +3323,7 @@ impl Workspace {
                     ui.selectable_value(&mut self.filter.sort, s, s.label());
                 }
             });
-        changed |= old != self.filter.sort;
-        if changed {
+        if old != self.filter.sort {
             self.refresh();
         }
         if let Some(v) = self.compare_view.as_mut() {
@@ -3642,6 +3540,7 @@ impl Workspace {
     }
     fn gallery(&mut self, ui: &mut Ui, layout: GalleryLayout) {
         let mut pick = None;
+        let mut pending_review = None;
         let film = layout == GalleryLayout::Vertical && components::reference(ui.ctx());
         let film_side = (ui.available_width() - 62.5).clamp(64., 260.);
         let tile = match layout {
@@ -3710,32 +3609,18 @@ impl Workspace {
                     }
                     let edit = self.edits.get(&item.path).copied().unwrap_or_default();
                     let start = frame.left_bottom() + vec2(4., 12.);
-                    if edit.rating > 0 || r.hovered() {
-                        for n in 1..=5 {
-                            p.text(
-                                start + vec2(n as f32 * 14., 0.),
-                                egui::Align2::CENTER_CENTER,
-                                "★",
-                                egui::FontId::proportional(12.),
-                                if edit.rating >= n {
-                                    GOLD
-                                } else {
-                                    Color32::from_gray(78)
-                                },
-                            );
-                        }
-                    }
-                    if edit.red {
-                        p.circle_filled(
-                            frame.right_bottom() + vec2(-31., 12.),
-                            5.,
-                            Color32::LIGHT_RED,
-                        );
+                    let width = (frame.width() - 8.).max(90.).min(rect.width() - 4.);
+                    let tools = egui::Rect::from_center_size(
+                        frame.center_bottom() + vec2(0., 12.),
+                        vec2(width, 16.),
+                    );
+                    if let Some(action) = review::thumbnail(ui, &r, tools, &item.path, edit) {
+                        pending_review = Some((item.path.clone(), action));
                     }
                     if edit.protected {
                         p.text(
-                            frame.right_bottom() + vec2(-2., 12.),
-                            egui::Align2::RIGHT_CENTER,
+                            frame.right_top() + vec2(-2., 2.),
+                            egui::Align2::RIGHT_TOP,
                             "保护",
                             egui::FontId::proportional(10.),
                             GOLD,
@@ -3832,14 +3717,14 @@ impl Workspace {
                 if layout == GalleryLayout::List {
                     let e = self.edits.get(&item.path).copied().unwrap_or_default();
                     label.push_str(&format!(
-                        "     {}     {}星     {}",
+                        "     {}     {}     {}",
                         item.path
                             .extension()
                             .unwrap_or_default()
                             .to_string_lossy()
                             .to_ascii_uppercase(),
-                        e.rating,
-                        if e.red { "红标" } else { "—" }
+                        review::RATINGS[(e.rating + 1) as usize],
+                        review::LABELS[e.label as usize]
                     ));
                 }
                 let (origin, align) = if layout == GalleryLayout::List {
@@ -3864,28 +3749,22 @@ impl Workspace {
                         Color32::LIGHT_GRAY
                     },
                 );
-                if let Some(edit) = self.edits.get(&item.path) {
-                    if edit.protected {
-                        p.text(
-                            rect.left_bottom() - vec2(0., 6.),
-                            egui::Align2::LEFT_BOTTOM,
-                            "保护",
-                            egui::FontId::proportional(10.),
-                            GOLD,
-                        );
-                    }
-                    if edit.red {
-                        p.circle_filled(rect.left_top() + vec2(12., 12.), 5., Color32::LIGHT_RED);
-                    }
-                    if edit.rating > 0 {
-                        p.text(
-                            rect.right_top() - vec2(8., -6.),
-                            egui::Align2::RIGHT_TOP,
-                            format!("★ {}", edit.rating),
-                            egui::FontId::proportional(13.),
-                            GOLD,
-                        );
-                    }
+                let edit = self.edits.get(&item.path).copied().unwrap_or_default();
+                if edit.protected {
+                    p.text(
+                        rect.left_bottom() - vec2(0., 6.),
+                        egui::Align2::LEFT_BOTTOM,
+                        "保护",
+                        egui::FontId::proportional(10.),
+                        GOLD,
+                    );
+                }
+                let tools = egui::Rect::from_min_size(
+                    rect.min + vec2(4., 4.),
+                    vec2((rect.width() - 8.).min(145.), 16.),
+                );
+                if let Some(action) = review::thumbnail(ui, &r, tools, &item.path, edit) {
+                    pending_review = Some((item.path.clone(), action));
                 }
                 if selected || r.hovered() {
                     p.rect_stroke(
@@ -3933,7 +3812,15 @@ impl Workspace {
             }
         }
         self.reveal_selected = false;
-        if let Some((path, open, modifiers)) = pick {
+        if let Some((path, action)) = pending_review {
+            if !self.marked.contains(&path) || self.compare_view.is_some() {
+                self.marked.clear();
+            }
+            if self.selected.as_ref() != Some(&path) {
+                self.select(Some(path));
+            }
+            self.apply_review(ui.ctx(), action);
+        } else if let Some((path, open, modifiers)) = pick {
             self.gallery_pick(path, modifiers);
             if open {
                 self.grid = false;
@@ -4166,8 +4053,7 @@ impl Workspace {
                     ui.strong("独立评级和标签");
                     if let Some(p) = &self.selected {
                         let e = self.edits.get(p).copied().unwrap_or_default();
-                        ui.label(format!("评级  {} 星", e.rating));
-                        ui.label(format!("红标  {}", if e.red { "是" } else { "否" }));
+                        self.inspector_review(ui, e);
                     }
                     if let Some(p) = self.selected.clone() {
                         self.xmp_editors
@@ -4284,7 +4170,7 @@ impl Workspace {
                     if ui.button("恢复原始独立值").clicked() {
                         edit = Edits {
                             rating: edit.rating,
-                            red: edit.red,
+                            label: edit.label,
                             protected: edit.protected,
                             ..Default::default()
                         };
@@ -5044,7 +4930,7 @@ impl Workspace {
                             Err(e)=>self.status=format!("版本保存失败：{e}"),
                         }
                     }
-                    for name in self.version_list.clone(){ui.horizontal(|ui|{ui.label(&name);if ui.button(format!("应用版本 {name}")).clicked(){match nefkon_core::recipe::load_version(&path,&name){Ok(saved)=>edit=Edits{rating:edit.rating,red:edit.red,protected:edit.protected,..saved},Err(e)=>self.status=format!("版本读取失败：{e}")}}});}
+                    for name in self.version_list.clone(){ui.horizontal(|ui|{ui.label(&name);if ui.button(format!("应用版本 {name}")).clicked(){match nefkon_core::recipe::load_version(&path,&name){Ok(saved)=>edit=Edits{rating:edit.rating,label:edit.label,protected:edit.protected,..saved},Err(e)=>self.status=format!("版本读取失败：{e}")}}});}
                     ui.weak("独立具名版本可在重启后继续使用；尼康原厂版本记录未写入。");
                 });
                 }
@@ -5088,7 +4974,7 @@ impl Workspace {
                             && let Some(c) = self.clipboard
                         {
                             edit = Edits {
-                                red: edit.red,
+                                label: edit.label,
                                 rating: edit.rating,
                                 protected:edit.protected,
                                 ..c
@@ -5148,23 +5034,9 @@ impl Workspace {
         }
         ui.separator();
         ui.strong("评级与标签");
-        ui.horizontal(|ui| {
-            if ui.small_button("清除").clicked() {
-                edit.rating = 0;
-            }
-            for i in 1..=5 {
-                if ui
-                    .selectable_label(edit.rating >= i, RichText::new("★").size(16.))
-                    .clicked()
-                {
-                    edit.rating = i;
-                }
-            }
-        });
-        ui.checkbox(
-            &mut edit.red,
-            RichText::new("红色标签").color(Color32::LIGHT_RED),
-        );
+        if self.inspector_review(ui, edit) {
+            return;
+        }
         ui.separator();
         ui.weak("试用版 · 自动保存独立记录，不修改原图或尼康记录");
         if !self.snapshots.contains_key(&path) {
@@ -5700,6 +5572,9 @@ impl eframe::App for Workspace {
                 .show(ctx, |ui| {
                     if studio {
                         self.studio_viewer_tools(ctx, ui);
+                        if self.filter_open {
+                            self.review_filters(ui);
+                        }
                         return;
                     }
                     ui.horizontal_wrapped(|ui| {
@@ -5743,18 +5618,14 @@ impl eframe::App for Workspace {
                         let mut changed = ui
                             .checkbox(&mut self.filter.pair, "合并 RAW + JPEG")
                             .changed();
-                        changed |= ui.checkbox(&mut self.filter.red, "红标").changed();
-                        changed |= ui
-                            .selectable_value(&mut self.filter.stars, Some(3), "三星")
-                            .clicked();
+                        changed |= ui.checkbox(&mut self.filter.labels[1], "红标").changed();
+                        changed |= ui.checkbox(&mut self.filter.ratings[4], "三星").changed();
                         if ui.button("清除筛选").clicked() {
-                            self.filter.stars = None;
-                            self.filter.red = false;
-                            self.filter.search.clear();
-                            self.filter.format = catalog::FileFormat::All;
+                            self.filter.clear();
                             changed = true;
                         }
                         ui.menu_button("筛选与排序", |ui| {
+                            changed |= review::menu_filters(ui, &mut self.filter);
                             let old = self.filter.format;
                             egui::ComboBox::from_id_salt("format_filter")
                                 .selected_text(self.filter.format.label())
@@ -5999,37 +5870,8 @@ impl eframe::App for Workspace {
                                 .copied()
                                 .unwrap_or_default();
                             ui.separator();
-                            if ui.small_button("0").on_hover_text("清除当前评级").clicked() {
-                                self.set_review(ctx, Some(0), None);
-                            }
-                            for n in 1..=5 {
-                                let star = ui.add_sized(
-                                    [17., 19.],
-                                    egui::Button::new(RichText::new("★").color(if e.rating >= n {
-                                        GOLD
-                                    } else {
-                                        Color32::from_gray(126)
-                                    }))
-                                    .frame(false),
-                                );
-                                star.widget_info(|| {
-                                    egui::WidgetInfo::selected(
-                                        egui::WidgetType::Button,
-                                        true,
-                                        e.rating >= n,
-                                        format!("{n}★"),
-                                    )
-                                });
-                                if star.on_hover_text(format!("设为{n}星")).clicked() {
-                                    self.set_review(ctx, Some(n), None);
-                                }
-                            }
-                            if ui
-                                .selectable_label(e.red, "红点")
-                                .on_hover_text("切换红标")
-                                .clicked()
-                            {
-                                self.set_review(ctx, None, Some(!e.red));
+                            if let Some(action) = review::controls(ui, e, false) {
+                                self.apply_review(ctx, action);
                             }
                         }
                         egui::Frame::new()

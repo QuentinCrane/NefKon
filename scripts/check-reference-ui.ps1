@@ -26,9 +26,8 @@ $raw=Join-Path $dir 'DSC_4345.NEF'
 $recipe=Join-Path $dir 'NefKon Edits\DSC_4345.NEF.toml'
 . (Join-Path $PSScriptRoot 'reference-ui-helpers.ps1')
 function Set-PhotoFilter($name){
-    if(!(Find-Control '关闭筛选菜单')){Invoke-Control '筛选与排序'}
+    if(!(Find-Control '关闭筛选栏')){Invoke-Control '筛选与排序'}
     Invoke-Control $name
-    if(Find-Control '关闭筛选菜单'){Invoke-Control '关闭筛选菜单'}
 }
 try{
     Start-Trial
@@ -79,11 +78,11 @@ try{
     if(Test-Path -LiteralPath $recipe){throw 'Browsing changed a recipe'}
     Write-Result 'PASS: default reference layout, navigation, filmstrip placement and previous/next.'
     Invoke-Control '3★'
-    Invoke-Control '红点'
+    Set-PhotoLabel 1
     Invoke-Control '切换照片保护'
     Start-Sleep -Milliseconds 800
     $record=Get-Content -LiteralPath $recipe -Raw
-    foreach($line in 'rating = 3','red = true','protected = true'){
+    foreach($line in 'rating = 3','label = 1','protected = true'){
         if(!$record.Contains($line)){throw "Recipe missing $line"}
     }
     if(Test-Path -LiteralPath (Join-Path $dir 'NefKon Edits\DSC_4301.NEF.toml')){throw 'Wrong photo edited'}
@@ -129,21 +128,21 @@ try{
     Assert-Gallery 11 $merged
     Invoke-Control '照片 DSC_4345.NEF'
     Invoke-Control '3★'
-    Invoke-Control '红点'
+    Set-PhotoLabel 1
     Invoke-Control '照片 DSC_4335.NEF'
-    Invoke-Control '红点'
-    Set-PhotoFilter '红标'
+    Set-PhotoLabel 1
+    Set-PhotoFilter '筛选标签 1 红色'
     Assert-Gallery 2 @('DSC_4345.NEF','DSC_4335.NEF')
-    Set-PhotoFilter '三星'
+    Set-PhotoFilter '筛选三星'
     Assert-Gallery 1 @('DSC_4345.NEF')
     Set-PhotoFilter '清除筛选'
     Assert-Gallery 11 $merged
     Invoke-Control '照片 DSC_4301.NEF'
     Invoke-Control '4★'
-    Invoke-Control '红点'
-    Set-PhotoFilter '红标'
+    Set-PhotoLabel 1
+    Set-PhotoFilter '筛选标签 1 红色'
     Assert-Gallery 3 @('DSC_4301.NEF','DSC_4335.NEF','DSC_4345.NEF')
-    Set-PhotoFilter '三星'
+    Set-PhotoFilter '筛选三星'
     Assert-Gallery 1 @('DSC_4345.NEF')
     Close-Trial
     foreach($n in $all){

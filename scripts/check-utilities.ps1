@@ -77,7 +77,8 @@ try{
  if((Get-FileHash $existing).Hash-ne$existingHash){throw 'source destination original changed'}
  note 'PASS: actual no-overwrite copy-only rename, associated independent record follows, separate source unchanged.'
  click '筛选与排序';waitfor {find '搜索文件名'} 'search entry'
- txt '搜索文件名' 'renamed';click '关闭筛选菜单';waitfor {find '照片 a-renamed.jpg'} 'searched photo'
+ txt '搜索文件名' 'renamed';waitfor {find '照片 a-renamed.jpg'} 'searched photo'
  if(find '照片 b.jpg'){throw 'non-matching file still visible'}
- note 'PASS: actual search filter excludes non-matching file.'
+ click '关闭筛选栏';waitfor {find '照片 b.jpg'} 'cleared on close'
+ note 'PASS: actual search filter excludes non-matching file, closing the filter restores it.'
 }finally{if(!$proc.HasExited){[void]$proc.CloseMainWindow();[void]$proc.WaitForExit(8000)};Write-Output "Utility test folder: $($root.FullName)"}

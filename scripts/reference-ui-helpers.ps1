@@ -43,3 +43,9 @@ function Assert-Gallery([int]$count,[string[]]$required){
         if($items -notcontains "照片 $n"){throw "Missing $n in $items"}
     }
 }
+
+function Set-PhotoLabel([int]$Number,[string]$Picker='选择颜色标签'){
+    Invoke-Control $Picker
+    Wait-ForControl "标签 $Number *"
+    Invoke-Control "标签 $Number *"
+}

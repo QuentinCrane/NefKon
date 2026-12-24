@@ -290,6 +290,9 @@ impl Workspace {
                 }
             });
             ui.menu_button("按评级选择", |ui| {
+                if action(ui, true, "待删除") {
+                    self.mark_matching(|_, e| e.rating == -1);
+                }
                 for rating in 0..=5 {
                     let label = if rating == 0 {
                         "未评级".into()
@@ -302,9 +305,9 @@ impl Workspace {
                 }
             });
             ui.menu_button("按标签选择", |ui| {
-                for (label, red) in [("无标签", false), ("红色", true)] {
+                for (id, label) in review::LABELS.into_iter().enumerate() {
                     if action(ui, true, label) {
-                        self.mark_matching(|_, edits| edits.red == red);
+                        self.mark_matching(|_, edits| edits.label == id as u8);
                     }
                 }
             });
@@ -442,16 +445,9 @@ impl Workspace {
             }
         });
         ui.menu_button("筛选", |ui| {
-            if ui.checkbox(&mut self.filter.red, "仅红标").changed() {
+            if review::menu_filters(ui, &mut self.filter) {
+                self.filter_open = true;
                 self.refresh();
-            }
-            for n in 0..=5 {
-                if ui
-                    .selectable_value(&mut self.filter.stars, Some(n), format!("仅 {n} 星"))
-                    .changed()
-                {
-                    self.refresh();
-                }
             }
             if action(ui, true, "清除筛选") {
                 self.clear_filters();
@@ -468,10 +464,7 @@ impl Workspace {
     }
 
     pub(super) fn clear_filters(&mut self) {
-        self.filter.red = false;
-        self.filter.stars = None;
-        self.filter.search.clear();
-        self.filter.format = catalog::FileFormat::All;
+        self.filter.clear();
         self.refresh();
     }
 
@@ -689,18 +682,20 @@ impl Workspace {
                     ui.separator();
                     ui.add_enabled_ui(self.selected.is_some(), |ui| {
                         ui.menu_button("设置选中照片评级", |ui| {
+                            if action(ui, true, "待删除") {
+                                self.apply_review(ctx, review::Change::Rating(-1));
+                            }
                             for n in 0..=5 {
                                 if action(ui, true, &format!("{n} 星")) {
-                                    self.set_review(ctx, Some(n), None);
+                                    self.apply_review(ctx, review::Change::Rating(n));
                                 }
                             }
                         });
                         ui.menu_button("选择标签", |ui| {
-                            if action(ui, true, "无标签") {
-                                self.set_review(ctx, None, Some(false));
-                            }
-                            if action(ui, true, "红色") {
-                                self.set_review(ctx, None, Some(true));
+                            for (id, label) in review::LABELS.into_iter().enumerate() {
+                                if action(ui, true, label) {
+                                    self.apply_review(ctx, review::Change::Label(id as u8));
+                                }
                             }
                         });
                         if action(ui, true, "保护选中照片") {

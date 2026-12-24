@@ -36,23 +36,48 @@ fn bytes(p: &Path) -> Result<Option<Vec<u8>>> {
     }
     Ok(Some(b))
 }
+const VERSION: u32 = 2;
+
+fn decode(b: &[u8]) -> Result<Edits> {
+    let mut value: toml::Value = toml::from_str(std::str::from_utf8(b)?)?;
+    match value.get("version").and_then(toml::Value::as_integer) {
+        Some(1) => {
+            let fields = value
+                .get_mut("edits")
+                .and_then(toml::Value::as_table_mut)
+                .ok_or("missing recipe edits")?;
+            if fields.contains_key("label")
+                || fields
+                    .get("rating")
+                    .and_then(toml::Value::as_integer)
+                    .is_some_and(|r| r < 0)
+            {
+                return Err("invalid legacy review fields".into());
+            }
+            if let Some(old) = fields.remove("red") {
+                let red = old.as_bool().ok_or("invalid legacy red label")?;
+                fields.insert("label".into(), toml::Value::Integer(i64::from(red)));
+            }
+        }
+        Some(v) if v == i64::from(VERSION) => {}
+        _ => return Err("unsupported recipe version".into()),
+    }
+    let doc: Doc = value.try_into()?;
+    doc.edits.validate()?;
+    Ok(doc.edits)
+}
 pub fn load(photo: &Path) -> Result<(Snapshot, Option<Edits>)> {
     let b = bytes(&path_for(photo)?)?;
-    let e = if let Some(ref v) = b {
-        let d: Doc = toml::from_str(std::str::from_utf8(v)?)?;
-        if d.version != 1 {
-            return Err("unsupported recipe version".into());
-        }
-        d.edits.validate()?;
-        Some(d.edits)
-    } else {
-        None
-    };
+    let e = b.as_deref().map(decode).transpose()?;
     Ok((Snapshot(b), e))
 }
 pub(crate) fn encoded(edits: Edits) -> Result<Vec<u8>> {
     edits.validate()?;
-    Ok(toml::to_string_pretty(&Doc { version: 1, edits })?.into_bytes())
+    Ok(toml::to_string_pretty(&Doc {
+        version: VERSION,
+        edits,
+    })?
+    .into_bytes())
 }
 pub fn save(photo: &Path, old: &Snapshot, e: Edits) -> Result<Snapshot> {
     let b = encoded(e)?;
@@ -128,25 +153,76 @@ pub fn save_version(photo: &Path, name: &str, edits: Edits) -> Result<()> {
     if !parent.canonicalize()?.starts_with(photo_dir) {
         return Err("version folder redirected outside photo library".into());
     }
-    let data = toml::to_string_pretty(&Doc { version: 1, edits })?;
+    let data = encoded(edits)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(data.as_bytes())?;
+    tmp.write_all(&data)?;
     tmp.as_file().sync_all()?;
     tmp.persist_noclobber(path)?;
     Ok(())
 }
 pub fn load_version(photo: &Path, name: &str) -> Result<Edits> {
     let b = bytes(&version_path(photo, name)?)?.ok_or("version missing")?;
-    let d: Doc = toml::from_str(std::str::from_utf8(&b)?)?;
-    if d.version != 1 {
-        return Err("unsupported version".into());
-    }
-    d.edits.validate()?;
-    Ok(d.edits)
+    decode(&b)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_red_migrates_only_on_write_and_named_versions_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.NEF");
+        let path = path_for(&p).unwrap();
+        let v = version_path(&p, "legacy").unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::create_dir_all(v.parent().unwrap()).unwrap();
+        for red in [false, true] {
+            let old = format!("version=1\n[edits]\nred={red}\nrating=4\nev=-0.5\nprotected=true\n");
+            fs::write(&path, &old).unwrap();
+            fs::write(&v, &old).unwrap();
+            let (snap, edit) = load(&p).unwrap();
+            let e = edit.unwrap();
+            assert_eq!(
+                e,
+                Edits {
+                    rating: 4,
+                    label: u8::from(red),
+                    ev: -0.5,
+                    protected: true,
+                    ..Default::default()
+                }
+            );
+            assert_eq!(load_version(&p, "legacy").unwrap(), e);
+            assert_eq!(fs::read_to_string(&path).unwrap(), old);
+            let e = Edits {
+                rating: -1,
+                label: 9,
+                ..e
+            };
+            save(&p, &snap, e).unwrap();
+            let new = fs::read_to_string(&path).unwrap();
+            assert!(new.starts_with("version = 2") && !new.contains("red ="));
+            assert_eq!(load(&p).unwrap().1, Some(e));
+            assert_eq!(fs::read_to_string(&v).unwrap(), old);
+            assert!(save(&p, &snap, e).is_err());
+        }
+    }
+    #[test]
+    fn malformed_review_fields_rejected() {
+        for (version, fields) in [
+            (1, "red=1"),
+            (1, "label=2"),
+            (1, "rating=-1"),
+            (2, "red=false"),
+            (2, "label=10"),
+            (2, "label=-1"),
+            (2, "rating=-2"),
+            (2, "rating=6"),
+            (2, "label=true"),
+            (3, "label=1"),
+        ] {
+            assert!(decode(format!("version={version}\n[edits]\n{fields}").as_bytes()).is_err());
+        }
+    }
     #[test]
     fn named_version_preserves_original_and_is_no_clobber() {
         let d = tempfile::tempdir().unwrap();

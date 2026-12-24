@@ -43,12 +43,12 @@ impl Photos {
             {
                 match nikon::read(&record) {
                     Ok(fields) => {
-                        let (rating, red) = fields.selection();
+                        let (rating, label) = fields.selection();
                         result.edits.insert(
                             path.clone(),
                             Edits {
                                 rating: rating.unwrap_or(0),
-                                red,
+                                label,
                                 ev: fields
                                     .exposure_ev
                                     .filter(|v| (-5.0..=5.0).contains(v))
