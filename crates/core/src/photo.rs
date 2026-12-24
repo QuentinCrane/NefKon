@@ -9,6 +9,7 @@ pub struct Photo {
     pub model: String,
     pub lens: String,
     pub time: String,
+    pub subsecond: String,
     pub iso: Option<u32>,
     pub shutter: Option<f64>,
     pub aperture: Option<f64>,
@@ -323,6 +324,10 @@ fn parse(b: &[u8]) -> Option<Photo> {
         .map(|i| i as usize)
     {
         p.time = s.asc(ex, 0x9003);
+        let digits = s.asc(ex, 0x9291);
+        if digits.len() <= 9 && digits.bytes().all(|b| b.is_ascii_digit()) {
+            p.subsecond = digits;
+        }
         p.lens = s.asc(ex, 0xa434);
         p.shutter = s.rational(ex, 0x829a);
         p.aperture = s.rational(ex, 0x829d);
@@ -614,6 +619,13 @@ mod tests {
         jpeg.extend(bytes);
         jpeg.extend([255, 217]);
         assert_eq!(gps_packet(&jpeg), Some(gps));
+    }
+    #[test]
+    fn subsecond_original_preserves_leading_zero_and_ignores_non_digits() {
+        let mut bytes = *b"II\x2a\0\x08\0\0\0\x01\0\x69\x87\x04\0\x01\0\0\0\x1a\0\0\0\0\0\0\0\x01\0\x91\x92\x02\0\x03\0\0\x0004\0\0";
+        assert_eq!(parse(&bytes).unwrap().subsecond, "04");
+        bytes[36] = b'x';
+        assert!(parse(&bytes).unwrap().subsecond.is_empty());
     }
     #[test]
     fn truncated_and_unknown() {

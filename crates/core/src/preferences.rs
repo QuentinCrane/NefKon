@@ -11,6 +11,7 @@ use std::{
 pub struct Preferences {
     pub version: u32,
     pub show_navigation: bool,
+    pub show_toolbar: bool,
     pub show_inspector: bool,
     pub show_strip: bool,
     pub strip_vertical: bool,
@@ -27,6 +28,7 @@ impl Default for Preferences {
         Self {
             version: 1,
             show_navigation: true,
+            show_toolbar: true,
             show_inspector: true,
             show_strip: true,
             strip_vertical: true,
@@ -100,6 +102,18 @@ pub fn save(path: &Path, p: &Preferences) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn previous_settings_keep_toolbar_visible_until_explicitly_hidden() {
+        let old: Preferences = toml::from_str("version = 1\nshow_focus = false").unwrap();
+        assert!(old.show_toolbar);
+        assert!(!old.show_focus);
+        let hidden = Preferences {
+            show_toolbar: false,
+            ..old
+        };
+        let encoded = toml::to_string(&hidden).unwrap();
+        assert_eq!(toml::from_str::<Preferences>(&encoded).unwrap(), hidden);
+    }
     #[test]
     fn preferences_restart_and_invalid_preserved() {
         let d = tempfile::tempdir().unwrap();

@@ -4,6 +4,7 @@ use eframe::egui::{self, Align, Color32, Context, Id, RichText, Stroke, Ui, vec2
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Appearance {
+    Reference,
     Studio,
     Classic,
 }
@@ -33,13 +34,24 @@ pub fn mode(ctx: &Context) -> Appearance {
     })
 }
 pub fn modern(ctx: &Context) -> bool {
-    mode(ctx) == Appearance::Studio
+    mode(ctx) != Appearance::Classic
+}
+pub fn reference(ctx: &Context) -> bool {
+    mode(ctx) == Appearance::Reference
 }
 pub fn panel(ctx: &Context) -> Color32 {
-    if modern(ctx) { OUTER } else { PANEL }
+    if mode(ctx) == Appearance::Studio {
+        OUTER
+    } else {
+        PANEL
+    }
 }
 pub fn field(ctx: &Context) -> Color32 {
-    if modern(ctx) { CARD } else { FIELD }
+    if mode(ctx) == Appearance::Studio {
+        CARD
+    } else {
+        FIELD
+    }
 }
 pub fn set_mode(ctx: &Context, value: Appearance) {
     let current = (*ctx.style()).clone();
@@ -53,7 +65,18 @@ pub fn set_mode(ctx: &Context, value: Appearance) {
         }
     });
     let mut s = base;
-    if value == Appearance::Studio {
+    if value == Appearance::Reference {
+        s.spacing.item_spacing = vec2(4., 4.);
+        s.spacing.interact_size = vec2(26., 21.);
+        s.spacing.button_padding = vec2(5., 2.);
+        s.spacing.indent = 11.;
+        s.visuals.override_text_color = Some(Color32::from_gray(205));
+        s.visuals.widgets.inactive.weak_bg_fill = Color32::from_gray(64);
+        s.visuals.widgets.inactive.bg_stroke = Stroke::new(1_f32, Color32::from_gray(84));
+        for style in [egui::TextStyle::Body, egui::TextStyle::Button] {
+            s.text_styles.insert(style, egui::FontId::proportional(12.));
+        }
+    } else if value == Appearance::Studio {
         s.spacing.item_spacing = vec2(5., 4.);
         s.spacing.interact_size = vec2(36., 23.);
         s.spacing.button_padding = vec2(8., 3.);
@@ -126,6 +149,12 @@ pub fn tab(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
 }
 pub fn icon_surface(ui: &Ui, r: &egui::Response, active: bool) {
     let p = ui.painter();
+    if reference(ui.ctx()) {
+        if r.hovered() || r.has_focus() {
+            p.rect_filled(r.rect, 1., Color32::from_gray(72));
+        }
+        return;
+    }
     if active || r.hovered() || r.has_focus() {
         let color = if active {
             Color32::from_rgb(83, 75, 40)
@@ -257,7 +286,7 @@ pub fn section(ui: &mut Ui, module: Module, body: impl FnOnce(&mut Ui)) {
     if !visible(ui, module) {
         return;
     }
-    let studio = modern(ui.ctx());
+    let studio = mode(ui.ctx()) == Appearance::Studio;
     egui::Frame::new()
         .fill(field(ui.ctx()))
         .inner_margin(if studio { 7 } else { 5 })

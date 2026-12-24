@@ -189,6 +189,7 @@ mod tests {
             model: "NIKON Z 30".into(),
             lens: "NIKKOR Z DX 16-50mm f/3.5-6.3 VR".into(),
             time: "2026:12:24 09:00:01".into(),
+            subsecond: "34".into(),
             iso: Some(200),
             shutter: Some(1. / 125.),
             aperture: Some(5.6),
@@ -221,6 +222,10 @@ mod tests {
             assert_eq!(p.model, meta.model);
             assert_eq!(p.lens, meta.lens);
             assert_eq!(p.time, meta.time);
+            assert!(
+                p.subsecond.is_empty(),
+                "preview-only field must not extend the export whitelist"
+            );
             assert_eq!(p.iso, meta.iso);
             assert_eq!(p.shutter, meta.shutter);
             assert_eq!(p.aperture, meta.aperture);

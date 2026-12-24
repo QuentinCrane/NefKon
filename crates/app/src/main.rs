@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod chrome;
 mod components;
 mod jobs;
 mod utility;
@@ -80,10 +81,12 @@ fn main() -> eframe::Result {
             let mut capture_size = None;
             let mut settings_dir = None;
             let mut first = None;
-            let mut appearance = Appearance::Studio;
+            let mut appearance = Appearance::Reference;
             let mut startup_percent = None;
             while let Some(arg) = args.next() {
-                if arg == "--ui=classic" {
+                if arg == "--ui=reference" {
+                    appearance = Appearance::Reference;
+                } else if arg == "--ui=classic" {
                     appearance = Appearance::Classic;
                 } else if arg == "--ui=studio" {
                     appearance = Appearance::Studio;
@@ -364,6 +367,10 @@ struct Workspace {
     export_dialog: bool,
     favorites: Vec<PathBuf>,
     show_navigation: bool,
+    show_toolbar: bool,
+    navigator_open: bool,
+    favorites_open: bool,
+    folders_open: bool,
     show_inspector: bool,
     show_strip: bool,
     strip_vertical: bool,
@@ -374,6 +381,8 @@ struct Workspace {
     capture: Option<PathBuf>,
     capture_sent: bool,
     reference_layout: bool,
+    panel_width: f32,
+    panel_ratios: [f32; 2],
     capture_attempts: u8,
     capture_last: std::time::Instant,
     files: Vec<PathBuf>,
@@ -497,7 +506,7 @@ fn nx_slider(
     factor: f32,
     step: f32,
 ) {
-    if components::modern(ui.ctx()) {
+    if components::mode(ui.ctx()) == Appearance::Studio {
         components::studio_slider(ui, label, key, v, lo, hi, factor, step);
         return;
     }
@@ -505,7 +514,11 @@ fn nx_slider(
     let mut display = *v * factor;
     let changed = ui
         .scope(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.;
+            ui.spacing_mut().item_spacing.y = if components::reference(ui.ctx()) {
+                2.6
+            } else {
+                1.
+            };
             ui.spacing_mut().interact_size.y = 13.;
             ui.label(RichText::new(label).size(11.5));
             let width = (ui.available_width() - 80.).max(45.);
@@ -889,6 +902,9 @@ fn viewer_marks(
     }
 }
 fn viewer_mode_icon(ui: &mut Ui, mode: ViewMode, active: bool) -> bool {
+    if components::reference(ui.ctx()) {
+        return chrome::mode_button(ui, mode, active);
+    }
     let (rect, r) = ui.allocate_exact_size(vec2(27., 25.), egui::Sense::click());
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, mode.name()));
     let p = ui.painter();
@@ -955,12 +971,24 @@ enum CommandIcon {
     Slides,
     External,
     Video,
-    Unavailable,
+    PixelShift,
+    PictureControl,
 }
 fn command_icon(ui: &mut Ui, kind: CommandIcon, label: &str, enabled: bool) -> bool {
     ui.add_enabled_ui(enabled, |ui| {
+        let reference = components::reference(ui.ctx());
         let (r, response) = ui.allocate_exact_size(
-            if components::modern(ui.ctx()) {
+            if reference {
+                vec2(
+                    match kind {
+                        CommandIcon::PixelShift => 68.,
+                        CommandIcon::PictureControl => 54.,
+                        CommandIcon::Import | CommandIcon::Export => 60.,
+                        _ => 48.,
+                    },
+                    53.,
+                )
+            } else if components::modern(ui.ctx()) {
                 vec2(70., 52.)
             } else {
                 vec2(59., 47.)
@@ -973,9 +1001,9 @@ fn command_icon(ui: &mut Ui, kind: CommandIcon, label: &str, enabled: bool) -> b
         if response.hovered() || response.has_focus() {
             p.rect_filled(r, 2., Color32::from_gray(70));
         }
-        let c = Color32::from_gray(if enabled { 200 } else { 92 });
+        let c = Color32::from_gray(if enabled || !reference { 200 } else { 148 });
         let s = egui::Stroke::new(2_f32, c);
-        let ctr = egui::pos2(r.center().x, r.top() + 16.);
+        let ctr = egui::pos2(r.center().x, r.top() + if reference { 19. } else { 16. });
         let at = |x, y| ctr + vec2(x, y);
         let box_at = |x, y, w, h| {
             p.rect_stroke(
@@ -986,6 +1014,26 @@ fn command_icon(ui: &mut Ui, kind: CommandIcon, label: &str, enabled: bool) -> b
             )
         };
         match kind {
+            CommandIcon::Export if reference => {
+                p.add(egui::Shape::line(
+                    vec![
+                        at(-2., -3.),
+                        at(-2., -9.),
+                        at(5., -9.),
+                        at(10., -4.),
+                        at(10., 9.),
+                        at(-2., 9.),
+                        at(-2., 4.),
+                    ],
+                    (1.3, c),
+                ));
+                p.line_segment([at(-11., 0.), at(4., 0.)], s);
+                p.add(egui::Shape::convex_polygon(
+                    vec![at(0., -5.), at(5., 0.), at(0., 5.)],
+                    c,
+                    egui::Stroke::NONE,
+                ));
+            }
             CommandIcon::Import | CommandIcon::Export => {
                 p.line_segment([at(-9., 4.), at(-9., 9.)], s);
                 p.line_segment([at(-9., 9.), at(9., 9.)], s);
@@ -1015,11 +1063,46 @@ fn command_icon(ui: &mut Ui, kind: CommandIcon, label: &str, enabled: bool) -> b
                     egui::Stroke::NONE,
                 ));
             }
+            CommandIcon::External if reference => {
+                p.rect_filled(
+                    egui::Rect::from_center_size(at(-2., -2.), vec2(19., 18.)),
+                    4.,
+                    c,
+                );
+                p.text(
+                    at(-2., -2.),
+                    egui::Align2::CENTER_CENTER,
+                    "APP",
+                    egui::FontId::proportional(8.),
+                    PANEL,
+                );
+                p.add(egui::Shape::line(
+                    vec![at(10., -3.), at(13., 0.), at(16., -3.)],
+                    (1., c),
+                ));
+                p.line_segment([at(-14., 11.), at(-7., 4.)], s);
+            }
             CommandIcon::External => {
                 box_at(-10., -6., 14., 15.);
                 p.line_segment([at(0., 0.), at(10., -10.)], s);
                 p.line_segment([at(3., -10.), at(10., -10.)], s);
                 p.line_segment([at(10., -10.), at(10., -3.)], s);
+            }
+            CommandIcon::Video if reference => {
+                box_at(-10., -9., 20., 17.);
+                for y in [-7., 4.] {
+                    for x in [-7., -2., 3.] {
+                        p.rect_filled(egui::Rect::from_min_size(at(x, y), vec2(3., 2.)), 0., c);
+                    }
+                }
+                p.add(egui::Shape::convex_polygon(
+                    vec![at(-3., -4.), at(-3., 3.), at(3., -0.5)],
+                    c,
+                    egui::Stroke::NONE,
+                ));
+                p.circle_filled(at(8., 6.), 5., PANEL);
+                p.circle_stroke(at(8., 6.), 3.5, (1., c));
+                p.circle_filled(at(8., 6.), 1., c);
             }
             CommandIcon::Video => {
                 box_at(-10., -9., 20., 18.);
@@ -1027,16 +1110,56 @@ fn command_icon(ui: &mut Ui, kind: CommandIcon, label: &str, enabled: bool) -> b
                 p.line_segment([at(5., 0.), at(-3., 5.)], s);
                 p.line_segment([at(-3., 5.), at(-3., -5.)], s);
             }
-            CommandIcon::Unavailable => {
-                box_at(-10., -9., 20., 18.);
-                p.line_segment([at(-6., 5.), at(6., -5.)], s);
+            CommandIcon::PixelShift => {
+                box_at(-17., -10., 15., 13.);
+                box_at(-13., -6., 15., 13.);
+                p.text(
+                    at(5., 4.),
+                    egui::Align2::CENTER_CENTER,
+                    "PIXEL",
+                    egui::FontId::proportional(10.),
+                    c,
+                );
+            }
+            CommandIcon::PictureControl => {
+                box_at(-19., -9., 21., 18.);
+                p.add(egui::Shape::line(
+                    vec![at(-16., 4.), at(-10., -3.), at(-5., 2.), at(-2., -1.)],
+                    (1.5, c),
+                ));
+                p.text(
+                    at(9., 0.),
+                    egui::Align2::CENTER_CENTER,
+                    "C",
+                    egui::FontId::proportional(20.),
+                    c,
+                );
+                p.add(egui::Shape::line(
+                    vec![at(16., -1.), at(19., 2.), at(22., -1.)],
+                    (1., c),
+                ));
             }
         }
+        let caption = if reference {
+            match kind {
+                CommandIcon::Video => "视频信息",
+                CommandIcon::PictureControl => "自定义优化\n校准",
+                _ => label,
+            }
+        } else {
+            label
+        };
         p.text(
-            egui::pos2(r.center().x, r.bottom() - 7.),
+            egui::pos2(r.center().x, r.bottom() - if reference { 10. } else { 7. }),
             egui::Align2::CENTER_CENTER,
-            label,
-            egui::FontId::proportional(10.),
+            caption,
+            egui::FontId::proportional(
+                if reference && matches!(kind, CommandIcon::PictureControl) {
+                    8.5
+                } else {
+                    10.
+                },
+            ),
             c,
         );
         response.on_hover_text(label).clicked()
@@ -1184,6 +1307,10 @@ impl Workspace {
             export_dialog: false,
             favorites: Vec::new(),
             show_navigation: true,
+            show_toolbar: true,
+            navigator_open: true,
+            favorites_open: false,
+            folders_open: true,
             show_inspector: true,
             show_strip: true,
             strip_vertical: true,
@@ -1194,6 +1321,8 @@ impl Workspace {
             capture,
             capture_sent: false,
             reference_layout: false,
+            panel_width: 0.,
+            panel_ratios: [0.167; 2],
             capture_attempts: 0,
             capture_last: std::time::Instant::now(),
             files: vec![],
@@ -2508,6 +2637,68 @@ impl Workspace {
         }
     }
 
+    fn review_bar(&mut self, ui: &mut Ui, ctx: &Context, i: usize, compact: bool) {
+        let edit = self
+            .selected
+            .as_ref()
+            .and_then(|p| self.edits.get(p))
+            .copied()
+            .unwrap_or_default();
+        let review = ui
+            .add_enabled_ui(self.selected.is_some(), |ui| {
+                chrome::review(ui, edit, self.cursor_rgb)
+            })
+            .inner;
+        match review {
+            Some(chrome::Review::Stars(n)) => self.set_review(ctx, Some(n), None),
+            Some(chrome::Review::Label) => self.set_review(ctx, None, Some(!edit.red)),
+            Some(chrome::Review::Protect) => self.set_protected(ctx, !edit.protected),
+            None => {}
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if chrome::arrow(ui, "下一项", false, i < self.visible.len()) {
+                self.step_photo(1);
+            }
+            ui.add_sized(
+                [if compact { 46. } else { 80. }, 21.],
+                egui::Label::new(format!("{i} / {}", self.visible.len())),
+            );
+            if chrome::arrow(ui, "上一项", true, i > 1) {
+                self.step_photo(-1);
+            }
+            if ui.available_width() > 35. {
+                let caption = if ui.available_width() < 116. {
+                    "…"
+                } else if self.embedded {
+                    "内嵌预览"
+                } else {
+                    "独立 sRGB"
+                };
+                let status = ui
+                    .menu_button(caption, |ui| {
+                        ui.label(&self.info);
+                        ui.label(&self.status);
+                    })
+                    .response;
+                status.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &self.info)
+                });
+                status.on_hover_text(&self.info);
+            }
+            if !self.status.is_empty() && ui.available_width() > 43. {
+                let response = ui
+                    .menu_button("状态", |ui| {
+                        ui.label(&self.status);
+                        ui.label(&self.info);
+                    })
+                    .response;
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &self.status)
+                });
+                response.on_hover_text(&self.status);
+            }
+        });
+    }
     fn step_photo(&mut self, delta: isize) {
         if let Some(i) = self
             .visible
@@ -2670,6 +2861,7 @@ impl Workspace {
     }
     fn apply_preferences(&mut self, p: nefkon_core::preferences::Preferences, force_auto: bool) {
         self.show_navigation = p.show_navigation;
+        self.show_toolbar = p.show_toolbar;
         self.show_inspector = p.show_inspector;
         self.show_strip = p.show_strip;
         self.strip_vertical = p.strip_vertical;
@@ -2703,6 +2895,7 @@ impl Workspace {
             .show(ctx, |ui| {
                 ui.strong("界面与浏览");
                 ui.checkbox(&mut self.show_navigation, "保存导航面板可见");
+                ui.checkbox(&mut self.show_toolbar, "保存工具栏可见");
                 ui.checkbox(&mut self.show_inspector, "保存调整面板可见");
                 ui.checkbox(&mut self.show_strip, "保存胶片可见");
                 ui.checkbox(&mut self.strip_vertical, "保存左侧胶片方向");
@@ -2740,6 +2933,7 @@ impl Workspace {
         if save {
             let p = nefkon_core::preferences::Preferences {
                 show_navigation: self.show_navigation,
+                show_toolbar: self.show_toolbar,
                 show_inspector: self.show_inspector,
                 show_strip: self.show_strip,
                 strip_vertical: self.strip_vertical,
@@ -2806,62 +3000,80 @@ impl Workspace {
         }
     }
     fn navigation(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.strong("▼  导航");
-            if ui.small_button("◀").clicked() {
-                self.show_navigation = false;
-            }
-        });
-        let (rect, _) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 118.), egui::Sense::hover());
-        ui.painter().rect_filled(rect, 0., INK);
-        if let Some(t) = self.selected.as_ref().and_then(|p| self.thumbs.get(p)) {
-            let ts = t.size_vec2();
-            let sz = ts * (rect.shrink(6.).size() / ts).min_elem();
-            ui.painter().image(
-                t.id(),
-                egui::Rect::from_center_size(rect.center(), sz),
-                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-                Color32::WHITE,
-            );
+        let reference = components::reference(ui.ctx());
+        if reference {
+            chrome::heading(ui, "导航", &mut self.navigator_open, 31.);
         } else {
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "未选择照片",
-                egui::FontId::proportional(12.),
-                Color32::GRAY,
+            ui.horizontal(|ui| {
+                ui.strong("▼  导航");
+                if ui.small_button("◀").clicked() {
+                    self.show_navigation = false;
+                }
+            });
+        }
+        if !reference || self.navigator_open {
+            let (rect, _) = ui.allocate_exact_size(
+                vec2(ui.available_width(), if reference { 95. } else { 118. }),
+                egui::Sense::hover(),
             );
+            ui.painter().rect_filled(rect, 0., INK);
+            if let Some(t) = self.selected.as_ref().and_then(|p| self.thumbs.get(p)) {
+                let ts = t.size_vec2();
+                let sz = ts * (rect.shrink(6.).size() / ts).min_elem();
+                ui.painter().image(
+                    t.id(),
+                    egui::Rect::from_center_size(rect.center(), sz),
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                    Color32::WHITE,
+                );
+            } else {
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "未选择照片",
+                    egui::FontId::proportional(12.),
+                    Color32::GRAY,
+                );
+            }
         }
         ui.separator();
-        ui.horizontal(|ui| {
-            ui.strong("▼  收藏夹");
-            if ui
-                .small_button("+")
-                .on_hover_text("将当前文件夹加入本次会话收藏夹")
-                .clicked()
-                && !self.favorites.contains(&self.current_dir)
-            {
-                self.favorites.push(self.current_dir.clone());
-            }
-        });
-        let mut target = None;
-        for f in &self.favorites {
-            if ui
-                .add(
-                    egui::Button::new(name(f))
-                        .selected(f == &self.current_dir)
-                        .frame(false)
-                        .truncate(),
-                )
-                .on_hover_text(f.display().to_string())
-                .clicked()
-            {
-                target = Some(f.clone());
-            }
+        if reference {
+            chrome::heading(ui, "收藏夹", &mut self.favorites_open, 23.);
         }
-        if self.favorites.is_empty() {
-            ui.weak("尚未收藏");
+        let mut target = None;
+        if !reference || self.favorites_open {
+            ui.horizontal(|ui| {
+                if !reference {
+                    ui.strong("▼  收藏夹");
+                } else {
+                    ui.label("收藏当前目录");
+                }
+                if ui
+                    .small_button("+")
+                    .on_hover_text("将当前文件夹加入本次会话收藏夹")
+                    .clicked()
+                    && !self.favorites.contains(&self.current_dir)
+                {
+                    self.favorites.push(self.current_dir.clone());
+                }
+            });
+            for f in &self.favorites {
+                if ui
+                    .add(
+                        egui::Button::new(name(f))
+                            .selected(f == &self.current_dir)
+                            .frame(false)
+                            .truncate(),
+                    )
+                    .on_hover_text(f.display().to_string())
+                    .clicked()
+                {
+                    target = Some(f.clone());
+                }
+            }
+            if self.favorites.is_empty() {
+                ui.weak("尚未收藏");
+            }
         }
         ui.separator();
         let mut album_pick = None;
@@ -2947,24 +3159,28 @@ impl Workspace {
         if let Some(a) = album_pick {
             self.open_album(&a);
         }
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.strong("▼  文件夹");
-            if components::modern(ui.ctx()) {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("···")
-                        .on_hover_text("输入文件夹路径")
-                        .clicked()
-                    {
-                        self.nav_path_open = !self.nav_path_open;
-                    }
-                    if ui.small_button("↑").on_hover_text("上一级").clicked() {
-                        target = self.current_dir.parent().map(Path::to_path_buf);
-                    }
-                });
-            }
-        });
+        if reference {
+            chrome::heading(ui, "文件夹", &mut self.folders_open, 23.);
+        } else {
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.strong("▼  文件夹");
+                if components::modern(ui.ctx()) {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("···")
+                            .on_hover_text("输入文件夹路径")
+                            .clicked()
+                        {
+                            self.nav_path_open = !self.nav_path_open;
+                        }
+                        if ui.small_button("↑").on_hover_text("上一级").clicked() {
+                            target = self.current_dir.parent().map(Path::to_path_buf);
+                        }
+                    });
+                }
+            });
+        }
         if !components::modern(ui.ctx()) || self.nav_path_open {
             let input = ui.add(
                 egui::TextEdit::singleline(&mut self.dir)
@@ -2986,47 +3202,53 @@ impl Workspace {
                 }
             });
         }
-        egui::Frame::new()
-            .fill(FIELD)
-            .inner_margin(3.)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("folder_tree")
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        let ancestors: Vec<_> = self.current_dir.ancestors().skip(1).collect();
-                        for (depth, a) in ancestors.into_iter().rev().enumerate() {
-                            if folder_row(ui, a, depth as f32 * 9., false) {
-                                target = Some(a.to_path_buf());
+        if !reference || self.folders_open {
+            egui::Frame::new()
+                .fill(FIELD)
+                .inner_margin(3.)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("folder_tree")
+                        .show(ui, |ui| {
+                            if reference {
+                                ui.set_min_height(ui.available_height().max(0.));
+                                ui.spacing_mut().item_spacing.y = 0.;
                             }
-                        }
-                        let depth = (self.current_dir.components().count().min(5) as f32) * 9.;
-                        if self.nav_siblings.is_empty() {
-                            if folder_row(ui, &self.current_dir, depth, true) {
-                                target = Some(self.current_dir.clone());
-                            }
-                            for child in &self.nav_dirs {
-                                if folder_row(ui, child, depth + 10., false) {
-                                    target = Some(child.clone());
+                            ui.set_min_width(ui.available_width());
+                            let ancestors: Vec<_> = self.current_dir.ancestors().skip(1).collect();
+                            for (depth, a) in ancestors.into_iter().rev().enumerate() {
+                                if folder_row(ui, a, depth as f32 * 9., false) {
+                                    target = Some(a.to_path_buf());
                                 }
                             }
-                        } else {
-                            for sibling in &self.nav_siblings {
-                                let selected = sibling == &self.current_dir;
-                                if folder_row(ui, sibling, depth, selected) {
-                                    target = Some(sibling.clone());
+                            let depth = (self.current_dir.components().count().min(5) as f32) * 9.;
+                            if self.nav_siblings.is_empty() {
+                                if folder_row(ui, &self.current_dir, depth, true) {
+                                    target = Some(self.current_dir.clone());
                                 }
-                                if selected {
-                                    for child in &self.nav_dirs {
-                                        if folder_row(ui, child, depth + 10., false) {
-                                            target = Some(child.clone());
+                                for child in &self.nav_dirs {
+                                    if folder_row(ui, child, depth + 10., false) {
+                                        target = Some(child.clone());
+                                    }
+                                }
+                            } else {
+                                for sibling in &self.nav_siblings {
+                                    let selected = sibling == &self.current_dir;
+                                    if folder_row(ui, sibling, depth, selected) {
+                                        target = Some(sibling.clone());
+                                    }
+                                    if selected {
+                                        for child in &self.nav_dirs {
+                                            if folder_row(ui, child, depth + 10., false) {
+                                                target = Some(child.clone());
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                    });
-            });
+                        });
+                });
+        }
         if let Some(p) = target {
             self.open(p);
         }
@@ -3042,6 +3264,9 @@ impl Workspace {
     }
     fn menu_bar(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
+            if components::reference(ctx) {
+                ui.spacing_mut().item_spacing.x = 4.;
+            }
             ui.menu_button("文件(F)", |ui| {
                 if ui
                     .add_enabled(self.selected.is_some(), egui::Button::new("打开方式…"))
@@ -3290,6 +3515,7 @@ impl Workspace {
             ui.menu_button("窗口(W)", |ui| {
                 ui.label("组件外观");
                 for (style, label) in [
+                    (Appearance::Reference, "工坊布局"),
                     (Appearance::Studio, "NefKon 现代工作区"),
                     (Appearance::Classic, "工坊参照工作区"),
                 ] {
@@ -3306,6 +3532,7 @@ impl Workspace {
                     }
                 }
                 ui.separator();
+                ui.checkbox(&mut self.show_toolbar, "工具栏显示");
                 ui.checkbox(&mut self.show_navigation, "显示导航");
                 ui.checkbox(&mut self.show_inspector, "显示调整面板");
                 ui.checkbox(&mut self.strip_vertical, "左侧垂直胶片");
@@ -3397,7 +3624,18 @@ impl Workspace {
         }
     }
     fn studio_viewer_tools(&mut self, ctx: &Context, ui: &mut Ui) {
+        let reference = components::reference(ctx);
+        let stacked = ui.available_width()
+            < if self.compare_view.is_some() {
+                805.
+            } else {
+                720.
+            };
         ui.horizontal_wrapped(|ui| {
+            if reference {
+                ui.add_space(7.);
+                ui.spacing_mut().interact_size.y = 23.;
+            }
             ui.spacing_mut().item_spacing.x = 4.;
             for mode in [
                 ViewMode::Grid,
@@ -3416,196 +3654,292 @@ impl Workspace {
                 }
             }
             ui.separator();
-            let pin = ui.add_enabled(
-                self.canvas.is_some() || self.reference.is_some(),
-                egui::Button::new(if self.reference.is_some() {
-                    "退出对比"
-                } else {
-                    "固定对比"
-                })
-                .frame(false),
-            );
-            if pin.clicked() {
-                self.pin_reference();
-            }
-            if ui.button("⛶").on_hover_text("全屏 F").clicked() {
-                self.toggle_full_frame(ctx);
+            if reference {
+                ui.add_space(8.);
+                if chrome::film(ui, self.show_strip) {
+                    self.show_strip = !self.show_strip;
+                }
+                let menu = ui.menu_button("  ", |ui| {
+                    ui.checkbox(&mut self.show_strip, "显示胶片");
+                    ui.selectable_value(&mut self.strip_vertical, true, "左侧胶片");
+                    ui.selectable_value(&mut self.strip_vertical, false, "底部胶片");
+                    if ui
+                        .button(if self.reference.is_some() {
+                            "退出对比"
+                        } else {
+                            "固定对比"
+                        })
+                        .clicked()
+                    {
+                        self.pin_reference();
+                        ui.close();
+                    }
+                });
+                let c = menu.response.rect.center();
+                ui.painter().add(egui::Shape::line(
+                    vec![c + vec2(-3., -1.), c + vec2(0., 2.), c + vec2(3., -1.)],
+                    (1., Color32::LIGHT_GRAY),
+                ));
+                menu.response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "胶片显示窗格")
+                });
+                if chrome::expand(ui, "全屏", false) {
+                    self.toggle_full_frame(ctx);
+                }
+            } else {
+                let pin = ui.add_enabled(
+                    self.canvas.is_some() || self.reference.is_some(),
+                    egui::Button::new(if self.reference.is_some() {
+                        "退出对比"
+                    } else {
+                        "固定对比"
+                    })
+                    .frame(false),
+                );
+                if pin.clicked() {
+                    self.pin_reference();
+                }
+                if ui.button("⛶").on_hover_text("全屏 F").clicked() {
+                    self.toggle_full_frame(ctx);
+                }
             }
             ui.separator();
-            let mut changed = false;
-            ui.menu_button("筛选与排序", |ui| {
-                changed |= ui
-                    .checkbox(&mut self.filter.pair, "合并 RAW + JPEG")
-                    .changed();
-                changed |= ui.checkbox(&mut self.filter.red, "红标").changed();
-                changed |= ui
-                    .selectable_value(&mut self.filter.stars, Some(3), "三星")
-                    .clicked();
-                if ui.button("清除筛选").clicked() {
-                    self.filter.stars = None;
-                    self.filter.red = false;
-                    self.filter.search.clear();
-                    self.filter.format = catalog::FileFormat::All;
-                    changed = true;
-                }
-                let prior = self.filter.format;
-                egui::ComboBox::from_id_salt("studio-format-filter")
-                    .selected_text(self.filter.format.label())
-                    .show_ui(ui, |ui| {
-                        for f in [
-                            catalog::FileFormat::All,
-                            catalog::FileFormat::Raw,
-                            catalog::FileFormat::Jpeg,
-                            catalog::FileFormat::Tiff,
-                            catalog::FileFormat::Png,
-                        ] {
-                            ui.selectable_value(&mut self.filter.format, f, f.label());
-                        }
-                    });
-                changed |= prior != self.filter.format;
-                let old = self.filter.search.clone();
-                utility::text_input(
-                    ui,
-                    ui.make_persistent_id("photo_search"),
-                    "搜索文件名",
-                    &mut self.filter.search,
-                );
-                changed |= old != self.filter.search;
-                ui.label(format!(
-                    "{} 项 / {} 文件 · 已选 {} 张",
-                    self.visible.len(),
-                    self.files.len(),
-                    self.marked_paths().len()
-                ));
-                if ui.button("关闭筛选菜单").clicked() {
-                    ui.close();
+            if !stacked {
+                self.filter_row(ui, reference);
+                self.zoom_row(ui, reference);
+            }
+        });
+        if stacked {
+            ui.horizontal_wrapped(|ui| {
+                self.filter_row(ui, reference);
+                if ui.available_width() >= 235. {
+                    self.zoom_row(ui, reference);
+                } else {
+                    ui.allocate_ui(vec2(230., 24.), |ui| self.zoom_row(ui, reference));
                 }
             });
-            let old = self.filter.sort;
-            egui::ComboBox::from_id_salt("studio-sort")
-                .width(72.)
-                .selected_text(self.filter.sort.label())
+        }
+    }
+    fn filter_row(&mut self, ui: &mut Ui, reference: bool) {
+        let mut changed = false;
+        if reference {
+            ui.add_space(13.);
+        }
+        let filter = ui.menu_button(if reference { "   " } else { "筛选与排序" }, |ui| {
+            changed |= ui
+                .checkbox(&mut self.filter.pair, "合并 RAW + JPEG")
+                .changed();
+            changed |= ui.checkbox(&mut self.filter.red, "红标").changed();
+            changed |= ui
+                .selectable_value(&mut self.filter.stars, Some(3), "三星")
+                .clicked();
+            if ui.button("清除筛选").clicked() {
+                self.filter.stars = None;
+                self.filter.red = false;
+                self.filter.search.clear();
+                self.filter.format = catalog::FileFormat::All;
+                changed = true;
+            }
+            let prior = self.filter.format;
+            egui::ComboBox::from_id_salt("studio-format-filter")
+                .selected_text(self.filter.format.label())
                 .show_ui(ui, |ui| {
-                    for s in [
-                        catalog::Sort::NameAsc,
-                        catalog::Sort::NameDesc,
-                        catalog::Sort::Newest,
-                        catalog::Sort::Oldest,
-                        catalog::Sort::Rating,
+                    for f in [
+                        catalog::FileFormat::All,
+                        catalog::FileFormat::Raw,
+                        catalog::FileFormat::Jpeg,
+                        catalog::FileFormat::Tiff,
+                        catalog::FileFormat::Png,
                     ] {
-                        ui.selectable_value(&mut self.filter.sort, s, s.label());
+                        ui.selectable_value(&mut self.filter.format, f, f.label());
                     }
                 });
-            changed |= old != self.filter.sort;
-            if changed {
-                self.refresh();
+            changed |= prior != self.filter.format;
+            let old = self.filter.search.clone();
+            utility::text_input(
+                ui,
+                ui.make_persistent_id("photo_search"),
+                "搜索文件名",
+                &mut self.filter.search,
+            );
+            changed |= old != self.filter.search;
+            ui.label(format!(
+                "{} 项 / {} 文件 · 已选 {} 张",
+                self.visible.len(),
+                self.files.len(),
+                self.marked_paths().len()
+            ));
+            if ui.button("关闭筛选菜单").clicked() {
+                ui.close();
             }
-            if let Some(v) = self.compare_view.as_mut() {
-                ui.menu_button("比较选项", |ui| {
-                    ui.checkbox(&mut v.linked, "联动缩放")
-                        .on_hover_text("拖动画面查看细节，联动时同步图像中的相对位置");
-                    if v.kind == ViewMode::BeforeAfter {
-                        ui.checkbox(&mut v.before_original, "显示无调整原始基准");
-                        if ui.button("以当前设置重建比较基准").clicked() {
-                            v.before = self
-                                .selected
-                                .as_ref()
-                                .and_then(|p| self.edits.get(p))
-                                .copied()
-                                .unwrap_or_default()
-                                .appearance();
-                            v.before_original = false;
-                        }
+        });
+        if reference {
+            ui.add_space(9.);
+            chrome::filter(
+                ui,
+                &filter.response,
+                self.filter.red
+                    || self.filter.stars.is_some()
+                    || !self.filter.search.is_empty()
+                    || self.filter.format != catalog::FileFormat::All,
+            );
+            filter.response.on_hover_text("筛选与排序");
+        }
+        let old = self.filter.sort;
+        egui::ComboBox::from_id_salt("studio-sort")
+            .width(if reference { 96. } else { 72. })
+            .selected_text(if reference {
+                match self.filter.sort {
+                    catalog::Sort::NameAsc => "↓ A-Z  名称",
+                    catalog::Sort::NameDesc => "↑ Z-A  名称",
+                    _ => self.filter.sort.label(),
+                }
+            } else {
+                self.filter.sort.label()
+            })
+            .show_ui(ui, |ui| {
+                for s in [
+                    catalog::Sort::NameAsc,
+                    catalog::Sort::NameDesc,
+                    catalog::Sort::Newest,
+                    catalog::Sort::Oldest,
+                    catalog::Sort::Rating,
+                ] {
+                    ui.selectable_value(&mut self.filter.sort, s, s.label());
+                }
+            });
+        changed |= old != self.filter.sort;
+        if changed {
+            self.refresh();
+        }
+        if let Some(v) = self.compare_view.as_mut() {
+            ui.menu_button("比较选项", |ui| {
+                ui.checkbox(&mut v.linked, "联动缩放")
+                    .on_hover_text("拖动画面查看细节，联动时同步图像中的相对位置");
+                if v.kind == ViewMode::BeforeAfter {
+                    ui.checkbox(&mut v.before_original, "显示无调整原始基准");
+                    if ui.button("以当前设置重建比较基准").clicked() {
+                        v.before = self
+                            .selected
+                            .as_ref()
+                            .and_then(|p| self.edits.get(p))
+                            .copied()
+                            .unwrap_or_default()
+                            .appearance();
+                        v.before_original = false;
                     }
-                });
+                }
+            });
+        }
+    }
+    fn zoom_row(&mut self, ui: &mut Ui, reference: bool) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if reference {
+                ui.add_space(12.);
+                ui.spacing_mut().item_spacing.x = 7.;
+                ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::from_gray(83);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.grid {
-                    ui.add(
-                        egui::Slider::new(&mut self.thumb_size, 110.0..=235.).text("缩略图尺寸"),
-                    );
+            if self.grid {
+                ui.add(egui::Slider::new(&mut self.thumb_size, 110.0..=235.).text("缩略图尺寸"));
+            } else {
+                if if reference {
+                    chrome::zoom(ui, true)
                 } else {
-                    if ui.small_button("+").on_hover_text("放大").clicked() {
-                        self.adjust_zoom(1.25);
-                    }
-                    if ui.small_button("−").on_hover_text("缩小").clicked() {
-                        self.adjust_zoom(0.8);
-                    }
-                    let text = if self.native_zoom && self.canvas_native {
-                        format!("{:.0}%", self.zoom * 100.)
-                    } else if let Some(p) = self.shown_percent {
-                        format!("{p:.0}%")
+                    ui.small_button("+").on_hover_text("放大").clicked()
+                } {
+                    self.adjust_zoom(1.25);
+                }
+                if if reference {
+                    chrome::zoom(ui, false)
+                } else {
+                    ui.small_button("−").on_hover_text("缩小").clicked()
+                } {
+                    self.adjust_zoom(0.8);
+                }
+                let text = if self.native_zoom && self.canvas_native {
+                    format!("{:.0}%", self.zoom * 100.)
+                } else if let Some(p) = self.shown_percent {
+                    if reference && (p - p.round()).abs() >= 0.05 {
+                        format!("{p:.1}%")
                     } else {
-                        format!("×{:.1}", self.zoom)
-                    };
-                    let source_available = self.current_view() == ViewMode::Single
-                        && self.reference.is_none()
-                        && self.original_display_size().is_some();
-                    let combo = egui::ComboBox::from_id_salt("studio-source-zoom")
-                        .width(51.)
-                        .selected_text(&text)
-                        .show_ui(ui, |ui| {
-                            if ui.button("适合窗口").clicked() {
-                                self.fit_view();
-                                ui.close();
-                            }
-                            for p in [10., 13., 25., 50., 75.] {
-                                if ui
-                                    .add_enabled(
-                                        source_available,
-                                        egui::Button::new(format!("{p:.0}%")),
-                                    )
-                                    .clicked()
-                                {
-                                    self.source_zoom(p);
-                                    ui.close();
-                                }
-                            }
+                        format!("{p:.0}%")
+                    }
+                } else {
+                    format!("×{:.1}", self.zoom)
+                };
+                let source_available = self.current_view() == ViewMode::Single
+                    && self.reference.is_none()
+                    && self.original_display_size().is_some();
+                let combo = egui::ComboBox::from_id_salt("studio-source-zoom")
+                    .width(if reference { 63. } else { 51. })
+                    .selected_text(&text)
+                    .show_ui(ui, |ui| {
+                        if ui.button("适合窗口").clicked() {
+                            self.fit_view();
+                            ui.close();
+                        }
+                        for p in [10., 13., 25., 50., 75.] {
                             if ui
                                 .add_enabled(
-                                    self.reference.is_none(),
-                                    egui::Button::new("100% 原尺寸"),
+                                    source_available,
+                                    egui::Button::new(format!("{p:.0}%")),
                                 )
                                 .clicked()
                             {
-                                self.native_view();
+                                self.source_zoom(p);
                                 ui.close();
                             }
-                            ui.weak("比例以已确认的源图像素为准；普通预览仍可能采用重采样纹理。");
-                        });
-                    combo.response.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::WidgetType::Button,
-                            true,
-                            format!("缩放倍率 {text}"),
-                        )
+                        }
+                        if ui
+                            .add_enabled(self.reference.is_none(), egui::Button::new("100% 原尺寸"))
+                            .clicked()
+                        {
+                            self.native_view();
+                            ui.close();
+                        }
+                        ui.weak("比例以已确认的源图像素为准；普通预览仍可能采用重采样纹理。");
                     });
-                    combo
-                        .response
-                        .on_hover_text("源图物理像素比例；未确认原图尺寸时显示适窗倍率");
-                    let native = ui.add_enabled(self.reference.is_none(), egui::Button::new("1:1"));
-                    native.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::WidgetType::Button,
-                            ui.is_enabled(),
-                            "100% 原尺寸",
-                        )
-                    });
-                    if native
-                        .on_hover_text("载入原尺寸纹理，比较时可拖动查看细节")
-                        .clicked()
-                    {
-                        self.native_view();
-                    }
-                    let fit = ui.button("适窗");
-                    fit.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "适合窗口")
-                    });
-                    if fit.on_hover_text("适合窗口").clicked() {
+                combo.response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        format!("缩放倍率 {text}"),
+                    )
+                });
+                combo
+                    .response
+                    .on_hover_text("源图物理像素比例；未确认原图尺寸时显示适窗倍率");
+                let native = ui.add_enabled(
+                    self.reference.is_none(),
+                    egui::Button::new(if reference { "×1" } else { "1:1" }),
+                );
+                native.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        ui.is_enabled(),
+                        "100% 原尺寸",
+                    )
+                });
+                if native
+                    .on_hover_text("载入原尺寸纹理，比较时可拖动查看细节")
+                    .clicked()
+                {
+                    self.native_view();
+                }
+                if reference {
+                    if chrome::expand(ui, "适合窗口", true) {
                         self.fit_view();
                     }
+                    return;
                 }
-            });
+                let fit = ui.button("适窗");
+                fit.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "适合窗口")
+                });
+                if fit.on_hover_text("适合窗口").clicked() {
+                    self.fit_view();
+                }
+            }
         });
     }
     fn photo_overlay(&self, painter: &egui::Painter, area: egui::Rect) {
@@ -3614,19 +3948,28 @@ impl Workspace {
         }
         let Some(m) = &self.meta else { return };
         if components::modern(painter.ctx()) {
+            let reference = components::reference(painter.ctx());
             let mut lines = Vec::new();
             if !m.time.is_empty() {
-                lines.push(m.time.replacen(':', "/", 2));
+                let mut time = m.time.replacen(':', "/", 2);
+                if reference && !m.subsecond.is_empty() {
+                    time.push('.');
+                    time.push_str(&m.subsecond);
+                }
+                lines.push(time);
             }
             if !m.model.is_empty() {
-                lines.push(m.model.clone());
+                lines.push(m.model.replacen("NIKON ", "Nikon ", 1));
             }
             let dimensions = m.focus.map(|f| format!("{}×{}", f.frame[0], f.frame[1]));
+            if !m.lens.is_empty() {
+                lines.push(m.lens.clone());
+            }
             let mb = self
                 .selected
                 .as_deref()
                 .and_then(|p| std::fs::metadata(p).ok())
-                .map(|s| format!("{:.1} MB", s.len() as f64 / 1_000_000.));
+                .map(|s| format!("{:.1} MB", s.len() as f64 / 1_048_576.));
             let details = [dimensions, mb]
                 .into_iter()
                 .flatten()
@@ -3635,11 +3978,8 @@ impl Workspace {
             if !details.is_empty() {
                 lines.push(details);
             }
-            if !m.lens.is_empty() {
-                lines.push(m.lens.clone());
-            }
             let exposure = [
-                m.focal.filter(|v| *v > 0.).map(|v| format!("{v:.0}mm")),
+                m.focal.filter(|v| *v > 0.).map(|v| format!("{v}mm")),
                 m.iso.map(|v| format!("ISO {v}")),
             ]
             .into_iter()
@@ -3680,12 +4020,52 @@ impl Workspace {
             if lines.is_empty() {
                 return;
             }
-            let w = (area.width() - 20.).clamp(1., 270.);
-            let h = lines.len() as f32 * 21. + 18.;
+            let narrow = reference && area.width() < 390.;
+            let font = egui::FontId::proportional(if narrow {
+                10.5
+            } else if reference {
+                14.
+            } else {
+                13.
+            });
+            let longest = lines
+                .iter()
+                .map(|line| {
+                    painter
+                        .layout_no_wrap(line.clone(), font.clone(), Color32::WHITE)
+                        .size()
+                        .x
+                })
+                .fold(0_f32, f32::max);
+            let inset = if reference && !narrow { 22. } else { 11. };
+            let pitch = if narrow {
+                15.
+            } else if reference {
+                23.5
+            } else {
+                21.
+            };
+            let w = (area.width() - 20.).clamp(
+                1.,
+                if reference {
+                    (longest + 2. * inset).max(if narrow { 135. } else { 229.5 })
+                } else {
+                    270.
+                },
+            );
+            let h = lines.len() as f32 * pitch + if reference { 21. } else { 18. };
             if w < 135. || area.height() < h + 12. {
                 return;
             }
-            let r = egui::Rect::from_min_size(area.min + vec2(10., 10.), vec2(w, h));
+            let r = egui::Rect::from_min_size(
+                area.min
+                    + if reference {
+                        vec2(1., 2.)
+                    } else {
+                        vec2(10., 10.)
+                    },
+                vec2(w, h),
+            );
             painter.rect_filled(r, 5., Color32::from_rgba_unmultiplied(30, 30, 30, 232));
             painter.rect_stroke(
                 r,
@@ -3695,10 +4075,10 @@ impl Workspace {
             );
             for (i, s) in lines.iter().enumerate() {
                 painter.with_clip_rect(r.shrink(8.)).text(
-                    r.min + vec2(11., 9. + i as f32 * 21.),
+                    r.min + vec2(inset, 11. + i as f32 * pitch),
                     egui::Align2::LEFT_TOP,
                     s,
-                    egui::FontId::proportional(13.),
+                    font.clone(),
                     Color32::from_gray(230),
                 );
             }
@@ -3820,7 +4200,10 @@ impl Workspace {
     }
     fn gallery(&mut self, ui: &mut Ui, layout: GalleryLayout) {
         let mut pick = None;
+        let film = layout == GalleryLayout::Vertical && components::reference(ui.ctx());
+        let film_side = (ui.available_width() - 62.5).clamp(64., 260.);
         let tile = match layout {
+            GalleryLayout::Vertical if film => vec2(ui.available_width() - 4., film_side + 92.),
             GalleryLayout::Grid => vec2(self.thumb_size, self.thumb_size * 0.79 + 12.),
             GalleryLayout::Horizontal => vec2(126., 106.),
             GalleryLayout::Vertical => vec2(
@@ -3848,6 +4231,131 @@ impl Workspace {
                     r.scroll_to_me(Some(egui::Align::Center));
                 }
                 let p = ui.painter();
+                if film {
+                    let frame = egui::Rect::from_min_size(
+                        rect.min + vec2(30.5, 18.5),
+                        Vec2::splat(film_side),
+                    );
+                    if let Some(t) = self.thumbs.get(&item.path) {
+                        let size = t.size_vec2();
+                        let side = frame.width() - 10.;
+                        p.image(
+                            t.id(),
+                            egui::Rect::from_center_size(
+                                frame.center(),
+                                size * (side / size.max_elem()),
+                            ),
+                            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                            Color32::WHITE,
+                        );
+                    }
+                    if selected || r.hovered() {
+                        p.rect_stroke(
+                            frame,
+                            0.,
+                            (
+                                2.6,
+                                if active {
+                                    Color32::WHITE
+                                } else if selected {
+                                    GOLD
+                                } else {
+                                    Color32::GRAY
+                                },
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let edit = self.edits.get(&item.path).copied().unwrap_or_default();
+                    let start = frame.left_bottom() + vec2(4., 12.);
+                    if edit.rating > 0 || r.hovered() {
+                        for n in 1..=5 {
+                            p.text(
+                                start + vec2(n as f32 * 14., 0.),
+                                egui::Align2::CENTER_CENTER,
+                                "★",
+                                egui::FontId::proportional(12.),
+                                if edit.rating >= n {
+                                    GOLD
+                                } else {
+                                    Color32::from_gray(78)
+                                },
+                            );
+                        }
+                    }
+                    if edit.red {
+                        p.circle_filled(
+                            frame.right_bottom() + vec2(-31., 12.),
+                            5.,
+                            Color32::LIGHT_RED,
+                        );
+                    }
+                    if edit.protected {
+                        p.text(
+                            frame.right_bottom() + vec2(-2., 12.),
+                            egui::Align2::RIGHT_CENTER,
+                            "保护",
+                            egui::FontId::proportional(10.),
+                            GOLD,
+                        );
+                    }
+                    let title = egui::Rect::from_min_size(
+                        start + vec2(0., 10.),
+                        vec2((film_side - 20.).max(90.), 20.),
+                    );
+                    p.with_clip_rect(title).text(
+                        title.left_center(),
+                        egui::Align2::LEFT_CENTER,
+                        name(&item.path),
+                        egui::FontId::proportional(12.),
+                        Color32::LIGHT_GRAY,
+                    );
+                    if edit.appearance() != Edits::default().appearance() {
+                        let m = frame.right_bottom() + vec2(-11., 32.);
+                        p.rect_stroke(
+                            egui::Rect::from_center_size(m, Vec2::splat(11.)),
+                            0.,
+                            (1., Color32::GRAY),
+                            egui::StrokeKind::Inside,
+                        );
+                        p.line_segment(
+                            [m + vec2(-2., 2.), m + vec2(7., -7.)],
+                            (2., Color32::LIGHT_GRAY),
+                        );
+                    }
+                    if decode::is_raw(&item.path) {
+                        let m = frame.center_bottom() + vec2(-16., 53.);
+                        p.rect_stroke(
+                            egui::Rect::from_center_size(m, Vec2::splat(13.)),
+                            0.,
+                            (1., Color32::GRAY),
+                            egui::StrokeKind::Inside,
+                        );
+                        p.rect_stroke(
+                            egui::Rect::from_center_size(m, Vec2::splat(7.)),
+                            0.,
+                            (1., Color32::GRAY),
+                            egui::StrokeKind::Inside,
+                        );
+                        if item.jpeg.is_some() {
+                            p.text(
+                                m + vec2(11., 0.),
+                                egui::Align2::LEFT_CENTER,
+                                "+ JPEG",
+                                egui::FontId::proportional(10.),
+                                Color32::GRAY,
+                            );
+                        }
+                    }
+                    if r.clicked() || r.double_clicked() {
+                        pick = Some((
+                            item.path.clone(),
+                            r.double_clicked(),
+                            ui.input(|i| i.modifiers),
+                        ));
+                    }
+                    continue;
+                }
                 p.rect_filled(
                     rect,
                     0.,
@@ -4029,6 +4537,9 @@ impl Workspace {
         ui.weak("当前预览 · RGB");
     }
     fn inspector_ui(&mut self, ui: &mut Ui) {
+        if components::reference(ui.ctx()) {
+            ui.add_space(5.);
+        }
         ui.horizontal(|ui| {
             if ui
                 .selectable_label(
@@ -4043,7 +4554,9 @@ impl Workspace {
             {
                 self.histogram_open = !self.histogram_open;
             }
-            if components::modern(ui.ctx()) && self.inspector == Inspector::Adjust {
+            if components::mode(ui.ctx()) == Appearance::Studio
+                && self.inspector == Inspector::Adjust
+            {
                 let r = ui.add_sized(
                     [24., 21.],
                     egui::Button::new("")
@@ -4077,7 +4590,11 @@ impl Workspace {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 egui::ComboBox::from_id_salt("hist_channel")
-                    .width(94.)
+                    .width(if components::reference(ui.ctx()) {
+                        107.
+                    } else {
+                        94.
+                    })
                     .selected_text(["RGB", "红色", "绿色", "蓝色"][usize::from(self.hist_channel)])
                     .show_ui(ui, |ui| {
                         for (i, n) in ["RGB", "红色", "绿色", "蓝色"].into_iter().enumerate()
@@ -4098,16 +4615,18 @@ impl Workspace {
                 (Inspector::Metadata, "XMP/IPTC"),
             ]) {
                 let active = self.inspector == value;
-                let response = if components::modern(col.ctx()) {
+                let response = if components::mode(col.ctx()) == Appearance::Studio {
                     components::tab(col, name, active)
                 } else {
                     col.add_sized(
                         [col.available_width(), 30.],
-                        egui::Button::new(name).fill(if active {
-                            PANEL
-                        } else {
-                            Color32::from_gray(36)
-                        }),
+                        egui::Button::new(name)
+                            .stroke(egui::Stroke::NONE)
+                            .fill(if active {
+                                PANEL
+                            } else {
+                                Color32::from_gray(36)
+                            }),
                     )
                 };
                 if response.clicked() {
@@ -4329,6 +4848,7 @@ impl Workspace {
                         edit = Edits {
                             rating: edit.rating,
                             red: edit.red,
+                            protected: edit.protected,
                             ..Default::default()
                         };
                         ui.close();
@@ -4389,11 +4909,17 @@ impl Workspace {
                 edit.crop = [b, l, t, r];
                 edit.turns = (edit.turns + 1) % 4;
             }
-            if edit_icon(ui, EditIcon::Grid, "矫正网格", true, self.show_grid) {
+            if !components::reference(ui.ctx())
+                && edit_icon(ui, EditIcon::Grid, "矫正网格", true, self.show_grid)
+            {
                 self.show_grid = !self.show_grid;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.menu_button("⚙", |ui| {
+                    if components::reference(ui.ctx()) {
+                        ui.checkbox(&mut self.show_grid, "矫正网格");
+                        ui.checkbox(&mut self.tool_search_open, "搜索工具");
+                    }
                     if self.meta.as_ref().is_some_and(|m| m.focus.is_some()) {
                         ui.checkbox(&mut self.show_focus, "显示相机记录的对焦区域");
                     }
@@ -4458,6 +4984,7 @@ impl Workspace {
                         header.toggle();
                     }
                     header.body(|ui| {
+                        if components::reference(ui.ctx()){ui.spacing_mut().item_spacing.y=8.;ui.add_space(6.);}
                         egui::ComboBox::from_id_salt("independent_engine")
                             .width(ui.available_width())
                             .selected_text(match self.mode {
@@ -4506,7 +5033,7 @@ impl Workspace {
                             .default_open(true)
                             .open(components::filtering(ui.ctx()).then_some(true))
                             .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 0.75;
+                                ui.spacing_mut().item_spacing.y = if components::reference(ui.ctx()){1.}else{0.75};
                                 nx_slider(
                                     ui,
                                     "快速锐化",
@@ -5439,64 +5966,122 @@ impl eframe::App for Workspace {
             self.status = "等待当前导出结束后再关闭窗口".into();
         }
         if !self.full_frame {
+            let reference = components::reference(ctx);
             egui::TopBottomPanel::top("menus")
                 .frame(
                     egui::Frame::new()
-                        .fill(Color32::from_gray(57))
+                        .fill(Color32::from_gray(if reference { 62 } else { 57 }))
                         .inner_margin(egui::Margin::symmetric(4, 1)),
                 )
                 .show(ctx, |ui| {
+                    if reference {
+                        ui.spacing_mut().interact_size.y = 18.;
+                        ui.spacing_mut().item_spacing.x = 0.;
+                        ui.spacing_mut().button_padding = vec2(6., 1.);
+                    }
                     self.menu_bar(ctx, ui);
                 });
-            egui::TopBottomPanel::top("command_bar")
-                .frame(
-                    egui::Frame::new()
-                        .fill(PANEL)
-                        .inner_margin(egui::Margin::symmetric(7, 5)),
-                )
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        if command_icon(ui, CommandIcon::Import, "导入", true) {
-                            self.utility.import(&self.current_dir);
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if command_icon(
-                                ui,
-                                CommandIcon::Export,
-                                "导出",
-                                self.selected.is_some(),
-                            ) {
-                                self.utility.export(&self.current_dir);
+            if self.show_toolbar {
+                egui::TopBottomPanel::top("command_bar")
+                    .frame(egui::Frame::new().fill(PANEL).inner_margin(if reference {
+                        egui::Margin::symmetric(0, 1)
+                    } else {
+                        egui::Margin::symmetric(7, 5)
+                    }))
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            if reference {
+                                ui.spacing_mut().item_spacing.x = 4.;
+                                let r = chrome::hit(ui, "收起工具栏", vec2(17., 53.), false);
+                                let p = ui.painter();
+                                p.rect_filled(r.rect, 1., Color32::from_gray(86));
+                                chrome::triangle(
+                                    p,
+                                    r.rect.center_bottom() - vec2(0., 11.),
+                                    true,
+                                    true,
+                                    Color32::from_gray(170),
+                                );
+                                if r.clicked() {
+                                    self.show_toolbar = false;
+                                }
                             }
-                            if command_icon(ui, CommandIcon::Print, "打印", self.selected.is_some())
-                            {
-                                self.utility.print(&self.current_dir);
+                            if command_icon(ui, CommandIcon::Import, "导入", true) {
+                                self.utility.import(&self.current_dir);
                             }
-                            if command_icon(
-                                ui,
-                                CommandIcon::Slides,
-                                "幻灯片",
-                                !self.visible.is_empty(),
-                            ) {
-                                self.utility.slideshow();
-                            }
-                            if command_icon(
-                                ui,
-                                CommandIcon::External,
-                                "其他应用",
-                                self.selected.is_some(),
-                            ) && let Some(p) = self.selected.as_deref()
-                            {
-                                self.utility.external(p);
-                            }
-                            if command_icon(ui, CommandIcon::Video, "普通视频信息", true) {
-                                self.utility.video_info();
-                            }
-                            command_icon(ui, CommandIcon::Unavailable, "像素变化合并", false);
-                            command_icon(ui, CommandIcon::Unavailable, "自定义优化校准", false);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if command_icon(
+                                        ui,
+                                        CommandIcon::Export,
+                                        "导出",
+                                        self.selected.is_some(),
+                                    ) {
+                                        self.utility.export(&self.current_dir);
+                                    }
+                                    if command_icon(
+                                        ui,
+                                        CommandIcon::Print,
+                                        "打印",
+                                        self.selected.is_some(),
+                                    ) {
+                                        self.utility.print(&self.current_dir);
+                                    }
+                                    if command_icon(
+                                        ui,
+                                        CommandIcon::Slides,
+                                        "幻灯片",
+                                        !self.visible.is_empty(),
+                                    ) {
+                                        self.utility.slideshow();
+                                    }
+                                    if command_icon(
+                                        ui,
+                                        CommandIcon::External,
+                                        "其他应用",
+                                        self.selected.is_some(),
+                                    ) && let Some(p) = self.selected.as_deref()
+                                    {
+                                        self.utility.external(p);
+                                    }
+                                    if command_icon(ui, CommandIcon::Video, "普通视频信息", true)
+                                    {
+                                        self.utility.video_info();
+                                    }
+                                    command_icon(
+                                        ui,
+                                        CommandIcon::PixelShift,
+                                        "像素变化合并",
+                                        false,
+                                    );
+                                    command_icon(
+                                        ui,
+                                        CommandIcon::PictureControl,
+                                        "自定义优化校准",
+                                        false,
+                                    );
+                                },
+                            );
                         });
                     });
-                });
+            } else {
+                egui::TopBottomPanel::top("show_toolbar")
+                    .frame(egui::Frame::new().fill(PANEL))
+                    .show(ctx, |ui| {
+                        let r = chrome::hit(ui, "展开工具栏", vec2(18., 11.), false);
+                        chrome::triangle(
+                            ui.painter(),
+                            r.rect.center(),
+                            true,
+                            false,
+                            Color32::from_gray(180),
+                        );
+                        if r.clicked() {
+                            self.show_toolbar = true;
+                        }
+                    });
+            }
             if !components::modern(ctx)
                 || self.batch_active
                 || self.exporting
@@ -5527,16 +6112,35 @@ impl eframe::App for Workspace {
             let right_ratio = if studio { 0.167 } else { 0.24 };
             let left_ratio = if studio { 0.167 } else { 0.197 };
             let film_ratio = if studio { 0.147 } else { 0.152 };
+            let resized = (self.panel_width - width).abs() > 0.5;
+            self.panel_width = if reference { width } else { 0. };
             let mut right_edge = ctx.content_rect().right();
             let mut left_edge = ctx.content_rect().left();
             if self.show_inspector {
                 let side = egui::SidePanel::right("adjust")
-                    .default_width(
-                        (width * right_ratio).clamp(if studio { 225. } else { 280. }, 480.),
-                    )
-                    .min_width(if studio { 225. } else { 260. })
+                    .default_width((width * right_ratio).clamp(
+                        if reference {
+                            246.
+                        } else if studio {
+                            225.
+                        } else {
+                            280.
+                        },
+                        480.,
+                    ))
+                    .min_width(if reference {
+                        246.
+                    } else if studio {
+                        225.
+                    } else {
+                        260.
+                    })
                     .max_width(620.);
-                let side = if self.reference_layout {
+                let side = if reference && resized {
+                    side.exact_width(
+                        (width * self.panel_ratios[1]).clamp(246., (width * 0.33).max(246.)),
+                    )
+                } else if self.reference_layout && !reference {
                     side.exact_width(width * right_ratio)
                 } else {
                     side
@@ -5549,13 +6153,22 @@ impl eframe::App for Workspace {
                     )
                     .show(ctx, |ui| self.inspector_ui(ui));
                 right_edge = panel.response.rect.left();
+                if reference && !resized && ctx.input(|i| i.pointer.primary_down()) {
+                    self.panel_ratios[1] = panel.response.rect.width() / width;
+                }
             }
             if self.show_navigation {
                 let side = egui::SidePanel::left("folder_nav")
-                    .default_width((width * left_ratio).clamp(180., 355.))
+                    .default_width(
+                        (width * left_ratio).clamp(if reference { 155. } else { 180. }, 355.),
+                    )
                     .min_width(155.)
                     .max_width(430.);
-                let side = if self.reference_layout {
+                let side = if reference && resized {
+                    side.exact_width(
+                        (width * self.panel_ratios[0]).clamp(155., (width * 0.28).max(155.)),
+                    )
+                } else if self.reference_layout && !reference {
                     side.exact_width(width * left_ratio)
                 } else {
                     side
@@ -5568,6 +6181,9 @@ impl eframe::App for Workspace {
                     )
                     .show(ctx, |ui| self.navigation(ui));
                 left_edge = panel.response.rect.right();
+                if reference && !resized && ctx.input(|i| i.pointer.primary_down()) {
+                    self.panel_ratios[0] = panel.response.rect.width() / width;
+                }
             }
             if studio {
                 let y = ctx.content_rect().center().y - 24.;
@@ -5575,9 +6191,20 @@ impl eframe::App for Workspace {
                     ("left-fold", left_edge, true, self.show_navigation),
                     ("right-fold", right_edge, false, self.show_inspector),
                 ] {
+                    let y = if reference {
+                        ctx.content_rect().center().y + 14.
+                    } else {
+                        y
+                    };
                     let point = egui::pos2(
-                        if left { x - 5. } else { x - 7. }
-                            .clamp(ctx.content_rect().left(), ctx.content_rect().right() - 13.),
+                        if reference {
+                            if left { x + 2. } else { x - 14. }
+                        } else if left {
+                            x - 5.
+                        } else {
+                            x - 7.
+                        }
+                        .clamp(ctx.content_rect().left(), ctx.content_rect().right() - 13.),
                         y,
                     );
                     let arrow = if left == active { "‹" } else { "›" };
@@ -5586,6 +6213,27 @@ impl eframe::App for Workspace {
                         .fixed_pos(point)
                         .movable(false)
                         .show(ctx, |ui| {
+                            if reference {
+                                let r = chrome::hit(
+                                    ui,
+                                    if left {
+                                        "折叠或展开导航栏"
+                                    } else {
+                                        "折叠或展开调整栏"
+                                    },
+                                    vec2(11., 48.),
+                                    false,
+                                );
+                                ui.painter().rect_filled(r.rect, 2., Color32::from_gray(85));
+                                chrome::triangle(
+                                    ui.painter(),
+                                    r.rect.center(),
+                                    false,
+                                    left == active,
+                                    Color32::from_gray(153),
+                                );
+                                return r.clicked();
+                            }
                             let r = ui.add_sized(
                                 [12., 48.],
                                 egui::Button::new(arrow).fill(Color32::from_gray(74)),
@@ -5614,11 +6262,11 @@ impl eframe::App for Workspace {
                 }
             }
             egui::TopBottomPanel::top("viewer_tools")
-                .frame(
-                    egui::Frame::new()
-                        .fill(PANEL)
-                        .inner_margin(egui::Margin::symmetric(5, 4)),
-                )
+                .frame(egui::Frame::new().fill(PANEL).inner_margin(if reference {
+                    egui::Margin::symmetric(16, 1)
+                } else {
+                    egui::Margin::symmetric(5, 4)
+                }))
                 .show(ctx, |ui| {
                     if studio {
                         self.studio_viewer_tools(ctx, ui);
@@ -5783,19 +6431,50 @@ impl eframe::App for Workspace {
                     });
                 });
             egui::TopBottomPanel::bottom("viewer_bottom")
-                .frame(egui::Frame::new().fill(PANEL).inner_margin(4))
+                .frame(egui::Frame::new().fill(PANEL).inner_margin(if reference {
+                    egui::Margin {
+                        left: 25,
+                        right: 25,
+                        top: 5,
+                        bottom: 6,
+                    }
+                } else {
+                    egui::Margin::same(4)
+                }))
                 .show(ctx, |ui| {
+                    let wide = reference && ui.available_width() >= 820.;
+                    let compact = reference && !wide;
+                    let middle = ui.available_rect_before_wrap().center().x;
                     ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.;
-                        if toolbar_icon(ui, ToolbarIcon::Film, "胶片", self.show_strip) {
-                            self.show_strip = !self.show_strip;
-                        }
+                        ui.spacing_mut().item_spacing.x = if wide { 9.5 } else { 3. };
                         if toolbar_icon(
                             ui,
-                            ToolbarIcon::FilmPosition,
-                            "切换胶片方向",
-                            self.strip_vertical,
+                            ToolbarIcon::Film,
+                            if reference {
+                                "切换胶片方向"
+                            } else {
+                                "胶片"
+                            },
+                            if reference {
+                                self.strip_vertical
+                            } else {
+                                self.show_strip
+                            },
                         ) {
+                            if reference {
+                                self.strip_vertical = !self.strip_vertical;
+                            } else {
+                                self.show_strip = !self.show_strip;
+                            }
+                        }
+                        if !reference
+                            && toolbar_icon(
+                                ui,
+                                ToolbarIcon::FilmPosition,
+                                "切换胶片方向",
+                                self.strip_vertical,
+                            )
+                        {
                             self.strip_vertical = !self.strip_vertical;
                         }
                         if toolbar_icon(ui, ToolbarIcon::Pair, "合并 RAW + JPEG", self.filter.pair)
@@ -5835,6 +6514,9 @@ impl eframe::App for Workspace {
                             }
                             .into();
                         }
+                        if wide {
+                            ui.spacing_mut().item_spacing.x = 4.;
+                        }
                         ui.menu_button("▼", |ui| {
                             ui.strong("焦点类型");
                             ui.checkbox(&mut self.show_focus_box, "对焦区域框");
@@ -5868,6 +6550,17 @@ impl eframe::App for Workspace {
                             .position(|v| Some(&v.path) == self.selected.as_ref())
                             .map(|v| v + 1)
                             .unwrap_or(0);
+                        if compact {
+                            return;
+                        }
+                        if wide {
+                            let space = middle - ui.next_widget_position().x - 126.5;
+                            if space > 0. {
+                                ui.add_space(space);
+                            }
+                            self.review_bar(ui, ctx, i, false);
+                            return;
+                        }
                         if self.selected.is_some() {
                             let e = self
                                 .selected
@@ -5971,17 +6664,29 @@ impl eframe::App for Workspace {
                             }
                         });
                     });
+                    if compact {
+                        ui.horizontal(|ui| {
+                            let i = self
+                                .visible
+                                .iter()
+                                .position(|v| Some(&v.path) == self.selected.as_ref())
+                                .map_or(0, |n| n + 1);
+                            self.review_bar(ui, ctx, i, true);
+                        });
+                    }
                 });
             if !self.grid && self.show_strip {
                 if self.strip_vertical {
                     egui::SidePanel::left("film_side")
                         .exact_width(
-                            (width * film_ratio).clamp(115., if studio { 290. } else { 260. }),
+                            (width * film_ratio).clamp(115., if studio { 290. } else { 260. })
+                                + if reference { 10. } else { 0. },
                         )
                         .frame(egui::Frame::new().fill(INK).inner_margin(3))
                         .show(ctx, |ui| {
                             ui.set_min_width(
                                 (width * film_ratio).clamp(115., if studio { 290. } else { 260. })
+                                    + if reference { 10. } else { 0. }
                                     - 6.,
                             );
                             self.gallery(ui, GalleryLayout::Vertical);
@@ -6033,7 +6738,20 @@ impl eframe::App for Workspace {
                 });
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(INK).inner_margin(5.))
+            .frame(
+                egui::Frame::new()
+                    .fill(INK)
+                    .inner_margin(if components::reference(ctx) {
+                        egui::Margin {
+                            left: 5,
+                            right: 21,
+                            top: 5,
+                            bottom: 5,
+                        }
+                    } else {
+                        egui::Margin::same(5)
+                    }),
+            )
             .show(ctx, |ui| {
                 if self.visible.is_empty() {
                     ui.centered_and_justified(|ui| {
