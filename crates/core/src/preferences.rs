@@ -1,4 +1,4 @@
-//! Local independent settings. Explicit saves only; no Nikon preference files touched.
+//! Local independent settings. Favorites save on change, other settings only on request; no Nikon preference files touched.
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -6,12 +6,29 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
 };
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandIcon {
+    Import,
+    Export,
+    Print,
+    Slides,
+    External,
+    Video,
+    PixelShift,
+    PictureControl,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preferences {
     pub version: u32,
     pub show_navigation: bool,
     pub show_toolbar: bool,
+    pub hidden_commands: Vec<CommandIcon>,
+    pub show_navigator: bool,
+    pub show_favorites: bool,
+    pub show_albums: bool,
     pub show_inspector: bool,
     pub show_strip: bool,
     pub strip_vertical: bool,
@@ -29,14 +46,18 @@ impl Default for Preferences {
             version: 1,
             show_navigation: true,
             show_toolbar: true,
+            hidden_commands: Vec::new(),
+            show_navigator: true,
+            show_favorites: true,
+            show_albums: true,
             show_inspector: true,
             show_strip: true,
             strip_vertical: true,
-            show_focus: true,
+            show_focus: false,
             show_overlay: true,
             show_grid: false,
             histogram_open: false,
-            thumb_size: 170.,
+            thumb_size: 168.,
             automatic_engine: false,
             favorites: vec![],
         }
@@ -75,7 +96,35 @@ pub fn load(path: &Path) -> Result<Preferences> {
     Ok(p)
 }
 pub fn save(path: &Path, p: &Preferences) -> Result<()> {
-    p.validate()?;
+    write_preferences(path, |_| p.clone()).map(|_| ())
+}
+
+/// Saving layout options must not roll back favorites edited in another window.
+pub fn save_options(path: &Path, mut options: Preferences) -> Result<Vec<PathBuf>> {
+    let saved = write_preferences(path, |current| {
+        options.favorites = current.favorites;
+        options
+    })?;
+    Ok(saved.favorites)
+}
+
+/// Only change the requested folder, retaining other options and concurrent additions.
+pub fn update_favorite(path: &Path, folder: &Path, add: bool) -> Result<Vec<PathBuf>> {
+    let saved = write_preferences(path, |mut data| {
+        if !add {
+            data.favorites.retain(|p| p != folder);
+        } else if !data.favorites.iter().any(|p| p == folder) {
+            data.favorites.push(folder.to_owned());
+        }
+        data
+    })?;
+    Ok(saved.favorites)
+}
+
+fn write_preferences(
+    path: &Path,
+    update: impl FnOnce(Preferences) -> Preferences,
+) -> Result<Preferences> {
     let dir = path.parent().ok_or("missing preference folder")?;
     fs::create_dir_all(dir)?;
     let lock = OpenOptions::new()
@@ -85,10 +134,12 @@ pub fn save(path: &Path, p: &Preferences) -> Result<()> {
         .truncate(false)
         .open(path.with_extension("lock"))?;
     lock.try_lock().map_err(|_| "preferences busy")?;
-    if path.exists() {
-        load(path)?;
-    } // refuse unsupported existing preferences
-    let data = toml::to_string_pretty(p)?;
+    let p = update(load(path)?);
+    p.validate()?;
+    let data = toml::to_string_pretty(&p)?;
+    if data.len() > 256 * 1024 {
+        return Err("preference file too large".into());
+    }
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(data.as_bytes())?;
     tmp.as_file().sync_all()?;
@@ -97,7 +148,7 @@ pub fn save(path: &Path, p: &Preferences) -> Result<()> {
     } else {
         tmp.persist_noclobber(path)?;
     }
-    Ok(())
+    Ok(p)
 }
 #[cfg(test)]
 mod tests {
@@ -105,14 +156,40 @@ mod tests {
     #[test]
     fn previous_settings_keep_toolbar_visible_until_explicitly_hidden() {
         let old: Preferences = toml::from_str("version = 1\nshow_focus = false").unwrap();
-        assert!(old.show_toolbar);
+        assert!(old.show_toolbar && old.hidden_commands.is_empty());
+        assert!(old.show_navigator && old.show_favorites && old.show_albums);
         assert!(!old.show_focus);
         let hidden = Preferences {
             show_toolbar: false,
+            hidden_commands: vec![CommandIcon::Import, CommandIcon::PictureControl],
+            show_albums: false,
             ..old
         };
         let encoded = toml::to_string(&hidden).unwrap();
         assert_eq!(toml::from_str::<Preferences>(&encoded).unwrap(), hidden);
+    }
+    #[test]
+    fn favorites_and_layout_save_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.toml");
+        let a = dir.path().join("甲");
+        let b = dir.path().join("乙");
+        let mut options = load(&path).unwrap();
+        options.show_toolbar = false;
+        for folder in [&a, &a, &b] {
+            update_favorite(&path, folder, true).unwrap();
+        }
+        let from_disk = load(&path).unwrap();
+        assert_eq!(from_disk.favorites, [a.clone(), b.clone()]);
+        assert!(from_disk.show_toolbar && !from_disk.show_focus);
+        save_options(&path, options).unwrap();
+        update_favorite(&path, &a, false).unwrap();
+        let final_options = load(&path).unwrap();
+        assert_eq!(final_options.favorites, std::slice::from_ref(&b));
+        assert!(!final_options.show_toolbar);
+        fs::write(&path, "version = 999").unwrap();
+        assert!(update_favorite(&path, &b, false).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "version = 999");
     }
     #[test]
     fn preferences_restart_and_invalid_preserved() {

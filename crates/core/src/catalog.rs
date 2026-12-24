@@ -136,6 +136,13 @@ pub struct Edits {
     pub crop: [f32; 4],
 }
 impl Edits {
+    /// Crop insets use display orientation. Keep the same area after turning.
+    pub fn rotate(&mut self, clockwise_quarters: u8) {
+        let n = clockwise_quarters % 4;
+        self.turns = (self.turns + n) % 4;
+        self.crop.rotate_right(n as usize);
+    }
+
     pub fn validate(&self) -> crate::Result<()> {
         if self.rating > 5
             || !(-5.0..=5.0).contains(&self.ev)
@@ -269,6 +276,16 @@ pub enum FileFormat {
     Png,
 }
 impl FileFormat {
+    pub fn matches(self, file: &Path) -> bool {
+        match self {
+            Self::All => true,
+            Self::Raw => is_raw(file),
+            Self::Jpeg => is_jpeg(file),
+            Self::Tiff => has_extension(file, &["tif", "tiff"]),
+            Self::Png => has_extension(file, &["png"]),
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "全部格式",
@@ -368,14 +385,7 @@ pub fn visible(files: &[PathBuf], edits: &HashMap<PathBuf, Edits>, filter: &Filt
         .iter()
         .filter(|file| !hidden.contains(*file))
         .filter_map(|file| {
-            let match_type = match filter.format {
-                FileFormat::All => true,
-                FileFormat::Raw => is_raw(file),
-                FileFormat::Jpeg => is_jpeg(file),
-                FileFormat::Tiff => has_extension(file, &["tif", "tiff"]),
-                FileFormat::Png => has_extension(file, &["png"]),
-            };
-            if !match_type
+            if !filter.format.matches(file)
                 || !file
                     .file_name()
                     .unwrap_or_default()
@@ -430,6 +440,25 @@ pub fn visible(files: &[PathBuf], edits: &HashMap<PathBuf, Edits>, filter: &Filt
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rotate_preserves_crop_and_review_metadata() {
+        let original = Edits {
+            crop: [0.1, 0.2, 0.3, 0.4],
+            rating: 3,
+            red: true,
+            protected: true,
+            ..Default::default()
+        };
+        let mut edit = original;
+        edit.rotate(3);
+        assert_eq!(edit.crop, [0.2, 0.3, 0.4, 0.1]);
+        edit.rotate(1);
+        assert_eq!(edit, original);
+        edit.rotate(2);
+        assert_eq!(edit.crop, [0.3, 0.4, 0.1, 0.2]);
+        edit.rotate(2);
+        assert_eq!(edit, original);
+    }
     #[test]
     fn selection_sequence() {
         let mut paths = vec![PathBuf::from("4305.JPG")];

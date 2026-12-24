@@ -21,6 +21,14 @@ fn supported(p: &Path) -> bool {
 }
 /// Directory traversal does not follow symlinks or canonical paths outside the selected source.
 pub fn inventory(source: &Path, recursive: bool) -> Result<Vec<PathBuf>> {
+    inventory_until(source, recursive, || false)
+}
+
+pub fn inventory_until(
+    source: &Path,
+    recursive: bool,
+    cancelled: impl Fn() -> bool,
+) -> Result<Vec<PathBuf>> {
     let root = source.canonicalize()?;
     if !root.is_dir() {
         return Err("source must be a directory".into());
@@ -29,11 +37,17 @@ pub fn inventory(source: &Path, recursive: bool) -> Result<Vec<PathBuf>> {
     let mut seen = std::collections::HashSet::new();
     let mut files = Vec::new();
     while let Some(dir) = pending.pop() {
+        if cancelled() {
+            return Err("inventory cancelled".into());
+        }
         let canonical = dir.canonicalize()?;
         if !canonical.starts_with(&root) || !seen.insert(canonical.clone()) {
             continue;
         }
         for entry in fs::read_dir(&canonical)? {
+            if cancelled() {
+                return Err("inventory cancelled".into());
+            }
             let entry = entry?;
             let ty = entry.file_type()?;
             let p = entry.path();
@@ -125,6 +139,23 @@ pub fn copy_directory(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancelled_inventory_never_publishes_a_partial_listing() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("test.jpg"), b"sample").unwrap();
+        let calls = std::cell::Cell::new(0);
+        assert!(
+            inventory_until(d.path(), true, || {
+                calls.set(calls.get() + 1);
+                calls.get() > 1
+            })
+            .is_err()
+        );
+        assert_eq!(
+            inventory(d.path(), true).unwrap(),
+            [PathBuf::from("test.jpg")]
+        );
+    }
     #[test]
     fn copy_only_nested_and_conflict() {
         let t = tempfile::tempdir().unwrap();

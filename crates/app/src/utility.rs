@@ -50,6 +50,7 @@ enum Message {
 enum FileJob {
     Create(PathBuf),
     Rename(PathBuf),
+    SaveAs(PathBuf, Box<Edits>),
     Copy(Vec<PathBuf>),
 }
 struct FileForm {
@@ -143,6 +144,17 @@ impl Utility {
             value: "新建文件夹".into(),
         });
     }
+    pub fn save_as(&mut self, path: &Path, edits: Edits) {
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let ext = path.extension().unwrap_or_default().to_string_lossy();
+        self.files = Some(FileForm {
+            job: FileJob::SaveAs(path.to_owned(), Box::new(edits)),
+            value: path
+                .with_file_name(format!("{stem}_副本.{ext}"))
+                .display()
+                .to_string(),
+        });
+    }
     pub fn rename(&mut self, path: &Path) {
         self.files = Some(FileForm {
             job: FileJob::Rename(path.to_owned()),
@@ -159,6 +171,16 @@ impl Utility {
             value: String::new(),
         });
     }
+    pub fn dialog_open(&self) -> bool {
+        self.importer.is_some()
+            || self.printer.is_some()
+            || self.exporter.is_some()
+            || self.external.is_some()
+            || self.video.is_some()
+            || self.slides.is_some()
+            || self.files.is_some()
+    }
+
     pub fn busy(&self) -> bool {
         self.active.is_some()
     }
@@ -604,6 +626,7 @@ impl Utility {
             egui::Window::new(match form.job {
                 FileJob::Create(_) => "新建文件夹",
                 FileJob::Rename(_) => "重命名照片",
+                FileJob::SaveAs(_, _) => "另存为",
                 FileJob::Copy(_) => "复制选中照片",
             })
             .open(&mut open)
@@ -612,6 +635,10 @@ impl Utility {
                 match &form.job {
                     FileJob::Create(p) => {
                         ui.label(format!("在 {} 下新建", p.display()));
+                    }
+                    FileJob::SaveAs(p, _) => {
+                        ui.label(format!("当前照片 {}", p.display()));
+                        ui.weak("输入新文件的完整路径，保留原扩展名。另存原图、当前独立调整和版本记录。保留已有文件及尼康记录。");
                     }
                     FileJob::Rename(p) => {
                         ui.label(format!("当前照片 {}", p.display()));
@@ -648,6 +675,17 @@ impl Utility {
                             }
                             Err(e) => format!("创建失败：{e}"),
                         };
+                    }
+                    FileJob::SaveAs(source, snapshot) => {
+                        let target = PathBuf::from(&form.value);
+                        self.report =
+                            match nefkon_core::file_ops::save_as(&source, &target, *snapshot) {
+                                Ok(path) => {
+                                    action = Some(Action::OpenFolder(path));
+                                    format!("已另存为 {}", target.display())
+                                }
+                                Err(e) => format!("另存为失败，{e}"),
+                            };
                     }
                     FileJob::Rename(source) => {
                         self.report =

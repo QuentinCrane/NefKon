@@ -101,30 +101,93 @@ pub fn copy_photo(source: &Path, dest: &Path) -> Result<PathBuf> {
     }
     let root = dest.canonicalize()?;
     let target = root.join(source.file_name().ok_or("missing filename")?);
-    let pairs = files(source, &target)?;
-    let mut completed = Vec::new();
+    copy_to(source, &root, target, None)
+}
+
+/// Store the source raster and an editable independent recipe under a new name.
+/// Nikon private sidecars are never synthesized or renamed.
+pub fn save_as(source: &Path, target: &Path, edits: crate::catalog::Edits) -> Result<PathBuf> {
+    let leaf = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("missing destination name")?;
+    validate_leaf(leaf)?;
+    let ext = source.extension().ok_or("missing source extension")?;
+    if !target
+        .extension()
+        .is_some_and(|v| v.eq_ignore_ascii_case(ext))
+    {
+        return Err("save as must retain original extension".into());
+    }
+    let parent = target
+        .parent()
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .ok_or("choose an existing destination folder")?;
+    let root = parent.canonicalize()?;
+    let dest = root.join(leaf);
+    let target_recipe = recipe::path_for(&dest)?;
+    if target_recipe.try_exists()?
+        || metadata(&dest)?.try_exists()?
+        || root.join("NefKon Versions").join(leaf).try_exists()?
+        || crate::nikon::sidecar_for(&dest)
+            .ok_or("invalid target")?
+            .try_exists()?
+    {
+        return Err("existing records belong to a different photo".into());
+    }
+    copy_to(
+        source,
+        &root,
+        dest,
+        Some((target_recipe, recipe::encoded(edits)?)),
+    )?;
+    Ok(target.to_owned())
+}
+
+fn copy_to(
+    source: &Path,
+    root: &Path,
+    target: PathBuf,
+    snapshot: Option<(PathBuf, Vec<u8>)>,
+) -> Result<PathBuf> {
+    let mut pairs = files(source, &target)?;
+    if let Some((path, _)) = &snapshot {
+        pairs.retain(|(_, dst)| dst != path);
+        pairs.push((recipe::path_for(source)?, path.clone()));
+    }
+    // Stage every file first. A failed read or invalid directory cannot publish a
+    // partially copied photo. Commit the photo last so browsers see its records.
+    let mut staged = Vec::new();
     for (s, t) in pairs {
-        let r = (|| -> Result<()> {
-            let parent = t.parent().ok_or("missing target parent")?;
-            fs::create_dir_all(parent)?;
-            if !parent.canonicalize()?.starts_with(&root) {
-                return Err("target records redirect outside selected folder".into());
-            }
-            let mut file = tempfile::NamedTempFile::new_in(parent)?;
-            std::io::copy(&mut File::open(&s)?, &mut file)?;
-            file.flush()?;
-            file.as_file().sync_all()?;
-            file.persist_noclobber(&t)?;
-            Ok(())
-        })();
-        if let Err(e) = r {
-            return Err(format!(
-                "copy failed after {} new files (existing copies retained): {e}",
-                completed.len()
-            )
-            .into());
+        let parent = t.parent().ok_or("missing target parent")?;
+        if let Some(ancestor) = parent.ancestors().find(|dir| dir.exists())
+            && !ancestor.canonicalize()?.starts_with(root)
+        {
+            return Err("target records redirect outside selected folder".into());
         }
-        completed.push(t);
+        fs::create_dir_all(parent)?;
+        if !parent.canonicalize()?.starts_with(root) {
+            return Err("target records redirect outside selected folder".into());
+        }
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        if let Some((path, bytes)) = &snapshot
+            && *path == t
+        {
+            file.write_all(bytes)?;
+        } else {
+            std::io::copy(&mut File::open(&s)?, &mut file)?;
+        }
+        file.flush()?;
+        file.as_file().sync_all()?;
+        staged.push((file, t));
+    }
+    for (count, (file, path)) in staged.into_iter().rev().enumerate() {
+        file.persist_noclobber(&path).map_err(|e| {
+            format!(
+                "copy failed at {} after {count} new files (existing copies retained): {e}",
+                path.display()
+            )
+        })?;
     }
     Ok(target)
 }
@@ -208,6 +271,41 @@ pub fn rename_photo(source: &Path, new_name: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn save_as_keeps_source_and_carries_versions_metadata_and_live_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("原片.NEF");
+        let target = dir.path().join("新副本.NEF");
+        fs::write(&source, b"raw bytes").unwrap();
+        let old = crate::catalog::Edits {
+            ev: 0.5,
+            ..Default::default()
+        };
+        let new = crate::catalog::Edits {
+            ev: 1.,
+            rating: 4,
+            ..old
+        };
+        recipe::save(&source, &recipe::Snapshot::default(), old).unwrap();
+        recipe::save_version(&source, "底稿", old).unwrap();
+        let x = metadata(&source).unwrap();
+        fs::create_dir_all(x.parent().unwrap()).unwrap();
+        fs::write(x, b"metadata").unwrap();
+        save_as(&source, &target, new).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"raw bytes");
+        assert_eq!(fs::read(metadata(&target).unwrap()).unwrap(), b"metadata");
+        assert_eq!(recipe::load_version(&target, "底稿").unwrap(), old);
+        assert_eq!(recipe::load(&target).unwrap().1, Some(new));
+        assert_eq!(recipe::load(&source).unwrap().1, Some(old));
+        assert!(save_as(&source, &target, old).is_err());
+        assert_eq!(recipe::load(&target).unwrap().1, Some(new));
+        assert!(save_as(&source, &target.with_extension("jpg"), new).is_err());
+        let orphan = dir.path().join("孤立.NEF");
+        fs::write(recipe::path_for(&orphan).unwrap(), b"unrelated").unwrap();
+        assert!(save_as(&source, &orphan, old).is_err());
+        assert!(!orphan.exists());
+    }
+
     #[test]
     fn safe_new_copy_rename_records() {
         let d = tempfile::tempdir().unwrap();

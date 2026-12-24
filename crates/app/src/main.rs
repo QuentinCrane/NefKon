@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod browser;
 mod chrome;
 mod components;
 mod folder_tree;
 mod jobs;
+mod menus;
+use nefkon_core::preferences::CommandIcon;
 mod utility;
 use components::{Appearance, Module};
 use eframe::egui::{self, Color32, Context, Key, RichText, TextureHandle, Ui, Vec2, vec2};
@@ -363,11 +366,16 @@ struct Workspace {
     dir: String,
     current_dir: PathBuf,
     tree: folder_tree::FolderTree,
+    browser: browser::Browser,
     reveal_selected: bool,
     export_dialog: bool,
     favorites: Vec<PathBuf>,
     show_navigation: bool,
     show_toolbar: bool,
+    hidden_commands: Vec<CommandIcon>,
+    show_navigator: bool,
+    show_favorites: bool,
+    show_albums: bool,
     navigator_open: bool,
     favorites_open: bool,
     folders_open: bool,
@@ -963,17 +971,6 @@ fn viewer_mode_icon(ui: &mut Ui, mode: ViewMode, active: bool) -> bool {
     }
     r.on_hover_text(mode.name()).clicked()
 }
-#[derive(Clone, Copy)]
-enum CommandIcon {
-    Import,
-    Export,
-    Print,
-    Slides,
-    External,
-    Video,
-    PixelShift,
-    PictureControl,
-}
 fn command_icon(ui: &mut Ui, kind: CommandIcon, label: &str, enabled: bool) -> bool {
     ui.add_enabled_ui(enabled, |ui| {
         let reference = components::reference(ui.ctx());
@@ -1183,11 +1180,16 @@ impl Workspace {
             dir: String::new(),
             current_dir: PathBuf::new(),
             tree: folder_tree::FolderTree::new(ctx),
+            browser: browser::Browser::default(),
             reveal_selected: false,
             export_dialog: false,
             favorites: Vec::new(),
             show_navigation: true,
             show_toolbar: true,
+            hidden_commands: Vec::new(),
+            show_navigator: true,
+            show_favorites: true,
+            show_albums: true,
             navigator_open: true,
             favorites_open: false,
             folders_open: true,
@@ -1325,7 +1327,8 @@ impl Workspace {
         };
         match catalog::scan(&expanded) {
             Ok(files) => {
-                self.files = files;
+                self.browser.visit(&self.current_dir, &expanded);
+                self.files.clear();
                 self.active_album = None;
                 self.marked.clear();
                 self.edits.clear();
@@ -1338,55 +1341,11 @@ impl Workspace {
                 self.dir = expanded.display().to_string();
                 self.current_dir = expanded.clone();
                 self.tree.select(&expanded);
-                self.jobs.folder(&self.files);
                 self.status.clear();
                 self.canvas = None;
                 self.info.clear();
                 self.histogram = [[0; 256]; 3];
-                let mut count = 0;
-                let mut failed = 0;
-                for photo in &self.files {
-                    if let Some(record) = nefkon_core::nikon::sidecar_for(photo)
-                        && record.is_file()
-                    {
-                        match nefkon_core::nikon::read(&record) {
-                            Ok(fields) => {
-                                let (rating, red) = fields.selection();
-                                self.edits.entry(photo.clone()).or_insert_with(|| Edits {
-                                    rating: rating.unwrap_or(0),
-                                    red,
-                                    ev: fields
-                                        .exposure_ev
-                                        .filter(|v| (-5.0..=5.0).contains(v))
-                                        .unwrap_or(0.),
-                                    ..Default::default()
-                                });
-                                count += 1;
-                            }
-                            Err(_) => failed += 1,
-                        }
-                    }
-                }
-                if count + failed > 0 {
-                    self.status = format!(
-                        "只读检查 {count} 份尼康记录，失败 {failed} 份。仅载入可识别的曝光、星级与红标。"
-                    );
-                }
-                let mut errors = Vec::new();
-                for photo in &self.files {
-                    match nefkon_core::recipe::load(photo) {
-                        Ok((s, edit)) => {
-                            self.snapshots.insert(photo.clone(), s);
-                            if let Some(e) = edit {
-                                self.edits.insert(photo.clone(), e);
-                            }
-                        }
-                        Err(e) => errors.push(format!("{}: {e}", name(photo))),
-                    }
-                }
-                if !errors.is_empty() {
-                    self.status = format!("部分独立记录无法读取，禁止覆盖：{}", errors.join("；"));
-                }
+                browser::Photos::read(files).apply(self);
                 self.filter.red = false;
                 self.filter.stars = None;
                 self.filter.search.clear();
@@ -1410,14 +1369,20 @@ impl Workspace {
 
     fn refresh(&mut self) {
         self.visible = catalog::visible(&self.files, &self.edits, &self.filter);
-        self.marked
-            .retain(|p| self.visible.iter().any(|i| &i.path == p));
+        if !self.marked.is_empty() {
+            let visible: HashSet<_> = self.visible.iter().map(|i| &i.path).collect();
+            self.marked.retain(|p| visible.contains(p));
+        }
         if !self
             .visible
             .iter()
             .any(|v| Some(&v.path) == self.selected.as_ref())
         {
-            self.select(self.visible.first().map(|v| v.path.clone()));
+            let first = self
+                .visible
+                .iter()
+                .find(|v| self.marked.is_empty() || self.marked.contains(&v.path));
+            self.select(first.map(|v| v.path.clone()));
         }
     }
 
@@ -1617,6 +1582,7 @@ impl Workspace {
         self.reveal_selected = true;
         let n = kind.count();
         if n > 0 {
+            self.marked.clear();
             let start = self
                 .visible
                 .iter()
@@ -1752,6 +1718,7 @@ impl Workspace {
         pane.stamp = None;
         pane.texture = None;
         pane.failed = false;
+        self.marked.clear();
         self.select(path);
     }
     fn compare_area(&mut self, ui: &mut Ui) {
@@ -2045,20 +2012,31 @@ impl Workspace {
         self.request();
         ctx.request_repaint_after(std::time::Duration::from_millis(450));
     }
-    fn rotate_selected(&mut self, ctx: &Context, clockwise: bool) {
-        if let Some(path) = &self.selected
-            && decode::is_raw(path)
-        {
-            let mut e = self.edits.get(path).copied().unwrap_or_default();
-            let steps = if clockwise { 1 } else { 3 };
-            for _ in 0..steps {
-                e.turns = (e.turns + 1) % 4;
-                let [l, t, r, b] = e.crop;
-                e.crop = [b, l, t, r];
-            }
-            e.bypass = false;
-            self.change_edit(ctx, e);
+    fn can_rotate(&self) -> bool {
+        !self.embedded
+            && self.selected.as_deref().is_some_and(decode::is_raw)
+            && self.marked.iter().all(|p| decode::is_raw(p))
+    }
+    fn rotate_selected(&mut self, ctx: &Context, steps: u8) {
+        if !self.can_rotate() {
+            return;
         }
+        for path in self.marked_paths() {
+            let before = self.edits.get(&path).copied().unwrap_or_default();
+            let mut edit = before;
+            edit.rotate(steps);
+            edit.bypass = false;
+            self.history
+                .entry(path.clone())
+                .or_default()
+                .push(before, false);
+            self.edits.insert(path.clone(), edit);
+            self.dirty.insert(path);
+        }
+        self.changed = std::time::Instant::now();
+        self.save_error = false;
+        self.request();
+        ctx.request_repaint_after(std::time::Duration::from_millis(450));
     }
     fn curve_editor(&mut self, ui: &mut Ui, e: &mut Edits) {
         ui.horizontal(|ui| {
@@ -2586,6 +2564,7 @@ impl Workspace {
         {
             let next = i.saturating_add_signed(delta).min(self.visible.len() - 1);
             if next != i {
+                self.marked.clear();
                 self.select(Some(self.visible[next].path.clone()));
             }
         }
@@ -2631,7 +2610,8 @@ impl Workspace {
             .cloned()
             .collect::<Vec<_>>();
         self.marked.clear();
-        self.files = files;
+        self.browser.cancel();
+        self.files.clear();
         self.active_album = Some(name.to_owned());
         self.edits.clear();
         self.history.clear();
@@ -2642,40 +2622,14 @@ impl Workspace {
         self.compare_view = None;
         self.canvas = None;
         self.info.clear();
-        for photo in &self.files {
-            if let Some(p) = nefkon_core::nikon::sidecar_for(photo)
-                && p.is_file()
-                && let Ok(fields) = nefkon_core::nikon::read(&p)
-            {
-                let (rating, red) = fields.selection();
-                self.edits.insert(
-                    photo.clone(),
-                    Edits {
-                        rating: rating.unwrap_or(0),
-                        red,
-                        ev: fields
-                            .exposure_ev
-                            .filter(|v| (-5.0..=5.).contains(v))
-                            .unwrap_or(0.),
-                        ..Default::default()
-                    },
-                );
-            }
-            if let Ok((snap, e)) = nefkon_core::recipe::load(photo) {
-                self.snapshots.insert(photo.clone(), snap);
-                if let Some(e) = e {
-                    self.edits.insert(photo.clone(), e);
-                }
-            }
-        }
-        self.jobs.folder(&self.files);
+        self.status = format!("相册：{name}，{} 张可访问照片", files.len());
+        browser::Photos::read(files).apply(self);
         self.filter.search.clear();
         self.filter.red = false;
         self.filter.stars = None;
         self.filter.format = catalog::FileFormat::All;
         self.select(None);
         self.refresh();
-        self.status = format!("相册：{name}，{} 张可访问照片", self.files.len());
     }
     fn set_protected(&mut self, ctx: &Context, value: bool) {
         let paths = self.marked_paths();
@@ -2741,6 +2695,10 @@ impl Workspace {
     fn apply_preferences(&mut self, p: nefkon_core::preferences::Preferences, force_auto: bool) {
         self.show_navigation = p.show_navigation;
         self.show_toolbar = p.show_toolbar;
+        self.hidden_commands = p.hidden_commands;
+        self.show_navigator = p.show_navigator;
+        self.show_favorites = p.show_favorites;
+        self.show_albums = p.show_albums;
         self.show_inspector = p.show_inspector;
         self.show_strip = p.show_strip;
         self.strip_vertical = p.strip_vertical;
@@ -2804,15 +2762,26 @@ impl Workspace {
                     save = ui.button("保存独立设置").clicked();
                     restore = ui.button("恢复独立默认设置").clicked();
                 });
-                ui.weak("明确保存后才会写入 NefKon 自己的配置文件；不读取或修改尼康工坊偏好。");
+                ui.weak("收藏夹更改即时保存，其他选项在单击保存后生效。仅写入 NefKon 独立配置。");
             });
         if restore {
-            self.apply_preferences(Default::default(), false);
+            self.apply_preferences(
+                nefkon_core::preferences::Preferences {
+                    favorites: self.favorites.clone(),
+                    show_focus: !components::modern(ctx),
+                    ..Default::default()
+                },
+                false,
+            );
         }
         if save {
             let p = nefkon_core::preferences::Preferences {
                 show_navigation: self.show_navigation,
                 show_toolbar: self.show_toolbar,
+                hidden_commands: self.hidden_commands.clone(),
+                show_navigator: self.show_navigator,
+                show_favorites: self.show_favorites,
+                show_albums: self.show_albums,
                 show_inspector: self.show_inspector,
                 show_strip: self.show_strip,
                 strip_vertical: self.strip_vertical,
@@ -2826,8 +2795,11 @@ impl Workspace {
                 ..Default::default()
             };
             self.status = if let Some(path) = &self.preference_path {
-                match nefkon_core::preferences::save(path, &p) {
-                    Ok(()) => "已保存独立设置".into(),
+                match nefkon_core::preferences::save_options(path, p) {
+                    Ok(favorites) => {
+                        self.favorites = favorites;
+                        "已保存独立设置".into()
+                    }
                     Err(e) => format!("独立设置保存失败：{e}"),
                 }
             } else {
@@ -2880,163 +2852,197 @@ impl Workspace {
     }
     fn navigation(&mut self, ui: &mut Ui) {
         let reference = components::reference(ui.ctx());
-        if reference {
-            chrome::heading(ui, "导航", &mut self.navigator_open, 31.);
-        } else {
-            ui.horizontal(|ui| {
-                ui.strong("▼  导航");
-                if ui.small_button("◀").clicked() {
-                    self.show_navigation = false;
-                }
-            });
-        }
-        if !reference || self.navigator_open {
-            let (rect, _) = ui.allocate_exact_size(
-                vec2(ui.available_width(), if reference { 95. } else { 118. }),
-                egui::Sense::hover(),
-            );
-            ui.painter().rect_filled(rect, 0., INK);
-            if let Some(t) = self.selected.as_ref().and_then(|p| self.thumbs.get(p)) {
-                let ts = t.size_vec2();
-                let sz = ts * (rect.shrink(6.).size() / ts).min_elem();
-                ui.painter().image(
-                    t.id(),
-                    egui::Rect::from_center_size(rect.center(), sz),
-                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-                    Color32::WHITE,
-                );
+        if self.show_navigator {
+            if reference {
+                chrome::heading(ui, "导航", &mut self.navigator_open, 31.);
             } else {
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "未选择照片",
-                    egui::FontId::proportional(12.),
-                    Color32::GRAY,
-                );
+                ui.horizontal(|ui| {
+                    ui.strong("▼  导航");
+                    if ui.small_button("◀").clicked() {
+                        self.show_navigation = false;
+                    }
+                });
             }
-        }
-        ui.separator();
-        if reference {
-            chrome::heading(ui, "收藏夹", &mut self.favorites_open, 23.);
+            if !reference || self.navigator_open {
+                let (rect, _) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), if reference { 95. } else { 118. }),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(rect, 0., INK);
+                if let Some(t) = self.selected.as_ref().and_then(|p| self.thumbs.get(p)) {
+                    let ts = t.size_vec2();
+                    let sz = ts * (rect.shrink(6.).size() / ts).min_elem();
+                    ui.painter().image(
+                        t.id(),
+                        egui::Rect::from_center_size(rect.center(), sz),
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "未选择照片",
+                        egui::FontId::proportional(12.),
+                        Color32::GRAY,
+                    );
+                }
+            }
+            ui.separator();
         }
         let mut target = None;
-        if !reference || self.favorites_open {
-            ui.horizontal(|ui| {
-                if !reference {
-                    ui.strong("▼  收藏夹");
-                } else {
-                    ui.label("收藏当前目录");
-                }
-                if ui
-                    .small_button("+")
-                    .on_hover_text("将当前文件夹加入本次会话收藏夹")
-                    .clicked()
-                    && !self.favorites.contains(&self.current_dir)
-                {
-                    self.favorites.push(self.current_dir.clone());
-                }
-            });
-            for f in &self.favorites {
-                if ui
-                    .add(
-                        egui::Button::new(name(f))
-                            .selected(f == &self.current_dir)
-                            .frame(false)
-                            .truncate(),
-                    )
-                    .on_hover_text(f.display().to_string())
-                    .clicked()
-                {
-                    target = Some(f.clone());
-                }
+        if self.show_favorites {
+            if reference {
+                chrome::heading(ui, "收藏夹", &mut self.favorites_open, 23.);
             }
-            if self.favorites.is_empty() {
-                ui.weak("尚未收藏");
-            }
-        }
-        ui.separator();
-        let mut album_pick = None;
-        let mut draw = |ui: &mut Ui| {
-            ui.collapsing("相册", |ui| {
-                utility::text_input(
-                    ui,
-                    ui.make_persistent_id("album-name"),
-                    "新相册名称",
-                    &mut self.album_name,
-                );
-                if ui.button("创建独立相册").clicked() {
-                    match self.album_book.create(self.album_name.trim()) {
-                        Ok(()) => {
-                            self.album_name.clear();
-                            self.save_albums();
-                        }
-                        Err(e) => self.status = e.to_string(),
+            if !reference || self.favorites_open {
+                ui.horizontal(|ui| {
+                    if !reference {
+                        ui.strong("▼  收藏夹");
+                    } else {
+                        ui.label("收藏当前目录");
                     }
-                }
-                let albums: Vec<_> = self
-                    .album_book
-                    .albums
-                    .iter()
-                    .map(|a| (a.name.clone(), a.files.len()))
-                    .collect();
-                for (name, count) in albums {
-                    ui.horizontal(|ui| {
-                        let plus = ui.small_button("+");
-                        plus.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::WidgetType::Button,
-                                true,
-                                format!("添加选中至{name}"),
-                            )
-                        });
-                        if plus
-                            .on_hover_text(format!("添加选中照片至{name}"))
-                            .clicked()
-                        {
-                            let paths = self.marked_paths();
-                            if let Ok(n) = self.album_book.add(&name, &paths)
-                                && self.save_albums()
-                            {
-                                self.status = format!("已添加 {n} 张到相册 {name}");
-                            }
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(format!("{name} ({count})"))
-                                    .frame(false)
-                                    .selected(self.active_album.as_deref() == Some(name.as_str()))
-                                    .truncate(),
-                            )
-                            .clicked()
-                        {
-                            album_pick = Some(name.clone());
+                    if ui
+                        .add_enabled(
+                            self.active_album.is_none()
+                                && !self.favorites.contains(&self.current_dir),
+                            egui::Button::new("+").small(),
+                        )
+                        .on_hover_text("将当前文件夹加入收藏夹")
+                        .clicked()
+                    {
+                        self.toggle_favorite(self.current_dir.clone());
+                    }
+                });
+                let mut remove = None;
+                egui::ScrollArea::vertical()
+                    .id_salt("favorite_list")
+                    .max_height(150.)
+                    .show(ui, |ui| {
+                        for f in &self.favorites {
+                            ui.horizontal(|ui| {
+                                let label = if f.file_name().is_some() {
+                                    name(f)
+                                } else {
+                                    f.display().to_string()
+                                };
+                                if ui
+                                    .small_button("−")
+                                    .on_hover_text(format!("从收藏夹移除 {}", f.display()))
+                                    .clicked()
+                                {
+                                    remove = Some(f.clone());
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(label)
+                                            .selected(f == &self.current_dir)
+                                            .frame(false)
+                                            .truncate(),
+                                    )
+                                    .on_hover_text(f.display().to_string())
+                                    .clicked()
+                                {
+                                    target = Some(f.clone());
+                                }
+                            });
                         }
                     });
+                if let Some(path) = remove {
+                    self.toggle_favorite(path);
                 }
-                if let Some(a) = self.active_album.clone()
-                    && ui.button("删除当前相册（不删除照片）").clicked()
-                {
-                    self.album_book.delete(&a);
-                    if self.save_albums() {
-                        target = Some(self.current_dir.clone());
-                    }
+                if self.favorites.is_empty() {
+                    ui.weak("尚未收藏");
                 }
-            });
-        };
-        if components::modern(ui.ctx()) {
-            egui::TopBottomPanel::bottom("nav_albums")
-                .resizable(false)
-                .frame(
-                    egui::Frame::new()
-                        .fill(components::panel(ui.ctx()))
-                        .inner_margin(3),
-                )
-                .show_inside(ui, |ui| draw(ui));
-        } else {
-            draw(ui);
+            }
+            ui.separator();
         }
-        if let Some(a) = album_pick {
-            self.open_album(&a);
+        if self.show_albums {
+            let mut album_pick = None;
+            let mut draw = |ui: &mut Ui| {
+                ui.collapsing("相册", |ui| {
+                    utility::text_input(
+                        ui,
+                        ui.make_persistent_id("album-name"),
+                        "新相册名称",
+                        &mut self.album_name,
+                    );
+                    if ui.button("创建独立相册").clicked() {
+                        match self.album_book.create(self.album_name.trim()) {
+                            Ok(()) => {
+                                self.album_name.clear();
+                                self.save_albums();
+                            }
+                            Err(e) => self.status = e.to_string(),
+                        }
+                    }
+                    let albums: Vec<_> = self
+                        .album_book
+                        .albums
+                        .iter()
+                        .map(|a| (a.name.clone(), a.files.len()))
+                        .collect();
+                    for (name, count) in albums {
+                        ui.horizontal(|ui| {
+                            let plus = ui.small_button("+");
+                            plus.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    true,
+                                    format!("添加选中至{name}"),
+                                )
+                            });
+                            if plus
+                                .on_hover_text(format!("添加选中照片至{name}"))
+                                .clicked()
+                            {
+                                let paths = self.marked_paths();
+                                if let Ok(n) = self.album_book.add(&name, &paths)
+                                    && self.save_albums()
+                                {
+                                    self.status = format!("已添加 {n} 张到相册 {name}");
+                                }
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(format!("{name} ({count})"))
+                                        .frame(false)
+                                        .selected(
+                                            self.active_album.as_deref() == Some(name.as_str()),
+                                        )
+                                        .truncate(),
+                                )
+                                .clicked()
+                            {
+                                album_pick = Some(name.clone());
+                            }
+                        });
+                    }
+                    if let Some(a) = self.active_album.clone()
+                        && ui.button("删除当前相册（不删除照片）").clicked()
+                    {
+                        self.album_book.delete(&a);
+                        if self.save_albums() {
+                            target = Some(self.current_dir.clone());
+                        }
+                    }
+                });
+            };
+            if components::modern(ui.ctx()) {
+                egui::TopBottomPanel::bottom("nav_albums")
+                    .resizable(false)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(components::panel(ui.ctx()))
+                            .inner_margin(3),
+                    )
+                    .show_inside(ui, |ui| draw(ui));
+            } else {
+                draw(ui);
+            }
+            if let Some(a) = album_pick {
+                self.open_album(&a);
+            }
         }
         if reference {
             chrome::heading(ui, "文件夹", &mut self.folders_open, 23.);
@@ -3103,288 +3109,6 @@ impl Workspace {
             self.reference = Some((format!("{} · {}", name(path), self.info), tex.clone()));
             self.grid = false;
         }
-    }
-    fn menu_bar(&mut self, ctx: &egui::Context, ui: &mut Ui) {
-        egui::MenuBar::new().ui(ui, |ui| {
-            if components::reference(ctx) {
-                ui.spacing_mut().item_spacing.x = 4.;
-            }
-            ui.menu_button("文件(F)", |ui| {
-                if ui
-                    .add_enabled(self.selected.is_some(), egui::Button::new("打开方式…"))
-                    .clicked()
-                {
-                    if let Some(p) = self.selected.as_deref() {
-                        self.utility.external(p);
-                    }
-                    ui.close();
-                }
-                if ui.button("高级导出设置…").clicked() {
-                    self.utility.export(&self.current_dir);
-                    ui.close();
-                }
-                if ui.button("传输照片…").clicked() {
-                    self.utility.import(&self.current_dir);
-                    ui.close();
-                }
-                if ui.button("页面设置 / 打印预览    Ctrl+P").clicked() {
-                    self.utility.print(&self.current_dir);
-                    ui.close();
-                }
-
-                if ui.button("打开照片或文件夹").clicked() {
-                    self.request_directory_input(ctx);
-                    ui.close();
-                }
-                if ui.button("保存调整    Ctrl+S").clicked() {
-                    self.flush();
-                    ui.close();
-                }
-                if ui.button("导出… Ctrl+E").clicked() {
-                    self.export_dialog = true;
-                    ui.close();
-                }
-                if ui.button("导出当前 JPEG").clicked() {
-                    self.export_selected("jpg");
-                    ui.close();
-                }
-                if ui.button("导出当前 RGB16 TIFF").clicked() {
-                    self.export_selected("tif");
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button("退出").clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    ui.close();
-                }
-            });
-            ui.menu_button("编辑(E)", |ui| {
-                if ui.button("选项 Ctrl+K").clicked() {
-                    self.preference_dialog = true;
-                    ui.close();
-                }
-                if ui.button("全选 Ctrl+A").clicked() {
-                    self.mark_all();
-                    ui.close();
-                }
-                if ui.button("反转选择 Ctrl+I").clicked() {
-                    self.mark_invert();
-                    ui.close();
-                }
-                if ui.button("取消所有选择").clicked() {
-                    self.marked.clear();
-                    self.select(None);
-                    ui.close();
-                }
-
-                if ui.button("撤销调整    Ctrl+Z").clicked() {
-                    self.history_step(false);
-                    ui.close();
-                }
-                if ui.button("重做调整    Ctrl+Y").clicked() {
-                    self.history_step(true);
-                    ui.close();
-                }
-            });
-            ui.menu_button("浏览器(B)", |ui| {
-                if ui.button("新建文件夹 Ctrl+N").clicked() {
-                    self.utility.new_folder(&self.current_dir);
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(self.selected.is_some(), egui::Button::new("重命名照片 F2"))
-                    .clicked()
-                {
-                    if self.flush()
-                        && let Some(p) = self.selected.clone()
-                    {
-                        self.utility.rename(&p);
-                    }
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(
-                        self.selected.is_some(),
-                        egui::Button::new("复制选中照片到文件夹"),
-                    )
-                    .clicked()
-                {
-                    if self.flush() {
-                        self.utility.copy(self.marked_paths());
-                    }
-                    ui.close();
-                }
-
-                if ui.button("在资源管理器中查看").clicked() {
-                    self.open_explorer();
-                    ui.close();
-                }
-
-                if ui.button("上一个文件").clicked() {
-                    self.step_photo(-1);
-                    ui.close();
-                }
-                if ui.button("下一个文件").clicked() {
-                    self.step_photo(1);
-                    ui.close();
-                }
-                if ui.button("清除全部筛选").clicked() {
-                    self.filter.red = false;
-                    self.filter.stars = None;
-                    self.refresh();
-                    ui.close();
-                }
-            });
-            ui.menu_button("图像(I)", |ui| {
-                if ui.button("保护选中照片").clicked() {
-                    self.set_protected(ctx, true);
-                    ui.close();
-                }
-                if ui.button("解除选中保护").clicked() {
-                    self.set_protected(ctx, false);
-                    ui.close();
-                }
-                ui.menu_button("添加选中照片到相册", |ui| {
-                    let names = self
-                        .album_book
-                        .albums
-                        .iter()
-                        .map(|a| a.name.clone())
-                        .collect::<Vec<_>>();
-                    for n in names {
-                        if ui.button(&n).clicked() {
-                            let paths = self.marked_paths();
-                            if let Ok(count) = self.album_book.add(&n, &paths)
-                                && self.save_albums()
-                            {
-                                self.status = format!("已添加 {count} 张到相册 {n}");
-                            }
-                            ui.close();
-                        }
-                    }
-                });
-                if let Some(a) = self.active_album.clone()
-                    && ui.button("从当前相册移除选中（不删照片）").clicked()
-                {
-                    let paths = self.marked_paths();
-                    if self.album_book.remove(&a, &paths).is_ok() && self.save_albums() {
-                        self.open_album(&a);
-                    }
-                    ui.close();
-                }
-
-                ui.menu_button("设置选中照片评级", |ui| {
-                    for n in 0..=5 {
-                        if ui.button(format!("{n} 星")).clicked() {
-                            self.set_review(ctx, Some(n), None);
-                            ui.close();
-                        }
-                    }
-                });
-                if ui.button("选中照片设红标").clicked() {
-                    self.set_review(ctx, None, Some(true));
-                    ui.close();
-                }
-
-                if ui.button("幻灯片…").clicked() {
-                    self.utility.slideshow();
-                    ui.close();
-                }
-
-                if ui.button("固定或退出对比").clicked() {
-                    self.pin_reference();
-                    ui.close();
-                }
-                if ui.button("适合窗口").clicked() {
-                    self.fit_view();
-                    ui.close();
-                }
-                ui.checkbox(&mut self.show_focus, "对焦区域");
-            });
-            ui.menu_button("调整(A)", |ui| {
-                if ui.button("复制所有调整 Ctrl+Shift+C").clicked() {
-                    if let Some(p) = &self.selected {
-                        self.clipboard = self.edits.get(p).copied().map(|e| e.appearance());
-                    }
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(
-                        self.clipboard.is_some(),
-                        egui::Button::new("粘贴调整到选中照片 Ctrl+Shift+V"),
-                    )
-                    .clicked()
-                {
-                    self.paste_adjustments(ctx);
-                    ui.close();
-                }
-
-                if ui.button("打开调整面板").clicked() {
-                    self.show_inspector = true;
-                    self.inspector = Inspector::Adjust;
-                    ui.close();
-                }
-                if ui.button("保存独立配方").clicked() {
-                    self.flush();
-                    ui.close();
-                }
-            });
-            ui.menu_button("显示(V)", |ui| {
-                for mode in [
-                    ViewMode::Grid,
-                    ViewMode::List,
-                    ViewMode::Single,
-                    ViewMode::Two,
-                    ViewMode::Four,
-                    ViewMode::BeforeAfter,
-                ] {
-                    if ui
-                        .selectable_label(self.current_view() == mode, mode.name())
-                        .clicked()
-                    {
-                        self.set_view(mode);
-                        ui.close();
-                    }
-                }
-                ui.separator();
-                if ui.button("全屏 F").clicked() {
-                    self.toggle_full_frame(ctx);
-                    ui.close();
-                }
-                ui.checkbox(&mut self.show_overlay, "图像信息叠层");
-                ui.checkbox(&mut self.show_strip, "胶片缩略图");
-            });
-            ui.menu_button("窗口(W)", |ui| {
-                ui.label("组件外观");
-                for (style, label) in [
-                    (Appearance::Reference, "工坊布局"),
-                    (Appearance::Studio, "NefKon 现代工作区"),
-                    (Appearance::Classic, "工坊参照工作区"),
-                ] {
-                    if ui
-                        .selectable_label(components::mode(ctx) == style, label)
-                        .clicked()
-                    {
-                        if style == Appearance::Classic {
-                            self.tool_search.clear();
-                            components::set_filter(ctx, "");
-                        }
-                        components::set_mode(ctx, style);
-                        ui.close();
-                    }
-                }
-                ui.separator();
-                ui.checkbox(&mut self.show_toolbar, "工具栏显示");
-                ui.checkbox(&mut self.show_navigation, "显示导航");
-                ui.checkbox(&mut self.show_inspector, "显示调整面板");
-                ui.checkbox(&mut self.strip_vertical, "左侧垂直胶片");
-            });
-            ui.menu_button("帮助(H)", |ui| {
-                ui.label("NefKon · 独立 Rust 试用版");
-                ui.label("帮助: README.md");
-                ui.weak("不具备尼康原厂全部功能或像素一致性");
-            });
-        });
     }
     fn original_display_size(&self) -> Option<Vec2> {
         // Physical source raster, never infer full RAW dimensions from a downsampled preview.
@@ -3981,22 +3705,34 @@ impl Workspace {
                 .collect()
         }
     }
-    fn mark_all(&mut self) {
-        self.marked = self.visible.iter().map(|i| i.path.clone()).collect();
-    }
-    fn mark_invert(&mut self) {
-        let prior: HashSet<_> = self.marked_paths().into_iter().collect();
+    fn mark_matching(&mut self, predicate: impl Fn(&Item, &Edits) -> bool) {
         self.marked = self
             .visible
             .iter()
-            .map(|i| i.path.clone())
-            .filter(|p| !prior.contains(p))
+            .filter(|item| {
+                predicate(
+                    item,
+                    self.edits.get(&item.path).unwrap_or(&Edits::default()),
+                )
+            })
+            .map(|item| item.path.clone())
             .collect();
-        if self.marked.is_empty() {
-            self.select(None);
-        } else if let Some(p) = self.visible.iter().find(|i| self.marked.contains(&i.path)) {
-            self.select(Some(p.path.clone()));
+        if !self
+            .selected
+            .as_ref()
+            .is_some_and(|p| self.marked.contains(p))
+        {
+            let target = self.visible.iter().find(|i| self.marked.contains(&i.path));
+            self.select(target.map(|v| v.path.clone()));
         }
+        self.status = format!("已选 {} 张", self.marked.len());
+    }
+    fn mark_all(&mut self) {
+        self.mark_matching(|_, _| true);
+    }
+    fn mark_invert(&mut self) {
+        let prior: HashSet<_> = self.marked_paths().into_iter().collect();
+        self.mark_matching(|item, _| !prior.contains(&item.path));
     }
     fn gallery_pick(&mut self, path: PathBuf, m: egui::Modifiers) {
         if self.compare_view.is_some() {
@@ -4069,7 +3805,7 @@ impl Workspace {
                         format!("照片 {}", name(&item.path)),
                     )
                 });
-                if selected && self.reveal_selected {
+                if active && self.reveal_selected {
                     r.scroll_to_me(Some(egui::Align::Center));
                 }
                 let p = ui.painter();
@@ -4746,10 +4482,8 @@ impl Workspace {
                 self.set_view(ViewMode::Single);
                 self.canvas_tool = CanvasTool::Crop;
             }
-            if edit_icon(ui, EditIcon::Rotate, "旋转", raw, false) {
-                let [l, t, r, b] = edit.crop;
-                edit.crop = [b, l, t, r];
-                edit.turns = (edit.turns + 1) % 4;
+            if edit_icon(ui, EditIcon::Rotate, "旋转", raw && !self.embedded, false) {
+                edit.rotate(1);
             }
             if !components::reference(ui.ctx())
                 && edit_icon(ui, EditIcon::Grid, "矫正网格", true, self.show_grid)
@@ -5393,14 +5127,10 @@ impl Workspace {
                     components::collapse(ui, "矫正", |ui| {
                         ui.horizontal(|ui| {
                             if ui.button("顺时针90°").clicked() {
-                                let [l, t, r, b] = edit.crop;
-                                edit.crop = [b, l, t, r];
-                                edit.turns = (edit.turns + 1) % 4;
+                                edit.rotate(1);
                             }
                             if ui.button("逆时针90°").clicked() {
-                                let [l, t, r, b] = edit.crop;
-                                edit.crop = [t, r, b, l];
-                                edit.turns = (edit.turns + 3) % 4;
+                                edit.rotate(3);
                             }
                         });
                         nx_slider(
@@ -5415,7 +5145,7 @@ impl Workspace {
                         );
                         ui.weak("保留画布，旋转外部无数据区域显示黑色。");
                         if ui.button("恢复方向").clicked() {
-                            edit.turns = 0;
+                            edit.rotate(4 - edit.turns);
                             edit.straighten = 0.;
                             edit.crop = [0.; 4];
                         }
@@ -5642,6 +5372,7 @@ fn alt_pressed(input: &egui::InputState, key: Key) -> bool {
 impl eframe::App for Workspace {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.receive(ctx);
+        self.poll_subfolders();
         if self.capture.is_some() && self.capture_sent {
             let shot = ctx.input(|i| {
                 i.events.iter().find_map(|e| match e {
@@ -5668,9 +5399,21 @@ impl eframe::App for Workspace {
                 self.capture = None;
             }
         }
+        let shortcuts = !ctx.wants_keyboard_input()
+            && !self.preference_dialog
+            && !self.export_dialog
+            && !self.utility.dialog_open();
+        if shortcuts
+            && ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::S)
+            })
+        {
+            self.save_as_current();
+        }
         if !self.dirty.is_empty() {
             let close = ctx.input(|i| i.viewport().close_requested());
-            let save = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::S));
+            let save =
+                shortcuts && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::S));
             if close
                 || save
                 || (!self.save_error
@@ -5687,7 +5430,7 @@ impl eframe::App for Workspace {
         {
             self.open(path);
         }
-        if !ctx.wants_keyboard_input() {
+        if shortcuts {
             if components::modern(ctx)
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F))
             {
@@ -5696,11 +5439,11 @@ impl eframe::App for Workspace {
                 self.tool_search_open = true;
                 ctx.memory_mut(|m| m.request_focus(egui::Id::new("tool_search")));
             }
-            let (undo, redo) = ctx.input_mut(|i| {
+            let (redo, undo) = ctx.input_mut(|i| {
                 (
-                    i.consume_key(egui::Modifiers::COMMAND, Key::Z),
                     i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Z)
                         || i.consume_key(egui::Modifiers::COMMAND, Key::Y),
+                    i.consume_key(egui::Modifiers::COMMAND, Key::Z),
                 )
             });
             if undo || redo {
@@ -5715,37 +5458,38 @@ impl eframe::App for Workspace {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::I)) {
                 self.mark_invert();
             }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::N)) {
+            if self.active_album.is_none()
+                && !self.current_dir.as_os_str().is_empty()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::N))
+            {
                 self.utility.new_folder(&self.current_dir);
             }
-            if ctx.input(|i| i.key_pressed(Key::F2))
-                && self.flush()
-                && let Some(p) = self.selected.clone()
-            {
-                self.utility.rename(&p);
+            if ctx.input(|i| i.key_pressed(Key::F2)) {
+                self.rename_current();
             }
             if ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::C)
             }) && let Some(p) = &self.selected
+                && decode::is_raw(p)
             {
                 self.clipboard = self.edits.get(p).copied().map(|e| e.appearance());
             }
             if ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::V)
-            }) {
+            }) && self.selected.as_deref().is_some_and(decode::is_raw)
+            {
                 self.paste_adjustments(ctx);
-            }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::R)) {
-                self.rotate_selected(ctx, true);
             }
             if ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::R)
             }) {
-                self.rotate_selected(ctx, false);
+                self.rotate_selected(ctx, 3);
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::R)) {
+                self.rotate_selected(ctx, 1);
             }
             if ctx.input_mut(|i| {
-                i.consume_key(egui::Modifiers::COMMAND, Key::P)
-                    || i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::P)
+                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::P)
+                    || (self.selected.is_some() && i.consume_key(egui::Modifiers::COMMAND, Key::P))
             }) {
                 self.utility.print(&self.current_dir);
             }
@@ -5756,13 +5500,9 @@ impl eframe::App for Workspace {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             if ctx.input(|i| i.key_pressed(Key::F5)) {
-                if let Some(a) = self.active_album.clone() {
-                    self.open_album(&a);
-                } else {
-                    self.open(self.current_dir.clone());
-                }
+                self.reload_gallery(ctx);
             }
-            if ctx.input(|i| i.key_pressed(Key::F)) {
+            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(Key::F)) {
                 self.toggle_full_frame(ctx);
             }
             if self.full_frame && ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -5781,18 +5521,8 @@ impl eframe::App for Workspace {
             } else if viewer {
                 self.set_view(ViewMode::Single);
             }
-            if (left || right)
-                && let Some(i) = self
-                    .visible
-                    .iter()
-                    .position(|v| Some(&v.path) == self.selected.as_ref())
-            {
-                let next = if left {
-                    i.saturating_sub(1)
-                } else {
-                    (i + 1).min(self.visible.len() - 1)
-                };
-                self.select(Some(self.visible[next].path.clone()));
+            if left || right {
+                self.step_photo(if left { -1 } else { 1 });
             }
         }
         if let Some(s) = self.utility.poll(ctx) {
@@ -5848,63 +5578,7 @@ impl eframe::App for Workspace {
                                     self.show_toolbar = false;
                                 }
                             }
-                            if command_icon(ui, CommandIcon::Import, "导入", true) {
-                                self.utility.import(&self.current_dir);
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if command_icon(
-                                        ui,
-                                        CommandIcon::Export,
-                                        "导出",
-                                        self.selected.is_some(),
-                                    ) {
-                                        self.utility.export(&self.current_dir);
-                                    }
-                                    if command_icon(
-                                        ui,
-                                        CommandIcon::Print,
-                                        "打印",
-                                        self.selected.is_some(),
-                                    ) {
-                                        self.utility.print(&self.current_dir);
-                                    }
-                                    if command_icon(
-                                        ui,
-                                        CommandIcon::Slides,
-                                        "幻灯片",
-                                        !self.visible.is_empty(),
-                                    ) {
-                                        self.utility.slideshow();
-                                    }
-                                    if command_icon(
-                                        ui,
-                                        CommandIcon::External,
-                                        "其他应用",
-                                        self.selected.is_some(),
-                                    ) && let Some(p) = self.selected.as_deref()
-                                    {
-                                        self.utility.external(p);
-                                    }
-                                    if command_icon(ui, CommandIcon::Video, "普通视频信息", true)
-                                    {
-                                        self.utility.video_info();
-                                    }
-                                    command_icon(
-                                        ui,
-                                        CommandIcon::PixelShift,
-                                        "像素变化合并",
-                                        false,
-                                    );
-                                    command_icon(
-                                        ui,
-                                        CommandIcon::PictureControl,
-                                        "自定义优化校准",
-                                        false,
-                                    );
-                                },
-                            );
+                            self.command_bar(ui);
                         });
                     });
             } else {

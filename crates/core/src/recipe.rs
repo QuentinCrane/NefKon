@@ -50,8 +50,12 @@ pub fn load(photo: &Path) -> Result<(Snapshot, Option<Edits>)> {
     };
     Ok((Snapshot(b), e))
 }
+pub(crate) fn encoded(edits: Edits) -> Result<Vec<u8>> {
+    edits.validate()?;
+    Ok(toml::to_string_pretty(&Doc { version: 1, edits })?.into_bytes())
+}
 pub fn save(photo: &Path, old: &Snapshot, e: Edits) -> Result<Snapshot> {
-    e.validate()?;
+    let b = encoded(e)?;
     let target = path_for(photo)?;
     let dir = target.parent().ok_or("invalid recipe path")?;
     fs::create_dir_all(dir)?;
@@ -67,11 +71,6 @@ pub fn save(photo: &Path, old: &Snapshot, e: Edits) -> Result<Snapshot> {
     if bytes(&target)? != old.0 {
         return Err("recipe changed on disk; reopen before saving".into());
     }
-    let b = toml::to_string_pretty(&Doc {
-        version: 1,
-        edits: e,
-    })?
-    .into_bytes();
     let mut f = tempfile::NamedTempFile::new_in(dir)?;
     f.write_all(&b)?;
     f.as_file().sync_all()?;

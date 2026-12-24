@@ -24,51 +24,7 @@ foreach($n in 'DSC_4301.NEF','DSC_4345.NEF'){
 }
 $raw=Join-Path $dir 'DSC_4345.NEF'
 $recipe=Join-Path $dir 'NefKon Edits\DSC_4345.NEF.toml'
-function Write-Result($message){$message|Tee-Object -FilePath $log -Append}
-function Get-Controls{
-    $script:proc.Refresh()
-    $root=[Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle)
-    $root.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
-}
-function Find-Control($name){ @(Get-Controls | Where-Object {$_.Current.Name -like $name})[0] }
-function Wait-ForControl($name){
-    $deadline=(Get-Date).AddSeconds(40)
-    while((Get-Date) -lt $deadline){
-        if($proc.HasExited){throw "App exited while waiting for $name"}
-        if($proc.MainWindowHandle -ne 0 -and (Find-Control $name)){return}
-        $proc.Refresh()
-        Start-Sleep -Milliseconds 200
-    }
-    throw "Not found: $name"
-}
-function Invoke-Control($name){
-    Write-Host "Click $name"
-    $el=Find-Control $name
-    if(!$el -or !$el.Current.IsEnabled){throw "Missing or disabled: $name"}
-    $action=$null
-    if($el.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$action)){$action.Invoke()}
-    elseif($el.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern,[ref]$action)){$action.Toggle()}
-    elseif($el.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern,[ref]$action)){$action.Select()}
-    else{throw "Cannot activate $name"}
-    Start-Sleep -Milliseconds 450
-}
-function Start-Trial{
-    $script:proc=Start-Process -FilePath $exe -ArgumentList ('--settings-dir "'+$settings+'" "'+$raw+'"') -WindowStyle Hidden -PassThru
-    Wait-ForControl 'RAW 显影*'
-}
-function Close-Trial{
-    if($script:proc -and !$proc.HasExited){
-        [void]$proc.CloseMainWindow()
-        if(!$proc.WaitForExit(12000)){throw 'Trial did not close normally'}
-    }
-}
-function Assert-Gallery([int]$count,[string[]]$required){
-    $items=@(Get-Controls | ForEach-Object {$_.Current.Name} | Where-Object {$_ -like '照片 DSC_*'})
-    if($items.Count -ne $count){throw "Expected $count items, got $($items.Count): $items"}
-    foreach($n in $required){
-        if($items -notcontains "照片 $n"){throw "Missing $n in $items"}
-    }
-}
+. (Join-Path $PSScriptRoot 'reference-ui-helpers.ps1')
 function Set-PhotoFilter($name){
     if(!(Find-Control '关闭筛选菜单')){Invoke-Control '筛选与排序'}
     Invoke-Control $name
