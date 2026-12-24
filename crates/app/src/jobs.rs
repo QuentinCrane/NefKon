@@ -25,13 +25,26 @@ pub struct Request {
     pub mode: Mode,
 }
 
+pub struct Frame {
+    pub image: ColorImage,
+    pub label: String,
+    pub native: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PreviewState {
+    Loading,
+    Ready,
+    Failed,
+}
+
 pub enum Event {
-    Preview(u64, ColorImage, String, Box<Edits>),
+    Preview(u64, Frame, Box<Edits>, PreviewState),
     Failed(u64, String),
     Thumb(PathBuf, ColorImage),
     Progress(String),
     Export(String),
-    Comparison(u64, std::result::Result<(ColorImage, String), String>),
+    Comparison(u64, std::result::Result<Frame, String>),
 }
 
 enum Delivery {
@@ -42,7 +55,7 @@ pub struct Jobs {
     pub events: Receiver<Event>,
     pub generation: Arc<AtomicU64>,
     pub preview: Sender<Request>,
-    pub comparison: Sender<Request>,
+    pub comparison: Sender<(Request, std::sync::Weak<()>)>,
     thumbs: Sender<(u64, PathBuf)>,
     folder: Arc<AtomicU64>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -58,6 +71,46 @@ fn publish(ctx: &Context, tx: &Sender<Event>, event: Event) {
 fn to_color(image: &image::DynamicImage) -> ColorImage {
     let rgb = image.to_rgb8();
     ColorImage::from_rgb([rgb.width() as usize, rgb.height() as usize], &rgb)
+}
+
+fn texture_limit(ctx: &Context) -> u32 {
+    ctx.input(|i| i.raw.max_texture_side.unwrap_or(8192)) as u32
+}
+
+fn frame(img: &image::DynamicImage, mut label: String, full: bool, limit: u32) -> Frame {
+    let side = img.width().max(img.height());
+    let native = full && side <= limit;
+    if native {
+        label.push_str(&format!(" [原尺寸纹理] {}×{}", img.width(), img.height()));
+    } else if full {
+        label.push_str(" [原尺寸纹理受限制]");
+    }
+    let edge = if full { limit } else { limit.min(2048) };
+    let image = if side > edge {
+        to_color(&img.thumbnail(edge, edge))
+    } else {
+        to_color(img)
+    };
+    Frame {
+        image,
+        label,
+        native,
+    }
+}
+
+#[test]
+fn native_texture_requires_requested_quality_and_device_capacity() {
+    let img = image::DynamicImage::new_rgb8(2400, 1200);
+    let full = frame(&img, "RAW".into(), true, 2400);
+    assert!(full.native);
+    assert_eq!(full.image.size, [2400, 1200]);
+    let limited = frame(&img, "RAW".into(), true, 1024);
+    assert!(!limited.native);
+    assert!(limited.label.contains("受限制"));
+    assert_eq!(limited.image.size, [1024, 512]);
+    let preview = frame(&img, "RAW".into(), false, 4096);
+    assert!(!preview.native);
+    assert_eq!(preview.image.size, [2048, 1024]);
 }
 
 #[derive(Default)]
@@ -105,24 +158,19 @@ impl Cache {
                         tx,
                         Event::Preview(
                             r.id,
-                            {
-                                let max =
-                                    ctx.input(|i| i.raw.max_texture_side.unwrap_or(8192)) as u32;
-                                if r.full_pixels && img.width().max(img.height()) <= max {
-                                    to_color(&img)
-                                } else {
-                                    to_color(&img.thumbnail(2048.min(max), 2048.min(max)))
-                                }
-                            },
-                            if r.full_pixels
-                                && img.width().max(img.height())
-                                    <= ctx.input(|i| i.raw.max_texture_side.unwrap_or(8192)) as u32
-                            {
-                                format!("{info} [原尺寸纹理]")
-                            } else {
-                                info
-                            },
+                            // The interim embedded JPEG must never report RAW 1:1 readiness.
+                            frame(
+                                &img,
+                                info,
+                                r.full_pixels && (!raw || r.embedded),
+                                texture_limit(ctx),
+                            ),
                             Box::default(),
+                            if raw && !r.embedded {
+                                PreviewState::Loading
+                            } else {
+                                PreviewState::Ready
+                            },
                         ),
                     );
                 }
@@ -158,35 +206,24 @@ impl Cache {
                 .as_ref()
                 .map(|c| c.source.label())
                 .unwrap_or_default();
-            let limit = ctx.input(|i| i.raw.max_texture_side.unwrap_or(8192)) as u32;
-            let ready = r.full_pixels && rgb.width().max(rgb.height()) <= limit;
             let info = format!(
-                "RAW 显影 · 实验    {}    {:+.2} EV   [{source}]{}",
+                "RAW 显影 · 实验    {}    {:+.2} EV   [{source}]",
                 self.info,
                 r.edit.effective().ev,
-                if ready {
-                    format!(" [原尺寸纹理] {}×{}", rgb.width(), rgb.height())
-                } else if r.full_pixels {
-                    " [原尺寸纹理受限制]".into()
-                } else {
-                    String::new()
-                }
             );
             publish(
                 ctx,
                 tx,
                 Event::Preview(
                     r.id,
-                    {
-                        let img = image::DynamicImage::ImageRgb16(rgb);
-                        if img.width().max(img.height()) > limit {
-                            to_color(&img.thumbnail(limit, limit))
-                        } else {
-                            to_color(&img)
-                        }
-                    },
-                    info,
+                    frame(
+                        &image::DynamicImage::ImageRgb16(rgb),
+                        info,
+                        r.full_pixels,
+                        texture_limit(ctx),
+                    ),
                     Box::new(r.edit.effective()),
+                    PreviewState::Ready,
                 ),
             );
         }
@@ -257,31 +294,43 @@ impl Jobs {
                 }
             }
         });
-        let (comparison, compare_requests) = mpsc::channel::<Request>();
+        let (comparison, compare_requests) = mpsc::channel::<(Request, std::sync::Weak<()>)>();
         let compare_engines = engines.clone();
         let tx = send.clone();
         let ctx = context.clone();
         thread::spawn(move || {
-            for r in compare_requests {
-                let result = std::panic::catch_unwind(|| -> Result<(ColorImage, String)> {
+            for (r, ticket) in compare_requests {
+                // Each pane owns just its latest ticket, also dropped on leaving compare mode.
+                if ticket.strong_count() == 0 {
+                    continue;
+                }
+                let limit = texture_limit(&ctx);
+                let result = std::panic::catch_unwind(|| -> Result<Frame> {
                     if !decode::is_raw(&r.path) || r.embedded {
                         let img = decode::preview(&r.path)?;
-                        return Ok((
-                            to_color(&img.thumbnail(2048, 2048)),
-                            if decode::is_raw(&r.path) {
-                                "内嵌预览"
-                            } else {
-                                "图像"
-                            }
-                            .into(),
-                        ));
+                        let label = if decode::is_raw(&r.path) {
+                            "内嵌预览"
+                        } else {
+                            "图像"
+                        };
+                        return Ok(frame(&img, label.into(), r.full_pixels, limit));
                     }
                     let choice = compare_engines.select(r.mode, &r.path, &r.edit)?;
-                    let prepared = choice.prepare(&r.path, Quality::Preview(2048))?;
+                    let quality = if r.full_pixels {
+                        Quality::Full
+                    } else {
+                        Quality::Preview(2048)
+                    };
+                    let prepared = choice.prepare(&r.path, quality)?;
+                    if ticket.strong_count() == 0 {
+                        return Err("已取消".into());
+                    }
                     let rendered = prepared.render(&r.edit)?;
-                    Ok((
-                        to_color(&image::DynamicImage::ImageRgb16(rendered)),
+                    Ok(frame(
+                        &image::DynamicImage::ImageRgb16(rendered),
                         choice.source.label(),
+                        r.full_pixels,
+                        limit,
                     ))
                 });
                 let value = match result {
@@ -289,7 +338,9 @@ impl Jobs {
                     Ok(Err(e)) => Err(e.to_string()),
                     Err(_) => Err("对比显影异常".into()),
                 };
-                publish(&ctx, &tx, Event::Comparison(r.id, value));
+                if ticket.strong_count() > 0 {
+                    publish(&ctx, &tx, Event::Comparison(r.id, value));
+                }
             }
         });
         let (thumbs, queue) = mpsc::channel::<(u64, PathBuf)>();

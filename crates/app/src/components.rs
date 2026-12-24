@@ -13,6 +13,19 @@ const OUTLINE: Color32 = Color32::from_gray(60);
 const TEXT: Color32 = Color32::from_gray(218);
 const MUTED: Color32 = Color32::from_gray(159);
 
+// A layout retry may present the same relative action twice within one frame.
+pub fn first_action(ctx: &Context, id: Id) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    let key = id.with("last_relative_action");
+    ctx.data_mut(|data| {
+        if data.get_temp::<u64>(key) == Some(frame) {
+            return false;
+        }
+        data.insert_temp(key, frame);
+        true
+    })
+}
+
 pub fn mode(ctx: &Context) -> Appearance {
     ctx.data(|d| {
         d.get_temp(Id::new("nefkon.appearance"))
@@ -393,7 +406,7 @@ pub fn studio_slider(
         if reset_requested {
             display = reset_value;
             changed = true;
-        } else if step_delta != 0. {
+        } else if step_delta != 0. && first_action(ui.ctx(), r.id) {
             display = (display + step_delta).clamp(lo, hi);
             changed = true;
         }
@@ -450,6 +463,26 @@ pub fn studio_slider(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn relative_actions_are_once_per_control_and_frame() {
+        let ctx = Context::default();
+        let mut actions = 0;
+        for _ in 0..2 {
+            let _ = ctx.run(Default::default(), |ctx| {
+                if first_action(ctx, Id::new("inc")) {
+                    actions += 1;
+                }
+                assert_eq!(
+                    first_action(ctx, Id::new("other")),
+                    ctx.current_pass_index() == 0
+                );
+                if ctx.current_pass_index() == 0 {
+                    ctx.request_discard("test layout retry");
+                }
+            });
+        }
+        assert_eq!(actions, 2);
+    }
     #[test]
     fn studio_slider_pointer_keyboard_and_style_restoration() {
         let ctx = Context::default();

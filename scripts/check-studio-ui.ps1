@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$ExePath=(Join-Path $PSScriptRoot '..\artifacts\studio-ui-candidate-20261224\nefkon.exe'),[string]$Source=(Join-Path $PSScriptRoot '..\samples\DSC_4345.NEF'))
+param([string]$ExePath=(Join-Path $PSScriptRoot '..\target\release\nefkon.exe'),[string]$Source=(Join-Path $PSScriptRoot '..\samples\DSC_4345.NEF'))
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes

@@ -6,7 +6,7 @@ mod jobs;
 mod utility;
 use components::{Appearance, Module};
 use eframe::egui::{self, Color32, Context, Key, RichText, TextureHandle, Ui, Vec2, vec2};
-use jobs::{Event, Jobs, Request};
+use jobs::{Event, Jobs, PreviewState, Request};
 use nefkon_core::{
     catalog::{self, Edits, Filter, Item},
     decode,
@@ -15,7 +15,7 @@ use nefkon_core::{
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::atomic::Ordering,
+    sync::{Arc, atomic::Ordering},
 };
 
 const GOLD: Color32 = Color32::from_rgb(252, 234, 23);
@@ -243,6 +243,47 @@ struct CompareStamp {
     edits: Edits,
     mode: Mode,
     embedded: bool,
+    full_pixels: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PaneView {
+    native: bool,
+    zoom: f32,
+    // Displacement from the image centre as a fraction of the oriented raster.
+    offset: Vec2,
+}
+impl Default for PaneView {
+    fn default() -> Self {
+        Self {
+            native: false,
+            zoom: 1.,
+            offset: Vec2::ZERO,
+        }
+    }
+}
+impl PaneView {
+    fn image_rect(self, area: egui::Rect, src: Vec2, dpi: f32, ready: bool) -> egui::Rect {
+        let fit = (area.shrink(4.).size() / src).min_elem().max(0.);
+        let scale = match (self.native, ready) {
+            (true, true) => self.zoom / dpi,
+            (true, false) => fit,
+            (false, _) => fit * self.zoom,
+        };
+        let size = src * scale;
+        let limit = ((size - area.size()) * 0.5).max(Vec2::ZERO);
+        let shift = (self.offset * size).clamp(-limit, limit);
+        let mut min = area.center() + shift - size * 0.5;
+        if self.native && ready {
+            min = (min * dpi).round() / dpi;
+        }
+        egui::Rect::from_min_size(min, size)
+    }
+
+    fn dragged(self, area: egui::Rect, image: egui::Rect, delta: Vec2) -> Vec2 {
+        let size = image.size().max(Vec2::splat(1.));
+        let limit = ((size - area.size()) * 0.5).max(Vec2::ZERO) / size;
+        (self.offset.clamp(-limit, limit) + delta / size).clamp(-limit, limit)
+    }
 }
 #[derive(Default)]
 struct ComparePane {
@@ -250,17 +291,18 @@ struct ComparePane {
     meta: Option<nefkon_core::photo::Photo>,
     stamp: Option<CompareStamp>,
     request: u64,
+    ticket: Arc<()>,
     texture: Option<TextureHandle>,
     label: String,
     failed: bool,
-    zoom: f32,
+    native_ready: bool,
+    view: PaneView,
 }
 impl ComparePane {
     fn for_path(path: Option<PathBuf>) -> Self {
         Self {
             meta: path.as_ref().and_then(|p| nefkon_core::photo::read(p).ok()),
             path,
-            zoom: 1.,
             ..Default::default()
         }
     }
@@ -272,6 +314,27 @@ struct CompareView {
     linked: bool,
     before: Edits,
     before_original: bool,
+}
+impl CompareView {
+    fn sync_view(&mut self, native: bool, zoom: f32) {
+        let active = &mut self.panes[self.active].view;
+        active.native = native;
+        active.zoom = zoom;
+        if self.linked {
+            let view = *active;
+            for pane in &mut self.panes {
+                pane.view = view;
+            }
+        }
+    }
+
+    fn pan(&mut self, index: usize, offset: Vec2) {
+        for (i, pane) in self.panes.iter_mut().enumerate() {
+            if self.linked || index == i {
+                pane.view.offset = offset;
+            }
+        }
+    }
 }
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum CanvasTool {
@@ -346,6 +409,8 @@ struct Workspace {
     curve_popup: bool,
     reference: Option<(String, TextureHandle)>,
     canvas: Option<TextureHandle>,
+    canvas_native: bool,
+    preview_state: PreviewState,
     histogram: [[u32; 256]; 3],
     info: String,
     status: String,
@@ -991,14 +1056,15 @@ fn folder_row(ui: &mut Ui, path: &Path, indent: f32, selected: bool) -> bool {
         }
         let x = r.left() + indent.min((r.width() - 80.).max(0.)) + 4.;
         let cy = r.center().y;
-        let arrow = if selected { "▾" } else { "▸" };
-        p.text(
-            egui::pos2(x, cy),
-            egui::Align2::LEFT_CENTER,
-            arrow,
-            egui::FontId::proportional(12.),
-            Color32::from_gray(171),
-        );
+        let c = egui::pos2(x + 4., cy);
+        let points = if selected {
+            [vec2(-3.5, -1.75), vec2(0., 1.75), vec2(3.5, -1.75)]
+        } else {
+            [vec2(-1.75, -3.5), vec2(1.75, 0.), vec2(-1.75, 3.5)]
+        };
+        for pair in points.windows(2) {
+            p.line_segment([c + pair[0], c + pair[1]], (1.4, Color32::from_gray(171)));
+        }
         let f = x + 13.;
         p.rect_filled(
             egui::Rect::from_min_size(egui::pos2(f, cy - 6.), vec2(7., 4.)),
@@ -1166,6 +1232,8 @@ impl Workspace {
             curve_popup: false,
             reference: None,
             canvas: None,
+            canvas_native: false,
+            preview_state: PreviewState::Loading,
             histogram: [[0; 256]; 3],
             info: String::new(),
             status: String::new(),
@@ -1350,6 +1418,7 @@ impl Workspace {
         self.fixed_zoom_percent = None;
         self.shown_percent = None;
         if let Some(v) = self.compare_view.as_mut() {
+            let view = v.panes[v.active].view;
             if v.kind == ViewMode::BeforeAfter {
                 if v.panes.first().is_some_and(|p| p.path != path) {
                     v.before = path
@@ -1361,11 +1430,14 @@ impl Workspace {
                 }
                 for pane in &mut v.panes {
                     if pane.path != path {
+                        let saved = pane.view;
                         *pane = ComparePane::for_path(path.clone());
+                        pane.view = saved;
                     }
                 }
             } else if v.panes[v.active].path != path {
                 v.panes[v.active] = ComparePane::for_path(path.clone());
+                v.panes[v.active].view = view;
             }
         }
         self.meta = path.as_ref().and_then(|p| nefkon_core::photo::read(p).ok());
@@ -1385,6 +1457,11 @@ impl Workspace {
         self.histogram = [[0; 256]; 3];
         self.info.clear();
         self.zoom = 1.;
+        if let Some(v) = &self.compare_view {
+            let view = v.panes[v.active].view;
+            self.native_zoom = view.native;
+            self.zoom = view.zoom;
+        }
         self.request();
     }
 
@@ -1403,6 +1480,10 @@ impl Workspace {
     }
     fn request(&mut self) {
         self.id += 1;
+        // Keep the previous image at its own scale during an edit. Only the
+        // new request's Ready event can make it eligible for reuse in a pane.
+        self.canvas_native &= self.canvas.is_some() && self.native_zoom;
+        self.preview_state = PreviewState::Loading;
         self.jobs.generation.store(self.id, Ordering::Release);
         if let Some(path) = self.selected.clone() {
             let edit = *self.edits.entry(path.clone()).or_default();
@@ -1420,7 +1501,14 @@ impl Workspace {
     fn receive(&mut self, ctx: &Context) {
         while let Ok(event) = self.jobs.events.try_recv() {
             match event {
-                Event::Preview(id, img, info, shown) if id == self.id => {
+                Event::Preview(id, frame, shown, state) if id == self.id => {
+                    let jobs::Frame {
+                        image: img,
+                        label: info,
+                        native,
+                    } = frame;
+                    self.canvas_native = native;
+                    self.preview_state = state;
                     self.shown_edits = *shown;
                     self.preview_pixels = Some(img.clone());
                     self.histogram = [[0; 256]; 3];
@@ -1432,7 +1520,7 @@ impl Workspace {
                     self.canvas = Some(ctx.load_texture(
                         "viewer",
                         img,
-                        if self.native_zoom && info.contains("[原尺寸纹理]") {
+                        if native {
                             egui::TextureOptions::NEAREST
                         } else {
                             egui::TextureOptions::LINEAR
@@ -1441,6 +1529,7 @@ impl Workspace {
                     self.info = info;
                 }
                 Event::Failed(id, err) if id == self.id => {
+                    self.preview_state = PreviewState::Failed;
                     self.info = format!("{}   载入失败  {err}", self.info)
                 }
                 Event::Thumb(path, img) if self.files.contains(&path) => {
@@ -1450,24 +1539,28 @@ impl Workspace {
                     );
                 }
                 Event::Comparison(id, result) => {
-                    if let Some(v) = self.compare_view.as_mut() {
-                        for pane in &mut v.panes {
-                            if pane.request == id {
-                                match &result {
-                                    Ok((img, label)) => {
-                                        pane.texture = Some(ctx.load_texture(
-                                            format!("compare_{id}"),
-                                            img.clone(),
-                                            egui::TextureOptions::LINEAR,
-                                        ));
-                                        pane.label = label.clone();
-                                        pane.failed = false;
-                                    }
-                                    Err(e) => {
-                                        pane.label = e.clone();
-                                        pane.failed = true;
-                                    }
-                                }
+                    if let Some(v) = self.compare_view.as_mut()
+                        && let Some(pane) = v.panes.iter_mut().find(|p| p.request == id)
+                    {
+                        match result {
+                            Ok(frame) => {
+                                pane.native_ready = frame.native;
+                                let options = if frame.native {
+                                    egui::TextureOptions::NEAREST
+                                } else {
+                                    egui::TextureOptions::LINEAR
+                                };
+                                pane.texture = Some(ctx.load_texture(
+                                    format!("compare_{id}"),
+                                    frame.image,
+                                    options,
+                                ));
+                                pane.label = frame.label;
+                                pane.failed = false;
+                            }
+                            Err(e) => {
+                                pane.label = e;
+                                pane.failed = true;
                             }
                         }
                     }
@@ -1506,7 +1599,7 @@ impl Workspace {
             self.fixed_zoom_percent = None;
             self.shown_percent = None;
         }
-        if kind != ViewMode::Single && self.native_zoom {
+        if matches!(kind, ViewMode::Grid | ViewMode::List) && self.native_zoom {
             self.native_zoom = false;
             self.zoom = 1.;
             self.request();
@@ -1556,13 +1649,7 @@ impl Workspace {
         let Some(v) = self.compare_view.as_mut() else {
             return;
         };
-        if v.linked {
-            for pane in &mut v.panes {
-                pane.zoom = self.zoom;
-            }
-        } else {
-            v.panes[v.active].zoom = self.zoom;
-        }
+        v.sync_view(self.native_zoom, self.zoom);
         for (i, pane) in v.panes.iter_mut().enumerate() {
             if i == v.active {
                 continue;
@@ -1584,6 +1671,7 @@ impl Workspace {
                 edits: edits.appearance(),
                 mode: self.mode,
                 embedded: self.embedded,
+                full_pixels: pane.view.native,
             };
             if pane.stamp.as_ref() == Some(&stamp) {
                 continue;
@@ -1594,14 +1682,19 @@ impl Workspace {
             pane.failed = false;
             pane.label.clear();
             pane.stamp = Some(stamp);
-            let _ = self.jobs.comparison.send(Request {
-                id: pane.request,
-                path,
-                edit: edits,
-                embedded: self.embedded,
-                full_pixels: false,
-                mode: self.mode,
-            });
+            pane.ticket = Arc::new(());
+            pane.native_ready = false;
+            let _ = self.jobs.comparison.send((
+                Request {
+                    id: pane.request,
+                    path,
+                    edit: edits,
+                    embedded: self.embedded,
+                    full_pixels: pane.view.native,
+                    mode: self.mode,
+                },
+                Arc::downgrade(&pane.ticket),
+            ));
             ctx.request_repaint_after(std::time::Duration::from_millis(70));
         }
     }
@@ -1623,7 +1716,7 @@ impl Workspace {
         let old = &mut v.panes[v.active];
         if let Some(path) = old.path.clone()
             && self.canvas.is_some()
-            && self.info.starts_with("RAW 显影")
+            && self.preview_state == PreviewState::Ready
         {
             old.stamp = Some(CompareStamp {
                 path: path.clone(),
@@ -1635,20 +1728,23 @@ impl Workspace {
                     .appearance(),
                 mode: self.mode,
                 embedded: self.embedded,
+                full_pixels: self.native_zoom,
             });
+            old.native_ready = self.canvas_native;
             old.texture = self.canvas.clone();
             old.label = self.info.clone();
             old.failed = false;
         }
         v.active = i;
         let path = v.panes[i].path.clone();
-        let zoom = v.panes[i].zoom;
-        if let Some(path) = path {
-            self.select(Some(path));
-        } else {
-            self.select(None);
-        }
-        self.zoom = zoom;
+        // The active slot is now served by the main preview worker.
+        let pane = &mut v.panes[i];
+        pane.ticket = Arc::new(());
+        pane.request = 0;
+        pane.stamp = None;
+        pane.texture = None;
+        pane.failed = false;
+        self.select(path);
     }
     fn compare_area(&mut self, ui: &mut Ui) {
         let Some(view) = self.compare_view.as_ref() else {
@@ -1663,6 +1759,7 @@ impl Workspace {
             (area.height() - 4. * (rows as f32 - 1.)) / rows as f32,
         );
         let mut activated = None;
+        let mut drag = None;
         for i in 0..n {
             let pane = &view.panes[i];
             let active = i == view.active;
@@ -1703,11 +1800,32 @@ impl Workspace {
             } else {
                 pane.texture.as_ref()
             };
+            let response = ui.interact(
+                content,
+                egui::Id::new(("compare-pane", i)),
+                egui::Sense::click_and_drag(),
+            );
+            if response.clicked() {
+                activated = Some(i);
+            }
+            let native_ready = if active {
+                self.canvas_native
+            } else {
+                pane.native_ready
+            };
             if let Some(t) = texture {
-                let src = t.size_vec2();
-                let fit = (content.shrink(4.).size() / src).min_elem().max(0.);
-                let zoom = if view.linked { self.zoom } else { pane.zoom };
-                let dst = egui::Rect::from_center_size(content.center(), src * fit * zoom);
+                let dst = pane.view.image_rect(
+                    content,
+                    t.size_vec2(),
+                    ui.ctx().pixels_per_point(),
+                    native_ready,
+                );
+                if response.dragged()
+                    && (!pane.view.native || native_ready)
+                    && components::first_action(ui.ctx(), response.id)
+                {
+                    drag = Some((i, pane.view.dragged(content, dst, response.drag_delta())));
+                }
                 painter.with_clip_rect(content).image(
                     t.id(),
                     dst,
@@ -1745,6 +1863,8 @@ impl Workspace {
             } else {
                 let label = if pane.path.is_none() {
                     "从胶片选择照片"
+                } else if active && self.preview_state == PreviewState::Failed {
+                    &self.info
                 } else if pane.failed {
                     pane.label.as_str()
                 } else {
@@ -1767,37 +1887,51 @@ impl Workspace {
                 ),
                 egui::StrokeKind::Inside,
             );
-            let response = ui.interact(
-                rect,
-                egui::Id::new(("compare-pane", i)),
-                egui::Sense::click(),
-            );
-            if response.clicked() {
-                activated = Some(i);
-            }
-            let status = if texture.is_some() {
-                "已就绪"
-            } else if pane.failed {
-                "失败"
-            } else if pane.path.is_some() {
-                "加载中"
+            let mut status = if pane.path.is_none() {
+                "空白".to_string()
+            } else if pane.failed || (active && self.preview_state == PreviewState::Failed) {
+                "失败".into()
+            } else if texture.is_none() || (active && self.preview_state == PreviewState::Loading) {
+                "加载中".into()
+            } else if let Some(t) = texture
+                && pane.view.native
+                && native_ready
+            {
+                let size = t.size();
+                format!(
+                    "已就绪 {:.0}% {}×{}",
+                    pane.view.zoom * 100.,
+                    size[0],
+                    size[1]
+                )
+            } else if pane.view.native {
+                "纹理受限 · 适窗预览".into()
             } else {
-                "空白"
+                "已就绪".into()
             };
+            if self.embedded && pane.path.as_deref().is_some_and(decode::is_raw) {
+                status.insert_str(0, "内嵌预览 · ");
+            }
             ui.scope_builder(
                 egui::UiBuilder::new().max_rect(header.shrink2(vec2(4., 2.))),
                 |ui| {
                     let label = format!("{caption}  [{status}]");
                     if view.kind == ViewMode::BeforeAfter {
-                        ui.label(RichText::new(label).color(if active {
-                            GOLD
-                        } else {
-                            Color32::LIGHT_GRAY
-                        }));
+                        ui.add(
+                            egui::Label::new(RichText::new(label).color(if active {
+                                GOLD
+                            } else {
+                                Color32::LIGHT_GRAY
+                            }))
+                            .truncate(),
+                        );
                     } else if ui
                         .add_sized(
                             [header.width() - 8., 22.],
-                            egui::Button::new(label).selected(active).frame(false),
+                            egui::Button::new(label)
+                                .selected(active)
+                                .frame(false)
+                                .truncate(),
                         )
                         .clicked()
                     {
@@ -1805,6 +1939,10 @@ impl Workspace {
                     }
                 },
             );
+        }
+        if let Some((i, offset)) = drag {
+            self.compare_view.as_mut().unwrap().pan(i, offset);
+            ui.ctx().request_repaint();
         }
         if let Some(i) = activated {
             self.activate_comparison_pane(i);
@@ -3091,7 +3229,7 @@ impl Workspace {
                     ui.close();
                 }
                 if ui.button("适合窗口").clicked() {
-                    self.zoom = 1.;
+                    self.fit_view();
                     ui.close();
                 }
                 ui.checkbox(&mut self.show_focus, "对焦区域");
@@ -3181,7 +3319,7 @@ impl Workspace {
     }
     fn original_display_size(&self) -> Option<Vec2> {
         // Physical source raster, never infer full RAW dimensions from a downsampled preview.
-        if self.native_zoom && self.info.contains("[原尺寸纹理]") {
+        if self.native_zoom && self.canvas_native {
             return self.canvas.as_ref().map(TextureHandle::size_vec2);
         }
         if let Some(m) = &self.meta
@@ -3216,6 +3354,9 @@ impl Workspace {
         None
     }
     fn fit_view(&mut self) {
+        if let Some(v) = &mut self.compare_view {
+            v.pan(v.active, Vec2::ZERO);
+        }
         self.fixed_zoom_percent = None;
         self.zoom = 1.;
         if self.native_zoom {
@@ -3225,9 +3366,11 @@ impl Workspace {
     }
     fn native_view(&mut self) {
         self.fixed_zoom_percent = None;
-        self.native_zoom = true;
         self.zoom = 1.;
-        self.request();
+        if !self.native_zoom {
+            self.native_zoom = true;
+            self.request();
+        }
     }
     fn source_zoom(&mut self, pct: f32) {
         self.fixed_zoom_percent = Some(pct.clamp(5., 100.));
@@ -3359,7 +3502,8 @@ impl Workspace {
             }
             if let Some(v) = self.compare_view.as_mut() {
                 ui.menu_button("比较选项", |ui| {
-                    ui.checkbox(&mut v.linked, "联动缩放");
+                    ui.checkbox(&mut v.linked, "联动缩放")
+                        .on_hover_text("拖动画面查看细节，联动时同步图像中的相对位置");
                     if v.kind == ViewMode::BeforeAfter {
                         ui.checkbox(&mut v.before_original, "显示无调整原始基准");
                         if ui.button("以当前设置重建比较基准").clicked() {
@@ -3387,7 +3531,7 @@ impl Workspace {
                     if ui.small_button("−").on_hover_text("缩小").clicked() {
                         self.adjust_zoom(0.8);
                     }
-                    let text = if self.native_zoom && self.info.contains("[原尺寸纹理]") {
+                    let text = if self.native_zoom && self.canvas_native {
                         format!("{:.0}%", self.zoom * 100.)
                     } else if let Some(p) = self.shown_percent {
                         format!("{p:.0}%")
@@ -3399,7 +3543,7 @@ impl Workspace {
                         && self.original_display_size().is_some();
                     let combo = egui::ComboBox::from_id_salt("studio-source-zoom")
                         .width(51.)
-                        .selected_text(text)
+                        .selected_text(&text)
                         .show_ui(ui, |ui| {
                             if ui.button("适合窗口").clicked() {
                                 self.fit_view();
@@ -3419,8 +3563,7 @@ impl Workspace {
                             }
                             if ui
                                 .add_enabled(
-                                    self.current_view() == ViewMode::Single
-                                        && self.reference.is_none(),
+                                    self.reference.is_none(),
                                     egui::Button::new("100% 原尺寸"),
                                 )
                                 .clicked()
@@ -3434,21 +3577,13 @@ impl Workspace {
                         egui::WidgetInfo::labeled(
                             egui::WidgetType::Button,
                             true,
-                            format!(
-                                "缩放倍率 {}",
-                                self.shown_percent
-                                    .map(|p| format!("{p:.0}%"))
-                                    .unwrap_or_else(|| format!("×{:.1}", self.zoom))
-                            ),
+                            format!("缩放倍率 {text}"),
                         )
                     });
                     combo
                         .response
                         .on_hover_text("源图物理像素比例；未确认原图尺寸时显示适窗倍率");
-                    let native = ui.add_enabled(
-                        self.current_view() == ViewMode::Single && self.reference.is_none(),
-                        egui::Button::new("1:1"),
-                    );
+                    let native = ui.add_enabled(self.reference.is_none(), egui::Button::new("1:1"));
                     native.widget_info(|| {
                         egui::WidgetInfo::labeled(
                             egui::WidgetType::Button,
@@ -3456,7 +3591,10 @@ impl Workspace {
                             "100% 原尺寸",
                         )
                     });
-                    if native.on_hover_text("载入原尺寸纹理（单图）").clicked() {
+                    if native
+                        .on_hover_text("载入原尺寸纹理，比较时可拖动查看细节")
+                        .clicked()
+                    {
                         self.native_view();
                     }
                     let fit = ui.button("适窗");
@@ -3906,10 +4044,22 @@ impl Workspace {
                 self.histogram_open = !self.histogram_open;
             }
             if components::modern(ui.ctx()) && self.inspector == Inspector::Adjust {
-                let r = ui.add(
-                    egui::Button::new("⌕")
+                let r = ui.add_sized(
+                    [24., 21.],
+                    egui::Button::new("")
                         .frame(false)
                         .selected(self.tool_search_open),
+                );
+                let center = r.rect.center() - vec2(1.5, 1.5);
+                let color = if self.tool_search_open || r.has_focus() {
+                    GOLD
+                } else {
+                    Color32::from_gray(if r.hovered() { 245 } else { 202 })
+                };
+                ui.painter().circle_stroke(center, 4.6, (1.6, color));
+                ui.painter().line_segment(
+                    [center + vec2(3.2, 3.2), center + vec2(7., 7.)],
+                    (1.8, color),
                 );
                 r.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "搜索工具")
@@ -5288,7 +5438,6 @@ impl eframe::App for Workspace {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.status = "等待当前导出结束后再关闭窗口".into();
         }
-        self.comparison_update(ctx);
         if !self.full_frame {
             egui::TopBottomPanel::top("menus")
                 .frame(
@@ -5605,26 +5754,19 @@ impl eframe::App for Workspace {
                                 }
                             }
                             if ui.button("适合窗口").clicked() {
-                                self.zoom = 1.;
-                                if self.native_zoom {
-                                    self.native_zoom = false;
-                                    self.request();
-                                }
+                                self.fit_view();
                             }
                             if ui
                                 .add_enabled(
-                                    self.current_view() == ViewMode::Single
-                                        && self.reference.is_none(),
+                                    self.reference.is_none(),
                                     egui::Button::new("100% 原尺寸"),
                                 )
                                 .clicked()
                             {
-                                self.native_zoom = true;
-                                self.zoom = 1.;
-                                self.request();
+                                self.native_view();
                             }
                             if self.native_zoom {
-                                ui.weak(if self.info.contains("[原尺寸纹理]") {
+                                ui.weak(if self.canvas_native {
                                     format!("{:.0}% 原尺寸纹理", self.zoom * 100.)
                                 } else {
                                     "正在准备原尺寸纹理/受设备限制".into()
@@ -5781,10 +5923,8 @@ impl eframe::App for Workspace {
                             let width = (ui.available_width() - 105.).max(20.);
                             ui.scope(|ui| {
                                 ui.set_max_width(width);
-                                let label = if self.native_zoom
-                                    && self.info.contains("[原尺寸纹理]")
-                                {
-                                    "100% 原尺寸 · 独立"
+                                let label = if self.native_zoom && self.canvas_native {
+                                    "原尺寸纹理 · 独立"
                                 } else if self.selected.as_ref().is_some_and(|p| decode::is_raw(p))
                                 {
                                     "RAW · 独立 sRGB"
@@ -5916,6 +6056,7 @@ impl eframe::App for Workspace {
                         },
                     );
                 } else if self.compare_view.is_some() {
+                    self.comparison_update(ctx);
                     self.compare_area(ui);
                 } else if let Some((label, reference)) = &self.reference {
                     ui.columns(2, |cols| {
@@ -5954,7 +6095,7 @@ impl eframe::App for Workspace {
                     let available = ui.available_size();
                     let size: Vec2 = tex.size_vec2();
                     let source = self.original_display_size();
-                    let shown = if self.native_zoom && self.info.contains("[原尺寸纹理]") {
+                    let shown = if self.native_zoom && self.canvas_native {
                         size * (self.zoom / ctx.pixels_per_point())
                     } else if let (Some(percent), Some(src)) = (self.fixed_zoom_percent, source) {
                         size * (src.x / size.x) * (percent / 100.) / ctx.pixels_per_point()
@@ -6143,6 +6284,98 @@ impl eframe::App for Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_rect_tracks_physical_pixels_and_clips_pan() {
+        let area = egui::Rect::from_min_size(egui::pos2(1., 5.), vec2(501., 403.));
+        let src = vec2(3712., 5568.);
+        let view = PaneView {
+            native: true,
+            ..Default::default()
+        };
+        for dpi in [1., 1.25, 1.5, 2.] {
+            let image = view.image_rect(area, src, dpi, true);
+            assert!((image.size() * dpi - src).length() < 0.01);
+            let origin = image.min * dpi;
+            assert!((origin - origin.round()).length() < 0.01);
+            let offset = view.dragged(area, image, vec2(10000., -10000.));
+            let edge = PaneView { offset, ..view }.image_rect(area, src, dpi, true);
+            assert!((edge.left() - area.left()).abs() < 0.51);
+            assert!((edge.bottom() - area.bottom()).abs() < 0.51);
+            let limited = view.image_rect(area, src, dpi, false);
+            assert!(area.contains_rect(limited));
+            assert_eq!(view.dragged(area, limited, vec2(10., 50.)), Vec2::ZERO);
+        }
+    }
+
+    #[test]
+    fn comparison_drag_syncs_relative_position_and_can_be_unlinked() {
+        let ctx = Context::default();
+        let mut ws = Workspace::new(
+            &ctx,
+            PathBuf::from("missing-test-folder"),
+            Mode::Independent,
+            None,
+        );
+        ws.set_view(ViewMode::Two);
+        let v = ws.compare_view.as_mut().unwrap();
+        v.sync_view(true, 1.);
+        for (i, pane) in v.panes.iter_mut().enumerate() {
+            pane.path = Some(PathBuf::from(format!("{i}.NEF")));
+        }
+        let tex = ctx.load_texture(
+            "test",
+            egui::ColorImage::filled([900, 600], Color32::WHITE),
+            egui::TextureOptions::NEAREST,
+        );
+        v.panes[1].texture = Some(tex.clone());
+        v.panes[1].native_ready = true;
+        ws.canvas = Some(tex);
+        ws.canvas_native = true;
+        ws.preview_state = PreviewState::Ready;
+        let frame = |ws: &mut Workspace, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(720., 360.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| ws.compare_area(ui));
+                },
+            );
+        };
+        let start = egui::pos2(550., 180.);
+        let end = start + vec2(90., 30.);
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut ws, vec![]);
+        frame(
+            &mut ws,
+            vec![egui::Event::PointerMoved(start), press(start, true)],
+        );
+        frame(&mut ws, vec![egui::Event::PointerMoved(end)]);
+        frame(&mut ws, vec![press(end, false)]);
+        let v = ws.compare_view.as_mut().unwrap();
+        assert_eq!(v.active, 0);
+        assert_eq!(v.panes[0].view.offset, vec2(0.1, 0.05));
+        assert_eq!(v.panes[0].view, v.panes[1].view);
+        v.linked = false;
+        v.pan(0, Vec2::ZERO);
+        v.sync_view(false, 1.);
+        assert!(v.panes[1].view.native);
+        assert_ne!(v.panes[0].view.offset, v.panes[1].view.offset);
+        v.linked = true;
+        v.sync_view(false, 1.);
+        assert_eq!(v.panes[1].view, PaneView::default());
+    }
+
     #[test]
     fn modes_cover_six_primary_views() {
         let all = [
