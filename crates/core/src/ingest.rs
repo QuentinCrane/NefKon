@@ -167,7 +167,14 @@ pub fn copy_with_options(
                         if dir.try_exists()? && !dir.canonicalize()?.starts_with(&target) {
                             return Err("recipe folder redirects outside destination".into());
                         }
-                        recipe::save(&photo, &recipe::Snapshot::default(), edit.appearance())?;
+                        recipe::save(
+                            &photo,
+                            &recipe::Snapshot::default(),
+                            crate::catalog::Edits {
+                                camera_fit: None,
+                                ..edit.appearance()
+                            },
+                        )?;
                         Ok(())
                     })();
                     match applied {

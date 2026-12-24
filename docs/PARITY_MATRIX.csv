@@ -29,15 +29,15 @@ ED09,编辑,锐化、清晰度、降噪、颗粒,partial,研究05,check-editor-l
 ED10,编辑,修复画笔/局部控制点,partial,研究05；local-point-after-restart,check-editor-local.ps1 8局部控制点；check-editor-geometry.ps1 8独立克隆修复斑点,原厂 U Point、智能修补及精准行为/计算仍未匹配
 ED11,编辑,自由裁切、尺寸、比例、开关/重选,partial,研究05 CROP-001,check-editor-local.ps1 1:1比例、旁路后保留矩形并恢复原尺寸；check-gui-trial.ps1,原厂完整自由裁剪/精确像素边界与交互未一致
 ED12,编辑,矫正、旋转、无图像区域、透视,partial,研究05,check-editor-focus.ps1 与 check-editor-geometry.ps1；check-menus.ps1 两张 RAW 旋转 180° 后配方验证；裁剪旋转单测；check-rgb.ps1 JPEG 和 TIFF 旋转与曝光、重启后导出,嵌入预览、自动水平与透视、原厂边缘状态和计算
-ED13,编辑,镜头、相机、暗角、失真与色差,partial,研究05/06,check-editor-geometry.ps1 独立手动畸变、暗角和透视；真实焦点映射,原厂自动镜头校准数据库、像差、镜头和机型参数
+ED13,编辑,镜头、相机、暗角、失真与色差,partial,研究05/06,check-editor-geometry.ps1 独立手动畸变、暗角和透视；真实焦点映射；CAMERA_FIT.md 逐张估算径向偏移与边角亮度,原厂自动镜头校准数据库、像差、镜头和机型参数
 ED14,编辑,负片转换,partial,研究05/计划,check-editor-local.ps1 独立负片：真实GUI设置和RGB16输出,原厂负片基色、相机配置、色彩校准未复现
 ED15,编辑,变更记录、历史、保存后可逆,partial,研究07,原始文件不动；check-editor-advanced.ps1；独立具名版本重启恢复，焦点训练与撤销重做,原厂历史浏览、版本互通与嵌入记录
 ED16,编辑,复制调整、单/多选与NKA预设,partial,研究05 BATCH-001,check-albums.ps1 实际多选粘贴+.75EV且保留保护状态；只粘贴+1.25EV保留旋转；check-gui-trial.ps1,独立七组选择性粘贴已实现；Nikon NKA 互通、原厂全部选择和预设仍待验
 RA01,显影,嵌入预览而非伪 RAW、真实16位渲染,partial,研究05/08,check-z30.ps1; check-gui-trial.ps1,已验证部分 NEF 和 NRW 基础显影；更多规格及原厂对照未验
 RA02,显影,全部支持机型/全部NEF、NRW有效规格,blocked-evidence,官方1.11机型支持表；PLAN,本地 Z30 样片10张；CAMERAS.md 与 check-camera-samples.ps1 -Render 另测9份公开样片；7款机身8份显影重复一致；Z8 高效率压缩解码失败,缺各机型各规格真实未改样片及原厂参考输出
 RA03,显影,HDR、HLG、PQ 与灵活色彩 FC,blocked-evidence,研究05/06；官方格式,HDR按钮禁用,缺真实样片、公开或授权算法；不伪造原厂
-RA04,显影,原厂优化校准色彩、传感器和独立引擎,blocked-authorization,研究06；Nikon SDK条款；PLAN,docs/ENGINE_PROVIDER.md; 未注册外部引擎,只有独立算法及公开资料；须合法算法许可或可重复外部对照
-RA05,显影,原尺寸RGB16逐像素完全一致,blocked-evidence,PLAN 0差正式门槛,原厂双EV最终回归：0 EV 20668416/20668416像素不同(max56996)，+1 EV 20668413(max61628)；独立两次自一致不是原厂一致,获得合法原厂显影/ICC与各机型参照；形式门槛失败
+RA04,显影,原厂优化校准色彩、传感器和独立引擎,blocked-authorization,研究06；Nikon SDK条款；PLAN,docs/ENGINE_PROVIDER.md; 未注册外部引擎；预览版7可选逐张估算颜色与色调,只有独立算法及公开资料；须合法算法许可或可重复外部对照
+RA05,显影,原尺寸RGB16逐像素完全一致,blocked-evidence,PLAN 0差正式门槛,原厂双EV最终回归：0 EV 20668416/20668416像素不同(max56996)，+1 EV 20668413(max61628)；启用估算后双EV均20668416像素不同且ICC不同（CAMERA_FIT.md）,获得合法原厂显影/ICC与各机型参照；形式门槛失败
 RA06,显影,像素位移合并生成NEFX、缺帧及输入组,blocked-evidence,原厂官方53；研究03,无真实序列,支持机型真实像素位移序列与公开格式/参照缺
 SV01,保存/互通,独立配方、冲突与原片保留,partial,研究07,recipe tests; check-gui-trial.ps1；check-rgb.ps1 两种普通格式重启续修和源文件哈希,独立锁及原子写、重启验证；跨文件迁移未完整
 SV02,保存/互通,NKSC_PARAM 初读取/部分参数,partial,研究07,nikon tests,check-sidecar-review.ps1 实测三字段选择导入、取消与原厂旁文件变化拦截；混合 XMP 选片写回、未知字段和版本差异待验

@@ -52,9 +52,14 @@ pub struct FocusGeometry {
 }
 /// Independent projective and radial screen mapping, applied after manual rotation/straighten.
 pub fn manual_geometry(point: [f32; 2], e: &crate::catalog::Edits, inverse: bool) -> [f32; 2] {
+    let calibrated = |p| {
+        e.camera_fit
+            .map_or(p, |fit| fit.map(p, e.turns % 2 == 1, inverse))
+    };
     if e.perspective == [0.; 2] && e.distortion == 0. {
-        return point;
+        return calibrated(point);
     }
+    let point = if inverse { point } else { calibrated(point) };
     let [kx, ky] = e.perspective.map(|v| v * 0.30);
     let k = e.distortion * 0.12;
     let mut x = 2. * point[0] - 1.;
@@ -98,7 +103,8 @@ pub fn manual_geometry(point: [f32; 2], e: &crate::catalog::Edits, inverse: bool
         x /= d;
         y /= d;
     }
-    [0.5 + x / 2., 0.5 + y / 2.]
+    let p = [0.5 + x / 2., 0.5 + y / 2.];
+    if inverse { calibrated(p) } else { p }
 }
 impl Focus {
     /// Orientation, manual clockwise quarter turns, straighten, then display crop.

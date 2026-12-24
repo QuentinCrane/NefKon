@@ -126,6 +126,8 @@ pub struct Edits {
     pub turns: u8,
     pub straighten: f32,
     pub perspective: [f32; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera_fit: Option<crate::calibration::CameraFit>,
     pub distortion: f32,
     pub vignette: f32,
     /// Black/white insets and RGB/master point deltas at 25/50/75%.
@@ -262,7 +264,8 @@ impl Edits {
     }
 
     pub fn validate(&self) -> crate::Result<()> {
-        if !(-1..=5).contains(&self.rating)
+        if self.camera_fit.is_some_and(|fit| !fit.valid())
+            || !(-1..=5).contains(&self.rating)
             || self.label > 9
             || !(-5.0..=5.0).contains(&self.ev)
             || [

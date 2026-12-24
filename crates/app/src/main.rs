@@ -2,6 +2,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod browser;
+mod camera_fit;
 mod chrome;
 mod components;
 mod cull;
@@ -518,6 +519,7 @@ struct Workspace {
     native_zoom: bool,
     exporting: bool,
     batch_active: bool,
+    camera_tool: camera_fit::CameraTool,
     pending_batch: Option<jobs::Batch>,
     batch_error: Option<String>,
     clipboard: Option<Edits>,
@@ -1458,6 +1460,7 @@ impl Workspace {
             native_zoom: false,
             exporting: false,
             batch_active: false,
+            camera_tool: Default::default(),
             pending_batch: None,
             batch_error: None,
             clipboard: None,
@@ -1629,6 +1632,7 @@ impl Workspace {
         self.canvas_tool = CanvasTool::None;
         self.patch_source = None;
         self.crop_start = None;
+        self.camera_tool.leave();
         self.selected = path;
         self.check_selected_sync();
         self.version_list = self
@@ -2862,6 +2866,7 @@ impl Workspace {
                     rating: before.rating,
                     label: before.label,
                     protected: before.protected,
+                    camera_fit: before.camera_fit,
                     ..clip
                 }
             };
@@ -5527,10 +5532,11 @@ impl Workspace {
                 components::heading(ui,"相机和镜头校正",&[Module::Lens,Module::Negative]);
                 section(ui, Module::Lens, |ui| {
                     components::collapse(ui, "相机校正 / 镜头校正", |ui| {
+                        if raw {self.camera_tool.controls(ui,&path,&mut edit,self.embedded);}
                         nx_slider(ui,"独立畸变校正","独立畸变校正",&mut edit.distortion,-100.,100.,100.,1.);
                         nx_slider(ui,"独立暗角校正","独立暗角校正",&mut edit.vignette,-100.,100.,100.,1.);
                         if ui.button("恢复独立镜头校正").clicked(){edit.distortion=0.;edit.vignette=0.;}
-                        ui.weak("独立手动径向畸变与暗角；原厂镜头型号标定、摩尔纹、红眼、色差仍未实现。");
+                        ui.weak("手动畸变和暗角可以叠加。原厂镜头型号标定、摩尔纹、红眼、色差仍未实现。");
                     });
                 });
                 section(ui, Module::Negative, |ui| {
@@ -5597,6 +5603,7 @@ impl Workspace {
                                 label: edit.label,
                                 rating: edit.rating,
                                 protected:edit.protected,
+                                camera_fit:edit.camera_fit,
                                 ..c
                             };
                         }
@@ -5723,6 +5730,7 @@ impl eframe::App for Workspace {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.scale_shortcuts(ctx);
         self.receive(ctx);
+        self.poll_camera(ctx);
         self.poll_subfolders();
         if self.capture.is_some() && self.capture_sent {
             let shot = ctx.input(|i| {

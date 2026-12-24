@@ -52,7 +52,7 @@ pub fn adjust_rgb(img: image::DynamicImage, edit: &Edits) -> Result<image::Dynam
     Ok(image::DynamicImage::ImageRgb16(linear.render_edits(edit)?))
 }
 
-fn linear_table() -> &'static [f32] {
+pub(crate) fn linear_table() -> &'static [f32] {
     static TABLE: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
         (0..=u16::MAX)
@@ -92,7 +92,7 @@ fn rgb_edits_preserve_depth_apply_exposure_and_rotate_only_once() {
     assert_eq!(adjust_rgb(src.clone(), &e).unwrap(), src);
 }
 
-fn srgb(linear: f32) -> u16 {
+pub(crate) fn srgb(linear: f32) -> u16 {
     let x = linear.clamp(0.0, 1.0);
     let encoded = if x <= 0.0031308 {
         12.92 * x
@@ -663,25 +663,44 @@ impl LinearRgb {
             (-warmth * 0.65 + e.tint * 0.2).exp2() * gain,
         ];
         let middle = 0.5 + e.mid * 0.4;
+        let calibration = e.camera_fit.filter(|c| c.tone).map(|c| (c, c.lut()));
+        let radial = calibration
+            .as_ref()
+            .filter(|(c, _)| c.corner_ev != 0.)
+            .map(|(c, _)| {
+                let norm = ((self.width - 1) as f32).powi(2) + ((self.height - 1) as f32).powi(2);
+                let axis = |n: u32| {
+                    (0..n)
+                        .map(|i| {
+                            (c.corner_ev * (2. * i as f32 - (n - 1) as f32).powi(2) / norm.max(1.))
+                                .exp2()
+                        })
+                        .collect::<Vec<_>>()
+                };
+                (axis(self.width), axis(self.height))
+            });
         let mut samples = Vec::with_capacity(self.pixels.len() * 3);
-        for rgb in &self.pixels {
+        for (index, rgb) in self.pixels.iter().enumerate() {
             if !rgb.iter().all(|v| v.is_finite()) {
                 return Err("non-finite linear sample".into());
             }
-            let mut out = [0u16; 3];
-            for i in 0..3 {
-                let encoded = srgb(rgb[i] * gains[i]);
-                out[i] = if e.mid == 0. {
-                    encoded
-                } else {
-                    let x = encoded as f32 / 65535.;
+            let radial_gain = radial
+                .as_ref()
+                .map_or(1., |(xs, ys)| xs[index % xs.len()] * ys[index / xs.len()]);
+            let mut out = std::array::from_fn(|i| srgb(rgb[i] * gains[i] * radial_gain));
+            if let Some((fit, lut)) = &calibration {
+                out = fit.color(out.map(|v| lut[usize::from(v)]));
+            }
+            if e.mid != 0. {
+                for v in &mut out {
+                    let x = *v as f32 / 65535.;
                     let y = if x <= 0.5 {
                         x * 2. * middle
                     } else {
                         middle + (x - 0.5) * 2. * (1. - middle)
                     };
-                    (y * 65535.).round() as u16
-                };
+                    *v = (y * 65535.).round() as u16;
+                }
             }
             out = lch_adjust(extra_tone(out, e), e.lch);
             if let Some(t) = &tables {
@@ -711,7 +730,11 @@ impl LinearRgb {
         if e.straighten != 0. {
             img = straighten(&img, e.straighten);
         }
-        if e.perspective != [0.; 2] || e.distortion != 0. {
+        if e.perspective != [0.; 2]
+            || e.distortion != 0.
+            || e.camera_fit
+                .is_some_and(|fit| fit.geometry && fit.has_radial())
+        {
             img = warp_geometry(&img, e);
         }
         if e.crop == [0.; 4] {

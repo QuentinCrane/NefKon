@@ -6,8 +6,8 @@
 
 [快速上手](docs/GUIDE.md) · [Windows 安装与构建](docs/WINDOWS.md) · [预览版说明](docs/PREVIEW.md) · [反馈问题](https://github.com/QuentinCrane/NefKon/issues)
 
-> **0.1.0-preview.6 · Windows x64**
-> 独立开发的 Rust 桌面应用，选片与编辑流程以尼康 Z30 实测。[相机样片报告](docs/CAMERAS.md)另列出 NEF、NRW 显影结果和失败样片。显影结果与 NX Studio 有明显差异。预览版 6 可在逐张确认后同步特定 Z30 NEF 旁文件中的曝光、星级和颜色标签。请先用照片和旁文件副本试用。
+> **0.1.0-preview.7 · Windows x64**
+> 独立开发的 Rust 桌面应用，选片与编辑流程以尼康 Z30 实测。[相机样片报告](docs/CAMERAS.md)另列出 NEF、NRW 显影结果和失败样片。显影结果与 NX Studio 有明显差异。预览版 7 新增[从 RAW 内嵌预览估算机内观感](docs/CAMERA_FIT.md)。也可在逐张确认后同步特定 Z30 NEF 旁文件中的曝光、星级和颜色标签。请先用照片和旁文件副本试用。
 
 ## 一张固定，三张轮换
 
@@ -21,6 +21,7 @@
 | --- | --- |
 | 从一张存储卡开始 | 复制目录并保留层级，跳过同名文件。可对新复制的 RAW 套用所选照片的调整。 |
 | 整组选片 | 按拍摄时间间隔分组，或使用手动多选。评星、九色标签、保护和待删除标记都保存在本地。 |
+| 保留拍摄时的观感 | 打开 RAW，选择「调整 → 从内嵌预览估算机内观感」。逐张估算色调、颜色和镜头偏移，再用传感器数据显影。 |
 | 统一色调 | 按组增减曝光、阴影、亮部、对比度、冷暖和色调。单张可进一步调整曲线、局部控制点和构图。JPEG 和 TIFF 也可独立编辑。 |
 | 单独整理 RAW | [拆开 RAW 和 JPEG](docs/GUIDE.md) 后，给带有已验证旁文件的 Z30 NEF 改名。独立配方和尼康旁文件一起改名，同名 JPEG 保持不变。 |
 | 继续之前的调整 | 在「编辑 → 核对尼康旁文件」里逐项查看曝光、评级和颜色标签，只把勾选的差异写入独立配方。 |
@@ -35,7 +36,7 @@
 
 ## 开始试用
 
-已拿到安装包时，运行 `NefKon-0.1.0-preview.6-windows-x64-setup.exe`。便携版解压后打开 `nefkon.exe`。当前仓库提供源码和[打包脚本](scripts/package-windows.ps1)，尚未发布公开二进制下载。
+已拿到安装包时，运行 `NefKon-0.1.0-preview.7-windows-x64-setup.exe`。便携版解压后打开 `nefkon.exe`。当前仓库提供源码和[打包脚本](scripts/package-windows.ps1)，尚未发布公开二进制下载。
 
 本地构建需要 Windows x64、Rust stable MSVC、Visual Studio C++ 构建工具和 Windows SDK。在仓库根目录运行以下命令。
 

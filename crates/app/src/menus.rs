@@ -774,6 +774,25 @@ impl Workspace {
                             }
                         });
                     });
+                    if let Some(p) = self.selected.as_deref().filter(|p| decode::is_raw(p)) {
+                        let e = self.edits.get(p).copied().unwrap_or_default();
+                        let available = self.camera_tool.available() && !self.embedded && !e.bypass;
+                        if action(ui, available, "从内嵌预览估算机内观感") {
+                            self.camera_tool.start(ctx, p, e);
+                            self.status = "正在分析内嵌预览与 RAW…".into();
+                        }
+                        if e.camera_fit.is_some()
+                            && action(ui, available, "移除当前照片的机内观感估算")
+                        {
+                            self.change_edit(
+                                ctx,
+                                Edits {
+                                    camera_fit: None,
+                                    ..e
+                                },
+                            );
+                        }
+                    }
                     if action(ui, true, "打开调整面板") {
                         self.reveal_inspector(ctx);
                         self.inspector = Inspector::Adjust;

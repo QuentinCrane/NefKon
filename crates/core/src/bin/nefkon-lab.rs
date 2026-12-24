@@ -92,6 +92,19 @@ fn main() -> Result<()> {
             let preview = decode::preview(path)?;
             println!("embedded={}x{}", preview.width(), preview.height());
         }
+        (Some("estimate-camera"),2 | 3)=>{
+            let path=Path::new(&args[1]);
+            let m=nefkon_core::calibration::estimate(path)?;
+            println!("fit={m:?}");
+            if let Some(folder)=args.get(2) {
+                let folder=Path::new(folder);
+                fs::create_dir(folder)?;
+                let photo=folder.join(path.file_name().ok_or("missing photo name")?);
+                fs::copy(path,&photo)?;
+                let edit=Edits{camera_fit:Some(m.fit),..Default::default()};
+                nefkon_core::recipe::save(&photo,&Default::default(),edit)?;
+            }
+        }
         (Some("render"), 4 | 5) => {
             let ev = args[2].to_str().ok_or("invalid EV")?.parse()?;
             let path=Path::new(&args[1]);
@@ -127,7 +140,7 @@ fn main() -> Result<()> {
             }
         }
         _ => return Err(concat!(
-            "nefkon-lab probe RAW | exchange-marks PHOTO.NEF RATING LABEL NEW_DIR | exchange-copy PHOTO.NEF EV NEW_DIR | sidecar FILE.nksc | render RAW EV OUT.tif|OUT.jpg [sRGB.icm] ",
+            "nefkon-lab estimate-camera RAW [NEW_DIR] | probe RAW | exchange-marks PHOTO.NEF RATING LABEL NEW_DIR | exchange-copy PHOTO.NEF EV NEW_DIR | sidecar FILE.nksc | render RAW EV OUT.tif|OUT.jpg [sRGB.icm] ",
             "| bench RAW [ITERATIONS] | engines | render-with rust|auto|alternate RAW EV OUT [sRGB.icm] | focus PHOTO [recipe] | metadata PHOTO | video-info MP4|MOV | recipe PHOTO | render-recipe PHOTO OUT [sRGB.icm [MAX_EDGE]] | inspect REF.tif | compare REF.tif TEST.tif | diagnose REF.tif TEST.tif"
         )
         .into()),

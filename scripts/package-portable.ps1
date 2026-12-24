@@ -12,7 +12,7 @@ foreach($name in @('nefkon.exe','nefkon-lab.exe')){
 }
 Copy-Item -LiteralPath (Join-Path $repo 'README.md') -Destination (Join-Path $dest 'README.md')
 $docs=New-Item -ItemType Directory -Path (Join-Path $dest 'docs')
-foreach($name in @('PLAN.md','STATUS.md','PARITY.md','PARITY_MATRIX.csv','WORKSPACES.md','STUDIO_DESIGN.md','EDITOR.md','EDITOR_COMPONENTS.md','ENGINE_PROVIDER.md','INDEPENDENT_WORKFLOWS.md','OPEN_SOURCE.md','GUIDE.md','DEVELOPMENT.md','WINDOWS.md','PREVIEW.md','PRESS.md','CAMERAS.md','EXPOSURE_SYNC.md')){
+foreach($name in @('PLAN.md','STATUS.md','PARITY.md','PARITY_MATRIX.csv','WORKSPACES.md','STUDIO_DESIGN.md','EDITOR.md','EDITOR_COMPONENTS.md','ENGINE_PROVIDER.md','INDEPENDENT_WORKFLOWS.md','OPEN_SOURCE.md','GUIDE.md','DEVELOPMENT.md','WINDOWS.md','PREVIEW.md','PRESS.md','CAMERAS.md','CAMERA_FIT.md','EXPOSURE_SYNC.md')){
  $source=Join-Path $repo ('docs\'+$name)
  Copy-Item -LiteralPath $source -Destination (Join-Path $docs $name)
 }

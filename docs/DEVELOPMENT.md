@@ -52,6 +52,10 @@ cargo build --workspace --release --locked
 
 扩展接入边界、选择及回退原则见 [引擎契约](ENGINE_PROVIDER.md)。本项目不含尼康 SDK、文档、原厂专有库，也不搜索、调用这类库。
 
+## 机内观感估算回归
+
+参照[样片和对照方法](CAMERA_FIT.md)分别运行桌面测试、公开样片测试和双曝光 TIFF 对照。保留解码失败记录。正式对照追加 `-Formal`，像素或 ICC 不一致时失败。
+
 ## 复测
 
 ```powershell

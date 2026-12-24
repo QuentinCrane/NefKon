@@ -29,6 +29,8 @@
 
 **失败样片也计入验收。** 编号 6616 为 Nikon Z 8 的高效率压缩 NEF。文件内标记为 14 位、压缩值 34713，当前 rawler 解码器返回 `HighEfficency` 不受支持。没有用内嵌 JPEG 补作 RAW 结果，也不能由此判断其他 Z 8 文件能否显影。
 
+预览版 7 在上述九份文件上复测了[逐张机内观感估算](CAMERA_FIT.md)。八份可解码文件的预留区色调误差下降。Z 8 高效率压缩文件仍无法解码。
+
 ## 原厂范围与待测项目
 
 基于[尼康 NX Studio 1.11.0 Windows 下载说明](https://downloadcenter.nikonimglib.com/en/download/sw/279.html)整理。下表界定需要继续调查的机型，并不声明 NefKon 支持它们。原厂支持某台设备也不代表这台设备可以输出下列每一种 RAW 格式。

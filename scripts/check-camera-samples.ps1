@@ -3,6 +3,7 @@
 param(
  [Parameter(Mandatory)][string]$Source,
  [switch]$Render,
+ [switch]$EstimateCamera,
  [string]$LabPath=(Join-Path $PSScriptRoot '..\target\release\nefkon-lab.exe'),
  [string]$Output=(Join-Path ([IO.Path]::GetTempPath()) ('NefKon-cameras-'+[guid]::NewGuid().ToString('N')+'.csv'))
 )
@@ -45,6 +46,9 @@ function Test-CameraRendering([string]$Path,$Row){
 $records=foreach($file in $inputs){
  $row=[ordered]@{sha256='';format=$file.Extension.ToLowerInvariant();camera='';bits='';compression='';sensor='';embedded='';rgb16='';changedPlusOne='';status='failed';detail=''}
  try{
+  if($EstimateCamera){
+   foreach($field in 'estimatedTone','estimatedGeometry','cornerEV','matched','heldOut','before','after'){$row[$field]=''}
+  }
   $row.sha256=(Get-FileHash -LiteralPath $file.FullName).Hash
   $probe=(& $lab probe $file.FullName 2>&1 | Out-String)
   $code=$LASTEXITCODE
@@ -59,6 +63,18 @@ $records=foreach($file in $inputs){
   if($code -ne 0 -or !$row.bits -or !$row.sensor -or !$row.embedded){throw "Incomplete sensor or embedded preview probe (exit $code)"}
   $row.status='decoded'
   if($Render){Test-CameraRendering $file.FullName $row}
+  if($EstimateCamera){
+    $fit=(& $lab estimate-camera $file.FullName 2>&1|Out-String)
+    if($LASTEXITCODE -ne 0 -or $fit -notmatch 'tone: (true|false), geometry: (true|false).*corner_ev: ([-0-9.]+) \}, matched: (\d+), held_out: (\d+), before: ([0-9.]+), after: ([0-9.]+)'){throw 'Camera estimate unavailable'}
+    $row.estimatedTone=$Matches[1]
+    $row.estimatedGeometry=$Matches[2]
+    $row.cornerEV=$Matches[3]
+    $row.matched=$Matches[4]
+    $row.heldOut=$Matches[5]
+    $row.before=$Matches[6]
+    $row.after=$Matches[7]
+    if($row.estimatedTone -eq 'true' -and [double]$row.after -ge [double]$row.before){throw 'No improvement for tone estimate'}
+  }
  }catch{
   $row.status='failed'
   $row.detail="Check failed: $($_.Exception.Message)"
