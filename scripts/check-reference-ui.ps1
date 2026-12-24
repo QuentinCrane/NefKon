@@ -9,7 +9,11 @@ Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 $exe=(Resolve-Path -LiteralPath $ExePath).Path
 $run=New-Item -ItemType Directory -Path (Join-Path $WorkRoot ([guid]::NewGuid().ToString('N')))
-$dir=New-Item -ItemType Directory -Path (Join-Path $run '照片副本')
+$tree=New-Item -ItemType Directory -Path (Join-Path $run '多级目录')
+1..405 | ForEach-Object { [void][IO.Directory]::CreateDirectory((Join-Path $tree ('A{0:D3}' -f $_))) }
+$dir=New-Item -ItemType Directory -Path (Join-Path $tree '照片副本')
+$other=[IO.Directory]::CreateDirectory((Join-Path $dir '待选分支\二级目录\三级图库'))
+Copy-Item -LiteralPath (Join-Path $Source 'DSC_4305.JPG') -Destination $other
 $settings=Join-Path $run 'settings'
 $log=Join-Path $run 'results.txt'
 $hash=@{}
@@ -82,6 +86,29 @@ try{
     Invoke-Control '文件夹'
     Invoke-Control '导航'
     Invoke-Control '导航'
+    Wait-ForControl '展开文件夹 待选分支'
+    Invoke-Control '展开文件夹 待选分支'
+    Wait-ForControl '展开文件夹 二级目录'
+    Invoke-Control '展开文件夹 二级目录'
+    Wait-ForControl '三级图库'
+    Assert-Gallery 2 @('DSC_4301.NEF','DSC_4345.NEF')
+    Invoke-Control '收起文件夹 待选分支'
+    if(Find-Control '三级图库'){throw 'Collapsed descendant still visible'}
+    Invoke-Control '展开文件夹 待选分支'
+    Wait-ForControl '三级图库'
+    Assert-Gallery 2 @('DSC_4301.NEF','DSC_4345.NEF')
+    Invoke-Control '三级图库'
+    Wait-ForControl '照片 DSC_4305.JPG'
+    Assert-Gallery 1 @('DSC_4305.JPG')
+    Invoke-Control '收起文件夹 照片副本'
+    Assert-Gallery 1 @('DSC_4305.JPG')
+    Invoke-Control '展开文件夹 照片副本'
+    Wait-ForControl '三级图库'
+    Invoke-Control '照片副本'
+    Wait-ForControl '照片 DSC_4345.NEF'
+    Invoke-Control '照片 DSC_4345.NEF'
+    Wait-ForControl 'RAW 显影*'
+    Write-Result 'PASS: selected directory after 405 siblings, nested expand/collapse, retained branches, separate folder navigation.'
     Invoke-Control '胶片显示窗格'
     Invoke-Control '底部胶片'
     if(Find-Control '左侧胶片'){Invoke-Control '胶片显示窗格'}

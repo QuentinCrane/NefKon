@@ -3,6 +3,7 @@
 
 mod chrome;
 mod components;
+mod folder_tree;
 mod jobs;
 mod utility;
 use components::{Appearance, Module};
@@ -361,8 +362,7 @@ struct Workspace {
     mode: Mode,
     dir: String,
     current_dir: PathBuf,
-    nav_dirs: Vec<PathBuf>,
-    nav_siblings: Vec<PathBuf>,
+    tree: folder_tree::FolderTree,
     reveal_selected: bool,
     export_dialog: bool,
     favorites: Vec<PathBuf>,
@@ -1166,125 +1166,6 @@ fn command_icon(ui: &mut Ui, kind: CommandIcon, label: &str, enabled: bool) -> b
     })
     .inner
 }
-fn folder_row(ui: &mut Ui, path: &Path, indent: f32, selected: bool) -> bool {
-    if components::modern(ui.ctx()) {
-        let (r, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 23.), egui::Sense::click());
-        let p = ui.painter();
-        if selected || response.hovered() {
-            p.rect_filled(r, 4., Color32::from_gray(if selected { 61 } else { 47 }));
-        }
-        if response.has_focus() {
-            p.rect_stroke(r, 4., (1., GOLD), egui::StrokeKind::Inside);
-        }
-        let x = r.left() + indent.min((r.width() - 80.).max(0.)) + 4.;
-        let cy = r.center().y;
-        let c = egui::pos2(x + 4., cy);
-        let points = if selected {
-            [vec2(-3.5, -1.75), vec2(0., 1.75), vec2(3.5, -1.75)]
-        } else {
-            [vec2(-1.75, -3.5), vec2(1.75, 0.), vec2(-1.75, 3.5)]
-        };
-        for pair in points.windows(2) {
-            p.line_segment([c + pair[0], c + pair[1]], (1.4, Color32::from_gray(171)));
-        }
-        let f = x + 13.;
-        p.rect_filled(
-            egui::Rect::from_min_size(egui::pos2(f, cy - 6.), vec2(7., 4.)),
-            1.,
-            Color32::from_rgb(197, 155, 66),
-        );
-        p.rect_filled(
-            egui::Rect::from_min_size(egui::pos2(f, cy - 3.), vec2(14., 10.)),
-            1.,
-            Color32::from_rgb(224, 189, 92),
-        );
-        let label = if path.file_name().is_some() {
-            name(path)
-        } else {
-            path.display().to_string()
-        };
-        let font = egui::FontId::proportional(12.);
-        let color = if selected {
-            Color32::WHITE
-        } else {
-            Color32::from_gray(208)
-        };
-        let max = (r.right() - f - 23.).max(1.);
-        let mut short = label.clone();
-        if p.layout_no_wrap(short.clone(), font.clone(), color)
-            .size()
-            .x
-            > max
-        {
-            let mut chars: Vec<char> = short.chars().collect();
-            while !chars.is_empty() {
-                chars.pop();
-                short = chars.iter().collect::<String>() + "…";
-                if p.layout_no_wrap(short.clone(), font.clone(), color)
-                    .size()
-                    .x
-                    <= max
-                {
-                    break;
-                }
-            }
-        }
-        p.with_clip_rect(r).text(
-            egui::pos2(f + 20., cy),
-            egui::Align2::LEFT_CENTER,
-            short,
-            font,
-            color,
-        );
-        response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label.as_str())
-        });
-        return response.on_hover_text(path.display().to_string()).clicked();
-    }
-    ui.horizontal(|ui| {
-        ui.add_space(indent);
-        let (r, _) = ui.allocate_exact_size(vec2(15., 15.), egui::Sense::hover());
-        let p = ui.painter();
-        let left = r.left() + 1.;
-        let top = r.top() + 3.;
-        p.rect_filled(
-            egui::Rect::from_min_size(egui::pos2(left, top), vec2(6., 4.)),
-            1.,
-            Color32::from_rgb(217, 176, 62),
-        );
-        p.rect_filled(
-            egui::Rect::from_min_size(egui::pos2(left, top + 3.), vec2(13., 9.)),
-            1.,
-            Color32::from_rgb(239, 205, 91),
-        );
-        ui.add(
-            egui::Button::new(if path.file_name().is_some() {
-                name(path)
-            } else {
-                path.display().to_string()
-            })
-            .selected(selected)
-            .frame(false)
-            .truncate(),
-        )
-        .on_hover_text(path.display().to_string())
-        .clicked()
-    })
-    .inner
-}
-fn folders(path: &Path) -> Vec<PathBuf> {
-    let mut v: Vec<_> = std::fs::read_dir(path)
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| e.path())
-        .take(400)
-        .collect();
-    v.sort_by_key(|x| name(x).to_lowercase());
-    v
-}
 fn name(path: &Path) -> String {
     path.file_name()
         .unwrap_or_default()
@@ -1301,8 +1182,7 @@ impl Workspace {
             mode,
             dir: String::new(),
             current_dir: PathBuf::new(),
-            nav_dirs: Vec::new(),
-            nav_siblings: Vec::new(),
+            tree: folder_tree::FolderTree::new(ctx),
             reveal_selected: false,
             export_dialog: false,
             favorites: Vec::new(),
@@ -1457,8 +1337,7 @@ impl Workspace {
                 self.compare_view = None;
                 self.dir = expanded.display().to_string();
                 self.current_dir = expanded.clone();
-                self.nav_dirs = folders(&expanded);
-                self.nav_siblings = expanded.parent().map(folders).unwrap_or_default();
+                self.tree.select(&expanded);
                 self.jobs.folder(&self.files);
                 self.status.clear();
                 self.canvas = None;
@@ -3207,46 +3086,9 @@ impl Workspace {
                 .fill(FIELD)
                 .inner_margin(3.)
                 .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("folder_tree")
-                        .show(ui, |ui| {
-                            if reference {
-                                ui.set_min_height(ui.available_height().max(0.));
-                                ui.spacing_mut().item_spacing.y = 0.;
-                            }
-                            ui.set_min_width(ui.available_width());
-                            let ancestors: Vec<_> = self.current_dir.ancestors().skip(1).collect();
-                            for (depth, a) in ancestors.into_iter().rev().enumerate() {
-                                if folder_row(ui, a, depth as f32 * 9., false) {
-                                    target = Some(a.to_path_buf());
-                                }
-                            }
-                            let depth = (self.current_dir.components().count().min(5) as f32) * 9.;
-                            if self.nav_siblings.is_empty() {
-                                if folder_row(ui, &self.current_dir, depth, true) {
-                                    target = Some(self.current_dir.clone());
-                                }
-                                for child in &self.nav_dirs {
-                                    if folder_row(ui, child, depth + 10., false) {
-                                        target = Some(child.clone());
-                                    }
-                                }
-                            } else {
-                                for sibling in &self.nav_siblings {
-                                    let selected = sibling == &self.current_dir;
-                                    if folder_row(ui, sibling, depth, selected) {
-                                        target = Some(sibling.clone());
-                                    }
-                                    if selected {
-                                        for child in &self.nav_dirs {
-                                            if folder_row(ui, child, depth + 10., false) {
-                                                target = Some(child.clone());
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        });
+                    if let Some(path) = self.tree.show(ui, &self.current_dir) {
+                        target = Some(path);
+                    }
                 });
         }
         if let Some(p) = target {
