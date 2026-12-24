@@ -76,6 +76,7 @@ pub struct FolderTree {
     results: Receiver<(PathBuf, Listing)>,
     loading: HashSet<PathBuf>,
     reveal: bool,
+    viewport_height: f32,
 }
 
 const HEIGHT: f32 = 23.;
@@ -100,6 +101,7 @@ impl FolderTree {
             results,
             loading: HashSet::new(),
             reveal: false,
+            viewport_height: 0.,
         }
     }
 
@@ -139,6 +141,11 @@ impl FolderTree {
         let mut area = egui::ScrollArea::vertical()
             .id_salt("folder_tree")
             .auto_shrink([false, false]);
+        let height = ui.available_height();
+        if (height - self.viewport_height).abs() > 1. {
+            self.reveal = true;
+            self.viewport_height = height;
+        }
         if std::mem::take(&mut self.reveal)
             && let Some(index) = rows.iter().position(|(path, _)| path == current)
         {

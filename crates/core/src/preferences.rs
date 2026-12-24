@@ -1,4 +1,4 @@
-//! Local independent settings. Favorites save on change, other settings only on request; no Nikon preference files touched.
+//! Local independent settings. Favorites and UI scale save on change, other settings only on request; no Nikon preference files touched.
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -6,6 +6,10 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
 };
+pub const DEFAULT_UI_SCALE: u16 = 125;
+pub const MIN_UI_SCALE: u16 = 80;
+pub const MAX_UI_SCALE: u16 = 175;
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandIcon {
@@ -23,6 +27,7 @@ pub enum CommandIcon {
 #[serde(default, deny_unknown_fields)]
 pub struct Preferences {
     pub version: u32,
+    pub ui_scale_percent: u16,
     pub show_navigation: bool,
     pub show_toolbar: bool,
     pub hidden_commands: Vec<CommandIcon>,
@@ -44,6 +49,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             version: 1,
+            ui_scale_percent: DEFAULT_UI_SCALE,
             show_navigation: true,
             show_toolbar: true,
             hidden_commands: Vec::new(),
@@ -66,6 +72,7 @@ impl Default for Preferences {
 impl Preferences {
     fn validate(&self) -> Result<()> {
         if self.version != 1
+            || !(MIN_UI_SCALE..=MAX_UI_SCALE).contains(&self.ui_scale_percent)
             || !(90.0..=250.).contains(&self.thumb_size)
             || self.favorites.len() > 1000
         {
@@ -99,10 +106,20 @@ pub fn save(path: &Path, p: &Preferences) -> Result<()> {
     write_preferences(path, |_| p.clone()).map(|_| ())
 }
 
-/// Saving layout options must not roll back favorites edited in another window.
+/// Change just the interface size, including when another window saved a new layout.
+pub fn update_ui_scale(path: &Path, percent: u16) -> Result<()> {
+    write_preferences(path, |mut current| {
+        current.ui_scale_percent = percent;
+        current
+    })
+    .map(|_| ())
+}
+
+/// Preserve live settings changed by other windows.
 pub fn save_options(path: &Path, mut options: Preferences) -> Result<Vec<PathBuf>> {
     let saved = write_preferences(path, |current| {
         options.favorites = current.favorites;
+        options.ui_scale_percent = current.ui_scale_percent;
         options
     })?;
     Ok(saved.favorites)
@@ -156,6 +173,7 @@ mod tests {
     #[test]
     fn previous_settings_keep_toolbar_visible_until_explicitly_hidden() {
         let old: Preferences = toml::from_str("version = 1\nshow_focus = false").unwrap();
+        assert_eq!(old.ui_scale_percent, DEFAULT_UI_SCALE);
         assert!(old.show_toolbar && old.hidden_commands.is_empty());
         assert!(old.show_navigator && old.show_favorites && old.show_albums);
         assert!(!old.show_focus);
@@ -167,6 +185,30 @@ mod tests {
         };
         let encoded = toml::to_string(&hidden).unwrap();
         assert_eq!(toml::from_str::<Preferences>(&encoded).unwrap(), hidden);
+    }
+    #[test]
+    fn scale_changes_are_isolated_and_reject_corrupt_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.toml");
+        let mut stale = Preferences::default();
+        update_favorite(&path, dir.path(), true).unwrap();
+        update_ui_scale(&path, 150).unwrap();
+        stale.show_strip = false;
+        save_options(&path, stale).unwrap();
+        let saved = load(&path).unwrap();
+        assert_eq!(saved.ui_scale_percent, 150);
+        assert!(!saved.show_strip);
+        assert_eq!(saved.favorites, [dir.path()]);
+        for invalid in [0, 79, 176, u16::MAX] {
+            assert!(update_ui_scale(&path, invalid).is_err());
+            assert_eq!(load(&path).unwrap(), saved);
+        }
+        fs::write(&path, "version = 1\nui_scale_percent = 0").unwrap();
+        assert!(update_ui_scale(&path, 100).is_err());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "version = 1\nui_scale_percent = 0"
+        );
     }
     #[test]
     fn favorites_and_layout_save_independently() {

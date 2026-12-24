@@ -178,8 +178,22 @@ impl Workspace {
     }
 
     fn window_menu(&mut self, ctx: &Context, ui: &mut Ui) {
-        ui.checkbox(&mut self.show_navigation, "显示浏览器板块");
-        ui.checkbox(&mut self.show_inspector, "显示调整/信息板块");
+        if ui_scale::floating_panels(ctx) {
+            for (panel, label) in [
+                (FloatingPanel::Navigation, "显示浏览器板块"),
+                (FloatingPanel::Inspector, "显示调整/信息板块"),
+            ] {
+                if action(ui, true, label) {
+                    self.floating_panel = Some(panel);
+                }
+            }
+        } else {
+            let nav = ui.checkbox(&mut self.show_navigation, "显示浏览器板块");
+            if nav.changed() && self.show_navigation && ui_scale::single_panel(ctx) {
+                self.show_inspector = false;
+            }
+            ui.checkbox(&mut self.show_inspector, "显示调整/信息板块");
+        }
         ui.separator();
         ui.add_enabled_ui(self.show_navigation, |ui| {
             ui.checkbox(&mut self.show_navigator, "显示导航窗口");
@@ -330,6 +344,8 @@ impl Workspace {
     }
 
     fn view_menu(&mut self, ctx: &Context, ui: &mut Ui) {
+        ui.menu_button("界面缩放", |ui| self.scale_choices(ui));
+        ui.separator();
         let index = self
             .visible
             .iter()
@@ -422,7 +438,7 @@ impl Workspace {
             });
             ui.checkbox(&mut self.show_overlay, "显示信息");
             if ui.checkbox(&mut self.histogram_open, "直方图").changed() && self.histogram_open {
-                self.show_inspector = true;
+                self.reveal_inspector(ctx);
             }
         });
         ui.menu_button("筛选", |ui| {
@@ -647,8 +663,9 @@ impl Workspace {
         }
         bar.ui(ui, |ui| {
             if reference {
-                ui.spacing_mut().item_spacing.x = 7.;
-                ui.spacing_mut().button_padding = vec2(4., 0.);
+                ui.spacing_mut().item_spacing.x = if ui.available_width() < 600. { 1. } else { 7. };
+                ui.spacing_mut().button_padding =
+                    vec2(if ui.available_width() < 600. { 1. } else { 4. }, 0.);
             }
             let title = |label: &str| {
                 let text = RichText::new(label);
@@ -722,7 +739,7 @@ impl Workspace {
                         self.paste_adjustments(ctx);
                     }
                     if action(ui, true, "打开调整面板") {
-                        self.show_inspector = true;
+                        self.reveal_inspector(ctx);
                         self.inspector = Inspector::Adjust;
                     }
                     if action(ui, !self.dirty.is_empty(), "保存独立配方") {
@@ -737,6 +754,11 @@ impl Workspace {
                 ui.label("帮助: README.md");
                 ui.weak("不具备尼康原厂全部功能或像素一致性");
             });
+            if ui.available_width() >= 106. {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.scale_selector(ui);
+                });
+            }
         });
     }
 

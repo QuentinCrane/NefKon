@@ -7,7 +7,9 @@ mod components;
 mod folder_tree;
 mod jobs;
 mod menus;
+mod ui_scale;
 use nefkon_core::preferences::CommandIcon;
+use ui_scale::FloatingPanel;
 mod utility;
 use components::{Appearance, Module};
 use eframe::egui::{self, Color32, Context, Key, RichText, TextureHandle, Ui, Vec2, vec2};
@@ -53,6 +55,7 @@ fn main() -> eframe::Result {
                 }
             }
             ctx.set_fonts(fonts);
+            ctx.options_mut(|o| o.zoom_with_keyboard = false);
             let mut style = (*ctx.style()).clone();
             style.spacing.item_spacing = vec2(5., 5.);
             style.spacing.interact_size = vec2(36., 22.);
@@ -88,6 +91,7 @@ fn main() -> eframe::Result {
             let mut first = None;
             let mut appearance = Appearance::Reference;
             let mut startup_percent = None;
+            let mut startup_scale = None;
             while let Some(arg) = args.next() {
                 if arg == "--ui=reference" {
                     appearance = Appearance::Reference;
@@ -105,6 +109,13 @@ fn main() -> eframe::Result {
                         .and_then(|s| s.strip_prefix("--view="))
                         .and_then(ViewMode::parse)
                         .unwrap_or_default();
+                } else if let Some(value) = arg.to_str().and_then(|s| s.strip_prefix("--ui-scale="))
+                {
+                    startup_scale = value.parse::<u16>().ok().filter(|v| {
+                        (nefkon_core::preferences::MIN_UI_SCALE
+                            ..=nefkon_core::preferences::MAX_UI_SCALE)
+                            .contains(v)
+                    });
                 } else if let Some(percent) =
                     arg.to_str().and_then(|s| s.strip_prefix("--zoom-percent="))
                 {
@@ -139,7 +150,7 @@ fn main() -> eframe::Result {
             if let Some((w, h)) =
                 capture_size.filter(|(w, h)| *w >= 920. && *h >= 620. && *w <= 3840. && *h <= 2160.)
             {
-                let dpi = ctx.pixels_per_point();
+                let dpi = ctx.pixels_per_point() * f32::from(startup_scale.unwrap_or(100)) / 100.;
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(w / dpi, h / dpi)));
             }
             components::set_mode(ctx, appearance);
@@ -155,6 +166,11 @@ fn main() -> eframe::Result {
                 workspace.load_albums();
             }
 
+            if let Some(scale) = startup_scale.or(workspace.reference_layout.then_some(100)) {
+                workspace.ui_scale = scale;
+            }
+            // Before the first input pass there is no previous viewport to rescale.
+            ctx.options_mut(|o| o.zoom_factor = f32::from(workspace.ui_scale) / 100.);
             workspace.set_view(view);
             if view == ViewMode::Single {
                 workspace.fixed_zoom_percent = startup_percent;
@@ -450,6 +466,9 @@ struct Workspace {
     album_name: String,
     active_album: Option<String>,
     slide_run: Option<SlideRun>,
+    ui_scale: u16,
+    floating_panel: Option<FloatingPanel>,
+    ui_scale_error: Option<String>,
     thumb_size: f32,
     embedded: bool,
     zoom: f32,
@@ -1268,6 +1287,9 @@ impl Workspace {
             album_name: String::new(),
             active_album: None,
             slide_run: None,
+            ui_scale: nefkon_core::preferences::DEFAULT_UI_SCALE,
+            floating_panel: None,
+            ui_scale_error: None,
             thumb_size: 168.,
             embedded: false,
             zoom: 1.,
@@ -2713,6 +2735,7 @@ impl Workspace {
         self.show_grid = p.show_grid;
         self.histogram_open = p.histogram_open;
         self.thumb_size = p.thumb_size;
+        self.ui_scale = p.ui_scale_percent;
         self.favorites = p.favorites;
         let mode = if force_auto || p.automatic_engine {
             Mode::Auto
@@ -2735,8 +2758,18 @@ impl Workspace {
         egui::Window::new("选项 · 独立设置")
             .open(&mut open)
             .default_width(440.)
+            .vscroll(true)
             .show(ctx, |ui| {
                 ui.strong("界面与浏览");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("界面缩放");
+                    self.scale_selector(ui);
+                    if ui.button("推荐 125%").clicked() {
+                        self.set_ui_scale(ctx, nefkon_core::preferences::DEFAULT_UI_SCALE);
+                    }
+                });
+                ui.weak("即时保存。Ctrl + / − 调整界面，Ctrl + 0 恢复 100%。照片倍率独立。");
+                ui.separator();
                 ui.checkbox(&mut self.show_navigation, "保存导航面板可见");
                 ui.checkbox(&mut self.show_toolbar, "保存工具栏可见");
                 ui.checkbox(&mut self.show_inspector, "保存调整面板可见");
@@ -2768,9 +2801,10 @@ impl Workspace {
                     save = ui.button("保存独立设置").clicked();
                     restore = ui.button("恢复独立默认设置").clicked();
                 });
-                ui.weak("收藏夹更改即时保存，其他选项在单击保存后生效。仅写入 NefKon 独立配置。");
+                ui.weak("界面缩放和收藏夹即时保存。单击保存可记住其他选项。");
             });
         if restore {
+            self.set_ui_scale(ctx, nefkon_core::preferences::DEFAULT_UI_SCALE);
             self.apply_preferences(
                 nefkon_core::preferences::Preferences {
                     favorites: self.favorites.clone(),
@@ -5377,6 +5411,7 @@ fn alt_pressed(input: &egui::InputState, key: Key) -> bool {
 
 impl eframe::App for Workspace {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.scale_shortcuts(ctx);
         self.receive(ctx);
         self.poll_subfolders();
         if self.capture.is_some() && self.capture_sent {
@@ -5443,7 +5478,7 @@ impl eframe::App for Workspace {
             if components::modern(ctx)
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F))
             {
-                self.show_inspector = true;
+                self.reveal_inspector(ctx);
                 self.inspector = Inspector::Adjust;
                 self.tool_search_open = true;
                 ctx.memory_mut(|m| m.request_focus(egui::Id::new("tool_search")));
@@ -5641,7 +5676,16 @@ impl eframe::App for Workspace {
             self.panel_width = if reference { width } else { 0. };
             let mut right_edge = ctx.content_rect().right();
             let mut left_edge = ctx.content_rect().left();
-            if self.show_inspector {
+            // Keep a usable canvas when large controls leave too little space for both panels.
+            let single_side = ui_scale::single_panel(ctx);
+            let floating = ui_scale::floating_panels(ctx);
+            if !floating {
+                self.floating_panel = None;
+            }
+            let navigation =
+                !floating && self.show_navigation && (!single_side || !self.show_inspector);
+            let inspector = !floating && self.show_inspector;
+            if inspector {
                 let side = egui::SidePanel::right("adjust")
                     .default_width((width * right_ratio).clamp(
                         if reference {
@@ -5682,7 +5726,7 @@ impl eframe::App for Workspace {
                     self.panel_ratios[1] = panel.response.rect.width() / width;
                 }
             }
-            if self.show_navigation {
+            if navigation {
                 let side = egui::SidePanel::left("folder_nav")
                     .default_width(
                         (width * left_ratio).clamp(if reference { 155. } else { 180. }, 355.),
@@ -5713,8 +5757,18 @@ impl eframe::App for Workspace {
             if studio {
                 let y = ctx.content_rect().center().y - 24.;
                 for (id, x, left, active) in [
-                    ("left-fold", left_edge, true, self.show_navigation),
-                    ("right-fold", right_edge, false, self.show_inspector),
+                    (
+                        "left-fold",
+                        left_edge,
+                        true,
+                        navigation || self.floating_panel == Some(FloatingPanel::Navigation),
+                    ),
+                    (
+                        "right-fold",
+                        right_edge,
+                        false,
+                        inspector || self.floating_panel == Some(FloatingPanel::Inspector),
+                    ),
                 ] {
                     let y = if reference {
                         ctx.content_rect().center().y + 14.
@@ -5778,12 +5832,44 @@ impl eframe::App for Workspace {
                         })
                         .inner;
                     if hit {
-                        if left {
-                            self.show_navigation = !self.show_navigation;
+                        if floating {
+                            self.floating_panel = (!active).then_some(if left {
+                                FloatingPanel::Navigation
+                            } else {
+                                FloatingPanel::Inspector
+                            });
+                        } else if left {
+                            self.show_navigation = !navigation;
+                            if single_side && self.show_navigation {
+                                self.show_inspector = false;
+                            }
                         } else {
                             self.show_inspector = !self.show_inspector;
                         }
                     }
+                }
+            }
+            if let Some(panel) = self.floating_panel {
+                let left = panel == FloatingPanel::Navigation;
+                let mut open = true;
+                let height = (ctx.available_rect().height() - 44.).max(155.);
+                egui::Window::new(if left {
+                    "浏览器板块"
+                } else {
+                    "调整 / 信息"
+                })
+                .open(&mut open)
+                .default_size(vec2(265., height))
+                .max_height(height)
+                .show(ctx, |ui| {
+                    if left {
+                        self.navigation(ui);
+                    } else {
+                        self.inspector_ui(ui);
+                    }
+                });
+                if !open {
+                    self.floating_panel = None;
                 }
             }
             egui::TopBottomPanel::top("viewer_tools")
@@ -6031,7 +6117,7 @@ impl eframe::App for Workspace {
                         if toolbar_icon(ui, ToolbarIcon::Histogram, "直方图", self.histogram_open)
                         {
                             self.histogram_open = !self.histogram_open;
-                            self.show_inspector = true;
+                            self.reveal_inspector(ctx);
                             self.status = if self.histogram_open {
                                 "已展开当前预览直方图"
                             } else {
@@ -6200,7 +6286,12 @@ impl eframe::App for Workspace {
                         });
                     }
                 });
-            if !self.grid && self.show_strip {
+            let strip_fits = if self.strip_vertical {
+                right_edge - left_edge >= 445.
+            } else {
+                ctx.available_rect().height() >= 250.
+            };
+            if !self.grid && self.show_strip && strip_fits {
                 if self.strip_vertical {
                     egui::SidePanel::left("film_side")
                         .exact_width(
@@ -6504,8 +6595,7 @@ impl eframe::App for Workspace {
         }
         if self.capture.is_some()
             && !self.startup_full
-            && (!self.full_frame
-                || self.capture_last.elapsed() > std::time::Duration::from_millis(450))
+            && self.capture_last.elapsed() > std::time::Duration::from_millis(450)
             && (!self.capture_sent
                 || self.capture_last.elapsed() > std::time::Duration::from_secs(3))
             && self.capture_attempts < 6
@@ -6543,7 +6633,7 @@ mod tests {
             native: true,
             ..Default::default()
         };
-        for dpi in [1., 1.25, 1.5, 2.] {
+        for dpi in [1., 1.25, 1.5, 1.5625, 1.875, 2., 2.1875] {
             let image = view.image_rect(area, src, dpi, true);
             assert!((image.size() * dpi - src).length() < 0.01);
             let origin = image.min * dpi;
