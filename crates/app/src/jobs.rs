@@ -25,6 +25,7 @@ pub struct Request {
     pub mode: Mode,
 }
 
+#[derive(Clone)]
 pub struct Frame {
     pub image: ColorImage,
     pub label: String,
@@ -113,6 +114,38 @@ fn native_texture_requires_requested_quality_and_device_capacity() {
     assert_eq!(preview.image.size, [2048, 1024]);
 }
 
+// Keep a small memory-only cache of completed adjusted preview frames. The
+// fingerprint includes the original file state, processing provider, complete
+// appearance and device texture limit. Never retain full-size textures here.
+#[derive(PartialEq, Clone)]
+struct FrameKey {
+    file: PathBuf,
+    modified: std::time::SystemTime,
+    len: u64,
+    edit: Edits,
+    provider: Option<&'static str>,
+    mode: Mode,
+    embedded: bool,
+    limit: u32,
+}
+impl FrameKey {
+    fn for_request(r: &Request, ctx: &Context, provider: Option<&'static str>) -> Option<Self> {
+        if r.full_pixels {
+            return None;
+        }
+        let m = std::fs::metadata(&r.path).ok()?;
+        Some(Self {
+            file: r.path.clone(),
+            modified: m.modified().ok()?,
+            len: m.len(),
+            edit: r.edit.appearance(),
+            provider,
+            mode: r.mode,
+            embedded: r.embedded,
+            limit: texture_limit(ctx),
+        })
+    }
+}
 #[derive(Default)]
 struct Cache {
     file: PathBuf,
@@ -120,6 +153,8 @@ struct Cache {
     provider: Option<&'static str>,
     info: String,
     full_pixels: bool,
+    ready: std::collections::VecDeque<(FrameKey, Frame)>,
+    source_info: Option<(std::time::SystemTime, u64)>,
 }
 
 impl Cache {
@@ -137,7 +172,32 @@ impl Cache {
         } else {
             None
         };
+        let fingerprint = std::fs::metadata(&r.path)
+            .ok()
+            .and_then(|m| Some((m.modified().ok()?, m.len())));
+        let provider = choice.as_ref().map(|c| c.source.provider);
+        let key = FrameKey::for_request(r, ctx, provider);
+        if let Some(key) = key.as_ref()
+            && let Some(i) = self.ready.iter().position(|(k, _)| k == key)
+        {
+            let (key, frame) = self.ready.remove(i).unwrap();
+            if active.load(Ordering::Acquire) == r.id {
+                publish(
+                    ctx,
+                    tx,
+                    Event::Preview(
+                        r.id,
+                        frame.clone(),
+                        Box::new(r.edit.effective()),
+                        PreviewState::Ready,
+                    ),
+                );
+            }
+            self.ready.push_front((key, frame));
+            return Ok(());
+        }
         if r.path != self.file
+            || self.source_info != fingerprint
             || !raw
             || r.embedded
             || r.full_pixels != self.full_pixels
@@ -145,6 +205,7 @@ impl Cache {
         {
             self.data = None;
             self.file = PathBuf::new();
+            self.source_info = None;
             let embedded = decode::preview(&r.path);
             match embedded {
                 Ok(img) => {
@@ -196,6 +257,7 @@ impl Cache {
             self.provider = Some(c.source.provider);
             self.data = Some(prepared);
             self.file = r.path.clone();
+            self.source_info = fingerprint;
             self.full_pixels = r.full_pixels;
         }
         if let Some(data) = &self.data
@@ -211,21 +273,28 @@ impl Cache {
                 self.info,
                 r.edit.effective().ev,
             );
-            publish(
-                ctx,
-                tx,
-                Event::Preview(
-                    r.id,
-                    frame(
-                        &image::DynamicImage::ImageRgb16(rgb),
-                        info,
-                        r.full_pixels,
-                        texture_limit(ctx),
-                    ),
-                    Box::new(r.edit.effective()),
-                    PreviewState::Ready,
-                ),
+            let rendered = frame(
+                &image::DynamicImage::ImageRgb16(rgb),
+                info,
+                r.full_pixels,
+                texture_limit(ctx),
             );
+            if active.load(Ordering::Acquire) == r.id {
+                if let Some(key) = key {
+                    self.ready.push_front((key, rendered.clone()));
+                    self.ready.truncate(4);
+                }
+                publish(
+                    ctx,
+                    tx,
+                    Event::Preview(
+                        r.id,
+                        rendered,
+                        Box::new(r.edit.effective()),
+                        PreviewState::Ready,
+                    ),
+                );
+            }
         }
         Ok(())
     }
