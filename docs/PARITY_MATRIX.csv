@@ -3,7 +3,7 @@ UI01,工作区,菜单及顶部命令条,partial,研究03；官方菜单78-85,che
 UI02,工作区,导航窗与目录树/收藏夹,partial,研究02/04,405 同级目录后定位及三级展开；后退前进、即时收藏与移除、重启及递归刷新实测,原厂排序与滚动细节、网络及跨盘、大目录变化和收藏顺序管理
 UI03,工作区,六视图与四图焦点,partial,研究03；官方7/12,2026-12-24 check-views.ps1 双/四图及前后全尺寸联动、分离重联、横竖混排和快速切换；指针拖动及DPI单测,跨屏DPI实测、原厂缩放定义及键鼠对照、更多机型和内存压力
 UI04,工作区,左/下胶片缩略条,partial,研究02/03；2048参考,两种胶片方向实测；WORKSPACES.md 2048×1097 客户区胶片白框四边坐标匹配,其他尺寸与多选状态、滚动和拖拽对照
-UI05,工作区,直方图、调整/信息/XMP标签,partial,研究05；官方20,现代可收起工具搜索20类、分组自动展开；真实RGB/元数据；新版真实源信息卡；check-studio-ui.ps1,所有原厂组件细节与专有元数据算法
+UI05,工作区,直方图、调整/信息/XMP标签,partial,研究05；官方20,现代可收起工具搜索20类、分组自动展开；真实RGB/元数据；check-shooting-card.ps1 验证三套布局源信息及双图切换；check-studio-ui.ps1,所有原厂组件细节与专有元数据算法
 UI06,工作区,快速底栏、评级、RGB读数及焦点,partial,研究03/04；官方11,默认工坊布局底栏星级、红点、保护、前后选片实测；评级区边界坐标匹配；check-reference-ui.ps1,工具形状、色彩管理、全部标签和原厂保护行为
 UI07,工作区,全屏、菜单退出与恢复,partial,研究03；官方9,check-views.ps1,正常切换；Esc所有输入焦点、双屏待测
 UI08,工作区,DPI、中文/快捷键、键鼠行为,partial,研究02/03,check-ui-scale.ps1 实测界面 80% 至 175% 共五档下照片 100% 物理尺寸不变、175% 窄窗面板；快捷键事件单测,所有组件DPI/字体/键鼠/模态行为全覆盖与原厂对照
@@ -13,7 +13,7 @@ BM02,浏览管理,文件夹新建、重命名、打开资源管理器,partial,�
 BM03,浏览管理,完整多选、反选、排序、搜索,partial,研究03/04,check-menus.ps1 按星级、红标、JPEG 选择，多选后翻页清除旧选择，刷新保留递归多选；check-utilities.ps1 搜索与全选,同一条件多值、全部排序、完整标签、真实 Ctrl/Shift 鼠标组控制和原厂实测
 BM04,浏览管理,复制、剪切、粘贴、删除/恢复、保护,partial,研究03,check-utilities.ps1 复制及安全改名；check-albums.ps1 独立保护拒绝重命名；选择保持原件,回收站、剪切、粘贴及系统撤销；保护原始文件
 BM05,浏览管理,相册、序列组、关键照片、语音留言,partial,研究03/04,check-albums.ps1 实际跨目录虚拟相册、两张RAW重启恢复,原厂收藏夹、序列、叠片、语音记录仍缺
-AF01,元数据,标准 EXIF、机身镜头拍摄信息,partial,研究04/05,check-z30.ps1；check-metadata-export.ps1真实GUI JPEG/TIFF16八项白名单往返保留；原始RAW哈希不变,其他机型标准字段、原厂专用字段及更多元数据
+AF01,元数据,标准 EXIF、机身镜头拍摄信息,partial,研究04/05,check-shooting-card.ps1 验证 Z30 拍摄补偿、快门模式、画幅、Auto1 微调及色温；check-z30.ps1；check-metadata-export.ps1 实测八项白名单；源文件哈希不变,其他机型标准字段、原厂专用字段及更多元数据
 AF02,元数据,真实 AFInfo2 对焦、旋转裁切映射,partial,用户2048参考；研究05,check-editor-focus.ps1 实际原厂AFInfo2 Z30；check-editor-geometry.ps1 真实对焦中心与透视径向坐标映射,各机型不同AFInfo2版本、AF阵列与原厂全部状态
 AF03,元数据,XMP/IPTC 本地读写、预设,partial,研究03/04；官方元数据,xmp::tests; check-utilities.ps1 真实GUI独立副本保留未知字节字段/属性/语言,17个标准字段；复杂多值原有结构拒绝更改，完整扩展/预设/嵌入和互通待证
 AF04,元数据,GPS、方向、声音、视频信息,partial,研究03/04,check-local-location-video.ps1真实GUI合成GPS显式披露、正负经纬度正确；MP4视频时长尺寸读取,真实机型GPS、完整连拍和Nikon MakerNote/视频元数据；本机不默认导出GPS

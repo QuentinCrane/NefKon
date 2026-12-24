@@ -26,4 +26,6 @@
 外部项目列入对照清单不代表其代码或素材已引入。引入新依赖前登记版本、许可证、来源和可复现测试。第三方预设、镜头数据库、色彩配置及相机样本各自核验。没有项目级授权时保留外部链接。
 
 ### 本轮实际使用的公开规格
+根据 [ExifTool Nikon 标签表](https://exiftool.org/TagNames/Nikon.html)和[公开字段定义](https://github.com/exiftool/exiftool/blob/master/lib/Image/ExifTool/Nikon.pm)，独立读取明文拍摄信息。使用 MakerNote 内部 TIFF 字节序，读取白平衡模式（0x0005）、微调（0x003F，旧字段 0x000B）、自动色温（0x004F）、画幅（0x001B）、RAW 大小档位（0x003E）、有效区域（0x0045）及快门类型（0x0034）。标准曝光补偿来自 EXIF 0x9204。源元数据只读，未扩展导出白名单。用本机原片和原厂截图核对，未引入 ExifTool 代码或运行时。
+
 [ExifTool Nikon AFInfo2V0300 字段表](https://exiftool.org/TagNames/Nikon.html#AFInfo2V0300) 给出了 AF 记录的参考画幅、中心坐标和区域宽高。此版只读已识别的明文字段，不使用 ExifTool 二进制或拷贝其实现；用本机 Z30 的 10 个 NEF 和方向映射测试核对。它解决的是元数据定位，不是工坊的色彩显影一致性。
