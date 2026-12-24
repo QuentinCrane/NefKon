@@ -60,18 +60,18 @@ try {
  click '适合窗口';until { (matching '*DSC_*.NEF*已就绪*').Count -eq 4 -and !(matching '*DSC_*.NEF*100%*') } 'fit all'
  note 'PASS: four panes and per-pane filmstrip assignment.'
  click '调整';click '高级设定';$s=@(elements|Where-Object{$_.Current.Name -eq 'EV' -and $_.Current.ControlType.ProgrammaticName -eq 'ControlType.Slider'})[0]
- $s.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern).SetValue(0.5)
- until {matching 'RAW 显影*+0.50 EV*'} 'pre-existing active adjustment'
- click '调整前后';until { (matching '调整前*+0.50 EV*已就绪*').Count -ge 1 -and (matching '调整后*已就绪*').Count -ge 1 } 'before/after entered baseline'
+ $s.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern).SetValue(0.51)
+ until {matching 'RAW 显影*+0.51 EV*'} 'pre-existing active adjustment'
+ click '调整前后';until { (matching '调整前*+0.51 EV*已就绪*').Count -ge 1 -and (matching '调整后*已就绪*').Count -ge 1 } 'before/after entered baseline'
  click '100% 原尺寸'
- until { (matching '调整前*+0.50 EV*已就绪 100% 5568×3712*') -and (matching '调整后*已就绪 100% 5568×3712*') } 'full-size before and after'
+ until { (matching '调整前*+0.51 EV*已就绪 100% 5568×3712*') -and (matching '调整后*已就绪 100% 5568×3712*') } 'full-size before and after'
  $s=@(elements|Where-Object{$_.Current.Name -eq 'EV' -and $_.Current.ControlType.ProgrammaticName -eq 'ControlType.Slider'})[0]
  $s.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern).SetValue(1.0)
  until {matching 'RAW 显影*+1.00 EV*'} 'adjusted after view'
- until {matching '调整前*+0.50 EV*已就绪 100% 5568×3712*'} 'before retains entering baseline'
+ until {matching '调整前*+0.51 EV*已就绪 100% 5568×3712*'} 'before retains entering baseline'
  click '显示无调整原始基准';until {matching '调整前*独立无编辑基准*已就绪*'} 'optional unadjusted baseline'
- click '显示无调整原始基准';until {matching '调整前*+0.50 EV*已就绪*'} 'restore entering baseline'
- note 'PASS: same RAW before/after, entering baseline remains +0.50 while after +1.00; original baseline toggles and restores.'
+ click '显示无调整原始基准';until {matching '调整前*+0.51 EV*已就绪*'} 'restore entering baseline'
+ note 'PASS: same RAW before/after, entering baseline remains +0.51 while after +1.00; original baseline toggles and restores.'
  click '全屏';until {find '退出全屏 Esc'} 'full frame mode';click '退出全屏 Esc';until {find '缩略图网格'} 'leave full frame'
  note 'PASS: full frame and return; normal workspace restored.'
  click '窗口(W)';click 'NefKon 现代工作区'

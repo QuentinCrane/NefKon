@@ -35,7 +35,7 @@ try{
  click '⚙'
  click '焦点显示';until {matching '*已显示相机记录的焦点*'} 'focus icon shows overlay'
  click '参考网格';until {matching '*已显示参考网格*'} 'grid icon'
- click '直方图';until {matching '*已展开当前预览直方图*'} 'histogram icon'
+ click '直方图';until {matching '图上直方图'} 'histogram icon'
  note 'PASS: bottom focus switch shared with editor, grid and histogram really toggle.'
  click '直方图'
  slider '锐化' 1.5;slider '对比度' 25

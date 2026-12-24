@@ -30,6 +30,7 @@ pub struct Preferences {
     pub ui_scale_percent: u16,
     pub show_navigation: bool,
     pub show_toolbar: bool,
+    pub toolbar_icons_only: bool,
     pub hidden_commands: Vec<CommandIcon>,
     pub show_navigator: bool,
     pub show_favorites: bool,
@@ -52,6 +53,7 @@ impl Default for Preferences {
             ui_scale_percent: DEFAULT_UI_SCALE,
             show_navigation: true,
             show_toolbar: true,
+            toolbar_icons_only: false,
             hidden_commands: Vec::new(),
             show_navigator: true,
             show_favorites: true,
@@ -104,6 +106,16 @@ pub fn load(path: &Path) -> Result<Preferences> {
 }
 pub fn save(path: &Path, p: &Preferences) -> Result<()> {
     write_preferences(path, |_| p.clone()).map(|_| ())
+}
+
+/// Save only toolbar presentation; preserve unrelated settings on disk.
+pub fn update_toolbar(path: &Path, shown: bool, icons_only: bool) -> Result<()> {
+    write_preferences(path, |mut p| {
+        p.show_toolbar = shown;
+        p.toolbar_icons_only = icons_only;
+        p
+    })
+    .map(|_| ())
 }
 
 /// Change just the interface size, including when another window saved a new layout.

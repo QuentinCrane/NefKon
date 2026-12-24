@@ -2,7 +2,8 @@
 param(
     [string]$ExePath=(Join-Path $PSScriptRoot '..\target\release\nefkon.exe'),
     [string]$Source=(Join-Path $PSScriptRoot '..\samples'),
-    [string]$WorkRoot=(Join-Path ([IO.Path]::GetTempPath()) 'NefKon-labels')
+    [string]$WorkRoot=(Join-Path ([IO.Path]::GetTempPath()) 'NefKon-labels'),
+    [switch]$CompoundOnly
 )
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient
@@ -47,10 +48,42 @@ function Assert-Photos {
     }
 }
 function Select-AllPhotos {Invoke-Control '编辑(E)';Invoke-Control '全选 Ctrl+A'}
+function Test-Compound {
+    function Open-Compound { Invoke-Control '编辑(E)'; Invoke-Control '组合选择照片…'; Wait-ForControl '选择匹配照片' }
+    Open-Compound
+    if ((Find-Control '选择匹配照片').Current.IsEnabled) { throw 'Empty criteria must not replace selection' }
+    Invoke-Control '四星'; Invoke-Control '三星'; Invoke-Control '橙色'; Invoke-Control '蓝色'
+    Wait-ForControl '匹配 1 / 4 张'
+    Invoke-Control '选择匹配照片'
+    Assert-Gallery 4 $names
+    Set-PhotoLabel 5
+    Assert-Fields 3 5 3
+    Assert-Fields 0 2 -1; Assert-Fields 1 9 4; Assert-Fields 2 7 0
+    Open-Compound
+    Invoke-Control '橙色'; Invoke-Control '粉红色'
+    Wait-ForControl '匹配 2 / 4 张'
+    Invoke-Control '取消选择条件'
+    Set-PhotoLabel 6
+    Assert-Fields 3 6 3
+    Assert-Fields 0 2 -1; Assert-Fields 1 9 4
+    Open-Compound
+    Invoke-Control '橙色'; Invoke-Control '粉红色'; Invoke-Control '选择匹配照片'
+    Invoke-Control '2★'
+    Assert-Fields 0 2 2; Assert-Fields 1 9 2
+    Assert-Fields 2 7 0; Assert-Fields 3 6 3
+    Write-Result 'PASS compound preview/selection, shared OR/AND matcher, cancellation preserved selection, batch changed exactly two photos.'
+}
 $legacy=Get-RecordPath 0
 @('version = 1','[edits]','red = true','rating = 2','ev = 0.75')|Set-Content -LiteralPath $legacy -Encoding ascii
 $old=(Get-FileHash $legacy).Hash
 try{
+    if($CompoundOnly) {
+        $labels=@(2,9,7,6); $ratings=@(-1,4,0,3)
+        foreach($i in 0..3) {
+            @('version = 2','[edits]',"rating = $($ratings[$i])","label = $($labels[$i])")|Set-Content -LiteralPath (Get-RecordPath $i) -Encoding ascii
+        }
+        Start-Trial; Test-Compound; Close-Trial; Assert-Photos; return
+    }
     Start-Trial
     Invoke-Control '筛选与排序'
     Invoke-Control '筛选标签 1 红色'
@@ -127,6 +160,7 @@ try{
     Assert-Fields 1 9 4
     Assert-Fields 2 7 0
     Assert-Fields 3 6 3
+    Test-Compound
     Close-Trial
     Assert-Photos
     Write-Result 'PASS restart, OR within rating and label, AND across groups, protection, no-results edits, unlabelled and unrated. All hashes unchanged.'

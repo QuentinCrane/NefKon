@@ -153,7 +153,7 @@ impl Workspace {
                 CommandIcon::Slides => !self.visible.is_empty(),
                 _ => self.selected.is_some(),
             };
-            if command_icon(ui, command, label, enabled) {
+            if command_icon(ui, command, label, enabled, self.icons_only) {
                 match command {
                     CommandIcon::Import => self.utility.import(&self.current_dir),
                     CommandIcon::Export => self.utility.export(&self.current_dir),
@@ -204,8 +204,14 @@ impl Workspace {
             ui.checkbox(&mut self.histogram_open, "显示直方图");
         });
         ui.separator();
-        ui.checkbox(&mut self.show_toolbar, "工具栏显示");
+        if ui.checkbox(&mut self.show_toolbar, "工具栏显示").changed() {
+            self.save_toolbar_state();
+        }
         ui.menu_button("自定义工具栏", |ui| {
+            if ui.checkbox(&mut self.icons_only, "仅图标").changed() {
+                self.save_toolbar_state();
+            }
+            ui.separator();
             for (kind, label) in COMMANDS {
                 let mut shown = !self.hidden_commands.contains(&kind);
                 let cb = ui.checkbox(&mut shown, label);
@@ -289,6 +295,9 @@ impl Workspace {
                     self.mark_matching(|item, _| item.jpeg.is_some());
                 }
             });
+            if action(ui, true, "组合选择照片…") {
+                self.review_selection = Some(Filter::default());
+            }
             ui.menu_button("按评级选择", |ui| {
                 if action(ui, true, "待删除") {
                     self.mark_matching(|_, e| e.rating == -1);
@@ -440,9 +449,7 @@ impl Workspace {
                 }
             });
             ui.checkbox(&mut self.show_overlay, "显示信息");
-            if ui.checkbox(&mut self.histogram_open, "直方图").changed() && self.histogram_open {
-                self.reveal_inspector(ctx);
-            }
+            ui.checkbox(&mut self.viewer_histogram, "直方图");
         });
         ui.menu_button("筛选", |ui| {
             if review::menu_filters(ui, &mut self.filter) {

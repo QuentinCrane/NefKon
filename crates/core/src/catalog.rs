@@ -346,7 +346,8 @@ impl Filter {
             || self.format != FileFormat::All
             || !self.search.is_empty()
     }
-    fn matches_review(&self, e: &Edits) -> bool {
+    /// Share the same review semantics between filtering and selection.
+    pub fn matches_review(&self, e: &Edits) -> bool {
         let rating = usize::try_from(i16::from(e.rating) + 1).ok();
         (!self.ratings.contains(&true) || rating.and_then(|i| self.ratings.get(i)) == Some(&true))
             && (!self.labels.contains(&true)

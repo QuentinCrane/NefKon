@@ -283,6 +283,66 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    // Keep the draft separate from the filter and the selection until Apply.
+    pub(super) fn show_review_selection(&mut self, ctx: &Context) {
+        let Some(mut draft) = self.review_selection.take() else {
+            return;
+        };
+        let mut apply = false;
+        let mut cancel = false;
+        let dialog = egui::Modal::new(egui::Id::new("compound_review_selection")).show(ctx, |ui| {
+            ui.set_max_width(390.);
+            ui.heading("组合选择照片");
+            ui.label("同组条件任一匹配，两组同时设置时须同时匹配。只在当前可见照片中选择。");
+            ui.separator();
+            ui.label("评级");
+            ui.horizontal_wrapped(|ui| {
+                for (name, flag) in RATINGS.iter().zip(&mut draft.ratings) {
+                    ui.checkbox(flag, *name);
+                }
+            });
+            ui.label("颜色标签");
+            ui.horizontal_wrapped(|ui| {
+                for (name, flag) in LABELS.iter().zip(&mut draft.labels) {
+                    ui.checkbox(flag, *name);
+                }
+            });
+            ui.separator();
+            let active = draft.active();
+            let count = if active {
+                self.visible
+                    .iter()
+                    .filter(|item| {
+                        draft
+                            .matches_review(self.edits.get(&item.path).unwrap_or(&Edits::default()))
+                    })
+                    .count()
+            } else {
+                0
+            };
+            ui.label(format!("匹配 {count} / {} 张", self.visible.len()));
+            ui.horizontal(|ui| {
+                apply = ui
+                    .add_enabled(count > 0, egui::Button::new("选择匹配照片"))
+                    .clicked();
+                if ui
+                    .add_enabled(active, egui::Button::new("重置条件"))
+                    .clicked()
+                {
+                    draft.clear();
+                }
+                cancel = ui.button("取消选择条件").clicked();
+            });
+        });
+        if apply {
+            self.mark_matching(|_, edit| draft.matches_review(edit));
+        } else if !cancel && !dialog.should_close() {
+            self.review_selection = Some(draft);
+        }
+    }
+}
+
 pub(super) fn menu_filters(ui: &mut Ui, f: &mut Filter) -> bool {
     let mut changed = false;
     ui.menu_button("颜色标签", |ui| {
