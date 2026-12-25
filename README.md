@@ -2,6 +2,10 @@
 
 # NefKon
 
+简体中文 · [English](README.en.md)
+
+NefKon 是用 Rust 独立开发的 Windows 本地 RAW 筛片与非破坏性编辑工具。使用尼康 NEF / NRW 的摄影师可以把它作为尼康工坊（NX Studio）的轻量备选，在筛选连拍时直接调整曝光和白平衡。
+
 **在 Windows 上挑出一组连拍里最值得留下的那一张。** 用四图联动检查眼睛和羽毛的细节，固定候选照片继续翻页，选好后直接调整 RAW，导出 JPEG 或 16 位 TIFF。
 
 [快速上手](docs/GUIDE.md) · [Windows 安装与构建](docs/WINDOWS.md) · [预览版说明](docs/PREVIEW.md) · [反馈问题](https://github.com/QuentinCrane/NefKon/issues)
