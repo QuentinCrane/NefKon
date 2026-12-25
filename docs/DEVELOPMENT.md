@@ -49,12 +49,31 @@ cargo build --workspace --release --locked
 
 编码故障单测 `partial_writes_and_permission_failures_never_publish_truncated_photos` 通过受限写入器模拟拒绝写入、写入 47 和 511 字节后空间不足。覆盖 JPEG 和两种位深的 TIFF，TIFF 均测 LZW 开关。核对没有成片或临时残留并可原路径重试。未实际填满磁盘，未模拟设备拔出或最终同步时的故障。
 
+## 连拍与打印回归
+
+```powershell
+cargo test -p nefkon --locked --release cull::
+.\scripts\check-culling.ps1 -ExePath .\target\release\nefkon.exe
+.\scripts\check-print.ps1 -CheckDialog
+```
+
+连拍回归先在四份照片副本上写入不同曝光，再同时调亮 0.25 EV。保留第一张并标记第二张待删除，在整组撤销和重做后逐张核对磁盘配方。第二组用六份相同时间的照片副本检查跨页比较。桌面脚本按测试进程与主窗口标题定位工作区，排除输入法浮窗。
+
+打印回归生成两页 A4 和一页 A5 文件。加 `-CheckDialog` 时仅打开本次测试进程的打印窗口并请求关闭，核对应用收到取消结果。另有一项独立的虚拟打印测试，需要先确认 Microsoft Print to PDF 驱动和本地输出位置。常规测试不会向任何打印设备提交任务。
+
+```powershell
+$device = Get-Printer -Name 'Microsoft Print to PDF'
+if ($device.DriverName -ne 'Microsoft Print To PDF' -or $device.PortName -ne 'PORTPROMPT:') { throw '需要本地 Microsoft Print to PDF' }
+$env:NEFKON_TEST_PRINT_PDF = Join-Path $env:TEMP ("NefKon-" + [guid]::NewGuid().ToString('N') + ".pdf")
+cargo test -p nefkon-desktop --locked --release virtual_output -- --ignored
+```
+
 ## 幻灯片回归
 
 在 Windows 桌面单独运行下列检查。音频测试需要可用的输出设备，使用静音 PCM 文件。另可用 `-SilentTrack` 传入测试用静音 MP3。不要与其他全屏脚本同时运行。
 
 ```powershell
-cargo test -p nefkon-desktop --locked --release -- --ignored
+cargo test -p nefkon-desktop --locked --release silent_pcm_play_pause_close -- --ignored
 .\scripts\check-slides.ps1
 ```
 

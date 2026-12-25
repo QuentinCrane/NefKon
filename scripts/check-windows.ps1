@@ -1,6 +1,7 @@
 #Requires -Version 7.2
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Setup,[string]$PreviousSetup)
+param([Parameter(Mandatory)][string]$Setup,[string]$PreviousSetup,[string]$CompareBuild=(Join-Path $PSScriptRoot '..\target\release'))
+. (Join-Path $PSScriptRoot 'trial-window.ps1')
 $ErrorActionPreference='Stop'
 $Setup=(Resolve-Path -LiteralPath $Setup).Path
 $repo=Split-Path $PSScriptRoot -Parent
@@ -41,7 +42,7 @@ function Show-InstalledPreview([string]$Stage){
   }
   Write-Output "PASS installed app rendered $capture"
  }finally{
-  if(!$app.HasExited){[void]$app.CloseMainWindow();if(!$app.WaitForExit(10000)){throw 'Close the test window before uninstalling'}}
+  if(!$app.HasExited){[void][NefKonTrialWindow]::Close($app);if(!$app.WaitForExit(10000)){throw 'Close the test window before uninstalling'}}
  }
  if((Get-FileHash -LiteralPath $recipe).Hash -ne $hash){throw 'Existing recipe changed'}
  $read=& "$dest\nefkon-lab.exe" recipe "$photos\cover.png"
@@ -54,7 +55,7 @@ try{
  $sentinelCreated=$true
  Install-PreviewForTest $Setup
  foreach($name in 'nefkon.exe','nefkon-lab.exe'){
-  if((Get-FileHash -LiteralPath "$dest\$name").Hash -ne (Get-FileHash -LiteralPath "$repo\target\release\$name").Hash){throw "Build mismatch: $name"}
+  if((Get-FileHash -LiteralPath "$dest\$name").Hash -ne (Get-FileHash -LiteralPath "$CompareBuild\$name").Hash){throw "Build mismatch: $name"}
  }
  Show-InstalledPreview 'upgraded'
  if($PreviousSetup){Install-PreviewForTest $PreviousSetup;Show-InstalledPreview 'rollback'}

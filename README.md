@@ -6,8 +6,8 @@
 
 [快速上手](docs/GUIDE.md) · [Windows 安装与构建](docs/WINDOWS.md) · [预览版说明](docs/PREVIEW.md) · [反馈问题](https://github.com/QuentinCrane/NefKon/issues)
 
-> **0.1.0-preview.12 · Windows x64**
-> 独立开发的 Rust 桌面应用，选片与编辑流程以尼康 Z30 实测。[相机样片报告](docs/CAMERAS.md)另列出 NEF、NRW 显影结果和失败样片。显影结果与 NX Studio 有明显差异。预览版 12 在连拍工作台中保留跨批倍率和比较位置，并支持直接替换固定候选。此前新增[带拍摄参数的选片样张](docs/PRINTING.md)：先在画面上核对排版，再输出 PDF 或打开 Windows 打印窗口。支持[导入时套用 XMP/IPTC 预设](docs/XMP.md)，导出时可把署名、版权和关键词写入成片。可以[从 RAW 内嵌预览估算机内观感](docs/CAMERA_FIT.md)，或在逐张确认后同步特定 Z30 NEF 旁文件中的曝光、星级和颜色标签。请先用照片和旁文件副本试用。
+> **0.1.0-preview.13 · Windows x64**
+> 独立开发的 Rust 桌面应用，选片与编辑流程以尼康 Z30 实测。[相机样片报告](docs/CAMERAS.md)另列出 NEF、NRW 显影结果和失败样片。显影结果与 NX Studio 有明显差异。预览版 13 支持[整组撤销与重做](docs/GUIDE.md#整组撤销与重做)。统一调色后，可以撤回参数变化，保留后来逐张做的评级和标记。制作[带拍摄参数的选片样张](docs/PRINTING.md)时，先在画面上核对排版，再输出 PDF 或打开 Windows 打印窗口。支持[导入时套用 XMP/IPTC 预设](docs/XMP.md)，导出时可把署名、版权和关键词写入成片。可以[从 RAW 内嵌预览估算机内观感](docs/CAMERA_FIT.md)，或在逐张确认后同步特定 Z30 NEF 旁文件中的曝光、星级和颜色标签。请先用照片和旁文件副本试用。
 
 ## 一张固定，三张轮换
 
@@ -38,7 +38,7 @@
 
 ## 开始试用
 
-已拿到安装包时，运行 `NefKon-0.1.0-preview.12-windows-x64-setup.exe`。便携版解压后打开 `nefkon.exe`。当前仓库提供源码和[打包脚本](scripts/package-windows.ps1)，尚未发布公开二进制下载。
+已拿到安装包时，运行 `NefKon-0.1.0-preview.13-windows-x64-setup.exe`。便携版解压后打开 `nefkon.exe`。当前仓库提供源码和[打包脚本](scripts/package-windows.ps1)，尚未发布公开二进制下载。
 
 本地构建需要 Windows x64、Rust stable MSVC、Visual Studio C++ 构建工具和 Windows SDK。在仓库根目录运行以下命令。
 

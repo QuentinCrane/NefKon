@@ -1,7 +1,9 @@
+. (Join-Path $PSScriptRoot 'trial-window.ps1')
 function Write-Result($message){$message|Tee-Object -FilePath $log -Append}
 function Get-Controls{
-    $script:proc.Refresh()
-    $root=[Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle)
+    $window=[NefKonTrialWindow]::Find($proc)
+    if($window -eq [IntPtr]::Zero){return}
+    $root=[Windows.Automation.AutomationElement]::FromHandle($window)
     $root.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
 }
 function Find-Control($name){ @(Get-Controls | Where-Object {$_.Current.Name -like $name})[0] }
@@ -9,7 +11,7 @@ function Wait-ForControl($name){
     $deadline=(Get-Date).AddSeconds(40)
     while((Get-Date) -lt $deadline){
         if($proc.HasExited){throw "App exited while waiting for $name"}
-        if($proc.MainWindowHandle -ne 0 -and (Find-Control $name)){return}
+        if(Find-Control $name){return}
         $proc.Refresh()
         Start-Sleep -Milliseconds 200
     }
@@ -32,7 +34,7 @@ function Start-Trial{
 }
 function Close-Trial{
     if($script:proc -and !$proc.HasExited){
-        [void]$proc.CloseMainWindow()
+        [void][NefKonTrialWindow]::Close($proc)
         if(!$proc.WaitForExit(12000)){throw 'Trial did not close normally'}
     }
 }

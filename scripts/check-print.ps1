@@ -25,7 +25,7 @@ public class PrintProof{
 "@
 }
 function Save-Proof($File){
- $h=$proc.MainWindowHandle
+ $h=[NefKonTrialWindow]::Find($proc)
  $r=New-Object PrintProof+Rect
  if(![PrintProof]::GetWindowRect($h,[ref]$r)){throw 'Missing trial window'}
  $bmp=[Drawing.Bitmap]::new(($r.R-$r.L),($r.B-$r.T))
@@ -41,7 +41,7 @@ function Save-Proof($File){
 function Start-PrintTrial{
  $script:proc=Start-Process -FilePath $exe -ArgumentList ('--settings-dir "'+$settings+'" "'+$raw+'"') -WindowStyle Hidden -PassThru
  $deadline=(Get-Date).AddSeconds(40)
- while(!$proc.HasExited -and !$proc.MainWindowTitle -and (Get-Date) -lt $deadline){Start-Sleep -Milliseconds 250;$proc.Refresh()}
+ while(!$proc.HasExited -and [NefKonTrialWindow]::Find($proc) -eq [IntPtr]::Zero -and (Get-Date) -lt $deadline){Start-Sleep -Milliseconds 250;$proc.Refresh()}
  Wait-ForControl 'RAW 显影*'
 }
 function Set-Field($label,$value){
@@ -52,26 +52,12 @@ function Set-Field($label,$value){
 }
 function Stop-PrintDialog{
  # Cancel only in the common dialog belonging to our isolated NefKon test process.
- $root=[Windows.Automation.AutomationElement]::RootElement
- $filter=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,[int]$proc.Id)
  $until=(Get-Date).AddSeconds(50)
- $cancelId=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,'2')
  while((Get-Date) -lt $until){
-  try{
-   foreach($win in $root.FindAll([Windows.Automation.TreeScope]::Children,$filter)){
-    if($win.Current.ClassName -ne '#32770' -or $win.Current.Name -notmatch '打印|Print'){continue}
-    foreach($button in $win.FindAll([Windows.Automation.TreeScope]::Descendants,$cancelId)){
-     if($button.Current.ControlType -ne [Windows.Automation.ControlType]::Button -or $button.Current.Name -notmatch '取消|Cancel' -or !$button.Current.IsEnabled){continue}
-     $action=$null
-     if(!$button.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$action)){continue}
-     $action.Invoke()
-     return
-    }
-   }
-  }catch [Windows.Automation.ElementNotAvailableException]{}
+  if([NefKonTrialWindow]::CancelPrintDialog($proc)){return}
   Start-Sleep -Milliseconds 250
  }
- throw 'Could not locate system cancel button'
+ throw 'Could not dismiss this print dialog of this trial'
 }
 try{
  Start-PrintTrial

@@ -72,7 +72,7 @@ pub fn load(photo: &Path) -> Result<(Snapshot, Option<Edits>)> {
     Ok((Snapshot(b), e))
 }
 impl Snapshot {
-    pub(crate) fn verify(&self, photo: &Path) -> Result<()> {
+    pub fn verify(&self, photo: &Path) -> Result<()> {
         if bytes(&path_for(photo)?)? != self.0 {
             return Err("本地配方已变化，请重新打开照片".into());
         }

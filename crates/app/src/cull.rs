@@ -1,5 +1,7 @@
 //! Optional capture-time culling flow, independent from the normal Nikon-style workspace.
 use super::*;
+mod history;
+use history::{Operation, Records, Timeline};
 use std::sync::mpsc::{self, Receiver};
 
 #[derive(Clone)]
@@ -104,6 +106,7 @@ pub(super) struct Session {
     values: [f32; 6],
     relative: bool,
     status: String,
+    timeline: Timeline,
     return_view: ViewMode,
 }
 fn adjustment(mut e: Edits, fields: [bool; 6], values: [f32; 6], relative: bool) -> Edits {
@@ -236,6 +239,7 @@ impl Workspace {
             values: [0.; 6],
             relative: true,
             status: String::new(),
+            timeline: Timeline::default(),
             return_view: self.current_view(),
         });
     }
@@ -285,40 +289,6 @@ impl Workspace {
         }
         let active = usize::from(capacity == 3);
         self.select(Some(items[active].clone()));
-    }
-    fn cull_apply(
-        &mut self,
-        ctx: &Context,
-        paths: &[PathBuf],
-        fields: [bool; 6],
-        values: [f32; 6],
-        relative: bool,
-    ) -> usize {
-        let mut count = 0;
-        let present: HashSet<_> = self.files.iter().collect();
-        for path in paths {
-            if !present.contains(path) || !decode::is_raw(path) {
-                continue;
-            }
-            let before = self.edits.get(path).copied().unwrap_or_default();
-            let after = adjustment(before, fields, values, relative);
-            if before != after && after.validate().is_ok() {
-                self.history
-                    .entry(path.clone())
-                    .or_default()
-                    .push(before, false);
-                self.edits.insert(path.clone(), after);
-                self.dirty.insert(path.clone());
-                count += 1;
-            }
-        }
-        if count > 0 {
-            self.changed = std::time::Instant::now();
-            self.save_error = false;
-            self.request();
-            ctx.request_repaint_after(std::time::Duration::from_millis(450));
-        }
-        count
     }
     pub(super) fn culling_window(&mut self, ctx: &Context) {
         let Some(mut s) = self.culling.take() else {
@@ -402,10 +372,32 @@ impl Workspace {
                     r.widget_info(||egui::WidgetInfo::slider(s.fields[i],f64::from(s.values[i]),format!("整组{title}")));
                 });
             }
-            if ui.add_enabled(s.fields.iter().any(|&v|v)&&(!s.relative||s.values.iter().zip(s.fields).any(|(v,en)|en&&v.abs()>0.0001)),egui::Button::new("应用整组微调")).clicked(){
-                let n=self.cull_apply(ctx,g,s.fields,s.values,s.relative);
-                s.status=format!("已更新 {n} / {} 张的本地配方；其余调整与评级保留。",g.len());
-                if s.relative{s.values=[0.;6];}
+            let (undo,redo)=s.timeline.available(g);
+            let can_apply=s.fields.iter().any(|&v|v)&&(!s.relative||s.values.iter().zip(s.fields).any(|(v,en)|en&&v.abs()>0.0001));
+            let mut op=None;
+            ui.horizontal_wrapped(|ui|{
+                if ui.add_enabled(can_apply,egui::Button::new("应用整组微调")).clicked(){
+                    op=Some(Operation::Apply{fields:s.fields,values:s.values,relative:s.relative});
+                }
+                if ui.add_enabled(undo,egui::Button::new("撤销整组微调")).clicked(){op=Some(Operation::Undo);}
+                if ui.add_enabled(redo,egui::Button::new("重做整组微调")).clicked(){op=Some(Operation::Redo);}
+            });
+            if let Some(op)=op{
+                let label=match op{Operation::Apply{..}=>"已更新",Operation::Undo=>"已撤销",Operation::Redo=>"已重做"};
+                let reset=s.relative && matches!(op,Operation::Apply{..});
+                let records=Records{edits:&mut self.edits,snapshots:&self.snapshots,history:&mut self.history,dirty:&mut self.dirty};
+                match s.timeline.run(g,op,records){
+                    Ok(0)=>s.status="本组没有需要修改的照片".into(),
+                    Ok(n)=>{
+                        self.changed=std::time::Instant::now();
+                        self.save_error=false;
+                        self.request();
+                        ctx.request_repaint_after(std::time::Duration::from_millis(450));
+                        s.status=format!("{label} {n} / {} 张的整组微调，保留其他调整与评级。",g.len());
+                        if reset{s.values=[0.;6];}
+                    }
+                    Err(e)=>s.status=format!("整组未改动 · {e}"),
+                }
             }
             ui.separator();ui.strong("2. 逐张判断（保留为至少一星）");
             let active=self.selected.clone().filter(|p|g.contains(p));

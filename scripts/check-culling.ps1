@@ -34,6 +34,25 @@ try{
  Invoke-Control '保留并前进';Wait-ForControl '当前：DSC_4333.NEF'
  Invoke-Control '待删除并前进';Wait-ForControl '当前：DSC_4335.NEF'
  Wait-ForControl '本组 4 张 · 保留 1 · 待删除 1 · 未决定 2'
+ Invoke-Control '撤销整组微调'
+ Wait-ForControl '已撤销 4 / 4 张*'
+ Wait-ForControl '本组 4 张 · 保留 1 · 待删除 1 · 未决定 2'
+ $deadline=(Get-Date).AddSeconds(12)
+ do{
+   $restored=$true
+   for($i=0;$i -lt $names.Count;$i++){
+     $v=Get-Content -LiteralPath (Join-Path $recipe ($names[$i]+'.toml')) -Raw
+     $value=[regex]::Match($v,'(?m)^ev = ([-.0-9]+)')
+     $rating=@(1,-1,0,0)[$i]
+     if(!$value.Success -or [Math]::Abs([double]$value.Groups[1].Value-0.1*$i) -gt 0.001 -or $v -notmatch "(?m)^rating = $rating\s*$" -or $v -notmatch "(?m)^label = $($i+1)\s*$"){$restored=$false}
+   }
+   if(!$restored){Start-Sleep -Milliseconds 200}
+ }until($restored -or (Get-Date) -gt $deadline)
+ if(!$restored){throw 'Undo failed to preserve four original exposures and later ratings'}
+ Invoke-Control '重做整组微调'
+ Wait-ForControl '已重做 4 / 4 张*'
+ Wait-ForControl '本组 4 张 · 保留 1 · 待删除 1 · 未决定 2'
+ Write-Result 'PASS batch undo restored the original exposure in all four files without changing later ratings or labels. Redo accepted.'
  Close-Trial
  for($i=0;$i -lt $names.Count;$i++){
   $n=$names[$i];$p=Join-Path $recipe ($n+'.toml');$v=Get-Content $p -Raw
