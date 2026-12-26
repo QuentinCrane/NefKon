@@ -4,7 +4,7 @@
 
 简体中文 · [English](README.en.md)
 
-平台入口　[Windows](windows/README.md) · [Android 1.0.0](android/README.md) · [macOS 规划](macos/README.md)　｜　[共享 Rust 核心](crates/core) · [目录与文档](docs/README.md)
+平台入口　[Windows](windows/README.md) · [Android 1.0.1](android/README.md) · [macOS 规划](macos/README.md)　｜　[共享 Rust 核心](crates/core) · [目录与文档](docs/README.md)
 
 **轻量、快速的 Windows 本地 RAW 审片与无损修图工作台。**
 

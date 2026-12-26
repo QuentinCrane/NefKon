@@ -2,7 +2,7 @@
 
 [实施计划](TABLET.md) · [触摸与性能验收](TOUCH_PERFORMANCE.md)
 
-**首版采用原生 Kotlin / Jetpack Compose，Rust 继续负责照片处理，通过 JNI 连接。** 本文保留整体选型。[Android 1.0.0 构建和使用说明](../README.md)列出已落地的子集。
+**首版采用原生 Kotlin / Jetpack Compose，Rust 继续负责照片处理，通过 JNI 连接。** 本文保留整体选型。[Android 1.0.1 构建和使用说明](../README.md)列出已落地的子集。
 
 ## 1. 工具链与版本
 

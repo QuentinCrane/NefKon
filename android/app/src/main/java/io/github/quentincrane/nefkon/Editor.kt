@@ -66,21 +66,26 @@ fun Editor(p:Photo,mark:Mark,lib:Library,close:()->Unit) {
         catch(e:Exception) { error=e.message ?: "读取失败，请检查原片" }
     }
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal=8.dp),verticalAlignment=Alignment.CenterVertically) {
-            Action("取消") {if (!saving) leave()}
-            Text(p.name,Modifier.weight(1f),maxLines=1,overflow=TextOverflow.Ellipsis)
-            Action("1:1",detail) {detail=!detail;focus=null;original=false}
-            if (!detail) TextButton({original=!original}) {Text(if(original) "看调整" else "看原图")}
-            Button({
-                saving=true
-                scope.launch {
-                    if (lib.commit(p,edit,preview)) close()
-                    saving=false
-                }
-            },enabled=!detail && !saving && rendered==edit && !original && error.isEmpty()) {Text("保存")}
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val narrow=maxWidth<400.dp
+            Row(Modifier.fillMaxWidth().padding(horizontal=8.dp),verticalAlignment=Alignment.CenterVertically) {
+                Action("取消") {if (!saving) leave()}
+                Text(if(narrow) "" else p.name,Modifier.weight(1f),maxLines=1,overflow=TextOverflow.Ellipsis)
+                Action("1:1",detail) {detail=!detail;focus=null;original=false}
+                if (!detail) Action(if(original) "看调整" else "看原图") {original=!original}
+                Button({
+                    saving=true
+                    scope.launch {
+                        if (lib.commit(p,edit,preview)) close()
+                        saving=false
+                    }
+                },contentPadding=PaddingValues(horizontal=12.dp),enabled=!detail && !saving && rendered==edit && !original && error.isEmpty()) {Text("保存")}
+            }
         }
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-            val wide=maxWidth>=840.dp && maxWidth>maxHeight
+            val side=maxWidth>=560.dp && maxWidth>maxHeight
+            val wide=side && maxWidth>=840.dp && maxHeight>=400.dp
+            val panelWidth=if(wide) 320.dp else (maxWidth*0.37f).coerceIn(232.dp,296.dp)
             val canvas:@Composable (Modifier)->Unit = { mod ->
                 Box(mod.background(Color.Black).clipToBounds(),contentAlignment=Alignment.Center) {
                     var zoom by remember {mutableFloatStateOf(1f)}
@@ -158,9 +163,9 @@ fun Editor(p:Photo,mark:Mark,lib:Library,close:()->Unit) {
                 }
             }
             if(detail) canvas(Modifier.fillMaxSize())
-            else if (wide) Row {
+            else if (side) Row {
                 canvas(Modifier.weight(1f).fillMaxHeight())
-                Column(Modifier.width(320.dp).fillMaxHeight().background(panel).verticalScroll(rememberScrollState())) { controls() }
+                Column(Modifier.width(panelWidth).fillMaxHeight().background(panel).verticalScroll(rememberScrollState())) { controls() }
             } else Column {
                 canvas(Modifier.weight(1f).fillMaxWidth())
                 controls()

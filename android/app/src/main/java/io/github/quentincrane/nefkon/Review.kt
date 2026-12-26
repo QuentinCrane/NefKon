@@ -61,35 +61,44 @@ fun Review(a:Album,lib:Library,p:Photo,sequence:List<Photo>,export:()->Unit) {
     BackHandler { back() }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide=maxWidth>=840.dp && maxHeight>=440.dp && maxWidth>maxHeight
+        val short=maxWidth>=560.dp && maxHeight<440.dp
+        val split=wide || short
+        val narrow=maxWidth<336.dp
+        val tools:@Composable ()->Unit = {
+            if (base==null && sequence.size>1) Action("对比") {
+                fixed=view
+                lib.compare(p,sequence.getOrNull(index+1) ?: sequence.first())
+            }
+            if (base!=null) {
+                Action("结束对比",true) {lib.compare(null,p)}
+                Action("替换基准") {lib.compare(p,base)}
+                Action("联动",linked) {fixed=view;linked=!linked}
+            }
+            Action("胶片",strip) {strip=!strip}
+            if (mark.edited || (base!=null && a.mark(base).edited)) {
+                Action(if(showEdits) "看机内图" else "看调整") {showEdits=!showEdits}
+            }
+            Action("淘汰",mark.stars<0) {lib.change(p) {it.copy(stars=if (it.stars<0) 0 else -1)}}
+            Action(if(mark.label==0) "色标" else "色标 ${mark.label}",labels) {labels=!labels}
+            if (undo>0) Action("撤销") {lib.undo()}
+            if (short) Text("  ${index+1}/${sequence.size}  ·  ${p.name}",color=muted,fontSize=12.sp,maxLines=1)
+            if (wide) Text("   ${p.folder}   ${p.bytes/1048576} MB",color=muted,fontSize=12.sp)
+        }
         Column {
             if (!hidden) {
                 Row(Modifier.fillMaxWidth().background(panel).padding(horizontal=6.dp),
                     verticalAlignment=Alignment.CenterVertically) {
                     Action("‹ 返回") { back() }
-                    Text(p.name,Modifier.weight(1f),maxLines=1,overflow=TextOverflow.Ellipsis,fontSize=14.sp)
+                    if (!short) Text(p.name,Modifier.weight(1f),maxLines=1,overflow=TextOverflow.Ellipsis,fontSize=14.sp)
                     if (wide) Text("${index+1} / ${sequence.size}",color=muted,fontSize=13.sp)
                     if (base==null) Action("调整",mark.edited) {edit=true}
                     Action("导出") {export()}
+                    if (short) Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                        verticalAlignment=Alignment.CenterVertically) {tools()}
                 }
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                if (!short) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     verticalAlignment=Alignment.CenterVertically) {
-                    if (base==null && sequence.size>1) Action("对比") {
-                        fixed=view
-                        lib.compare(p,sequence.getOrNull(index+1) ?: sequence.first())
-                    }
-                    if (base!=null) {
-                        Action("结束对比",true) {lib.compare(null,p)}
-                        Action("替换基准") {lib.compare(p,base)}
-                        Action("联动",linked) {fixed=view;linked=!linked}
-                    }
-                    Action("胶片",strip) {strip=!strip}
-                    if (mark.edited || (base!=null && a.mark(base).edited)) {
-                        Action(if(showEdits) "看机内图" else "看调整") {showEdits=!showEdits}
-                    }
-                    Action("淘汰",mark.stars<0) {lib.change(p) {it.copy(stars=if (it.stars<0) 0 else -1)}}
-                    Action(if(mark.label==0) "色标" else "色标 ${mark.label}",labels) {labels=!labels}
-                    if (undo>0) Action("撤销") {lib.undo()}
-                    if (wide) Text("   ${p.folder}   ${p.bytes/1048576} MB",color=muted,fontSize=12.sp)
+                    tools()
                 }
                 if (labels) Row(Modifier.horizontalScroll(rememberScrollState())) {
                     colors.forEachIndexed { i,color ->
@@ -99,22 +108,22 @@ fun Review(a:Album,lib:Library,p:Photo,sequence:List<Photo>,export:()->Unit) {
                     }
                 }
             }
-            val controls:@Composable ()->Unit = {
-                IconButton({next(-1)},Modifier.semantics { contentDescription="上一张" }) {Text("‹",fontSize=28.sp)}
+            val controls:@Composable (Modifier)->Unit = { button ->
+                IconButton({next(-1)},button.semantics { contentDescription="上一张" }) {Text("‹",fontSize=28.sp)}
                 for (n in 1..5) IconButton({lib.change(p){it.copy(stars=if(it.stars==n) 0 else n)}},
-                    Modifier.semantics {contentDescription="评为 $n 星"}) {
+                    button.semantics {contentDescription="评为 $n 星"}) {
                     Text(if (mark.stars>=n) "★" else "☆",color=if(mark.stars>=n) gold else muted,fontSize=26.sp)
                 }
-                IconButton({next(1)},Modifier.semantics { contentDescription="下一张" }) {Text("›",fontSize=28.sp)}
+                IconButton({next(1)},button.semantics { contentDescription="下一张" }) {Text("›",fontSize=28.sp)}
             }
             Row(Modifier.weight(1f).fillMaxWidth()) {
-                if (wide && base!=null) {
+                if (split && base!=null) {
                     CanvasPhoto(Modifier.weight(1f),lib,base,if(linked) view else fixed,
                         {if(linked)view=it else fixed=it},{},{hidden=!hidden},"A  ·  ${base.name}",
                         a.mark(base).takeIf {showEdits && it.edited}?.recipe)
                     Spacer(Modifier.width(2.dp))
                 }
-                val showA=base!=null && peek && !wide
+                val showA=base!=null && peek && !split
                 val active=if(showA) base else p
                 CanvasPhoto(Modifier.weight(1f),lib,active,if(showA && !linked) fixed else view,
                     {if(showA && !linked) fixed=it else view=it},::next,{ hidden=!hidden },
@@ -122,10 +131,10 @@ fun Review(a:Album,lib:Library,p:Photo,sequence:List<Photo>,export:()->Unit) {
                     a.mark(active).takeIf {showEdits && it.edited}?.recipe)
                 if (wide && !hidden) Column(Modifier.width(68.dp).fillMaxHeight().background(panel)
                     .verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.SpaceEvenly,
-                    horizontalAlignment=Alignment.CenterHorizontally) {controls()}
+                    horizontalAlignment=Alignment.CenterHorizontally) {controls(Modifier)}
             }
             if (!hidden) {
-                if (base!=null && !wide) Box(Modifier.fillMaxWidth().height(48.dp).background(tile)
+                if (base!=null && !split) Box(Modifier.fillMaxWidth().height(48.dp).background(tile)
                     .pointerInput(base) { detectTapGestures(onPress={
                         peek=true
                         try { tryAwaitRelease() } finally {peek=false}
@@ -133,7 +142,7 @@ fun Review(a:Album,lib:Library,p:Photo,sequence:List<Photo>,export:()->Unit) {
                 if (strip) {
                     val list=rememberLazyListState()
                     LaunchedEffect(index) {list.scrollToItem(maxOf(0,index-1))}
-                    LazyRow(Modifier.height(68.dp),state=list,horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+                    LazyRow(Modifier.height(if(short) 52.dp else 68.dp),state=list,horizontalArrangement=Arrangement.spacedBy(4.dp)) {
                         items(sequence,key={it.key}) { item ->
                             Box(Modifier.width(96.dp).fillMaxHeight()
                                 .border(2.dp,if(item==p) gold else tile).clickable {
@@ -142,12 +151,13 @@ fun Review(a:Album,lib:Library,p:Photo,sequence:List<Photo>,export:()->Unit) {
                         }
                     }
                 }
-                Row(Modifier.fillMaxWidth().padding(vertical=3.dp),horizontalArrangement=Arrangement.Center) {
+                if (!short) Row(Modifier.fillMaxWidth().padding(vertical=3.dp),horizontalArrangement=Arrangement.Center) {
                     val mode=if(mark.edited && showEdits) "调整预览" else if(p.raw) "内嵌预览" else "JPEG"
                     Text("${index+1} / ${sequence.size}   ·   $mode   ·   ${(view.zoom*100).toInt()}%   ·   双击缩放",color=muted,fontSize=12.sp)
                 }
-                if (!wide) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement=Arrangement.Center) {controls()}
+                if (!wide) Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.Center) {
+                    controls(if (narrow) Modifier.weight(1f) else Modifier)
+                }
             }
         }
     }

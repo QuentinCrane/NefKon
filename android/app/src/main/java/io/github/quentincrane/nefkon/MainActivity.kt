@@ -76,9 +76,10 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun Brand() {
+fun Brand(compact:Boolean=false) {
     Row(verticalAlignment=Alignment.CenterVertically) {
         Image(painterResource(R.drawable.nefkon),null,Modifier.size(32.dp))
+        if (compact) return@Row
         Spacer(Modifier.width(9.dp))
         Text("NefKon",fontWeight=FontWeight.Black,fontSize=23.sp,letterSpacing=(-1).sp)
     }
@@ -144,12 +145,14 @@ fun Workspace(a:Album,lib:Library,choose:()->Unit) {
             if (selected.isNotEmpty()) selected=emptySet() else { query=""; searching=false }
         }
         BoxWithConstraints(Modifier.fillMaxSize()) {
-            val wide = maxWidth>=840.dp
+            val short = maxHeight<480.dp && maxWidth>=560.dp
+            val wide = maxWidth>=840.dp || short
+            val compact = maxWidth<440.dp
             Row {
-                if (wide) Column(Modifier.width(208.dp).fillMaxHeight().background(panel)
-                    .verticalScroll(rememberScrollState()).padding(16.dp)) {
+                if (wide) Column(Modifier.width(if(short) 156.dp else 208.dp).fillMaxHeight().background(panel)
+                    .verticalScroll(rememberScrollState()).padding(if(short) 8.dp else 16.dp)) {
                     Box(Modifier.clickable {help=true}) {Brand()}
-                    Spacer(Modifier.height(28.dp))
+                    Spacer(Modifier.height(if(short) 6.dp else 28.dp))
                     Button(choose,Modifier.fillMaxWidth()) { Text("打开照片目录") }
                     Spacer(Modifier.height(16.dp))
                     Text("来源",color=muted,fontSize=12.sp)
@@ -168,13 +171,13 @@ fun Workspace(a:Album,lib:Library,choose:()->Unit) {
                     Action("使用说明与版本") {help=true}
                 }
                 Column(Modifier.fillMaxSize().padding(horizontal=14.dp)) {
-                    Row(Modifier.fillMaxWidth().height(68.dp),verticalAlignment=Alignment.CenterVertically) {
-                        if (!wide) Box(Modifier.clickable {help=true}) {Brand()} else Text("图库",fontSize=23.sp,fontWeight=FontWeight.Bold)
+                    if (!short || a.photos.isEmpty()) Row(Modifier.fillMaxWidth().height(if(compact || short) 54.dp else 68.dp),verticalAlignment=Alignment.CenterVertically) {
+                        if (!wide) Box(Modifier.size(if(compact) 48.dp else 128.dp).clickable {help=true},contentAlignment=Alignment.Center) {Brand(compact)} else Text("图库",fontSize=23.sp,fontWeight=FontWeight.Bold)
                         Spacer(Modifier.weight(1f))
                         if (!wide) {
                             if(recent.isNotEmpty()) Action("最近") {recentDialog=true}
                             Action("离线") { lib.open(null) }
-                            Button(choose) { Text("打开目录") }
+                            Button(choose,contentPadding=PaddingValues(horizontal=12.dp)) { Text(if(compact) "打开" else "打开目录",maxLines=1) }
                         } else if (a.photos.isNotEmpty()) Text("${items.size} / ${a.photos.size}",color=muted)
                     }
                     if (a.scanning) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -196,7 +199,7 @@ fun Workspace(a:Album,lib:Library,choose:()->Unit) {
                             }
                         }
                         Row(Modifier.horizontalScroll(rememberScrollState()),verticalAlignment=Alignment.CenterVertically) {
-                            Text("${items.size} 张  ·  ${a.message}",fontSize=12.sp,color=muted)
+                            Text("${items.size} 张",fontSize=12.sp,color=muted)
                             Action(if (searching) "收起" else "搜索") { searching=!searching; query="" }
                             Action(if (selected.isEmpty()) "全选" else "取消 ${selected.size}") {
                                 selected=if (selected.isEmpty()) items.map { it.key }.toSet() else emptySet()
@@ -204,13 +207,14 @@ fun Workspace(a:Album,lib:Library,choose:()->Unit) {
                             if (items.isNotEmpty()) Action("批量操作",selected.isNotEmpty()) {
                                 batch=if (selected.isEmpty()) items else items.filter {it.key in selected}
                             }
+                            if (a.message.isNotBlank()) Text("  ${a.message}  ",fontSize=12.sp,color=muted)
                             if (!wide && a.tree!=null) Action("刷新") { lib.open(Uri.parse(a.tree)) }
                             Action(if (label==0) "色标" else "色标 $label",label!=0) {label=(label+1)%10;selected=emptySet()}
                         }
                         if (searching) OutlinedTextField(query,{query=it;selected=emptySet()},Modifier.fillMaxWidth(),
                             singleLine=true,placeholder={Text("文件名或子目录")})
                         if (items.isEmpty()) Text("没有符合条件的照片",Modifier.padding(20.dp),color=muted)
-                        LazyVerticalGrid(GridCells.Adaptive(size.dp),state=grid,
+                        LazyVerticalGrid(GridCells.Adaptive((if (compact) size*0.8f else size).coerceAtLeast(112f).dp),state=grid,
                             modifier=Modifier.pointerInput(Unit) {
                                 awaitEachGesture {
                                     awaitFirstDown(false)
@@ -283,7 +287,7 @@ fun Help(close:()->Unit) {
             context.assets.open("ThirdPartyNotices.txt").bufferedReader().use {it.readText().chunked(2000)}
         }
     }
-    AlertDialog(onDismissRequest=close,title={Text("NefKon  1.0.0")},text={
+    AlertDialog(onDismissRequest=close,title={Text("NefKon  1.0.1")},text={
         if(licenses) LazyColumn(Modifier.heightIn(max=420.dp)) {
             items(notices) { Text(it,fontSize=12.sp,lineHeight=17.sp) }
         } else Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(12.dp)) {
