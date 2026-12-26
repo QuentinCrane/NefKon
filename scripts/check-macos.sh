@@ -1,0 +1,50 @@
+#!/bin/bash
+# Run on a Mac with a graphical session. RAW fixtures are optional local files.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[[ "$(uname -s)" == Darwin ]] || { echo "Run this script on macOS." >&2; exit 1; }
+if ! command -v cargo >/dev/null && [[ -x "$HOME/.cargo/bin/cargo" ]]; then
+    export PATH="$HOME/.cargo/bin:$PATH"
+fi
+cargo fmt --all -- --check
+cargo clippy --release --locked --workspace --all-targets -- -D warnings
+cargo test --release --locked --workspace
+run_test() {
+    cargo test --release --locked -p nefkon "$1" -- --ignored --nocapture
+}
+run_test macos_gallery_benchmark
+run_test macos_raster_edit_latency
+if [[ -n "${NEFKON_BENCH_NEF:-}" ]]; then
+    run_test exposure_drag_latency
+    run_test macos_interim_preview
+    run_test raw_review_save_reopen_and_export
+fi
+if [[ -n "${NEFKON_CORE_IMAGE_RAW:-}" ]]; then
+    NEFKON_BENCH_NEF="$NEFKON_CORE_IMAGE_RAW" run_test core_image_review_save_reopen_and_export
+fi
+if [[ -n "${NEFKON_GALLERY_DIR:-}" ]]; then
+    run_test raw_gallery_sweep
+fi
+
+./scripts/package-macos.sh
+app="$PWD/artifacts/NefKon.app"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/测试照片"
+for i in 1 2 3 4; do
+    cp packaging/windows/nefkon.png "$work/测试照片/$i.png"
+done
+printf 'invalid sample' >"$work/测试照片/broken.NEF"
+capture() {
+    local name=$1
+    shift
+    open -n -W "$app" --args --settings-dir "$work/settings" \
+        --capture-ui "$work/$name.png" --capture-exit "$@"
+    test -s "$work/$name.png"
+    sips -g pixelWidth -g pixelHeight "$work/$name.png"
+}
+capture grid --view=grid "$work/测试照片"
+capture viewer --view=single "$work/测试照片/1.png"
+capture compare --view=four "$work/测试照片"
+capture broken --view=single "$work/测试照片/broken.NEF"
+codesign --verify --strict --verbose "$app"

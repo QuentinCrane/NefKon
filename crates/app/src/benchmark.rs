@@ -5,6 +5,9 @@ use nefkon_core::engine::Quality;
 use std::time::{Duration, Instant};
 
 fn slider_frame(ctx: &Context, ws: &mut Workspace, events: Vec<egui::Event>) -> egui::FullOutput {
+    if ws.browser.opening() {
+        return ctx.run(Default::default(), |ctx| ws.poll_open(ctx));
+    }
     let mut next = ws.edits[ws.selected.as_ref().unwrap()];
     let before = next;
     let out = ctx.run(
@@ -152,4 +155,83 @@ fn exposure_drag_latency() {
         "drag n=30 p50_ms={:.3} p95_ms={:.3}",
         timings[14], timings[28]
     );
+}
+
+#[test]
+#[ignore = "requires NEFKON_BENCH_NEF pointing to a supported NEF or NRW"]
+fn raw_review_save_reopen_and_export() {
+    review_round_trip(Mode::Independent);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "requires NEFKON_BENCH_NEF pointing to a macOS supported RAW"]
+fn core_image_review_save_reopen_and_export() {
+    review_round_trip(Mode::AlternateRequired);
+}
+
+fn review_round_trip(mode: Mode) {
+    use nefkon_core::verify::Reference;
+    let input = PathBuf::from(std::env::var_os("NEFKON_BENCH_NEF").unwrap());
+    assert!(decode::is_raw(&input));
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join(input.file_name().unwrap());
+    std::fs::copy(&input, &path).unwrap();
+    let ctx = Context::default();
+    #[cfg(target_os = "macos")]
+    ctx.input_mut(|i| i.max_texture_side = 16384);
+    let open = || Workspace::new(&ctx, path.clone(), mode, None);
+    let mut ws = open();
+    let edit = Edits {
+        ev: 0.75,
+        warmth: 0.1,
+        rating: 4,
+        label: 2,
+        ..Edits::default()
+    };
+    await_frame(&ctx, &mut ws, Edits::default());
+    ws.change_edit(&ctx, edit);
+    await_frame(&ctx, &mut ws, edit);
+    ws.history_step(false);
+    await_frame(&ctx, &mut ws, Edits::default());
+    ws.history_step(true);
+    await_frame(&ctx, &mut ws, edit);
+    assert!(ws.flush(), "{}", ws.status);
+    let adjusted = ws.preview_pixels.take().unwrap();
+    drop(ws);
+    let mut ws = open();
+    await_frame(&ctx, &mut ws, edit);
+    assert_eq!(ws.edits[&path], edit);
+    assert!(adjusted == *ws.preview_pixels.as_ref().unwrap());
+    ws.native_view();
+    await_frame(&ctx, &mut ws, edit);
+    assert!(ws.canvas_native);
+    let full = ws.preview_pixels.take().unwrap();
+    ws.small_export = false;
+    ws.export_selected("tif");
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while ws.exporting {
+        ws.receive(&ctx);
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(ws.status.starts_with("已导出"), "{}", ws.status);
+    let outputs = catalog::scan(&temp.path().join("NefKon Exports")).unwrap();
+    assert_eq!(outputs.len(), 1);
+    let out = Reference::open(&outputs[0]).unwrap();
+    let rendered = image::DynamicImage::ImageRgb16(out.pixels);
+    println!(
+        "exported {} × {} {}",
+        rendered.width(),
+        rendered.height(),
+        ws.info
+    );
+    assert!(jobs::to_color(&rendered) == *full);
+    #[cfg(target_os = "macos")]
+    assert_eq!(out.icc, platform::srgb_profile().unwrap());
+    ws.fit_view();
+    await_frame(&ctx, &mut ws, edit);
+    assert!(!ws.canvas_native);
+    assert!(adjusted == *ws.preview_pixels.as_ref().unwrap());
+    assert!(std::fs::read(&input).unwrap() == std::fs::read(&path).unwrap());
 }

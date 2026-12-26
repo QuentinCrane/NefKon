@@ -242,12 +242,9 @@ impl Workspace {
             return;
         }
         let change = ctx.input_mut(|i| {
-            let mods = i.modifiers;
-            let rating = mods.command && !mods.alt && !mods.shift;
-            if !rating && !mods.is_none() {
-                return None;
-            }
-            for (n, key) in [
+            // Fast chords can have both key-down and modifier-up in one
+            // display frame. The final modifier state no longer identifies them.
+            let keys = [
                 Key::Num0,
                 Key::Num1,
                 Key::Num2,
@@ -258,22 +255,31 @@ impl Workspace {
                 Key::Num7,
                 Key::Num8,
                 Key::Num9,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if rating && n > 5 {
-                    break;
+            ];
+            let mut last = None;
+            i.events.retain(|event| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                let Some(n) = keys.iter().position(|k| k == key) else {
+                    return true;
+                };
+                if modifiers.command && !modifiers.alt && !modifiers.shift && n <= 5 {
+                    last = Some(Change::Rating(n as i8));
+                } else if modifiers.is_none() {
+                    last = Some(Change::Label(n as u8));
+                } else {
+                    return true;
                 }
-                if i.consume_key(mods, key) {
-                    return Some(if rating {
-                        Change::Rating(n as i8)
-                    } else {
-                        Change::Label(n as u8)
-                    });
-                }
-            }
-            None
+                false
+            });
+            last
         });
         if let Some(change) = change {
             self.apply_review(ctx, change);
@@ -304,7 +310,20 @@ impl Workspace {
         if any {
             self.changed = std::time::Instant::now();
             self.save_error = false;
-            self.refresh();
+            // A rating should not sort and stat an entire card on every key
+            // press when neither the active order nor membership can change.
+            use nefkon_core::catalog::Sort;
+            if !cfg!(target_os = "macos")
+                || self.filter.ratings.contains(&true)
+                || self.filter.labels.contains(&true)
+                || self.filter.protected.is_some()
+                || matches!(
+                    self.filter.sort,
+                    Sort::Rating | Sort::RatingAsc | Sort::Label | Sort::LabelDesc
+                )
+            {
+                self.refresh();
+            }
             ctx.request_repaint_after(std::time::Duration::from_millis(450));
         }
     }

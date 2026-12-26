@@ -6,7 +6,13 @@ fn main() {
             .file("src/macos.m")
             .flag("-fobjc-arc")
             .compile("nefkon_macos");
-        for framework in ["AppKit", "AVFoundation", "ImageIO", "CoreGraphics"] {
+        for framework in [
+            "AppKit",
+            "AVFoundation",
+            "CoreImage",
+            "ImageIO",
+            "CoreGraphics",
+        ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
     }

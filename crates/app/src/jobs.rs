@@ -20,6 +20,9 @@ use std::{
     thread,
 };
 
+#[cfg(target_os = "macos")]
+mod mac_raster;
+
 pub struct Request {
     pub id: u64,
     pub path: PathBuf,
@@ -277,7 +280,11 @@ fn display_matches_rgb8_and_histogram_at_every_u16_value() {
 }
 
 fn texture_limit(ctx: &Context) -> u32 {
-    ctx.input(|i| i.raw.max_texture_side.unwrap_or(8192)) as u32
+    // RawInput carries the limit only once; InputState persists it across frames.
+    #[cfg(target_os = "macos")]
+    return ctx.input(|i| i.max_texture_side) as u32;
+    #[cfg(not(target_os = "macos"))]
+    return ctx.input(|i| i.raw.max_texture_side.unwrap_or(8192)) as u32;
 }
 
 fn frame(img: &image::DynamicImage, mut label: String, full: bool, limit: u32) -> Frame {
@@ -290,7 +297,11 @@ fn frame(img: &image::DynamicImage, mut label: String, full: bool, limit: u32) -
     }
     let edge = if full { limit } else { limit.min(2048) };
     let image = if side > edge {
-        to_color(&img.thumbnail(edge, edge))
+        #[cfg(target_os = "macos")]
+        let fitted = mac_raster::preview(img, &Edits::default(), edge);
+        #[cfg(not(target_os = "macos"))]
+        let fitted: Option<ColorImage> = None;
+        fitted.unwrap_or_else(|| to_color(&img.thumbnail(edge, edge)))
     } else {
         to_color(img)
     };
@@ -317,14 +328,35 @@ fn native_texture_requires_requested_quality_and_device_capacity() {
     assert_eq!(preview.image.size, [2048, 1024]);
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct FileStamp {
+    modified: std::time::SystemTime,
+    len: u64,
+    #[cfg(target_os = "macos")]
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).ok()?;
+        Some(Self {
+            modified: m.modified().ok()?,
+            len: m.len(),
+            #[cfg(target_os = "macos")]
+            identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+        })
+    }
+}
+
 // Keep a small memory-only cache of completed adjusted preview frames. The
 // fingerprint includes the original file state, processing provider, complete
 // appearance and device texture limit. Never retain full-size textures here.
 #[derive(PartialEq, Clone)]
 struct FrameKey {
     file: PathBuf,
-    modified: std::time::SystemTime,
-    len: u64,
+    stamp: FileStamp,
     edit: Edits,
     provider: Option<&'static str>,
     mode: Mode,
@@ -336,16 +368,14 @@ impl FrameKey {
         r: &Request,
         ctx: &Context,
         provider: Option<&'static str>,
-        fingerprint: Option<(std::time::SystemTime, u64)>,
+        fingerprint: Option<FileStamp>,
     ) -> Option<Self> {
         if r.full_pixels {
             return None;
         }
-        let (modified, len) = fingerprint?;
         Some(Self {
             file: r.path.clone(),
-            modified,
-            len,
+            stamp: fingerprint?,
             edit: r.edit.appearance(),
             provider,
             mode: r.mode,
@@ -356,13 +386,15 @@ impl FrameKey {
 }
 #[derive(Default)]
 struct Cache {
+    #[cfg(target_os = "macos")]
+    raster: Option<image::DynamicImage>,
     file: PathBuf,
     data: Option<Box<dyn engine::Prepared>>,
     provider: Option<&'static str>,
     info: String,
     full_pixels: bool,
     ready: std::collections::VecDeque<(FrameKey, Frame)>,
-    source_info: Option<(std::time::SystemTime, u64)>,
+    source_info: Option<FileStamp>,
 }
 
 impl Cache {
@@ -380,9 +412,7 @@ impl Cache {
         } else {
             None
         };
-        let fingerprint = std::fs::metadata(&r.path)
-            .ok()
-            .and_then(|m| Some((m.modified().ok()?, m.len())));
+        let fingerprint = FileStamp::read(&r.path);
         let provider = choice.as_ref().map(|c| c.source.provider);
         // Release the previous linear buffer even on fitted frame hits or
         // switching to a raster file, before allocating any new pixels.
@@ -394,6 +424,10 @@ impl Cache {
                 || self.provider != provider)
         {
             self.data = None;
+        }
+        #[cfg(target_os = "macos")]
+        if raw || r.path != self.file || fingerprint.is_none() || fingerprint != self.source_info {
+            self.raster = None;
         }
         let key = FrameKey::for_request(r, ctx, provider, fingerprint);
         if let Some(key) = key.as_ref()
@@ -416,19 +450,63 @@ impl Cache {
             return Ok(());
         }
         if !raw {
-            let decoded = decode::preview(&r.path)?;
+            #[cfg(target_os = "macos")]
+            let cached = self.raster.take();
+            #[cfg(not(target_os = "macos"))]
+            let cached = None;
+            let decoded = match cached {
+                Some(img) => img,
+                None => decode::preview(&r.path)?,
+            };
+            let limit = texture_limit(ctx);
+            #[cfg(target_os = "macos")]
+            let mut retain_source = |img: image::DynamicImage| {
+                if fingerprint.is_some() && img.as_bytes().len() <= mac_raster::CACHE_BYTES {
+                    self.file.clone_from(&r.path);
+                    self.source_info = fingerprint;
+                    self.raster = Some(img);
+                }
+            };
             if active.load(Ordering::Acquire) != r.id {
+                #[cfg(target_os = "macos")]
+                retain_source(decoded);
                 return Ok(());
             }
-            let img = render::adjust_rgb(decoded, &r.edit)?;
-            if active.load(Ordering::Acquire) == r.id {
-                let info = format!(
-                    "图像    {} × {}    独立 sRGB  {:+.2} EV",
-                    img.width(),
-                    img.height(),
+            let info = |w, h| {
+                format!(
+                    "图像    {w} × {h}    独立 sRGB  {:+.2} EV",
                     r.edit.effective().ev
-                );
-                let rendered = frame(&img, info, r.full_pixels, texture_limit(ctx));
+                )
+            };
+            #[cfg(target_os = "macos")]
+            let fast = if !r.full_pixels {
+                mac_raster::preview(&decoded, &r.edit, limit.min(2048))
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "macos"))]
+            let fast: Option<ColorImage> = None;
+            let rendered = if let Some(image) = fast {
+                let label = info(decoded.width(), decoded.height());
+                #[cfg(target_os = "macos")]
+                retain_source(decoded);
+                Frame {
+                    histogram: Box::new(crate::image_histogram(&image)),
+                    image: Arc::new(image),
+                    label,
+                    native: false,
+                }
+            } else {
+                if active.load(Ordering::Acquire) != r.id {
+                    return Ok(());
+                }
+                let img = render::adjust_rgb(decoded, &r.edit)?;
+                if active.load(Ordering::Acquire) != r.id {
+                    return Ok(());
+                }
+                frame(&img, info(img.width(), img.height()), r.full_pixels, limit)
+            };
+            if active.load(Ordering::Acquire) == r.id {
                 if let Some(key) = key {
                     self.ready.push_front((key, rendered.clone()));
                     self.ready.truncate(4);
@@ -590,6 +668,10 @@ impl Jobs {
                     continue;
                 }
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    #[cfg(target_os = "macos")]
+                    if let Some(frame) = mac_raster::interim(&path, texture_limit(&ctx)) {
+                        return Some(frame);
+                    }
                     let img = decode::preview(&path).ok()?;
                     if !needed() {
                         return None;
@@ -831,4 +913,60 @@ impl Jobs {
         let job = Delivery::Single(path, Box::new(edit), ext.to_owned(), edge, mode);
         let _ = self.export.send((job, progress));
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "release timing, synthetic 24 MP JPEG"]
+fn macos_raster_edit_latency() {
+    use std::time::Instant;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("曝光.jpg");
+    image::RgbImage::from_fn(6000, 4000, |x, y| {
+        image::Rgb([(x / 8) as u8, (y / 8) as u8, (x ^ y) as u8])
+    })
+    .save(&path)
+    .unwrap();
+    let ctx = Context::default();
+    let engines = Registry::default();
+    let mut cache = Cache::default();
+    let (tx, rx) = mpsc::channel();
+    let mut timings = Vec::new();
+    for id in 0..=11 {
+        let r = Request {
+            id,
+            path: path.clone(),
+            edit: Edits {
+                ev: id as f32 * 0.12,
+                ..Default::default()
+            },
+            embedded: false,
+            full_pixels: false,
+            mode: Mode::Independent,
+        };
+        let start = Instant::now();
+        cache
+            .display(&r, &tx, &ctx, &AtomicU64::new(id), &engines)
+            .unwrap();
+        let Event::Preview(got, frame, _, PreviewState::Ready) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        let elapsed = start.elapsed();
+        assert_eq!(got, id);
+        if id == 0 {
+            println!("first JPEG {elapsed:?}");
+        } else {
+            timings.push(elapsed);
+        }
+        if matches!(id, 0 | 1 | 11) {
+            let reference = render::adjust_rgb(decode::preview(&path).unwrap(), &r.edit).unwrap();
+            let want = to_color(&reference.thumbnail(2048, 2048));
+            assert!(frame.image.as_ref() == &want, "preview mismatch for {id}");
+        }
+    }
+    timings.sort();
+    println!(
+        "24 MP JPEG edit n=11 p50={:?} max={:?}",
+        timings[5], timings[10]
+    );
 }

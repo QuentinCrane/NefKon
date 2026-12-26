@@ -107,6 +107,7 @@ impl Workspace {
         if self.selected.as_ref() != Some(&task.path)
             || self.edits.get(&task.path).copied().unwrap_or_default() != task.edits
             || self.embedded
+            || self.mode == Mode::AlternateRequired
         {
             task.stale = true;
         }

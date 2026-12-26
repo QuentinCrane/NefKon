@@ -206,3 +206,42 @@ fn nikon_gallery_thumbnail_is_small_and_oriented() {
         assert_eq!(small.width() < small.height(), expected.0 < expected.1);
     }
 }
+
+/// Fetch the largest reduced-resolution JPEG without asking a system decoder
+/// to interpret the RAW. Only used while the actual development is pending.
+#[cfg(target_os = "macos")]
+pub fn embedded_jpeg(path: &Path) -> Option<(Vec<u8>, image::metadata::Orientation)> {
+    use rawler::{
+        formats::tiff::{GenericTiffReader, reader::TiffReader},
+        tags::{ExifTag, TiffCommonTag},
+    };
+    use std::io::{Read, Seek, SeekFrom};
+    let mut input = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let tiff = GenericTiffReader::new(&mut input, 0, 0, None, &[]).ok()?;
+    let tag = tiff
+        .root_ifd()
+        .get_entry(TiffCommonTag::Orientation)?
+        .get_u32(0)
+        .ok()??;
+    let orientation = image::metadata::Orientation::from_exif(tag.try_into().ok()?)?;
+    let (len, offset) = tiff
+        .find_ifds_with_filter(|dir| dir.get_new_sub_file_type() == Some(1))
+        .into_iter()
+        .filter_map(|dir| {
+            let read = |key| dir.get_entry(key)?.get_u32(0).ok().flatten();
+            Some((
+                read(ExifTag::JPEGInterchangeFormatLength)?,
+                read(ExifTag::JPEGInterchangeFormat)?,
+            ))
+        })
+        .max()?;
+    if !(3..=64 * 1024 * 1024).contains(&len)
+        || u64::from(offset) + u64::from(len) > input.get_ref().metadata().ok()?.len()
+    {
+        return None;
+    }
+    input.seek(SeekFrom::Start(offset.into())).ok()?;
+    let mut bytes = vec![0; len as usize];
+    input.read_exact(&mut bytes).ok()?;
+    Some((bytes, orientation))
+}

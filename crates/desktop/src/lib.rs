@@ -159,7 +159,7 @@ mod native {
 #[path = "macos.rs"]
 mod native;
 #[cfg(target_os = "macos")]
-pub use native::jpeg_thumbnail;
+pub use native::{embedded_preview, jpeg_thumbnail, photo_menu, raw_available, raw_rgb16};
 
 #[cfg(not(any(windows, target_os = "macos")))]
 mod native {

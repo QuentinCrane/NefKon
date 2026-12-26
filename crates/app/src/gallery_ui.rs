@@ -83,7 +83,12 @@ impl Workspace {
         let filtered = self.filter.active() && !self.files.is_empty();
         ui.add_space((ui.available_height() * 0.5 - 24.).max(0.));
         ui.vertical_centered(|ui| {
-            if filtered {
+            if cfg!(target_os = "macos") && self.status.starts_with("无法打开目录") {
+                ui.colored_label(ACCENT, &self.status);
+                if ui.button("选择其他文件夹…").clicked() {
+                    self.request_folder_picker(ui.ctx());
+                }
+            } else if filtered {
                 ui.label("没有符合当前筛选条件的照片。");
                 if ui.button("清除筛选并显示全部").clicked() {
                     self.clear_filters();

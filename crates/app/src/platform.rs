@@ -22,8 +22,7 @@ pub fn initial_size() -> [f32; 2] {
 pub fn start_folder() -> PathBuf {
     #[cfg(target_os = "macos")]
     if let Some(home) = std::env::home_dir() {
-        let pictures = home.join("Pictures");
-        return if pictures.is_dir() { pictures } else { home };
+        return home.join("Pictures");
     }
     if Path::new("samples").is_dir() {
         "samples".into()

@@ -10,6 +10,18 @@ pub(super) struct Browser {
     scan: Option<Scan>,
     opening: Option<Opening>,
     recursive: bool,
+    #[cfg(target_os = "macos")]
+    listing: Option<Listing>,
+}
+
+pub(super) type FolderContents = (PathBuf, Vec<PathBuf>, Option<PathBuf>);
+
+#[cfg(target_os = "macos")]
+struct Listing {
+    receiver: mpsc::Receiver<nefkon_core::Result<FolderContents>>,
+    started: std::time::Instant,
+    history: Option<bool>,
+    restore: Option<(Option<PathBuf>, HashSet<PathBuf>)>,
 }
 
 struct Opening {
@@ -133,6 +145,10 @@ impl Photos {
 
 impl Browser {
     pub(super) fn cancel(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.listing = None;
+        }
         self.opening = None;
         self.scan = None;
         self.recursive = false;
@@ -145,6 +161,10 @@ impl Browser {
         }
     }
     pub(super) fn opening(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.listing.is_some() {
+            return true;
+        }
         self.opening.is_some()
     }
 
@@ -159,6 +179,10 @@ impl Browser {
         focus: &Option<PathBuf>,
         marked: &HashSet<PathBuf>,
     ) {
+        #[cfg(target_os = "macos")]
+        if let Some(listing) = &mut self.listing {
+            listing.restore = Some((focus.clone(), marked.clone()));
+        }
         if let Some(task) = &mut self.opening {
             task.focus.clone_from(focus);
             task.marked.clone_from(marked);
@@ -180,7 +204,7 @@ impl Workspace {
         self.filter.clear();
         self.visible.clear();
         self.select(None);
-        if files.len() < 256 {
+        if files.is_empty() || (!cfg!(target_os = "macos") && files.len() < 256) {
             self.finish_open(Photos::read(files), focus);
             return;
         }
@@ -206,6 +230,8 @@ impl Workspace {
     }
 
     pub(super) fn poll_open(&mut self, ctx: &Context) {
+        #[cfg(target_os = "macos")]
+        self.poll_listing(ctx);
         let Some(task) = self.browser.opening.as_ref() else {
             return;
         };
@@ -238,7 +264,8 @@ impl Workspace {
         self.fixed_zoom_percent = zoom;
     }
 
-    fn browse_history(&mut self, forward: bool) {
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn browse_history(&mut self, forward: bool) {
         let destination = if forward {
             &self.browser.forward
         } else {
@@ -585,4 +612,137 @@ fn large_folder_open_is_cancellable_and_preserves_focus_filter_and_selection() {
     wait(&mut ws);
     assert_eq!(ws.filter.search, "25");
     assert_eq!(ws.marked, HashSet::from([focus.clone()]));
+}
+
+// An open() of a protected folder can wait indefinitely for a macOS privacy
+// prompt. Keep even the first stat and directory listing off the AppKit thread.
+#[cfg(target_os = "macos")]
+impl Workspace {
+    pub(super) fn list_directory(&mut self, dir: PathBuf, history: Option<bool>) {
+        let (tx, receiver) = mpsc::channel();
+        self.browser.opening = None;
+        self.browser.scan = None;
+        self.browser.listing = Some(Listing {
+            receiver,
+            history,
+            started: std::time::Instant::now(),
+            restore: None,
+        });
+        std::thread::spawn(move || {
+            let _ = tx.send(Self::scan_folder(dir));
+        });
+    }
+
+    pub(super) fn browse_history(&mut self, forward: bool) {
+        let stack = if forward {
+            &self.browser.forward
+        } else {
+            &self.browser.back
+        };
+        if let Some(path) = stack.last().cloned()
+            && self.flush()
+        {
+            self.list_directory(path, Some(forward));
+        }
+    }
+
+    fn poll_listing(&mut self, ctx: &Context) {
+        let Some(task) = &self.browser.listing else {
+            return;
+        };
+        let result = match task.receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Err("读取目录中断".into()),
+        };
+        let task = self.browser.listing.take().unwrap();
+        let (expanded, files, focus) = match result {
+            Ok(contents) => contents,
+            Err(err) => {
+                self.status = format!("无法打开目录，请检查路径和访问权限。{err}");
+                return;
+            }
+        };
+        // The previous folder stays usable while we wait. Never discard edits
+        // made during that time or advance history on a failed open.
+        if !self.flush() {
+            return;
+        }
+        if let Some(forward) = task.history {
+            self.browser.cancel();
+            if forward {
+                self.browser.forward.pop();
+                self.browser.back.push(self.current_dir.clone());
+            } else {
+                self.browser.back.pop();
+                self.browser.forward.push(self.current_dir.clone());
+            }
+        } else {
+            self.browser.visit(&self.current_dir, &expanded);
+        }
+        let view = self.current_view();
+        let zoom = self.fixed_zoom_percent;
+        let filter = self.filter.clone();
+        self.reset_folder(expanded);
+        self.open_records(files, focus);
+        if let Some((selected, marked)) = task.restore {
+            self.filter = filter;
+            self.browser.restore_after_open(&selected, &marked);
+        }
+        self.set_view(view);
+        self.fixed_zoom_percent = zoom;
+    }
+
+    pub(super) fn folder_wait_ui(&mut self, ctx: &Context) {
+        let Some(task) = &self.browser.listing else {
+            return;
+        };
+        if task.started.elapsed() < std::time::Duration::from_millis(500) {
+            return;
+        }
+        egui::TopBottomPanel::top("waiting_for_folder").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("正在读取文件夹。如果 macOS 提示访问权限，请先选择是否允许。");
+                if ui.button("取消打开").clicked() {
+                    self.browser.listing = None;
+                    self.status = "已取消打开文件夹".into();
+                }
+            });
+        });
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn stalled_directory_does_not_block_or_replace_a_later_selection() {
+    let ctx = Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::new(&ctx, dir.path().to_owned(), Mode::Independent, None);
+    let (tx, receiver) = mpsc::channel();
+    ws.browser.listing = Some(Listing {
+        receiver,
+        started: std::time::Instant::now() - std::time::Duration::from_secs(2),
+        history: None,
+        restore: None,
+    });
+    let _ = ctx.run(Default::default(), |ctx| {
+        ws.poll_open(ctx);
+        ws.folder_wait_ui(ctx);
+    });
+    assert!(ws.browser.opening());
+    ws.open(dir.path().to_owned());
+    assert!(
+        tx.send(Ok((PathBuf::from("obsolete"), vec![], None)))
+            .is_err()
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while ws.browser.opening() {
+        ws.poll_open(&ctx);
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(ws.current_dir, dir.path());
 }

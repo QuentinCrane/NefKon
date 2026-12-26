@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+#[cfg(target_os = "macos")]
+mod apple_raw;
 #[cfg(test)]
 mod benchmark;
 mod browser;
@@ -13,6 +15,8 @@ mod folder_tree;
 mod gallery_ui;
 mod jobs;
 mod lightroom;
+#[cfg(all(test, target_os = "macos"))]
+mod mac_tests;
 mod menu_style;
 mod menus;
 mod monitors;
@@ -61,11 +65,33 @@ fn main() -> eframe::Result {
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
+    #[cfg(target_os = "macos")]
+    let opts = {
+        let mut opts = opts;
+        // The default 8192 limit downsamples 8256-wide Nikon originals at 1:1.
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut opts.wgpu_options.wgpu_setup {
+            let default_descriptor = setup.device_descriptor.clone();
+            setup.device_descriptor = Arc::new(move |adapter| {
+                let mut desc = default_descriptor(adapter);
+                desc.required_limits.max_texture_dimension_2d =
+                    adapter.limits().max_texture_dimension_2d.min(16384);
+                desc
+            });
+        }
+        opts
+    };
     eframe::run_native(
         "NefKon   /   影像工作区",
         opts,
         Box::new(|cc| {
             let ctx = &cc.egui_ctx;
+            #[cfg(target_os = "macos")]
+            if let Some(state) = &cc.wgpu_render_state {
+                // The first viewer request can precede winit's first input event.
+                ctx.input_mut(|i| {
+                    i.max_texture_side = state.device.limits().max_texture_dimension_2d as usize
+                });
+            }
             ctx.set_theme(egui::ThemePreference::Dark);
             let mut fonts = egui::FontDefinitions::default();
             #[cfg(target_os = "macos")]
@@ -140,6 +166,8 @@ fn main() -> eframe::Result {
                     appearance = Appearance::Classic;
                 } else if arg == "--ui=studio" {
                     appearance = Appearance::Studio;
+                } else if cfg!(target_os = "macos") && arg == "--engine=core-image" {
+                    mode = Mode::AlternateRequired;
                 } else if arg == "--engine=auto" {
                     mode = Mode::Auto;
                 } else if arg == "--full-frame" {
@@ -229,8 +257,10 @@ fn main() -> eframe::Result {
             // Before the first input pass there is no previous viewport to rescale.
             ctx.options_mut(|o| o.zoom_factor = f32::from(workspace.ui_scale) / 100.);
             workspace.set_view(view);
-            if view == ViewMode::Single {
-                workspace.fixed_zoom_percent = startup_percent;
+            if view == ViewMode::Single
+                && let Some(pct) = startup_percent
+            {
+                workspace.source_zoom(pct);
             }
             workspace.startup_full = full;
             Ok({
@@ -1549,6 +1579,9 @@ fn name(path: &Path) -> String {
 
 impl Workspace {
     fn new(ctx: &Context, dir: PathBuf, mode: Mode, capture: Option<PathBuf>) -> Self {
+        #[cfg(target_os = "macos")]
+        let engines = apple_raw::registry();
+        #[cfg(not(target_os = "macos"))]
         let engines = Registry::default();
         let mut w = Self {
             jobs: Jobs::start(ctx, engines.clone()),
@@ -1734,10 +1767,24 @@ impl Workspace {
         };
         !self.save_error
     }
-    fn open(&mut self, mut dir: PathBuf) {
+    fn open(&mut self, dir: PathBuf) {
         if !self.flush() {
             return;
         }
+        #[cfg(target_os = "macos")]
+        self.list_directory(dir, None);
+        #[cfg(not(target_os = "macos"))]
+        match Self::scan_folder(dir) {
+            Ok((expanded, files, focus)) => {
+                self.browser.visit(&self.current_dir, &expanded);
+                self.reset_folder(expanded);
+                self.open_records(files, focus);
+            }
+            Err(e) => self.status = format!("无法打开目录   {e}"),
+        }
+    }
+
+    fn scan_folder(mut dir: PathBuf) -> nefkon_core::Result<browser::FolderContents> {
         let mut file = None;
         if dir.is_file() {
             file = dir.file_name().map(|n| n.to_owned());
@@ -1748,31 +1795,30 @@ impl Workspace {
         } else {
             std::env::current_dir().unwrap_or_default().join(dir)
         };
-        match catalog::scan(&expanded) {
-            Ok(files) => {
-                self.browser.visit(&self.current_dir, &expanded);
-                self.culling = None;
-                self.files.clear();
-                self.active_album = None;
-                self.marked.clear();
-                self.edits.clear();
-                self.history.clear();
-                self.snapshots.clear();
-                self.save_error = false;
-                self.thumbs.clear();
-                self.reference = None;
-                self.compare_view = None;
-                self.dir = expanded.display().to_string();
-                self.current_dir = expanded.clone();
-                self.tree.select(&expanded);
-                self.status.clear();
-                self.canvas = None;
-                self.info.clear();
-                self.histogram = [[0; 256]; 3];
-                self.open_records(files, file.map(|n| expanded.join(n)));
-            }
-            Err(e) => self.status = format!("无法打开目录   {e}"),
-        }
+        let files = catalog::scan(&expanded)?;
+        let focus = file.map(|n| expanded.join(n));
+        Ok((expanded, files, focus))
+    }
+
+    fn reset_folder(&mut self, expanded: PathBuf) {
+        self.culling = None;
+        self.files.clear();
+        self.active_album = None;
+        self.marked.clear();
+        self.edits.clear();
+        self.history.clear();
+        self.snapshots.clear();
+        self.save_error = false;
+        self.thumbs.clear();
+        self.reference = None;
+        self.compare_view = None;
+        self.dir = expanded.display().to_string();
+        self.current_dir = expanded.clone();
+        self.tree.select(&expanded);
+        self.status.clear();
+        self.canvas = None;
+        self.info.clear();
+        self.histogram = [[0; 256]; 3];
     }
 
     fn refresh(&mut self) {
@@ -1814,7 +1860,14 @@ impl Workspace {
     fn select(&mut self, path: Option<PathBuf>) {
         self.reveal_selected = true;
         self.gallery_ui.align_page = false;
-        self.zoom_anchor = None;
+        self.zoom_anchor = (cfg!(target_os = "macos")
+            && self.native_zoom
+            && self.selected.is_none()
+            && path.is_some())
+        .then_some(ZoomAnchor {
+            photo: Vec2::splat(0.5),
+            viewport: Vec2::splat(0.5),
+        });
         self.shift_restore = None;
         self.fixed_zoom_percent = None;
         self.shown_percent = None;
@@ -1948,6 +2001,10 @@ impl Workspace {
                     if cfg!(target_os = "macos")
                         && self.compare_view.is_none()
                         && let Some(texture) = &mut self.canvas
+                        && self
+                            .reference
+                            .as_ref()
+                            .is_none_or(|(_, pinned)| pinned.id() != texture.id())
                         && texture.size() == img.size
                     {
                         texture.set_partial([0, 0], img, options);
@@ -1963,7 +2020,29 @@ impl Workspace {
                 Event::Failed(id, err) if id == self.id => {
                     self.zoom_anchor = None;
                     self.preview_state = PreviewState::Failed;
-                    self.info = format!("{}   载入失败  {err}", self.info)
+                    let reason = if err.contains("HighEfficency") || err.contains("HighEfficiency")
+                    {
+                        "独立引擎暂不支持此 NEF 的高效率压缩格式"
+                    } else if self.mode == Mode::AlternateRequired
+                        && self
+                            .selected
+                            .as_ref()
+                            .and_then(|p| self.edits.get(p))
+                            .is_some_and(|e| e.camera_fit.is_some())
+                    {
+                        "此照片使用了机内观感估算，请切回独立显影或先移除估算"
+                    } else if err.contains("No decoder found") {
+                        "无法识别此照片，请检查文件是否完整或格式是否受支持"
+                    } else {
+                        &err
+                    };
+                    let preview = if self.canvas.is_some() && self.info.starts_with("NEF 内嵌预览")
+                    {
+                        "NEF 内嵌预览 · "
+                    } else {
+                        ""
+                    };
+                    self.info = format!("{preview}载入失败  {reason}");
                 }
                 Event::Comparison(id, result) => {
                     if let Some(run) = self.slide_run.as_mut()
@@ -2950,8 +3029,14 @@ impl Workspace {
                     < if components::studio(ctx) { 78. } else { 116. }
                 {
                     "…"
+                } else if self.preview_state == PreviewState::Failed {
+                    "载入失败"
                 } else if self.embedded && self.selected.as_deref().is_some_and(decode::is_raw) {
                     "内嵌预览"
+                } else if self.mode == Mode::AlternateRequired
+                    && self.selected.as_deref().is_some_and(decode::is_raw)
+                {
+                    self.engines.alternate_id().unwrap_or("外部引擎")
                 } else {
                     "独立 sRGB"
                 };
@@ -3118,7 +3203,9 @@ impl Workspace {
         self.thumb_size = p.thumb_size;
         self.ui_scale = p.ui_scale_percent;
         self.favorites = p.favorites;
-        let mode = if force_auto || p.automatic_engine {
+        let mode = if self.mode == Mode::AlternateRequired {
+            Mode::AlternateRequired
+        } else if force_auto || p.automatic_engine {
             Mode::Auto
         } else {
             Mode::Independent
@@ -3419,7 +3506,13 @@ impl Workspace {
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        if self.selected.is_some() {
+                        if self
+                            .selected
+                            .as_deref()
+                            .is_some_and(|path| self.thumbs.failed(path))
+                        {
+                            "无法读取缩略图"
+                        } else if self.selected.is_some() {
                             "正在读取缩略图…"
                         } else {
                             "未选择照片"
@@ -3943,7 +4036,12 @@ impl Workspace {
                 let width = (ui.available_width() - 105.).max(20.);
                 ui.scope(|ui| {
                     ui.set_max_width(width);
-                    let label = if self.native_zoom && self.canvas_native {
+                    let label = if self.mode == Mode::AlternateRequired
+                        && !self.embedded
+                        && self.selected.as_deref().is_some_and(decode::is_raw)
+                    {
+                        self.engines.alternate_id().unwrap_or("外部引擎")
+                    } else if self.native_zoom && self.canvas_native {
                         "原尺寸纹理 · 独立"
                     } else if self.selected.as_ref().is_some_and(|p| decode::is_raw(p)) {
                         "RAW · 独立 sRGB"
@@ -5537,7 +5635,7 @@ impl Workspace {
                             .selected_text(if empty { "" } else { match self.mode {
                                 Mode::Independent => "NefKon 独立显影",
                                 Mode::Auto => "自动选择（当前 Rust）",
-                                Mode::AlternateRequired => "外部引擎",
+                                Mode::AlternateRequired => self.engines.alternate_id().unwrap_or("外部引擎"),
                             }})
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(
@@ -5554,7 +5652,7 @@ impl Workspace {
                                     ui.selectable_value(
                                         &mut self.mode,
                                         Mode::AlternateRequired,
-                                        "已授权外部引擎",
+                                        self.engines.alternate_id().unwrap_or("已授权外部引擎"),
                                     );
                                 });
                             });
@@ -6143,7 +6241,13 @@ impl Workspace {
                 let Some(path) = selection.as_ref() else { return; };
                 if !compact { components::heading(ui,"相机和镜头校正",&[Module::Lens,Module::Negative]); }
                 lightroom::group(ui,compact,Module::Lens,"相机校正 / 镜头校正",|ui| {
-                        if raw {self.camera_tool.controls(ui,path,&mut edit,self.embedded);}
+                        if raw {
+                            let apple = self.mode == Mode::AlternateRequired;
+                            if apple {ui.weak("机内观感估算仅适用于独立显影。");}
+                            if !apple || edit.camera_fit.is_some(){
+                                self.camera_tool.controls(ui,path,&mut edit,self.embedded || apple);
+                            }
+                        }
                         nx_slider(ui,"独立畸变校正","独立畸变校正",&mut edit.distortion,-100.,100.,100.,1.);
                         nx_slider(ui,"独立暗角校正","独立暗角校正",&mut edit.vignette,-100.,100.,100.,1.);
                         if ui.button("恢复独立镜头校正").clicked(){edit.distortion=0.;edit.vignette=0.;}
@@ -6330,6 +6434,14 @@ fn alt_pressed(input: &egui::InputState, key: Key) -> bool {
 }
 
 impl eframe::App for Workspace {
+    #[cfg(target_os = "macos")]
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // AppKit termination (e.g. from the Dock) need not deliver a window
+        // close event. Flush edits made inside the last autosave interval.
+        if !self.flush() {
+            eprintln!("{}", self.status);
+        }
+    }
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         if std::mem::take(&mut self.choose_folder) {
             #[cfg(any(windows, target_os = "macos"))]
@@ -6351,6 +6463,8 @@ impl eframe::App for Workspace {
         self.tick_exports(ctx);
         self.poll_camera(ctx);
         self.poll_open(ctx);
+        #[cfg(target_os = "macos")]
+        self.folder_wait_ui(ctx);
         self.poll_subfolders();
         if self.capture.is_some() && self.capture_sent {
             let shot = ctx.input(|i| {
@@ -6390,6 +6504,27 @@ impl eframe::App for Workspace {
             && !self.preference_dialog
             && !self.export_dialog
             && !self.utility.dialog_open();
+        #[cfg(target_os = "macos")]
+        let (copy_photo, paste_photo) = {
+            let eligible = shortcuts && self.selected.is_some();
+            let (copy, paste) = nefkon_desktop::photo_menu(
+                "NefKon   /   影像工作区",
+                eligible,
+                eligible && self.clipboard.is_some(),
+            );
+            // Non-menu events (including accessibility keyboard input) can
+            // arrive as clipboard events instead of key presses.
+            ctx.input(|i| {
+                let shifted = i.modifiers.command && i.modifiers.shift && !i.modifiers.alt;
+                (
+                    copy || (shifted && i.events.iter().any(|e| matches!(e, egui::Event::Copy))),
+                    paste
+                        || (shifted && i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))),
+                )
+            })
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (copy_photo, paste_photo) = (false, false);
         if shortcuts
             && ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::S)
@@ -6498,15 +6633,19 @@ impl eframe::App for Workspace {
             if ctx.input(|i| i.key_pressed(Key::F2)) {
                 self.rename_current();
             }
-            if ctx.input_mut(|i| {
-                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::C)
-            }) && let Some(p) = &self.selected
+            if (copy_photo
+                || ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::C)
+                }))
+                && let Some(p) = &self.selected
             {
                 self.clipboard = self.edits.get(p).copied().map(|e| e.appearance());
             }
-            if ctx.input_mut(|i| {
-                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::V)
-            }) && self.selected.is_some()
+            if (paste_photo
+                || ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::V)
+                }))
+                && self.selected.is_some()
             {
                 self.paste_adjustments(ctx);
             }
@@ -7261,6 +7400,29 @@ impl eframe::App for Workspace {
                         }
                     });
                 } else if let Some(tex) = self.canvas.clone() {
+                    if self.preview_state == PreviewState::Failed {
+                        let message = if self.info.starts_with("NEF 内嵌预览") {
+                            "RAW 显影失败，当前仅显示内嵌预览"
+                        } else {
+                            "载入失败，当前显示上一次成功的预览"
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(ACCENT, message).on_hover_text(&self.info);
+                            #[cfg(target_os = "macos")]
+                            if self.mode != Mode::AlternateRequired
+                                && self.engines.alternate_id().is_some()
+                                && self.selected.as_deref().is_some_and(decode::is_raw)
+                                && ui
+                                    .button("切换到 Core Image")
+                                    .on_hover_text("本次会话的 RAW 预览和导出将改用 macOS 显影")
+                                    .clicked()
+                            {
+                                self.mode = Mode::AlternateRequired;
+                                self.canvas = None;
+                                self.request();
+                            }
+                        });
+                    }
                     let available = ui.available_size();
                     let size: Vec2 = tex.size_vec2();
                     let source = self.original_display_size();
@@ -7304,6 +7466,20 @@ impl eframe::App for Workspace {
                         && !egui::Popup::is_any_open(ctx)
                     {
                         let dy = ui.input_mut(|i| {
+                            // Precise two-finger scrolling pans a zoomed photo.
+                            // A physical wheel continues to control magnification.
+                            #[cfg(target_os = "macos")]
+                            if i.events.iter().any(|e| {
+                                matches!(
+                                    e,
+                                    egui::Event::MouseWheel {
+                                        unit: egui::MouseWheelUnit::Point,
+                                        ..
+                                    }
+                                )
+                            }) {
+                                return 0.;
+                            }
                             if i.modifiers.is_none() && i.raw_scroll_delta.y != 0. {
                                 let dy = i.raw_scroll_delta.y;
                                 i.smooth_scroll_delta.y = 0.;
@@ -7324,7 +7500,8 @@ impl eframe::App for Workspace {
                         self.zoom = factor;
                     }
                     let mut area = egui::ScrollArea::both();
-                    if self.native_zoom
+                    if (self.native_zoom
+                        || (cfg!(target_os = "macos") && self.fixed_zoom_percent.is_some()))
                         && source.is_some()
                         && let Some(anchor) = self.zoom_anchor
                     {
@@ -7376,6 +7553,27 @@ impl eframe::App for Workspace {
                                     viewport: (pt - viewport.min)
                                         / viewport.size().max(Vec2::splat(1.)),
                                 };
+                                #[cfg(target_os = "macos")]
+                                if !egui::Popup::is_any_open(ctx) && !shift {
+                                    let pinch = ui.input(|i| {
+                                        i.events
+                                            .iter()
+                                            .filter_map(|e| match e {
+                                                egui::Event::Zoom(f)
+                                                    if f.is_finite() && *f > 0. =>
+                                                {
+                                                    Some(*f)
+                                                }
+                                                _ => None,
+                                            })
+                                            .product::<f32>()
+                                    });
+                                    if pinch != 1. {
+                                        self.adjust_zoom(pinch.clamp(0.25, 4.));
+                                        self.zoom_anchor = Some(anchor);
+                                        ctx.request_repaint();
+                                    }
+                                }
                                 if shift && !self.native_zoom && self.shift_restore.is_none() {
                                     self.shift_restore = Some((self.fixed_zoom_percent, self.zoom));
                                     self.zoom_anchor = Some(anchor);
@@ -7558,7 +7756,10 @@ impl eframe::App for Workspace {
                 }
             }
         }
-        if self.startup_full && self.canvas.is_some() && self.comparison_ready() {
+        if self.startup_full
+            && (self.canvas.is_some() || self.preview_state == PreviewState::Failed)
+            && self.comparison_ready()
+        {
             self.startup_full = false;
             self.toggle_full_frame(ctx);
             self.capture_last = std::time::Instant::now();
@@ -7580,6 +7781,9 @@ impl eframe::App for Workspace {
                 || self.capture_last.elapsed() > std::time::Duration::from_secs(3))
             && self.capture_attempts < 6
             && (empty_ready
+                || (self.preview_state == PreviewState::Failed
+                    && self.comparison_ready()
+                    && self.capture_last.elapsed() > std::time::Duration::from_secs(1))
                 || (self.canvas.is_some()
                     && self.comparison_ready()
                     && (self.thumbs.viewport_ready(&self.visible)
@@ -7597,8 +7801,15 @@ impl eframe::App for Workspace {
             self.capture_last = std::time::Instant::now();
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        } else if self.capture.is_some() && self.capture_attempts < 6 {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        } else if self.capture.is_some() {
+            if self.capture_exit && self.capture_last.elapsed() > std::time::Duration::from_secs(30)
+            {
+                eprintln!("截图超时：{}", self.info);
+                self.capture = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if self.capture_attempts < 6 || self.capture_exit {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
         }
     }
 }

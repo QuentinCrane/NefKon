@@ -63,7 +63,9 @@ impl Workspace {
         }
         let next = ctx.input_mut(|i| {
             let ctrl = egui::Modifiers::COMMAND;
-            if (i.modifiers.shift || self.selected.is_none()) && i.consume_key(ctrl, Key::Num0) {
+            if i.consume_key(ctrl | egui::Modifiers::SHIFT, Key::Num0)
+                || (self.selected.is_none() && i.consume_key(ctrl, Key::Num0))
+            {
                 Some(100)
             } else if i.consume_key(ctrl, Key::Plus) || i.consume_key(ctrl, Key::Equals) {
                 Some(step(self.ui_scale, true))

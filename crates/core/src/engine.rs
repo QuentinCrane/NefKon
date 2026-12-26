@@ -30,6 +30,10 @@ pub trait Prepared: Send {
 }
 pub trait Provider: Send + Sync + std::panic::RefUnwindSafe {
     fn id(&self) -> &'static str;
+    /// Manual-only providers must not change existing automatic export queues.
+    fn automatic(&self) -> bool {
+        true
+    }
     /// A provider must return false for an unsupported format or adjustment;
     /// a failure preparing/rendering supported data is an error, not a fallback.
     fn supports(&self, path: &Path, edits: &Edits) -> bool;
@@ -202,7 +206,10 @@ impl Registry {
         let mut fallback = None;
         if mode != Mode::Independent {
             match &self.alternate {
-                Some(alt) if alt.supports(p, e) => {
+                Some(alt)
+                    if (mode == Mode::AlternateRequired || alt.automatic())
+                        && alt.supports(p, e) =>
+                {
                     return Ok(Selection {
                         source: Source {
                             provider: alt.id(),
@@ -211,6 +218,9 @@ impl Registry {
                         provider: alt.as_ref(),
                         native: None,
                     });
+                }
+                Some(alt) if mode == Mode::Auto && !alt.automatic() => {
+                    fallback = Some("manual provider only")
                 }
                 Some(_) => fallback = Some("alternate does not support this input or edit"),
                 None => fallback = Some("no alternate provider registered"),
