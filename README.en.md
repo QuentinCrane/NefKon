@@ -4,7 +4,7 @@
 
 [简体中文](README.md) · English
 
-> **macOS development branch** · Run `./scripts/package-macos.sh` on a Mac and open the native `.pkg` in `artifacts/` to install, or run `NefKon.app` directly. See the [macOS build guide and benchmark](docs/MACOS.md). The preview and camera results below describe the Windows build.
+> **macOS development branch** · Run `./scripts/package-macos.sh` on a Mac and open the native `.pkg` in `artifacts/` to install, or run `NefKon.app` directly. See the [macOS build guide and benchmark](docs/macos/README.md). The preview and camera results below describe the Windows build.
 
 [Documentation index (中文)](docs/README.md)
 
@@ -43,7 +43,7 @@ NefKon stores edits in a separate `NefKon Edits` folder alongside your photos. I
 
 ## Further reading
 
-The [user guide](docs/GUIDE.md), [Windows setup notes](docs/WINDOWS.md) and [preview limitations](docs/PREVIEW.md) are in Chinese. You can [report an issue](https://github.com/QuentinCrane/NefKon/issues) on GitHub.
+The [user guide](docs/GUIDE.md), [Windows setup notes](docs/windows/README.md) and [preview limitations](docs/PREVIEW.md) are in Chinese. You can [report an issue](https://github.com/QuentinCrane/NefKon/issues) on GitHub.
 
 The cover and demo kingfisher images are AI-generated. The screenshot shows JPEG browsing. RAW tests use separate camera samples.
 

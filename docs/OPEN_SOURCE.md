@@ -8,7 +8,7 @@
 
 ## 1. 工作区核心开源依赖
 
-完整的 270+ 传递依赖许可声明由 `scripts/collect-notices.ps1` 自动汇总并随包附带于 `ThirdPartyNotices.txt`。以下为关键直接依赖：
+完整的 270+ 传递依赖许可声明由 `scripts/windows/collect-notices.ps1` 自动汇总并随包附带于 `ThirdPartyNotices.txt`。以下为关键直接依赖：
 
 | 组件 | 作用 | 许可与工程注意事项 |
 | --- | --- | --- |

@@ -11,7 +11,7 @@
 
 ## 1. 严格兼容性验收统计
 
-依据机器可读台账 [PARITY_MATRIX.csv](PARITY_MATRIX.csv)（可通过 `.\scripts\check-parity.ps1` 实时核验）：
+依据机器可读台账 [PARITY_MATRIX.csv](PARITY_MATRIX.csv)（可通过 `.\scripts\windows\check-parity.ps1` 实时核验）：
 
 | 验收状态 | 数量 | 说明 |
 | --- | ---: | --- |

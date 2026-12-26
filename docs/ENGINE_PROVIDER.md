@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [机内观感估算](CAMERA_FIT.md) · [开发路线图](PLAN.md)
 
-NefKon 的桌面程序（`nefkon`）与无界面命令行工具（`nefkon-lab`）共享同一套 Rust 显影注册、选择与执行管线。默认使用独立的 Rust 显影引擎。macOS 12 及以上的桌面程序还注册了系统 Core Image，用户可在[显影菜单](MACOS.md)手动选择。命令行工具保持独立显影。
+NefKon 的桌面程序（`nefkon`）与无界面命令行工具（`nefkon-lab`）共享同一套 Rust 显影注册、选择与执行管线。默认使用独立的 Rust 显影引擎。macOS 12 及以上的桌面程序还注册了系统 Core Image，用户可在[显影菜单](macos/README.md)手动选择。命令行工具保持独立显影。
 
 ---
 
@@ -51,8 +51,8 @@ NefKon 的源代码、二进制构建及运行环境**不包含任何尼康官�
 
 ```powershell
 # 独立引擎契约检查
-.\scripts\check-engines.ps1
+.\scripts\windows\check-engines.ps1
 
 # 附带本机合法导出的 NX Studio 0 EV / +1 EV 参考 TIFF 进行严格比对（目前按预期失败）
-.\scripts\check-engines.ps1 -ReferenceRoot 'D:\测试\工坊参考'
+.\scripts\windows\check-engines.ps1 -ReferenceRoot 'D:\测试\工坊参考'
 ```

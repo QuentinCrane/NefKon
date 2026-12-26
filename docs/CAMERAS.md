@@ -63,10 +63,10 @@ NefKon 目前可浏览并列出 **NEF、NRW、JPEG、TIFF 与 PNG**。由于不�
 2. **批量探测与独立显影**：
    ```powershell
    # 仅探测解码路径（生成本地 CSV，失败项也会保留记录）
-   .\scripts\check-camera-samples.ps1 -Source 'D:\样片'
+   .\scripts\windows\check-camera-samples.ps1 -Source 'D:\样片'
 
    # 追加 -Render 输出两份 0 EV 与一份 +1 EV 全尺寸 RGB16 TIFF（每张约需 3 倍成片磁盘空间）
-   .\scripts\check-camera-samples.ps1 -Source 'D:\样片' -Render
+   .\scripts\windows\check-camera-samples.ps1 -Source 'D:\样片' -Render
    ```
 3. **可选的原厂参照对照**：在同一份原片副本上用 NX Studio 分别按 `0 EV`、`+1 EV` 导出全尺寸 16 位 RGB TIFF，记录 ICC、方向、压缩和软件版本，再使用命令行工具诊断与比对：
    ```powershell

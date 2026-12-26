@@ -71,11 +71,11 @@
 .\target\release\nefkon-lab.exe estimate-camera .\samples\DSC_4301.NEF
 
 # 本地 Z30 桌面端与样片回归
-.\scripts\check-camera-fit.ps1 -AllSamples
+.\scripts\windows\check-camera-fit.ps1 -AllSamples
 
 # 与 NX Studio 双曝光参考 TIFF 对照（附加 -Formal 要求逐像素与 ICC 零差异，当前按预期失败）
-.\scripts\check-camera-reference.ps1 -ReferenceRoot 'D:\测试\工坊'
+.\scripts\windows\check-camera-reference.ps1 -ReferenceRoot 'D:\测试\工坊'
 
 # 批量复测公开样片目录（遇到不支持的高效率压缩 NEF 时返回非零并记录失败）
-.\scripts\check-camera-samples.ps1 -Source 'D:\测试\公开样片' -EstimateCamera
+.\scripts\windows\check-camera-samples.ps1 -Source 'D:\测试\公开样片' -EstimateCamera
 ```

@@ -88,7 +88,7 @@ NefKon 会在设置目录记录上次一致时的约定值、原片 SHA-256 以�
 ### 选片（星级与九色标签）往返
 - 使用 Z30 NEF 副本在 NX Studio 中分别生成 9 种颜色、双项清空、仅五星、仅 8 号标签共 **12 份**旁文件，NefKon 生成的完整旁文件与原厂输出逐字节对比 **SHA-256 全部一致**（另有单元测试覆盖 60 种组合）。
 - 在 NX Studio 打开 NefKon 写入的副本，缩略图与底栏正确显示「五星 + 粉红 9 号」；在工坊中按 `Ctrl+2` 改为两星并保存后，重启 NefKon 自动读入两星，同时保留粉红标签与本地曝光/饱和度设置。
-- 回归脚本见 [check-selection-sync.ps1](../scripts/check-selection-sync.ps1)。
+- 回归脚本见 [check-selection-sync.ps1](../scripts/windows/check-selection-sync.ps1)。
 
 ### 曝光往返
 | 步骤 | 实测结果 |
@@ -99,7 +99,7 @@ NefKon 会在设置目录记录上次一致时的约定值、原片 SHA-256 以�
 | 4. NefKon 自动模式重启读回并改为 `+0.25 EV` | 读入 `+0.75 EV`，保留本地四星/9 号标签/饱和度，写回 `+0.25 EV` |
 | 5. 重启 NX Studio 新进程打开新副本 | 正确显示 `+0.25 EV` 且曝光仍可继续编辑，原片与记录哈希无意外变化 |
 
-- 桌面回归脚本见 [check-exposure-sync.ps1](../scripts/check-exposure-sync.ps1)（传入 `-ReturnedSidecar` 可使用真实工坊回传文件验证）。
+- 桌面回归脚本见 [check-exposure-sync.ps1](../scripts/windows/check-exposure-sync.ps1)（传入 `-ReturnedSidecar` 可使用真实工坊回传文件验证）。
 - 如需通过命令行单独生成曝光交换实验副本（仅新建副本目录，不建立同步关联）：
 
 ```powershell

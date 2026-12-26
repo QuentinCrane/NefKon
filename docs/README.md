@@ -1,15 +1,15 @@
 # NefKon 文档导航
 
-[项目首页](../README.md) · [macOS 性能实测](MACOS.md#性能与验证) · [复测步骤](MACOS.md#复测)
+[项目首页](../README.md) · [macOS 性能实测](macos/README.md#性能与验证) · [复测步骤](macos/README.md#复测)
 
 ## 平台与构建
 
-- [NefKon macOS 开发版](MACOS.md)
+- [NefKon macOS 开发版](macos/README.md)
 - [构建、调试与测试指南](DEVELOPMENT.md)
-- [Windows 安装、升级与打包指南](WINDOWS.md)
-- [NefKon 安卓平板版实施计划](ANDROID_TABLET.md)
-- [NefKon 安卓平板版技术栈决策](ANDROID_STACK.md)
-- [NefKon 平板端触摸与性能验收](ANDROID_TOUCH_PERFORMANCE.md)
+- [Windows 安装、升级与打包指南](windows/README.md)
+- [NefKon 安卓平板版实施计划](android/ANDROID_TABLET.md)
+- [NefKon 安卓平板版技术栈决策](android/ANDROID_STACK.md)
+- [NefKon 平板端触摸与性能验收](android/ANDROID_TOUCH_PERFORMANCE.md)
 
 ## 使用与交付
 
