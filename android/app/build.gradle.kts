@@ -16,8 +16,18 @@ val nativeBuild = tasks.register<Exec>("buildNative") {
         rootProject.file("../crates/android-bridge"))
     outputs.dir(jniOutput)
 }
-tasks.named("preBuild") { dependsOn(nativeBuild) }
+val notices = layout.buildDirectory.dir("generated/notices")
+val collectNotices = tasks.register<Exec>("collectNotices") {
+    val script = rootProject.file("../scripts/collect-notices.ps1")
+    val folder = notices.get().asFile
+    inputs.files(rootProject.file("../Cargo.lock"),script)
+    outputs.dir(folder)
+    doFirst { folder.mkdirs() }
+    commandLine("pwsh","-NoProfile","-File",script,"-Android","-Output",folder.resolve("ThirdPartyNotices.txt"))
+}
+tasks.named("preBuild") { dependsOn(nativeBuild,collectNotices) }
 android {
+    sourceSets.getByName("main").assets.srcDir(notices.get().asFile)
     sourceSets.getByName("main").jniLibs.srcDir(jniOutput.get().asFile)
     namespace = "io.github.quentincrane.nefkon"
     compileSdk { version = release(37) { minorApiLevel = 1 } }
@@ -27,8 +37,8 @@ android {
         minSdk = 30
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0-alpha01"
+        versionCode = 2
+        versionName = "1.0.0"
     }
     buildFeatures { compose = true }
     if (credentials.isFile) {

@@ -1,17 +1,35 @@
 #Requires -Version 7.2
-param([Parameter(Mandatory)][string]$Output)
+param([Parameter(Mandatory)][string]$Output,[switch]$Android)
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot -Parent
-$json=cargo metadata --manifest-path (Join-Path $root 'Cargo.toml') --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc
+$platform=if($Android){'aarch64-linux-android'}else{'x86_64-pc-windows-msvc'}
+$json=cargo metadata --manifest-path (Join-Path $root 'Cargo.toml') --format-version 1 --locked --filter-platform $platform
 if($LASTEXITCODE){throw 'Cargo metadata failed'}
-$packages=($json|ConvertFrom-Json -AsHashtable).packages | Where-Object source | Sort-Object { $_.name }, { $_.version }
+$metadata=$json|ConvertFrom-Json -AsHashtable
+$packages=$metadata.packages | Where-Object source | Sort-Object { $_.name }, { $_.version }
+if($Android){
+ $nodes=@{}
+ foreach($node in $metadata.resolve.nodes){$nodes[$node.id]=$node.dependencies}
+ $seen=@{}
+ function Add-NefKonDependency([string]$Id){
+  if($seen[$Id]){return}
+  $seen[$Id]=$true
+  foreach($dep in $nodes[$Id]){Add-NefKonDependency $dep}
+ }
+ Add-NefKonDependency ($metadata.packages | Where-Object name -eq 'nefkon-android').id
+ $packages=$packages | Where-Object {$seen[$_.id]}
+}
 $licenses=[ordered]@{}
 $out=[Text.StringBuilder]::new()
-[void]$out.AppendLine("NefKon Preview | Third-party notices | Windows x64")
+if($Android){
+ [void]$out.AppendLine("NefKon Android | Rust third-party notices")
+}else{
+ [void]$out.AppendLine("NefKon Preview | Third-party notices | Windows x64")
+}
 [void]$out.AppendLine("This inventory includes build dependencies. NefKon's own license is undecided.")
 [void]$out.AppendLine("Sources: https://crates.io/crates/<name>/<version> and Cargo.lock in the matching source tree.")
 [void]$out.AppendLine("The RAW decoder rawler is licensed under LGPL-2.1. See its full license below.")
-[void]$out.AppendLine("This local preview has not been cleared for redistribution. Check source and relinking requirements before distribution.")
+if(!$Android){[void]$out.AppendLine("This local preview has not been cleared for redistribution. Check source and relinking requirements before distribution.")}
 foreach($p in $packages){
  $dir=Split-Path $p.manifest_path
  [void]$out.AppendLine("$($p.name) $($p.version) | $($p.license) | $($p.repository)")

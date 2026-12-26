@@ -1,6 +1,6 @@
 # NefKon 安卓平板版实施计划
 
-**[Alpha 1](../android/README.md) 已进入原型验证，以下为完整路线图。** Windows 版继续按[原路线图](PLAN.md)推进。平板首版面向尼康外拍后的离线选片、基础试调与 JPEG 交付。先以 Z 30 的 14 位 NEF 和配对 JPEG 验证，其他机型按[样片矩阵](CAMERAS.md)逐项扩展。所有安卓性能目标均待真机验证。
+**[Android 1.0.0 使用与验证范围](../android/README.md)已单独记录。以下为完整路线图，包含后续目标。** Windows 版继续按[原路线图](PLAN.md)推进。平板首版面向尼康外拍后的离线选片、基础试调与 JPEG 交付。先以 Z 30 的 14 位 NEF 和配对 JPEG 验证，其他机型按[样片矩阵](CAMERAS.md)逐项扩展。所有安卓性能目标均待真机验证。
 
 [技术栈与版本基线](ANDROID_STACK.md) · [触摸手势、性能预算和验收表](ANDROID_TOUCH_PERFORMANCE.md) · [原型顺序](#5-按什么顺序开工)
 
