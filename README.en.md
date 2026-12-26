@@ -4,6 +4,10 @@
 
 [简体中文](README.md) · English
 
+> **macOS developer preview (Apple Silicon)** · [Download the PKG installer](artifacts/NefKon-0.1.0-preview.17-arm64.pkg) · [Download the app ZIP](artifacts/NefKon-0.1.0-preview.17-arm64.app.zip). This local development build is ad-hoc signed and not notarized. See the [macOS download, build guide and benchmark](docs/macos/README.md). The preview and camera results below describe the Windows build.
+
+[Documentation index (中文)](docs/README.md)
+
 NefKon is a local RAW photo editor and culling tool for Windows, built with Rust. If you use Nikon NX Studio, try NefKon for the part of your workflow where you compare a burst, adjust exposure and decide which frames to keep.
 
 **Windows x64 preview.** The full workflow has been tested primarily with Nikon Z 30 NEF files. Check the [camera sample report](docs/CAMERAS.md) for NEF and NRW decoding results, including failed samples. NefKon develops RAW files independently, so color and tone can differ substantially from NX Studio. Start with copies of your photos and sidecars.
@@ -39,7 +43,7 @@ NefKon stores edits in a separate `NefKon Edits` folder alongside your photos. I
 
 ## Further reading
 
-The [user guide](docs/GUIDE.md), [Windows setup notes](docs/WINDOWS.md) and [preview limitations](docs/PREVIEW.md) are in Chinese. You can [report an issue](https://github.com/QuentinCrane/NefKon/issues) on GitHub.
+The [user guide](docs/GUIDE.md), [Windows setup notes](docs/windows/README.md) and [preview limitations](docs/PREVIEW.md) are in Chinese. You can [report an issue](https://github.com/QuentinCrane/NefKon/issues) on GitHub.
 
 The cover and demo kingfisher images are AI-generated. The screenshot shows JPEG browsing. RAW tests use separate camera samples.
 

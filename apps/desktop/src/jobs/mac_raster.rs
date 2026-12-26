@@ -1,0 +1,316 @@
+//! Exact fitted previews for large sRGB rasters. The lookup runs before
+//! averaging, so clipped highlights and shadow detail match a full render.
+use super::*;
+use eframe::egui::Color32;
+use image::DynamicImage;
+use rayon::prelude::*;
+
+pub(super) const CACHE_BYTES: usize = 192 * 1024 * 1024;
+
+pub(super) fn preview(source: &DynamicImage, edits: &Edits, edge: u32) -> Option<ColorImage> {
+    let w = source.width() as usize;
+    let h = source.height() as usize;
+    if w.max(h) <= edge as usize
+        || edge == 0
+        || w.min(h) == 0
+        || source.color_space() != image::metadata::Cicp::SRGB
+    {
+        return None;
+    }
+    let e = edits.effective().appearance();
+    // Only operations that transform each channel independently are eligible.
+    // New edit fields and all spatial/cross-channel tools use the normal path.
+    let independent = Edits {
+        ev: e.ev,
+        warmth: e.warmth,
+        tint: e.tint,
+        wb_preset: e.wb_preset,
+        wb_kelvin: e.wb_kelvin,
+        mid: e.mid,
+        levels: e.levels,
+        tone_ends: e.tone_ends,
+        curves: e.curves,
+        free_curves: e.free_curves,
+        ..Edits::default()
+    };
+    if independent != e {
+        return None;
+    }
+    let scale = f64::from(edge) / w.max(h) as f64;
+    let dim = |n: usize| ((n as f64 * scale).round() as usize).max(1);
+    let size = [dim(w), dim(h)];
+    match source {
+        DynamicImage::ImageRgb8(p) => downsample::<u8>(p.as_raw(), [w, h], size, &e, 256),
+        DynamicImage::ImageRgb16(p) => downsample::<u16>(p.as_raw(), [w, h], size, &e, 65536),
+        _ => None,
+    }
+}
+
+// Match image::DynamicImage::thumbnail's f32 box boundaries, including
+// fractional last columns. Fall back on a degenerate or oversized box.
+fn spans(input: usize, output: usize) -> Option<Vec<std::ops::Range<usize>>> {
+    let ratio = input as f32 / output as f32;
+    (0..output)
+        .map(|i| {
+            let base = i as f32 * ratio;
+            let start = (base.ceil() as usize).min(input - 1);
+            let end = ((base + ratio).ceil() as usize).min(input);
+            (start < end).then_some(start..end)
+        })
+        .collect()
+}
+
+fn downsample<T: Copy + Into<usize> + Sync>(
+    src: &[T],
+    [w, h]: [usize; 2],
+    [dw, dh]: [usize; 2],
+    edit: &Edits,
+    levels: u32,
+) -> Option<ColorImage> {
+    let xs = spans(w, dw)?;
+    let ys = spans(h, dh)?;
+    // Keep channel sums and the rounding offset within u32.
+    if xs.iter().map(|r| r.len()).max()? * ys.iter().map(|r| r.len()).max()? > 65535 {
+        return None;
+    }
+    // Evaluate the actual renderer on every possible sample, never interpolate.
+    let ramp = nefkon_core::Rgb16::from_fn(levels, 1, |i, _| {
+        image::Rgb([(i * (65535 / (levels - 1))) as u16; 3])
+    });
+    let table = render::adjust_rgb(DynamicImage::ImageRgb16(ramp), edit)
+        .ok()?
+        .into_rgb16();
+    let lut = table.as_raw().as_chunks::<3>().0;
+    let mut out = ColorImage::filled([dw, dh], Color32::BLACK);
+    out.pixels.par_chunks_mut(dw).zip(ys).for_each(|(row, y)| {
+        for (dst, x) in row.iter_mut().zip(&xs) {
+            let n = (x.len() * y.len()) as u32;
+            let mut sum = [n / 2; 3];
+            for sy in y.clone() {
+                let start = 3 * (w * sy + x.start);
+                for p in src[start..start + 3 * x.len()].as_chunks::<3>().0 {
+                    for c in 0..3 {
+                        sum[c] += u32::from(lut[p[c].into()][c]);
+                    }
+                }
+            }
+            let [r, g, b] = sum.map(|v| ((v / n + 128) / 257) as u8);
+            *dst = Color32::from_rgb(r, g, b);
+        }
+    });
+    Some(out)
+}
+
+#[test]
+fn matches_full_adjustment_and_box_filter_in_both_precisions() {
+    for (w, h, edge) in [
+        (327, 173, 83),
+        (449, 633, 256),
+        (801, 16, 125),
+        (305, 310, 300),
+    ] {
+        let rgb = nefkon_core::Rgb16::from_fn(w, h, |x, y| {
+            image::Rgb([
+                (x * 1181 + y * 331) as u16,
+                (x * 511 + y * 565) as u16,
+                (x * y * 333) as u16,
+            ])
+        });
+        let source = DynamicImage::ImageRgb16(rgb);
+        let eight = DynamicImage::ImageRgb8(source.to_rgb8());
+        let mut edit = Edits {
+            ev: 0.81,
+            mid: -0.26,
+            warmth: 0.22,
+            tint: -0.5,
+            ..Default::default()
+        };
+        edit.curves[1][2] = 0.08;
+        for img in [&source, &eight] {
+            for e in [
+                Edits::default(),
+                edit,
+                Edits {
+                    ev: -0.33,
+                    ..Default::default()
+                },
+            ] {
+                let want = render::adjust_rgb(img.clone(), &e)
+                    .unwrap()
+                    .thumbnail(edge, edge);
+                let got = preview(img, &e, edge).unwrap();
+                assert!(
+                    got == to_color(&want),
+                    "mismatch {w}x{h} {:?} ev={}",
+                    img.color(),
+                    e.ev
+                );
+            }
+            assert!(
+                preview(
+                    img,
+                    &Edits {
+                        turns: 1,
+                        ..Default::default()
+                    },
+                    edge
+                )
+                .is_none()
+            );
+            assert!(
+                preview(
+                    img,
+                    &Edits {
+                        saturation: 0.1,
+                        ..Default::default()
+                    },
+                    edge
+                )
+                .is_none()
+            );
+        }
+    }
+}
+
+#[test]
+fn replacement_with_same_size_and_timestamp_evicts_source_and_frame() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("原片.tif");
+    let temp = folder.path().join("替换.tif");
+    let ctx = Context::default();
+    let engines = Registry::default();
+    let mut cache = Cache::default();
+    let (tx, rx) = mpsc::channel();
+    for (n, red) in [10, 200].into_iter().enumerate() {
+        image::RgbImage::from_pixel(2300, 200, image::Rgb([red, 3, 2]))
+            .save(&temp)
+            .unwrap();
+        if n != 0 {
+            let original = FileStamp::read(&path).unwrap();
+            let file = std::fs::File::options().write(true).open(&temp).unwrap();
+            file.set_modified(original.modified).unwrap();
+            assert_eq!(FileStamp::read(&temp).unwrap().len, original.len);
+        }
+        std::fs::rename(&temp, &path).unwrap();
+        let r = Request {
+            id: n as u64,
+            path: path.clone(),
+            edit: Edits::default(),
+            embedded: false,
+            full_pixels: false,
+            mode: Mode::Independent,
+        };
+        cache
+            .display(&r, &tx, &ctx, &AtomicU64::new(r.id), &engines)
+            .unwrap();
+        let Event::Preview(_, frame, _, PreviewState::Ready) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(frame.image.pixels[0].r(), red);
+    }
+}
+
+#[test]
+fn metal_limit_survives_frames_without_new_device_information() {
+    let ctx = Context::default();
+    for limit in [Some(16384), None, None] {
+        let _ = ctx.run(
+            eframe::egui::RawInput {
+                max_texture_side: limit,
+                ..Default::default()
+            },
+            |_| {},
+        );
+        assert_eq!(texture_limit(&ctx), 16384);
+    }
+}
+
+pub(super) fn interim(path: &Path, limit: u32) -> Option<Frame> {
+    let (bytes, orientation) = decode::embedded_jpeg(path)?;
+    // ImageIO saves the large unrotated buffer on portrait files and
+    // high-resolution bodies. For smaller landscapes the Rust path is faster.
+    let reader =
+        image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Jpeg);
+    let (w, h) = reader.into_dimensions().ok()?;
+    if orientation == image::metadata::Orientation::NoTransforms
+        && u64::from(w) * u64::from(h) <= 25_000_000
+    {
+        let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg).ok()?;
+        return Some(frame(
+            &image,
+            format!("NEF 内嵌预览    {w} × {h}"),
+            false,
+            limit,
+        ));
+    }
+    let ([w, h], rgba) = nefkon_desktop::embedded_preview(&bytes, limit.min(2048) as usize)?;
+    use image::metadata::Orientation::{NoTransforms, Rotate90, Rotate270};
+    let image = match orientation {
+        Rotate90 | Rotate270 => {
+            // Write directly into egui's aligned pixel allocation.
+            let mut dst = ColorImage::filled([h as usize, w as usize], Color32::TRANSPARENT);
+            if !nefkon_desktop::rotate_rgba(
+                &rgba,
+                bytemuck::cast_slice_mut(&mut dst.pixels),
+                [w, h],
+                orientation == Rotate90,
+            ) {
+                return None;
+            }
+            dst
+        }
+        NoTransforms => ColorImage::from_rgba_premultiplied([w as usize, h as usize], &rgba),
+        _ => {
+            let mut img = DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, rgba)?);
+            img.apply_orientation(orientation);
+            ColorImage::from_rgba_premultiplied(
+                [img.width() as usize, img.height() as usize],
+                img.as_bytes(),
+            )
+        }
+    };
+    let size = image.size;
+    Some(Frame {
+        histogram: Box::new(crate::image_histogram(&image)),
+        image: Arc::new(image),
+        label: format!("NEF 内嵌预览    {} × {}", size[0], size[1]),
+        native: false,
+    })
+}
+
+#[test]
+#[ignore = "requires a local Nikon RAW with an embedded JPEG"]
+fn macos_interim_preview() {
+    use std::time::Instant;
+    let path = PathBuf::from(std::env::var_os("NEFKON_BENCH_NEF").unwrap());
+    let mut rust = Vec::new();
+    let mut mac = Vec::new();
+    for _ in 0..5 {
+        let start = Instant::now();
+        let original = decode::preview(&path).unwrap();
+        let expected = frame(&original, String::new(), false, 2048);
+        rust.push(start.elapsed());
+        let start = Instant::now();
+        let got = interim(&path, 2048).unwrap();
+        mac.push(start.elapsed());
+        let [w, h] = got.image.size;
+        let [ew, eh] = expected.image.size;
+        assert!(w.abs_diff(ew) <= 1 && h.abs_diff(eh) <= 1);
+        // Compare all overlapping pixels. JPEG subsampling may change fine detail.
+        let mut sum = 0u64;
+        for y in 0..h.min(eh) {
+            for x in 0..w.min(ew) {
+                let a = got.image.pixels[y * w + x].to_array();
+                let b = expected.image.pixels[y * ew + x].to_array();
+                for c in 0..3 {
+                    sum += u64::from(a[c].abs_diff(b[c]));
+                }
+            }
+        }
+        let mae = sum as f64 / (w * h * 3) as f64;
+        assert!(mae < 12., "mean absolute error {mae}");
+    }
+    rust.sort();
+    mac.sort();
+    println!("embedded n=5 original={:?} macOS={:?}", rust[2], mac[2]);
+}

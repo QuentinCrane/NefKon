@@ -1,0 +1,1098 @@
+use crate::{
+    export_progress::Progress,
+    utility::journal::{Journal, Queue},
+};
+use eframe::egui::{ColorImage, Context};
+use nefkon_core::{
+    Result,
+    catalog::Edits,
+    decode,
+    engine::{self, Mode, Quality, Registry},
+    output, render,
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
+    thread,
+};
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod mac_ahead;
+#[cfg(target_os = "macos")]
+mod mac_raster;
+
+pub struct Request {
+    pub id: u64,
+    pub path: PathBuf,
+    pub edit: Edits,
+    pub embedded: bool,
+    pub full_pixels: bool,
+    pub mode: Mode,
+}
+
+#[derive(Clone)]
+pub struct Frame {
+    pub image: Arc<ColorImage>,
+    pub histogram: Box<[[u32; 256]; 3]>,
+    pub label: String,
+    pub native: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PreviewState {
+    Loading,
+    Ready,
+    Failed,
+}
+
+pub enum Event {
+    Preview(u64, Frame, Box<Edits>, PreviewState),
+    Failed(u64, String),
+    Export(String),
+    BatchDone(String, Option<Batch>),
+    Comparison(u64, std::result::Result<Frame, String>),
+}
+
+enum Delivery {
+    Single(PathBuf, Box<Edits>, String, Option<u32>, Mode),
+    Batch(Batch, Option<PathBuf>, bool),
+}
+
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Batch {
+    pub items: Vec<(usize, PathBuf, Edits)>,
+    pub ext: String,
+    pub edge: Option<u32>,
+    pub mode: Mode,
+}
+
+impl Queue for Batch {
+    fn items_mut(&mut self) -> &mut Vec<(usize, PathBuf, Edits)> {
+        &mut self.items
+    }
+    fn count(&self) -> usize {
+        self.items.len()
+    }
+    fn validate(&self) -> Result<()> {
+        if self.items.is_empty()
+            || !matches!(self.ext.as_str(), "jpg" | "tif")
+            || !matches!(self.edge, None | Some(2000))
+        {
+            return Err("批量导出设置无效".into());
+        }
+        let mut last = 0;
+        for (number, path, edit) in &self.items {
+            if *number <= last || !path.is_absolute() || !decode::is_raw(path) {
+                return Err("批量导出文件顺序或路径无效".into());
+            }
+            last = *number;
+            edit.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl Batch {
+    // Only remove work after a successful write. Preserve the original order
+    // and settings even when the active folder changes during a batch.
+    fn run(mut self, mut next: impl FnMut(usize, &Path, Edits) -> Option<bool>) -> Option<Self> {
+        let mut stopped = false;
+        self.items.retain(|(index, path, edit)| {
+            if stopped {
+                return true;
+            }
+            match next(*index, path, *edit) {
+                Some(ok) => !ok,
+                None => {
+                    stopped = true;
+                    true
+                }
+            }
+        });
+        (!self.items.is_empty()).then_some(self)
+    }
+}
+
+#[test]
+fn retry_omits_successes_and_reuses_failure_and_cancelled_snapshots() {
+    let batch = Batch {
+        items: (1..=5)
+            .map(|n| {
+                (
+                    n,
+                    PathBuf::from(n.to_string()),
+                    Edits {
+                        ev: n as f32,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect(),
+        mode: Mode::Auto,
+        edge: Some(2000),
+        ext: "tif".into(),
+    };
+    let retry = batch
+        .run(|n, _, _| match n {
+            2 => Some(false),
+            4 => None,
+            _ => Some(true),
+        })
+        .unwrap();
+    assert_eq!((retry.ext.as_str(), retry.edge), ("tif", Some(2000)));
+    assert!(retry.mode == Mode::Auto);
+    let mut seen = Vec::new();
+    assert!(
+        retry
+            .run(|_, p, e| {
+                seen.push((p.to_path_buf(), e.ev));
+                Some(true)
+            })
+            .is_none()
+    );
+    assert_eq!(seen, [("2".into(), 2.), ("4".into(), 4.), ("5".into(), 5.)]);
+}
+#[test]
+fn batch_restart_preserves_sequence_without_overwriting_another_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("pending-raw.toml");
+    let batch = Batch {
+        items: (1..=4)
+            .map(|i| {
+                (
+                    i,
+                    tmp.path().join(format!("{i}.NEF")),
+                    Edits {
+                        ev: i as f32,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect(),
+        ext: "jpg".into(),
+        edge: None,
+        mode: Mode::Auto,
+    };
+    let mut journal = Journal::begin(&path, &batch, false).unwrap();
+    journal.complete(1).unwrap();
+    journal.complete(3).unwrap();
+    assert!(Journal::restore::<Batch>(&path).is_err());
+    drop(journal);
+    let rest = Journal::restore::<Batch>(&path).unwrap().unwrap();
+    assert_eq!(
+        rest.items
+            .iter()
+            .map(|(i, _, e)| (*i, e.ev))
+            .collect::<Vec<_>>(),
+        [(2, 2.), (4, 4.)]
+    );
+    assert!(Journal::discard(&path, &batch).is_err());
+    let mut retry = Journal::begin(&path, &rest, true).unwrap();
+    retry.complete(4).unwrap();
+    drop(retry);
+    let final_one = Journal::restore::<Batch>(&path).unwrap().unwrap();
+    assert_eq!(final_one.items.len(), 1);
+    assert_eq!(final_one.items[0].0, 2);
+    Journal::discard(&path, &final_one).unwrap();
+    assert!(!path.exists());
+}
+
+#[test]
+fn reject_untrusted_batch_paths_and_output_settings() {
+    let mut q = Batch {
+        items: vec![(1, PathBuf::from("relative.NEF"), Edits::default())],
+        ext: "tif".into(),
+        edge: None,
+        mode: Mode::Independent,
+    };
+    assert!(q.validate().is_err());
+    q.items[0].1 = std::path::absolute("input.NEF").unwrap();
+    assert!(q.validate().is_ok());
+    q.ext = "../unsafe".into();
+    assert!(q.validate().is_err());
+    q.ext = "jpg".into();
+    q.edge = Some(0);
+    assert!(q.validate().is_err());
+}
+
+pub struct Jobs {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    ahead: Sender<Option<mac_ahead::Plan>>,
+    pub events: Receiver<Event>,
+    pub generation: Arc<AtomicU64>,
+    pub preview: Sender<Request>,
+    pub interim: Sender<(u64, PathBuf)>,
+    pub comparison: Sender<(Request, std::sync::Weak<()>)>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    export: Sender<(Delivery, Progress)>,
+    pub progress: Option<Progress>,
+}
+
+fn publish(ctx: &Context, tx: &Sender<Event>, event: Event) {
+    if tx.send(event).is_ok() {
+        ctx.request_repaint();
+    }
+}
+
+pub(super) fn to_color(image: &image::DynamicImage) -> ColorImage {
+    use eframe::egui::Color32;
+    use rayon::prelude::*;
+    let size = [image.width() as usize, image.height() as usize];
+    match image {
+        image::DynamicImage::ImageRgb8(rgb) => return ColorImage::from_rgb(size, rgb),
+        image::DynamicImage::ImageRgb16(rgb)
+            if rgb.color_space() == image::metadata::Cicp::SRGB
+                && rgb.as_raw().len() == size[0] * size[1] * 3 =>
+        {
+            // Match image's full-range u16 rounding directly in the RGBA buffer.
+            let display = |p: &[u16; 3]| {
+                let [r, g, b] = p.map(|v| ((u32::from(v) + 128) / 257) as u8);
+                Color32::from_rgb(r, g, b)
+            };
+            let src = rgb.as_raw().as_chunks::<3>().0;
+            let pixels = if src.len() < 65536 {
+                src.iter().map(display).collect()
+            } else {
+                src.par_iter().with_min_len(16384).map(display).collect()
+            };
+            return ColorImage::new(size, pixels);
+        }
+        _ => {}
+    }
+    let rgb = image.to_rgb8();
+    ColorImage::from_rgb(size, &rgb)
+}
+
+#[test]
+fn display_matches_rgb8_and_histogram_at_every_u16_value() {
+    let src = nefkon_core::Rgb16::from_fn(256, 256, |x, y| {
+        let n = (x + y * 256) as u16;
+        image::Rgb([n, !n, n.rotate_left(5)])
+    });
+    let img = image::DynamicImage::ImageRgb16(src);
+    let reference = ColorImage::from_rgb([256, 256], &img.to_rgb8());
+    assert_eq!(to_color(&img), reference);
+    let mut bins = [257; 256];
+    bins[0] = 129;
+    bins[255] = 129;
+    assert_eq!(crate::image_histogram(&reference), [bins; 3]);
+}
+
+fn texture_limit(ctx: &Context) -> u32 {
+    // RawInput carries the limit only once; InputState persists it across frames.
+    #[cfg(target_os = "macos")]
+    return ctx.input(|i| i.max_texture_side) as u32;
+    #[cfg(not(target_os = "macos"))]
+    return ctx.input(|i| i.raw.max_texture_side.unwrap_or(8192)) as u32;
+}
+
+fn frame(img: &image::DynamicImage, mut label: String, full: bool, limit: u32) -> Frame {
+    let side = img.width().max(img.height());
+    let native = full && side <= limit;
+    if native {
+        label.push_str(&format!(" [原尺寸纹理] {}×{}", img.width(), img.height()));
+    } else if full {
+        label.push_str(" [原尺寸纹理受限制]");
+    }
+    let edge = if full { limit } else { limit.min(2048) };
+    let image = if side > edge {
+        #[cfg(target_os = "macos")]
+        let fitted = mac_raster::preview(img, &Edits::default(), edge);
+        #[cfg(not(target_os = "macos"))]
+        let fitted: Option<ColorImage> = None;
+        fitted.unwrap_or_else(|| to_color(&img.thumbnail(edge, edge)))
+    } else {
+        to_color(img)
+    };
+    Frame {
+        histogram: Box::new(crate::image_histogram(&image)),
+        image: Arc::new(image),
+        label,
+        native,
+    }
+}
+
+#[test]
+fn native_texture_requires_requested_quality_and_device_capacity() {
+    let img = image::DynamicImage::new_rgb8(2400, 1200);
+    let full = frame(&img, "RAW".into(), true, 2400);
+    assert!(full.native);
+    assert_eq!(full.image.size, [2400, 1200]);
+    let limited = frame(&img, "RAW".into(), true, 1024);
+    assert!(!limited.native);
+    assert!(limited.label.contains("受限制"));
+    assert_eq!(limited.image.size, [1024, 512]);
+    let preview = frame(&img, "RAW".into(), false, 4096);
+    assert!(!preview.native);
+    assert_eq!(preview.image.size, [2048, 1024]);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct FileStamp {
+    modified: std::time::SystemTime,
+    len: u64,
+    #[cfg(target_os = "macos")]
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).ok()?;
+        Some(Self {
+            modified: m.modified().ok()?,
+            len: m.len(),
+            #[cfg(target_os = "macos")]
+            identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+        })
+    }
+}
+
+// Keep a small memory-only cache of completed adjusted preview frames. The
+// fingerprint includes the original file state, processing provider, complete
+// appearance and device texture limit. Never retain full-size textures here.
+#[derive(PartialEq, Clone)]
+struct FrameKey {
+    file: PathBuf,
+    stamp: FileStamp,
+    edit: Edits,
+    provider: Option<&'static str>,
+    mode: Mode,
+    embedded: bool,
+    limit: u32,
+}
+impl FrameKey {
+    fn for_request(
+        r: &Request,
+        ctx: &Context,
+        provider: Option<&'static str>,
+        fingerprint: Option<FileStamp>,
+    ) -> Option<Self> {
+        if r.full_pixels {
+            return None;
+        }
+        Some(Self {
+            file: r.path.clone(),
+            stamp: fingerprint?,
+            edit: r.edit.appearance(),
+            provider,
+            mode: r.mode,
+            embedded: r.embedded,
+            limit: texture_limit(ctx),
+        })
+    }
+}
+#[derive(Default)]
+struct Cache {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    ahead: mac_ahead::Slot,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    metal: Option<nefkon_apple::MetalPreview>,
+    #[cfg(target_os = "macos")]
+    raster: Option<image::DynamicImage>,
+    file: PathBuf,
+    data: Option<Box<dyn engine::Prepared>>,
+    provider: Option<&'static str>,
+    info: String,
+    full_pixels: bool,
+    ready: std::collections::VecDeque<(FrameKey, Frame)>,
+    source_info: Option<FileStamp>,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn metal_preview(
+    cache: &mut Option<nefkon_apple::MetalPreview>,
+    input: render::DisplayInput<'_>,
+    limit: u32,
+    ready: &mut std::collections::VecDeque<(FrameKey, Frame)>,
+) -> Option<(ColorImage, [[u32; 256]; 3])> {
+    let [w, h] = input.size;
+    if w.max(h) > limit.min(2048) || w * h < 256 * 1024 {
+        return None;
+    }
+    if cache.is_none() {
+        *cache = nefkon_apple::MetalPreview::new(input.linear, input.size);
+    }
+    let mut counts = [[0; 256]; 3];
+    let rgba =
+        cache
+            .as_mut()?
+            .render_counted(input.cuts, input.gains, input.orientation, &mut counts)?;
+    let size = if input.orientation >= 5 {
+        [h, w]
+    } else {
+        [w, h]
+    };
+    let size = size.map(|n| n as usize);
+    // Recycle only an evicted frame that no texture, reference or UI still
+    // owns. A copy is necessary because the GPU rewrites its buffer next frame.
+    let mut image = if ready.len() == 4
+        && ready
+            .back()
+            .is_some_and(|(_, f)| f.image.size == size && Arc::strong_count(&f.image) == 1)
+    {
+        Arc::try_unwrap(ready.pop_back()?.1.image).ok()?
+    } else {
+        ColorImage::filled(size, eframe::egui::Color32::TRANSPARENT)
+    };
+    bytemuck::cast_slice_mut(&mut image.pixels).copy_from_slice(rgba);
+    Some((image, counts))
+}
+
+impl Cache {
+    fn display(
+        &mut self,
+        r: &Request,
+        tx: &Sender<Event>,
+        ctx: &Context,
+        active: &AtomicU64,
+        engines: &Registry,
+    ) -> Result<()> {
+        let raw = decode::is_raw(&r.path);
+        let choice = if raw && !r.embedded {
+            Some(engines.select(r.mode, &r.path, &r.edit)?)
+        } else {
+            None
+        };
+        let fingerprint = FileStamp::read(&r.path);
+        let provider = choice.as_ref().map(|c| c.source.provider);
+        // Release the previous linear buffer even on fitted frame hits or
+        // switching to a raster file, before allocating any new pixels.
+        if self.data.is_some()
+            && (r.path != self.file
+                || fingerprint.is_none()
+                || self.source_info != fingerprint
+                || r.full_pixels != self.full_pixels
+                || self.provider != provider)
+        {
+            self.data = None;
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                self.metal = None;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if raw || r.path != self.file || fingerprint.is_none() || fingerprint != self.source_info {
+            self.raster = None;
+        }
+        let key = FrameKey::for_request(r, ctx, provider, fingerprint);
+        if let Some(key) = key.as_ref()
+            && let Some(i) = self.ready.iter().position(|(k, _)| k == key)
+        {
+            let (key, frame) = self.ready.remove(i).unwrap();
+            if active.load(Ordering::Acquire) == r.id {
+                publish(
+                    ctx,
+                    tx,
+                    Event::Preview(
+                        r.id,
+                        frame.clone(),
+                        Box::new(r.edit.effective()),
+                        PreviewState::Ready,
+                    ),
+                );
+            }
+            self.ready.push_front((key, frame));
+            return Ok(());
+        }
+        if !raw {
+            #[cfg(target_os = "macos")]
+            let cached = self.raster.take();
+            #[cfg(not(target_os = "macos"))]
+            let cached = None;
+            let decoded = match cached {
+                Some(img) => img,
+                None => decode::preview(&r.path)?,
+            };
+            let limit = texture_limit(ctx);
+            #[cfg(target_os = "macos")]
+            let mut retain_source = |img: image::DynamicImage| {
+                if fingerprint.is_some() && img.as_bytes().len() <= mac_raster::CACHE_BYTES {
+                    self.file.clone_from(&r.path);
+                    self.source_info = fingerprint;
+                    self.raster = Some(img);
+                }
+            };
+            if active.load(Ordering::Acquire) != r.id {
+                #[cfg(target_os = "macos")]
+                retain_source(decoded);
+                return Ok(());
+            }
+            let info = |w, h| {
+                format!(
+                    "图像    {w} × {h}    独立 sRGB  {:+.2} EV",
+                    r.edit.effective().ev
+                )
+            };
+            #[cfg(target_os = "macos")]
+            let fast = if !r.full_pixels {
+                mac_raster::preview(&decoded, &r.edit, limit.min(2048))
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "macos"))]
+            let fast: Option<ColorImage> = None;
+            let rendered = if let Some(image) = fast {
+                let label = info(decoded.width(), decoded.height());
+                #[cfg(target_os = "macos")]
+                retain_source(decoded);
+                Frame {
+                    histogram: Box::new(crate::image_histogram(&image)),
+                    image: Arc::new(image),
+                    label,
+                    native: false,
+                }
+            } else {
+                if active.load(Ordering::Acquire) != r.id {
+                    return Ok(());
+                }
+                let img = render::adjust_rgb(decoded, &r.edit)?;
+                if active.load(Ordering::Acquire) != r.id {
+                    return Ok(());
+                }
+                frame(&img, info(img.width(), img.height()), r.full_pixels, limit)
+            };
+            if active.load(Ordering::Acquire) == r.id {
+                if let Some(key) = key {
+                    self.ready.push_front((key, rendered.clone()));
+                    self.ready.truncate(4);
+                }
+                publish(
+                    ctx,
+                    tx,
+                    Event::Preview(
+                        r.id,
+                        rendered,
+                        Box::new(r.edit.effective()),
+                        PreviewState::Ready,
+                    ),
+                );
+            }
+            return Ok(());
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let mut predicted: Option<Frame> = None;
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let predicted: Option<Frame> = None;
+        if self.data.is_none() {
+            if r.embedded {
+                let img = decode::preview(&r.path)?;
+                if active.load(Ordering::Acquire) == r.id {
+                    let info = format!("NEF 内嵌预览    {} × {}", img.width(), img.height());
+                    let rendered = frame(&img, info, r.full_pixels, texture_limit(ctx));
+                    publish(
+                        ctx,
+                        tx,
+                        Event::Preview(r.id, rendered, Box::default(), PreviewState::Ready),
+                    );
+                }
+                return Ok(());
+            }
+            let Some(c) = &choice else { return Ok(()) };
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if !r.full_pixels
+                && c.source.provider == "rust"
+                && std::env::var_os("NEFKON_DISABLE_METAL_PREVIEW").is_none()
+            {
+                nefkon_apple::MetalPreview::warm_up();
+            }
+            let load = || {
+                c.prepare_for_view(
+                    &r.path,
+                    if r.full_pixels {
+                        Quality::Full
+                    } else {
+                        Quality::Preview(2048)
+                    },
+                )
+            };
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let prepared = if c.source.provider == "rust"
+                && !r.full_pixels
+                && let Some(loaded) = self.ahead.take(r, fingerprint, texture_limit(ctx), active)
+            {
+                predicted = loaded.rendered;
+                loaded.data
+            } else {
+                if active.load(Ordering::Acquire) != r.id {
+                    return Ok(());
+                }
+                load()?
+            };
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            let prepared = load()?;
+            // A later edit may still need the exact same decoded source. Keep
+            // its fingerprint, but never publish pixels for an obsolete id.
+            self.info = prepared.description().to_owned();
+            self.provider = Some(c.source.provider);
+            self.data = Some(prepared);
+            self.file = r.path.clone();
+            self.source_info = fingerprint;
+            self.full_pixels = r.full_pixels;
+        }
+        if let Some(data) = &self.data
+            && active.load(Ordering::Acquire) == r.id
+        {
+            let limit = texture_limit(ctx);
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let gpu = if predicted.is_none()
+                && !r.full_pixels
+                && std::env::var_os("NEFKON_DISABLE_METAL_PREVIEW").is_none()
+            {
+                data.display_input(&r.edit)
+                    .and_then(|input| metal_preview(&mut self.metal, input, limit, &mut self.ready))
+            } else {
+                None
+            };
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            let gpu: Option<(ColorImage, [[u32; 256]; 3])> = None;
+            let source = choice
+                .as_ref()
+                .map(|c| c.source.label())
+                .unwrap_or_default();
+            let info = format!(
+                "RAW 显影 · 实验    {}    {:+.2} EV   [{source}]",
+                self.info,
+                r.edit.effective().ev,
+            );
+            let rendered = if let Some(mut frame) = predicted {
+                frame.label = info;
+                frame
+            } else if let Some((image, histogram)) = gpu {
+                Frame {
+                    histogram: Box::new(histogram),
+                    image: Arc::new(image),
+                    label: format!("{info} [Metal]"),
+                    native: false,
+                }
+            } else {
+                let rgb = data.render(&r.edit)?;
+                if active.load(Ordering::Acquire) != r.id {
+                    return Ok(());
+                }
+                frame(
+                    &image::DynamicImage::ImageRgb16(rgb),
+                    info,
+                    r.full_pixels,
+                    limit,
+                )
+            };
+            if active.load(Ordering::Acquire) == r.id {
+                if let Some(key) = key {
+                    self.ready.push_front((key, rendered.clone()));
+                    self.ready.truncate(4);
+                }
+                publish(
+                    ctx,
+                    tx,
+                    Event::Preview(
+                        r.id,
+                        rendered,
+                        Box::new(r.edit.effective()),
+                        PreviewState::Ready,
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn output_path(path: &Path, e: Edits, ext: &str) -> Result<PathBuf> {
+    let dir = path
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join("NefKon Exports");
+    std::fs::create_dir_all(&dir)?;
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let base = format!("{stem}_{:+.2}EV", e.effective().ev);
+    let mut out = dir.join(format!("{base}.{ext}"));
+    for i in 2.. {
+        if !out.try_exists()? {
+            break;
+        }
+        out = dir.join(format!("{base}_{i}.{ext}"));
+    }
+    Ok(out)
+}
+fn save(
+    source: &Path,
+    edit: Edits,
+    ext: &str,
+    edge: Option<u32>,
+    mode: Mode,
+    engines: &Registry,
+    progress: &Progress,
+) -> Result<(String, PathBuf)> {
+    progress.file(source);
+    let dest = output_path(source, edit, ext)?;
+    let (pixels, label) = progress.render(source, &edit, mode, engines)?;
+    let pixels = progress.resize(pixels, edge, false)?;
+    let profile = crate::platform::srgb_profile()?;
+    output::export_with_progress(
+        &dest,
+        pixels,
+        profile,
+        output::Options::default(),
+        None,
+        None,
+        &progress.encoding(),
+    )?;
+    Ok((label, dest))
+}
+
+impl Jobs {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn plan_next(&self, ctx: &Context, next: Option<(PathBuf, Edits)>) {
+        let plan = next.map(|(path, edit)| mac_ahead::Plan {
+            path,
+            edit,
+            limit: texture_limit(ctx),
+        });
+        let _ = self.ahead.send(plan);
+    }
+
+    pub fn start(context: &Context, engines: Registry) -> Self {
+        let (send, events) = mpsc::channel();
+        let (preview, requests) = mpsc::channel::<Request>();
+        let generation = Arc::new(AtomicU64::new(0));
+        let finished = Arc::new(AtomicU64::new(0));
+        let (interim, intake) = mpsc::channel::<(u64, PathBuf)>();
+        let active = generation.clone();
+        let done = finished.clone();
+        let ctx = context.clone();
+        let tx = send.clone();
+        // Camera previews must not wait behind a previous photo's demosaic.
+        // One decoder only, even while the user holds down the arrow key.
+        thread::spawn(move || {
+            for (id, path) in intake {
+                let needed =
+                    || active.load(Ordering::Acquire) == id && done.load(Ordering::Acquire) != id;
+                if !needed() {
+                    continue;
+                }
+                // Give ready-frame cache hits a chance to cancel the redundant JPEG decode.
+                thread::sleep(std::time::Duration::from_millis(10));
+                if !needed() {
+                    continue;
+                }
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    #[cfg(target_os = "macos")]
+                    if let Some(frame) = mac_raster::interim(&path, texture_limit(&ctx)) {
+                        return Some(frame);
+                    }
+                    let img = decode::preview(&path).ok()?;
+                    if !needed() {
+                        return None;
+                    }
+                    let info = format!("NEF 内嵌预览    {} × {}", img.width(), img.height());
+                    Some(frame(&img, info, false, texture_limit(&ctx)))
+                }));
+                if let Ok(Some(img)) = result
+                    && needed()
+                {
+                    publish(
+                        &ctx,
+                        &tx,
+                        Event::Preview(id, img, Box::default(), PreviewState::Loading),
+                    );
+                }
+            }
+        });
+        let active = generation.clone();
+        let ctx = context.clone();
+        let tx = send.clone();
+        let preview_engines = engines.clone();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let (ahead, slot) = mac_ahead::start(engines.clone());
+        thread::spawn(move || {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            nefkon_apple::user_initiated_worker();
+            let new_cache = || Cache {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                ahead: slot.clone(),
+                ..Default::default()
+            };
+            let mut cache = new_cache();
+            for r in requests {
+                if r.id != active.load(Ordering::Acquire) {
+                    continue;
+                }
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    cache.display(&r, &tx, &ctx, &active, &preview_engines)
+                })) {
+                    Ok(Ok(())) => finished.store(r.id, Ordering::Release),
+                    Ok(Err(e)) => publish(&ctx, &tx, Event::Failed(r.id, e.to_string())),
+                    Err(_) => {
+                        cache = new_cache();
+                        publish(&ctx, &tx, Event::Failed(r.id, "解码失败".into()));
+                    }
+                }
+            }
+        });
+        let (comparison, compare_requests) = mpsc::channel::<(Request, std::sync::Weak<()>)>();
+        let compare_engines = engines.clone();
+        let tx = send.clone();
+        let ctx = context.clone();
+        thread::spawn(move || {
+            for (r, ticket) in compare_requests {
+                // Each pane owns just its latest ticket, also dropped on leaving compare mode.
+                if ticket.strong_count() == 0 {
+                    continue;
+                }
+                let limit = texture_limit(&ctx);
+                let result = std::panic::catch_unwind(|| -> Result<Frame> {
+                    if !decode::is_raw(&r.path) || r.embedded {
+                        let img = decode::preview(&r.path)?;
+                        if ticket.strong_count() == 0 {
+                            return Err("已取消".into());
+                        }
+                        if decode::is_raw(&r.path) {
+                            return Ok(frame(&img, "内嵌预览".into(), r.full_pixels, limit));
+                        }
+                        let rendered = render::adjust_rgb(img, &r.edit)?;
+                        if ticket.strong_count() == 0 {
+                            return Err("已取消".into());
+                        }
+                        return Ok(frame(&rendered, "图像".into(), r.full_pixels, limit));
+                    }
+                    let choice = compare_engines.select(r.mode, &r.path, &r.edit)?;
+                    let quality = if r.full_pixels {
+                        Quality::Full
+                    } else {
+                        Quality::Preview(2048)
+                    };
+                    let prepared = choice.prepare(&r.path, quality)?;
+                    if ticket.strong_count() == 0 {
+                        return Err("已取消".into());
+                    }
+                    let rendered = prepared.render(&r.edit)?;
+                    drop(prepared);
+                    if ticket.strong_count() == 0 {
+                        return Err("已取消".into());
+                    }
+                    Ok(frame(
+                        &image::DynamicImage::ImageRgb16(rendered),
+                        choice.source.label(),
+                        r.full_pixels,
+                        limit,
+                    ))
+                });
+                let value = match result {
+                    Ok(Ok(v)) => Ok(v),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(_) => Err("对比显影异常".into()),
+                };
+                if ticket.strong_count() > 0 {
+                    publish(&ctx, &tx, Event::Comparison(r.id, value));
+                }
+            }
+        });
+        let (export, queue) = mpsc::channel::<(Delivery, Progress)>();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = cancel.clone();
+        let ctx = context.clone();
+        thread::spawn(move || {
+            for (job, progress) in queue {
+                let (path, edit, ext, edge, mode) = match job {
+                    Delivery::Single(path, edit, ext, edge, mode) => (path, *edit, ext, edge, mode),
+                    Delivery::Batch(batch, path, retry) => {
+                        let mut journal = match path
+                            .as_deref()
+                            .map(|p| Journal::begin(p, &batch, retry))
+                            .transpose()
+                        {
+                            Ok(journal) => journal,
+                            Err(e) => {
+                                publish(
+                                    &ctx,
+                                    &send,
+                                    Event::BatchDone(
+                                        format!("未开始导出，请重新读取批量队列。{e}"),
+                                        None,
+                                    ),
+                                );
+                                continue;
+                            }
+                        };
+                        let mut journal_error = None;
+                        let (ext, edge, mode) = (batch.ext.clone(), batch.edge, batch.mode);
+                        let total = batch.items.len();
+                        let mut ok = 0;
+                        let mut fail = 0;
+                        let mut errors = Vec::new();
+                        let mut sources = std::collections::BTreeSet::new();
+                        let pending = batch.run(|id, p, e| {
+                            if journal_error.is_some() || stop.load(Ordering::Acquire) {
+                                return None;
+                            }
+                            let r = std::panic::catch_unwind(|| {
+                                save(p, e, &ext, edge, mode, &engines, &progress)
+                            });
+                            progress.processed(matches!(r, Ok(Ok(_))));
+                            match r {
+                                Ok(Ok((source, _))) => {
+                                    ok += 1;
+                                    sources.insert(source);
+                                    if let Some(j) = journal.as_mut()
+                                        && let Err(err) = j.complete(id)
+                                    {
+                                        journal_error = Some(format!(
+                                            "进度未能确认，请先检查最后一张输出。{err}"
+                                        ));
+                                        return Some(false);
+                                    }
+                                    Some(true)
+                                }
+                                result => {
+                                    fail += 1;
+                                    if errors.len() < 3 {
+                                        let why = match result {
+                                            Ok(Err(e)) => e.to_string(),
+                                            _ => "解码异常".into(),
+                                        };
+                                        errors.push(format!(
+                                            "{}: {why}",
+                                            p.file_name().unwrap_or_default().to_string_lossy()
+                                        ));
+                                    }
+                                    Some(false)
+                                }
+                            }
+                        });
+                        if pending.is_none()
+                            && let Some(j) = journal.take()
+                            && let Err(err) = j.clear()
+                        {
+                            journal_error = Some(format!("已完成，队列清理失败。{err}"));
+                        }
+                        drop(journal);
+                        if let Some(err) = journal_error {
+                            errors.insert(0, err);
+                        }
+                        publish(
+                            &ctx,
+                            &send,
+                            Event::BatchDone(
+                                format!(
+                                    "批量结束：成功 {ok}，失败 {fail}，未执行 {}。{} [{}]",
+                                    total - ok - fail,
+                                    errors.join("；"),
+                                    sources.into_iter().collect::<Vec<_>>().join("; ")
+                                ),
+                                pending,
+                            ),
+                        );
+                        continue;
+                    }
+                };
+                let result = std::panic::catch_unwind(|| {
+                    save(&path, edit, &ext, edge, mode, &engines, &progress)
+                });
+                progress.processed(matches!(result, Ok(Ok(_))));
+                let message = match result {
+                    Ok(Ok((source, dest))) => format!(
+                        "已导出 {:+.2} EV   {}   [{source}]",
+                        edit.effective().ev,
+                        dest.display()
+                    ),
+                    Ok(Err(e)) => format!("导出失败   {e}"),
+                    Err(_) => "导出失败，解码异常".into(),
+                };
+                publish(&ctx, &send, Event::Export(message));
+            }
+        });
+        Self {
+            events,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            ahead,
+            generation,
+            preview,
+            interim,
+            comparison,
+            cancel,
+            export,
+            progress: None,
+        }
+    }
+    pub fn batch(&mut self, batch: Batch, path: Option<PathBuf>, retry: bool) {
+        self.cancel.store(false, Ordering::Release);
+        let progress = Progress::new(
+            batch.items.len(),
+            batch.ext == "jpg",
+            Some(self.cancel.clone()),
+        );
+        self.progress = Some(progress.clone());
+        let _ = self
+            .export
+            .send((Delivery::Batch(batch, path, retry), progress));
+    }
+    pub fn export(&mut self, path: PathBuf, edit: Edits, ext: &str, edge: Option<u32>, mode: Mode) {
+        let progress = Progress::new(1, ext == "jpg", None);
+        self.progress = Some(progress.clone());
+        let job = Delivery::Single(path, Box::new(edit), ext.to_owned(), edge, mode);
+        let _ = self.export.send((job, progress));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "release timing, synthetic 24 MP JPEG"]
+fn macos_raster_edit_latency() {
+    use std::time::Instant;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("曝光.jpg");
+    image::RgbImage::from_fn(6000, 4000, |x, y| {
+        image::Rgb([(x / 8) as u8, (y / 8) as u8, (x ^ y) as u8])
+    })
+    .save(&path)
+    .unwrap();
+    let ctx = Context::default();
+    let engines = Registry::default();
+    let mut cache = Cache::default();
+    let (tx, rx) = mpsc::channel();
+    let mut timings = Vec::new();
+    for id in 0..=11 {
+        let r = Request {
+            id,
+            path: path.clone(),
+            edit: Edits {
+                ev: id as f32 * 0.12,
+                ..Default::default()
+            },
+            embedded: false,
+            full_pixels: false,
+            mode: Mode::Independent,
+        };
+        let start = Instant::now();
+        cache
+            .display(&r, &tx, &ctx, &AtomicU64::new(id), &engines)
+            .unwrap();
+        let Event::Preview(got, frame, _, PreviewState::Ready) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        let elapsed = start.elapsed();
+        assert_eq!(got, id);
+        if id == 0 {
+            println!("first JPEG {elapsed:?}");
+        } else {
+            timings.push(elapsed);
+        }
+        if matches!(id, 0 | 1 | 11) {
+            let reference = render::adjust_rgb(decode::preview(&path).unwrap(), &r.edit).unwrap();
+            let want = to_color(&reference.thumbnail(2048, 2048));
+            assert!(frame.image.as_ref() == &want, "preview mismatch for {id}");
+        }
+    }
+    timings.sort();
+    println!(
+        "24 MP JPEG edit n=11 p50={:?} max={:?}",
+        timings[5], timings[10]
+    );
+}

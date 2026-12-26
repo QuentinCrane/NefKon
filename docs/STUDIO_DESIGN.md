@@ -41,7 +41,7 @@ Studio 工作区沿用与 NX Studio 相同的摄影师核心对象（目录、�
 Studio 工作区的滑块输入、组旁路、工具搜索、侧栏开关、13% 缩放与 100% 检焦、以及与 Classic/工坊布局切换时的配方保持均由自动化脚本覆盖：
 
 ```powershell
-.\scripts\check-studio-ui.ps1
+.\scripts\windows\check-studio-ui.ps1
 ```
 
 **已知待打磨细节**：进一步统一高 DPI 下的字体字号与面板内边距、完善部分自定义矢量图标细节，以及持续补齐与工坊布局一致的快捷键与键盘焦点导航。

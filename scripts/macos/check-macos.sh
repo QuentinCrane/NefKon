@@ -1,0 +1,80 @@
+#!/bin/bash
+# Run on a Mac with a graphical session. RAW fixtures are optional local files.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+[[ "$(uname -s)" == Darwin ]] || { echo "Run this script on macOS." >&2; exit 1; }
+if ! command -v cargo >/dev/null && [[ -x "$HOME/.cargo/bin/cargo" ]]; then
+    export PATH="$HOME/.cargo/bin:$PATH"
+fi
+cargo fmt --all -- --check
+cargo clippy --release --locked --workspace --all-targets -- -D warnings
+cargo test --release --locked --workspace
+if [[ "$(uname -m)" == arm64 ]]; then
+    cargo test --release --locked -p nefkon-apple metal_orientations_and_timing -- --ignored --nocapture
+    cargo test --release --locked -p nefkon-core detail_latency -- --ignored --nocapture
+    cargo test --release --locked -p nefkon-core compare_all_transfer_codes -- --ignored
+    cargo test --release --locked -p nefkon-core metal_matches_oriented_rgb16_at_rounding_edges -- --ignored
+fi
+run_test() {
+    cargo test --release --locked -p nefkon "$1" -- --ignored --nocapture
+}
+run_test macos_gallery_benchmark
+run_test macos_raster_edit_latency
+if [[ -n "${NEFKON_BENCH_NEF:-}" ]]; then
+    if [[ "$(uname -m)" == arm64 ]]; then run_test sequential_raw_navigation; fi
+    run_test exposure_drag_latency
+    run_test macos_interim_preview
+    run_test raw_review_save_reopen_and_export
+fi
+if [[ -n "${NEFKON_CORE_IMAGE_RAW:-}" ]]; then
+    NEFKON_BENCH_NEF="$NEFKON_CORE_IMAGE_RAW" run_test core_image_review_save_reopen_and_export
+fi
+if [[ -n "${NEFKON_GALLERY_DIR:-}" ]]; then
+    run_test raw_gallery_sweep
+fi
+
+./scripts/macos/package-macos.sh
+version=$(cargo pkgid --locked -p nefkon)
+arch=$(lipo -archs artifacts/NefKon.app/Contents/MacOS/NefKon)
+pkg="$PWD/artifacts/NefKon-${version##*@}-$arch.pkg"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+# Query Installer without writing to /Applications, then launch the packaged copy.
+installer -pkg "$pkg" -target / -showChoicesXML > "$work/choices.plist"
+[[ $(plutil -extract 0.childItems.0.choiceIsSelected raw "$work/choices.plist") == 1 ]]
+pkgutil --expand-full "$pkg" "$work/expanded"
+component="$work/expanded/NefKon.pkg"
+app="$component/Payload/NefKon.app"
+[[ $(xmllint --xpath 'string(/pkg-info/@install-location)' "$component/PackageInfo") == /Applications ]]
+[[ $(xmllint --xpath 'string(/pkg-info/upgrade-bundle/bundle/@id)' "$component/PackageInfo") == com.quentincrane.nefkon ]]
+[[ $(xmllint --xpath 'string(//options/@hostArchitectures)' "$work/expanded/Distribution") == "$arch" ]]
+diff -qr packaging/macos/resources "$work/expanded/Resources"
+diff -qr artifacts/NefKon.app "$app"
+icon="$app/Contents/Resources/NefKon.icns"
+cmp packaging/macos/NefKon.icns "$icon"
+iconutil -c iconset "$icon" -o "$work/NefKon.iconset"
+for size in 16 32 128 256 512; do
+    test -s "$work/NefKon.iconset/icon_${size}x${size}.png"
+    test -s "$work/NefKon.iconset/icon_${size}x${size}@2x.png"
+done
+mkdir "$work/测试照片"
+for i in 1 2 3 4; do
+    cp assets/icons/nefkon.png "$work/测试照片/$i.png"
+done
+printf 'invalid sample' >"$work/测试照片/broken.NEF"
+capture() {
+    local name=$1
+    shift
+    open -n -W "$app" --args --settings-dir "$work/settings" \
+        --capture-ui "$work/$name.png" --capture-exit "$@"
+    test -s "$work/$name.png"
+    sips -g pixelWidth -g pixelHeight "$work/$name.png"
+}
+capture grid --view=grid "$work/测试照片"
+capture viewer --view=single "$work/测试照片/1.png"
+capture compare --view=four "$work/测试照片"
+capture broken --view=single "$work/测试照片/broken.NEF"
+mkdir "$work/icon-probe"
+swiftc scripts/macos/check-app-icon.swift -o "$work/check-app-icon"
+"$work/check-app-icon" "$app" "$work/测试照片/1.png" "$work/icon-probe"
+codesign --verify --strict --verbose "$app"

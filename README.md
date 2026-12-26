@@ -4,13 +4,17 @@
 
 简体中文 · [English](README.en.md)
 
+> **macOS 开发分支（Apple Silicon）** · [下载 PKG 安装包](artifacts/NefKon-0.1.0-preview.17-arm64.pkg) · [下载 APP ZIP 便携版](artifacts/NefKon-0.1.0-preview.17-arm64.app.zip)。此版本为本地签名的开发版，未正式签名及公证。详见 [macOS 下载、构建、快捷键与性能实测](docs/macos/README.md)。下文的预览版与机型验证记录来自 Windows。
+
+[文档导航](docs/README.md)
+
 **轻量、快速的 Windows 本地 RAW 审片与无损修图工作台。**
 
 *A fast, independent Rust RAW culling & non-destructive photo editor for Windows — designed around Nikon NEF/NRW and NX Studio workflows.*
 
 NefKon 基于 Rust 独立开发，面向正在寻找**尼康工坊（NX Studio）轻量替代方案或日常备选**，以及需要在 Windows 上审片、修图和处理 **Nikon NEF / NRW** 的摄影用户。看图时直接拉曝光、提阴影、调白平衡和构图，当场判断一张 RAW 拉回来值不值得留；选好照片后，还能接着做曲线、局部修图、镜头手动校正和批量交付，不必换软件。
 
-[快速上手](docs/GUIDE.md) · [安装与打包](docs/WINDOWS.md) · [预览版说明 (0.1.0-preview.17)](docs/PREVIEW.md) · [机型支持](docs/CAMERAS.md) · [问题反馈](https://github.com/QuentinCrane/NefKon/issues)
+[快速上手](docs/GUIDE.md) · [安装与打包](docs/windows/README.md) · [预览版说明 (0.1.0-preview.17)](docs/PREVIEW.md) · [机型支持](docs/CAMERAS.md) · [问题反馈](https://github.com/QuentinCrane/NefKon/issues)
 
 > **当前阶段：`0.1.0-preview.17`（Windows x64 预览版）**
 > 目前选片、编辑与交付流程主要用 Nikon Z 30 的 14 位 NEF 实测；另有多款机型的 NEF/NRW 样片通过解码显影验证，详见[机型与格式](docs/CAMERAS.md)。JPEG / TIFF 同样支持独立无损调整。使用的是独立 Rust 显影引擎，色彩与影调并不等同于 NX Studio。
@@ -115,7 +119,7 @@ cargo build --workspace --release --locked
 
 | 类别 | 文档 |
 | --- | --- |
-| **入门与发行** | [上手指南](docs/GUIDE.md) · [Windows 安装与打包](docs/WINDOWS.md) · [0.1.0-preview.17 预览版说明](docs/PREVIEW.md) · [产品简介与媒体素材](docs/PRESS.md) |
+| **入门与发行** | [上手指南](docs/GUIDE.md) · [Windows 安装与打包](docs/windows/README.md) · [0.1.0-preview.17 预览版说明](docs/PREVIEW.md) · [产品简介与媒体素材](docs/PRESS.md) |
 | **专项功能** | [Z30 旁文件同步](docs/EXPOSURE_SYNC.md) · [机内观感估算](docs/CAMERA_FIT.md) · [XMP/IPTC 预设](docs/XMP.md) · [选片样张与打印](docs/PRINTING.md) · [机型与格式支持](docs/CAMERAS.md) |
 | **工作区与设计** | [工作区、视图与多屏规范](docs/WORKSPACES.md) · [界面设计体系](docs/STUDIO_DESIGN.md) · [编辑工具与对焦显示](docs/EDITOR.md) · [编辑控件规格](docs/EDITOR_COMPONENTS.md) |
 | **工程与路线图** | [构建与测试指南](docs/DEVELOPMENT.md) · [显影引擎架构](docs/ENGINE_PROVIDER.md) · [开发路线图](docs/PLAN.md) · [项目进度总览](docs/STATUS.md) · [兼容性验收标准](docs/PARITY.md)（[60 项验收表](docs/PARITY_MATRIX.csv)）· [独立工作流清单](docs/INDEPENDENT_WORKFLOWS.md) · [开源依赖](docs/OPEN_SOURCE.md) |

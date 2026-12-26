@@ -1,0 +1,748 @@
+//! Folder navigation and background inventory of the active directory's descendants.
+use super::*;
+use nefkon_core::{nikon, recipe};
+use std::sync::{atomic::AtomicUsize, mpsc};
+
+#[derive(Default)]
+pub(super) struct Browser {
+    back: Vec<PathBuf>,
+    forward: Vec<PathBuf>,
+    scan: Option<Scan>,
+    opening: Option<Opening>,
+    recursive: bool,
+    #[cfg(target_os = "macos")]
+    listing: Option<Listing>,
+}
+
+pub(super) type FolderContents = (PathBuf, Vec<PathBuf>, Option<PathBuf>);
+
+#[cfg(target_os = "macos")]
+struct Listing {
+    receiver: mpsc::Receiver<nefkon_core::Result<FolderContents>>,
+    started: std::time::Instant,
+    history: Option<bool>,
+    restore: Option<(Option<PathBuf>, HashSet<PathBuf>)>,
+}
+
+struct Opening {
+    _ticket: Arc<()>,
+    receiver: mpsc::Receiver<Photos>,
+    total: usize,
+    progress: Arc<AtomicUsize>,
+    focus: Option<PathBuf>,
+    marked: HashSet<PathBuf>,
+}
+
+struct Scan {
+    _ticket: Arc<()>,
+    receiver: mpsc::Receiver<Result<Photos, String>>,
+    reload_at: Option<std::time::Instant>,
+}
+
+#[derive(Default)]
+pub(super) struct Photos {
+    paths: Vec<PathBuf>,
+    edits: HashMap<PathBuf, Edits>,
+    snapshots: HashMap<PathBuf, recipe::Snapshot>,
+    read: usize,
+    failed: usize,
+    errors: Vec<String>,
+}
+
+impl Photos {
+    pub(super) fn read(paths: Vec<PathBuf>) -> Self {
+        Self::load(paths, || false, None).expect("synchronous load cannot be cancelled")
+    }
+
+    fn load(
+        paths: Vec<PathBuf>,
+        cancelled: impl Fn() -> bool,
+        progress: Option<&AtomicUsize>,
+    ) -> Option<Self> {
+        let mut result = Self::default();
+        // Only skip known absent directories. Saving always rechecks the snapshot.
+        let mut folders = HashMap::new();
+        for (i, path) in paths.iter().enumerate() {
+            if let Some(done) = progress
+                && i.is_multiple_of(32)
+            {
+                done.store(i, Ordering::Relaxed);
+            }
+            if cancelled() {
+                return None;
+            }
+            let parent = path.parent().unwrap_or(Path::new(""));
+            let (nikon_records, recipes) = *folders.entry(parent).or_insert_with(|| {
+                let possible = |name: &str| parent.join(name).try_exists().unwrap_or(true);
+                (possible("NKSC_PARAM"), possible("NefKon Edits"))
+            });
+            if nikon_records
+                && let Some(record) = nikon::sidecar_for(path)
+                && record.is_file()
+            {
+                match nikon::read(&record) {
+                    Ok(fields) => {
+                        let (rating, label) = fields.selection();
+                        result.edits.insert(
+                            path.clone(),
+                            Edits {
+                                rating: rating.unwrap_or(0),
+                                label,
+                                ev: fields
+                                    .exposure_ev
+                                    .filter(|v| (-5.0..=5.0).contains(v))
+                                    .unwrap_or_default(),
+                                ..Default::default()
+                            },
+                        );
+                        result.read += 1;
+                    }
+                    Err(_) => result.failed += 1,
+                }
+            }
+            if !recipes {
+                result
+                    .snapshots
+                    .insert(path.clone(), recipe::Snapshot::default());
+                continue;
+            }
+            match recipe::load(path) {
+                Ok((snapshot, edit)) => {
+                    result.snapshots.insert(path.clone(), snapshot);
+                    if let Some(edit) = edit {
+                        result.edits.insert(path.clone(), edit);
+                    }
+                }
+                Err(e) => result.errors.push(format!("{}: {e}", path.display())),
+            }
+        }
+        result.paths = paths;
+        Some(result)
+    }
+
+    pub(super) fn apply(self, workspace: &mut Workspace) {
+        if self.read + self.failed > 0 {
+            workspace.status = format!(
+                "只读检查 {} 份尼康记录，失败 {} 份。仅载入可识别的曝光、评级与颜色标签。",
+                self.read, self.failed
+            );
+        }
+        if !self.errors.is_empty() {
+            workspace.status =
+                format!("部分独立记录无法读取，禁止覆盖：{}", self.errors.join("；"));
+        }
+        if workspace.files.is_empty() {
+            workspace.edits = self.edits;
+            workspace.snapshots = self.snapshots;
+            workspace.files = self.paths;
+        } else {
+            workspace.edits.extend(self.edits);
+            workspace.snapshots.extend(self.snapshots);
+            workspace.files.extend(self.paths);
+        }
+    }
+}
+
+impl Browser {
+    pub(super) fn cancel(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.listing = None;
+        }
+        self.opening = None;
+        self.scan = None;
+        self.recursive = false;
+    }
+    pub(super) fn visit(&mut self, from: &Path, to: &Path) {
+        self.cancel();
+        if !from.as_os_str().is_empty() && from != to {
+            self.back.push(from.to_owned());
+            self.forward.clear();
+        }
+    }
+    pub(super) fn opening(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.listing.is_some() {
+            return true;
+        }
+        self.opening.is_some()
+    }
+
+    pub(super) fn progress(&self) -> Option<(usize, usize)> {
+        self.opening
+            .as_ref()
+            .map(|task| (task.progress.load(Ordering::Relaxed), task.total))
+    }
+
+    pub(super) fn restore_after_open(
+        &mut self,
+        focus: &Option<PathBuf>,
+        marked: &HashSet<PathBuf>,
+    ) {
+        #[cfg(target_os = "macos")]
+        if let Some(listing) = &mut self.listing {
+            listing.restore = Some((focus.clone(), marked.clone()));
+        }
+        if let Some(task) = &mut self.opening {
+            task.focus.clone_from(focus);
+            task.marked.clone_from(marked);
+        }
+    }
+
+    pub(super) fn scanning(&self) -> bool {
+        self.opening() || self.scan.is_some()
+    }
+
+    pub(super) fn recursive(&self) -> bool {
+        self.recursive || self.scan.is_some()
+    }
+}
+
+impl Workspace {
+    // Never expose a half-read set of edits to the inspector or the save path.
+    pub(super) fn open_records(&mut self, files: Vec<PathBuf>, focus: Option<PathBuf>) {
+        self.filter.clear();
+        self.visible.clear();
+        self.select(None);
+        if files.is_empty() || (!cfg!(target_os = "macos") && files.len() < 256) {
+            self.finish_open(Photos::read(files), focus);
+            return;
+        }
+        let ticket = Arc::new(());
+        let weak = Arc::downgrade(&ticket);
+        let (sender, receiver) = mpsc::channel();
+        self.status = format!("正在读取 {} 张照片的调整记录…", files.len());
+        let progress = Arc::new(AtomicUsize::new(0));
+        self.browser.opening = Some(Opening {
+            progress: progress.clone(),
+            total: files.len(),
+            _ticket: ticket,
+            receiver,
+            focus,
+            marked: HashSet::new(),
+        });
+        std::thread::spawn(move || {
+            if let Some(photos) = Photos::load(files, || weak.strong_count() == 0, Some(&progress))
+            {
+                let _ = sender.send(photos);
+            }
+        });
+    }
+
+    pub(super) fn poll_open(&mut self, ctx: &Context) {
+        #[cfg(target_os = "macos")]
+        self.poll_listing(ctx);
+        let Some(task) = self.browser.opening.as_ref() else {
+            return;
+        };
+        match task.receiver.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16))
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.browser.opening = None;
+                self.status = "照片读取中断，请重新打开目录".into();
+            }
+            Ok(photos) => {
+                let task = self.browser.opening.take().unwrap();
+                self.marked = task.marked;
+                self.status = format!("已读取 {} 张照片", photos.paths.len());
+                self.finish_open(photos, task.focus);
+            }
+        }
+    }
+
+    fn finish_open(&mut self, photos: Photos, focus: Option<PathBuf>) {
+        let view = self.current_view();
+        let zoom = self.fixed_zoom_percent;
+        photos.apply(self);
+        self.refresh_focused(focus.as_deref());
+        if view.count() > 0 {
+            self.compare_view = None;
+            self.set_view(view);
+        }
+        self.fixed_zoom_percent = zoom;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn browse_history(&mut self, forward: bool) {
+        let destination = if forward {
+            &self.browser.forward
+        } else {
+            &self.browser.back
+        };
+        let Some(path) = destination.last().cloned() else {
+            return;
+        };
+        let previous = self.current_dir.clone();
+        let mut back = std::mem::take(&mut self.browser.back);
+        let mut next = std::mem::take(&mut self.browser.forward);
+        self.open(path.clone());
+        if self.current_dir == path {
+            if forward {
+                next.pop();
+                back.push(previous);
+            } else {
+                back.pop();
+                next.push(previous);
+            }
+        }
+        self.browser.back = back;
+        self.browser.forward = next;
+    }
+
+    pub(super) fn start_subfolders(&mut self, ctx: &Context, reload: bool) {
+        if self.browser.opening()
+            || self.active_album.is_some()
+            || (!reload && self.browser.recursive())
+        {
+            return;
+        }
+        let root = self.current_dir.clone();
+        let ticket = Arc::new(());
+        let weak = Arc::downgrade(&ticket);
+        let (sender, receiver) = mpsc::channel();
+        self.browser.scan = Some(Scan {
+            _ticket: ticket,
+            receiver,
+            reload_at: reload.then_some(self.changed),
+        });
+        self.status = "正在读取子文件夹…".into();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let cancelled = || weak.strong_count() == 0;
+            let result = nefkon_core::ingest::inventory_until(&root, true, cancelled)
+                .map_err(|error| error.to_string())
+                .and_then(|paths| {
+                    let files = paths
+                        .into_iter()
+                        .filter(|p| reload || p.components().count() > 1)
+                        .map(|p| root.join(p))
+                        .collect();
+                    Photos::load(files, cancelled, None).ok_or_else(|| "已取消".into())
+                });
+            if sender.send(result).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub(super) fn poll_subfolders(&mut self) {
+        let Some(scan) = self.browser.scan.as_ref() else {
+            return;
+        };
+        let result = match scan.receiver.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("读取任务意外结束".into()),
+            Ok(result) => result,
+        };
+        let reload_at = self.browser.scan.take().and_then(|s| s.reload_at);
+        match result {
+            Ok(photos) => {
+                if let Some(stamp) = reload_at {
+                    // Keep the current gallery live until all records have been read. Never
+                    // replace edits made during an asynchronous refresh with an old snapshot.
+                    if stamp != self.changed || !self.dirty.is_empty() {
+                        self.status = "刷新期间照片发生编辑，已保留更改。请重新刷新。".into();
+                        return;
+                    }
+                    self.culling = None;
+                    self.files.clear();
+                    self.edits.clear();
+                    self.snapshots.clear();
+                    self.history.clear();
+                    self.thumbs.clear();
+                    self.reference = None;
+                    self.compare_view = None;
+                    self.tree.select(&self.current_dir);
+                    self.status = format!(
+                        "已刷新当前文件夹及子文件夹，共 {} 张照片",
+                        photos.paths.len()
+                    );
+                } else {
+                    self.status = format!("子文件夹中找到 {} 张照片", photos.paths.len());
+                }
+                photos.apply(self);
+                self.browser.recursive = true;
+                self.refresh();
+                if reload_at.is_some()
+                    && let Some(path) = self.selected.clone()
+                {
+                    self.select(Some(path));
+                }
+            }
+            Err(e) => self.status = format!("无法读取子文件夹，保留当前图库：{e}"),
+        }
+    }
+
+    pub(super) fn stop_subfolders(&mut self) {
+        if self.browser.scan.is_some() && !self.browser.recursive {
+            self.browser.cancel();
+            self.status = "已取消读取子文件夹".into();
+            return;
+        }
+        if !self.flush() {
+            return;
+        }
+        self.browser.cancel();
+        let root = self.current_dir.as_path();
+        self.culling = None;
+        self.files.retain(|p| p.parent() == Some(root));
+        self.edits.retain(|p, _| p.parent() == Some(root));
+        self.snapshots.retain(|p, _| p.parent() == Some(root));
+        self.history.retain(|p, _| p.parent() == Some(root));
+        self.reference = None;
+        self.compare_view = None;
+        self.refresh();
+        self.status = "仅显示当前目录".into();
+    }
+
+    pub(super) fn toggle_favorite(&mut self, folder: PathBuf) {
+        if folder.as_os_str().is_empty() {
+            return;
+        }
+        let Some(path) = self.preference_path.as_ref() else {
+            self.status = "无独立收藏夹配置目录".into();
+            return;
+        };
+        let adding = !self.favorites.contains(&folder);
+        match nefkon_core::preferences::update_favorite(path, &folder, adding) {
+            Ok(favorites) => {
+                self.favorites = favorites;
+                if adding {
+                    self.favorites_open = true;
+                }
+                self.status = format!(
+                    "{}收藏夹：{}",
+                    if adding { "已添加到" } else { "已移出" },
+                    folder.display()
+                );
+            }
+            Err(e) => self.status = format!("收藏夹保存失败：{e}"),
+        }
+    }
+
+    pub(super) fn browser_menu(&mut self, ui: &mut Ui) {
+        let dir = self.active_album.is_none() && !self.current_dir.as_os_str().is_empty();
+        ui.menu_button("浏览文件夹", |ui| {
+            if ui
+                .add_enabled(!self.browser.back.is_empty(), egui::Button::new("后退"))
+                .clicked()
+            {
+                self.browse_history(false);
+                ui.close();
+            }
+            if ui
+                .add_enabled(!self.browser.forward.is_empty(), egui::Button::new("前进"))
+                .clicked()
+            {
+                self.browse_history(true);
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    self.current_dir.parent().is_some(),
+                    egui::Button::new("上一级文件夹"),
+                )
+                .clicked()
+                && let Some(parent) = self.current_dir.parent()
+            {
+                self.open(parent.to_owned());
+                ui.close();
+            }
+        });
+        let favorite = self.favorites.contains(&self.current_dir);
+        if ui
+            .add_enabled(
+                dir,
+                egui::Button::new(if favorite {
+                    "从收藏夹移除"
+                } else {
+                    "添加到收藏夹"
+                }),
+            )
+            .clicked()
+        {
+            self.toggle_favorite(self.current_dir.clone());
+            ui.close();
+        }
+        let mut pick = None;
+        ui.menu_button("收藏夹", |ui| {
+            if self.favorites.is_empty() {
+                ui.weak("尚未收藏");
+            }
+            for path in &self.favorites {
+                if ui
+                    .selectable_label(path == &self.current_dir, path.display().to_string())
+                    .clicked()
+                {
+                    pick = Some(path.clone());
+                    ui.close();
+                }
+            }
+        });
+        if let Some(path) = pick {
+            self.open(path);
+        }
+        ui.separator();
+        if menus::action(ui, dir, "新建文件夹 Ctrl+N") {
+            self.utility.new_folder(&self.current_dir);
+        }
+        if ui
+            .add_enabled(
+                dir,
+                egui::Button::new(if cfg!(target_os = "macos") {
+                    "在访达中查看"
+                } else {
+                    "在资源管理器中查看"
+                }),
+            )
+            .clicked()
+        {
+            self.open_explorer();
+            ui.close();
+        }
+        let mut recursive = self.browser.recursive();
+        if ui
+            .add_enabled(
+                dir && !self.browser.opening(),
+                egui::Checkbox::new(&mut recursive, "显示子文件夹中的文件"),
+            )
+            .changed()
+        {
+            if recursive {
+                self.start_subfolders(ui.ctx(), false);
+            } else {
+                self.stop_subfolders();
+            }
+            ui.close();
+        }
+        ui.separator();
+        if menus::action(
+            ui,
+            self.selected.is_some() && self.marked.len() <= 1,
+            "重命名照片 F2",
+        ) {
+            self.rename_current();
+        }
+        if ui
+            .add_enabled(
+                self.selected.is_some(),
+                egui::Button::new("复制选中照片到文件夹"),
+            )
+            .clicked()
+        {
+            if self.flush() {
+                self.utility.copy(self.marked_paths());
+            }
+            ui.close();
+        }
+        if ui.button("清除全部筛选").clicked() {
+            self.clear_filters();
+            ui.close();
+        }
+    }
+}
+
+#[test]
+fn fresh_folder_fast_path_preserves_existing_and_concurrently_created_recipes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let first = tmp.path().join("fresh.NEF");
+    let other = tmp.path().join("sub").join("existing.NEF");
+    let saved = Edits {
+        rating: 4,
+        ..Default::default()
+    };
+    recipe::save(&other, &recipe::Snapshot::default(), saved).unwrap();
+    let photos = Photos::read(vec![first.clone(), other.clone()]);
+    assert_eq!(photos.edits[&other], saved);
+    assert!(photos.snapshots[&first].verify(&first).is_ok());
+    recipe::save(&first, &recipe::Snapshot::default(), saved).unwrap();
+    assert!(photos.snapshots[&first].verify(&first).is_err());
+}
+
+#[test]
+fn large_folder_open_is_cancellable_and_preserves_focus_filter_and_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let first = dir.path().join("first");
+    let last = dir.path().join("last");
+    for folder in [&first, &last] {
+        std::fs::create_dir(folder).unwrap();
+        for i in 0..260 {
+            std::fs::write(folder.join(format!("{i:03}.jpg")), []).unwrap();
+        }
+    }
+    let focus = last.join("259.jpg");
+    let edit = Edits {
+        rating: 5,
+        ..Default::default()
+    };
+    recipe::save(&focus, &Default::default(), edit).unwrap();
+    let mut ws = Workspace::new(&ctx, first, Mode::Independent, None);
+    assert!(ws.browser.opening() && ws.files.is_empty());
+    ws.open(focus.clone());
+    ws.set_view(ViewMode::Two);
+    let wait = |ws: &mut Workspace| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ws.browser.opening() {
+            ws.poll_open(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(ws.files.len(), 260);
+        assert!(ws.files.iter().all(|p| p.starts_with(&last)));
+        assert_eq!(ws.selected.as_ref(), Some(&focus));
+        assert_eq!(ws.edits[&focus], edit);
+    };
+    wait(&mut ws);
+    assert!(
+        ws.compare_view
+            .as_ref()
+            .unwrap()
+            .panes
+            .iter()
+            .all(|p| p.path.is_some())
+    );
+    ws.set_view(ViewMode::Grid);
+    ws.filter.search = "25".into();
+    ws.refresh();
+    ws.marked.insert(focus.clone());
+    ws.reload_gallery(&ctx);
+    wait(&mut ws);
+    assert_eq!(ws.filter.search, "25");
+    assert_eq!(ws.marked, HashSet::from([focus.clone()]));
+}
+
+// An open() of a protected folder can wait indefinitely for a macOS privacy
+// prompt. Keep even the first stat and directory listing off the AppKit thread.
+#[cfg(target_os = "macos")]
+impl Workspace {
+    pub(super) fn list_directory(&mut self, dir: PathBuf, history: Option<bool>) {
+        let (tx, receiver) = mpsc::channel();
+        self.browser.opening = None;
+        self.browser.scan = None;
+        self.browser.listing = Some(Listing {
+            receiver,
+            history,
+            started: std::time::Instant::now(),
+            restore: None,
+        });
+        std::thread::spawn(move || {
+            let _ = tx.send(Self::scan_folder(dir));
+        });
+    }
+
+    pub(super) fn browse_history(&mut self, forward: bool) {
+        let stack = if forward {
+            &self.browser.forward
+        } else {
+            &self.browser.back
+        };
+        if let Some(path) = stack.last().cloned()
+            && self.flush()
+        {
+            self.list_directory(path, Some(forward));
+        }
+    }
+
+    fn poll_listing(&mut self, ctx: &Context) {
+        let Some(task) = &self.browser.listing else {
+            return;
+        };
+        let result = match task.receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Err("读取目录中断".into()),
+        };
+        let task = self.browser.listing.take().unwrap();
+        let (expanded, files, focus) = match result {
+            Ok(contents) => contents,
+            Err(err) => {
+                self.status = format!("无法打开目录，请检查路径和访问权限。{err}");
+                return;
+            }
+        };
+        // The previous folder stays usable while we wait. Never discard edits
+        // made during that time or advance history on a failed open.
+        if !self.flush() {
+            return;
+        }
+        if let Some(forward) = task.history {
+            self.browser.cancel();
+            if forward {
+                self.browser.forward.pop();
+                self.browser.back.push(self.current_dir.clone());
+            } else {
+                self.browser.back.pop();
+                self.browser.forward.push(self.current_dir.clone());
+            }
+        } else {
+            self.browser.visit(&self.current_dir, &expanded);
+        }
+        let view = self.current_view();
+        let zoom = self.fixed_zoom_percent;
+        let filter = self.filter.clone();
+        self.reset_folder(expanded);
+        self.open_records(files, focus);
+        if let Some((selected, marked)) = task.restore {
+            self.filter = filter;
+            self.browser.restore_after_open(&selected, &marked);
+        }
+        self.set_view(view);
+        self.fixed_zoom_percent = zoom;
+    }
+
+    pub(super) fn folder_wait_ui(&mut self, ctx: &Context) {
+        let Some(task) = &self.browser.listing else {
+            return;
+        };
+        if task.started.elapsed() < std::time::Duration::from_millis(500) {
+            return;
+        }
+        egui::TopBottomPanel::top("waiting_for_folder").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("正在读取文件夹。如果 macOS 提示访问权限，请先选择是否允许。");
+                if ui.button("取消打开").clicked() {
+                    self.browser.listing = None;
+                    self.status = "已取消打开文件夹".into();
+                }
+            });
+        });
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn stalled_directory_does_not_block_or_replace_a_later_selection() {
+    let ctx = Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::new(&ctx, dir.path().to_owned(), Mode::Independent, None);
+    let (tx, receiver) = mpsc::channel();
+    ws.browser.listing = Some(Listing {
+        receiver,
+        started: std::time::Instant::now() - std::time::Duration::from_secs(2),
+        history: None,
+        restore: None,
+    });
+    let _ = ctx.run(Default::default(), |ctx| {
+        ws.poll_open(ctx);
+        ws.folder_wait_ui(ctx);
+    });
+    assert!(ws.browser.opening());
+    ws.open(dir.path().to_owned());
+    assert!(
+        tx.send(Ok((PathBuf::from("obsolete"), vec![], None)))
+            .is_err()
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while ws.browser.opening() {
+        ws.poll_open(&ctx);
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(ws.current_dir, dir.path());
+}

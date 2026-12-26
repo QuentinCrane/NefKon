@@ -1,0 +1,161 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 256 256">
+  <title>NefKon</title>
+  <defs>
+    <linearGradient id="lensbg" x2="1" y2="0" gradientTransform="rotate(76 .5 .5)">
+      <stop offset="0" stop-color="#fdfdfd"/>
+      <stop offset="0.5" stop-color="#f2f2f1"/>
+      <stop offset="1" stop-color="#dcddde"/>
+    </linearGradient>
+    <linearGradient id="lensrim" x2="1" y2="0" gradientTransform="rotate(92 .5 .5)">
+      <stop offset="0" stop-color="#cecece"/>
+      <stop offset="0.5" stop-color="#c6c6c6"/>
+      <stop offset="1" stop-color="#98989a"/>
+    </linearGradient>
+    <linearGradient id="lensedge" x2="1" y2="0" gradientTransform="rotate(84 .5 .5)">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.5" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#d9d9d9"/>
+    </linearGradient>
+    <linearGradient id="lensb0" x2="1" y2="0" gradientTransform="rotate(55 .5 .5)">
+      <stop offset="0" stop-color="#47484c"/>
+      <stop offset="1" stop-color="#212224"/>
+    </linearGradient>
+    <linearGradient id="lensb1" x2="1" y2="0" gradientTransform="rotate(55 .5 .5)">
+      <stop offset="0" stop-color="#404145"/>
+      <stop offset="1" stop-color="#202123"/>
+    </linearGradient>
+    <linearGradient id="lensb2" x2="1" y2="0" gradientTransform="rotate(55 .5 .5)">
+      <stop offset="0" stop-color="#343538"/>
+      <stop offset="1" stop-color="#191a1b"/>
+    </linearGradient>
+    <linearGradient id="lensb3" x2="1" y2="0" gradientTransform="rotate(55 .5 .5)">
+      <stop offset="0" stop-color="#4a4b4d"/>
+      <stop offset="1" stop-color="#212224"/>
+    </linearGradient>
+    <linearGradient id="lensb4" x2="1" y2="0" gradientTransform="rotate(55 .5 .5)">
+      <stop offset="0" stop-color="#434448"/>
+      <stop offset="1" stop-color="#26272a"/>
+    </linearGradient>
+    <linearGradient id="lensb5" x2="1" y2="0" gradientTransform="rotate(55 .5 .5)">
+      <stop offset="0" stop-color="#545558"/>
+      <stop offset="1" stop-color="#2c2d30"/>
+    </linearGradient>
+    <linearGradient id="lensedgeShade" x2="1" y2="0" gradientTransform="rotate(78 .5 .5)">
+      <stop offset="0" stop-color="#96979a"/>
+      <stop offset="0.25" stop-color="#5a5e61"/>
+      <stop offset="0.5" stop-color="#73767c"/>
+      <stop offset="0.75" stop-color="#8c9196"/>
+      <stop offset="1" stop-color="#51545b"/>
+    </linearGradient>
+    <linearGradient id="lensglint" x2="1" y2="0" gradientTransform="rotate(115 .5 .5)">
+      <stop offset="0" stop-color="#fafafa"/>
+      <stop offset="0.25" stop-color="#fbfcff"/>
+      <stop offset="0.5" stop-color="#aeb2b6"/>
+      <stop offset="0.75" stop-color="#f9fbff"/>
+      <stop offset="1" stop-color="#898c90"/>
+    </linearGradient>
+    <linearGradient id="lenssteel" x2="1" y2="0" gradientTransform="rotate(24 .5 .5)">
+      <stop offset="0" stop-color="#919498"/>
+      <stop offset="0.1" stop-color="#c3c6c9"/>
+      <stop offset="0.2" stop-color="#f2f4f6"/>
+      <stop offset="0.3" stop-color="#c5c8cb"/>
+      <stop offset="0.4" stop-color="#9c9fa3"/>
+      <stop offset="0.5" stop-color="#cdd0d3"/>
+      <stop offset="0.6" stop-color="#f8f9fb"/>
+      <stop offset="0.7" stop-color="#d9dbde"/>
+      <stop offset="0.8" stop-color="#a1a5a8"/>
+      <stop offset="0.9" stop-color="#e1e4e6"/>
+      <stop offset="1" stop-color="#8e9196"/>
+    </linearGradient>
+    <linearGradient id="lensbevel" x2="1" y2="0" gradientTransform="rotate(88 .5 .5)">
+      <stop offset="0" stop-color="#45484c"/>
+      <stop offset="0.25" stop-color="#a8abaf"/>
+      <stop offset="0.5" stop-color="#66696c"/>
+      <stop offset="0.75" stop-color="#e6e7e8"/>
+      <stop offset="1" stop-color="#ffffff"/>
+    </linearGradient>
+    <linearGradient id="matte" x2="1" y2="0" gradientTransform="rotate(24 .5 .5)">
+      <stop offset="0" stop-color="#8c9094"/>
+      <stop offset="0.25" stop-color="#f6f6f6"/>
+      <stop offset="0.5" stop-color="#a2a5a8"/>
+      <stop offset="0.75" stop-color="#e6e6e6"/>
+      <stop offset="1" stop-color="#828588"/>
+    </linearGradient>
+    <path id="outline" d="M89 0H167C196.3 0 211 0 226 8.4C235.4 13.4 242.6 20.6 247.6 30C256 45 256 59.7 256 89V167C256 196.3 256 211 247.6 226C242.6 235.4 235.4 242.6 226 247.6C211 256 196.3 256 167 256H89C59.7 256 45 256 30 247.6C20.6 242.6 13.4 235.4 8.4 226C0 211 0 196.3 0 167V89C0 59.7 0 45 8.4 30C13.4 20.6 20.6 13.4 30 8.4C45 0 59.7 0 89 0Z"/>
+    <g id="case">
+      <use xlink:href="#outline" fill="url(#lensrim)"/>
+      <use xlink:href="#outline" transform="translate(.896 .696) scale(.993)" fill="url(#lensedge)"/>
+      <use xlink:href="#outline" transform="translate(1.792 2.192) scale(.986)" fill="url(#lensbg)"/>
+      <circle cx="128" cy="128" r="100" fill="url(#lensedgeShade)"/>
+    </g>
+    <path id="letter" fill="#fafafa" d="M-30 31V-31H-14L14 5V-31H30V31H14L-14-5V31Z"/>
+    <!-- Smaller exports use a broader mount, a heavier N and a larger index dot. -->
+    <path id="masterBlade" d="M-24.711 -52H73.457A90 90 0 0 0 -2.796 -89.957Z"/>
+    <g id="master">
+      <use xlink:href="#case"/>
+      <circle cx="128" cy="128" r="99" fill="url(#lensglint)"/>
+      <circle cx="128" cy="128" r="97.8" fill="url(#lenssteel)"/>
+      <circle cx="128" cy="128" r="93.1" fill="url(#lensbevel)"/>
+      <circle cx="128" cy="128" r="92" fill="#161719"/>
+      <g transform="translate(128 128)">
+        <use xlink:href="#masterBlade" transform="rotate(0)" fill="url(#lensb0)"/>
+        <use xlink:href="#masterBlade" transform="rotate(60)" fill="url(#lensb1)"/>
+        <use xlink:href="#masterBlade" transform="rotate(120)" fill="url(#lensb2)"/>
+        <use xlink:href="#masterBlade" transform="rotate(180)" fill="url(#lensb3)"/>
+        <use xlink:href="#masterBlade" transform="rotate(240)" fill="url(#lensb4)"/>
+        <use xlink:href="#masterBlade" transform="rotate(300)" fill="url(#lensb5)"/>
+        <use xlink:href="#letter" transform="scale(1)"/>
+      </g>
+      <circle cx="207" cy="49" r="7.2" fill="#e7824a"/>
+    </g>
+    <path id="size64Blade" d="M-24.249 -54H72A90 90 0 0 0 -3.503 -89.932Z"/>
+    <g id="size64">
+      <use xlink:href="#case"/>
+      <circle cx="128" cy="128" r="98" fill="url(#matte)"/>
+      <circle cx="128" cy="128" r="92" fill="#161719"/>
+      <g transform="translate(128 128)">
+        <use xlink:href="#size64Blade" transform="rotate(0)" fill="url(#lensb0)"/>
+        <use xlink:href="#size64Blade" transform="rotate(60)" fill="url(#lensb1)"/>
+        <use xlink:href="#size64Blade" transform="rotate(120)" fill="url(#lensb2)"/>
+        <use xlink:href="#size64Blade" transform="rotate(180)" fill="url(#lensb3)"/>
+        <use xlink:href="#size64Blade" transform="rotate(240)" fill="url(#lensb4)"/>
+        <use xlink:href="#size64Blade" transform="rotate(300)" fill="url(#lensb5)"/>
+        <use xlink:href="#letter" transform="scale(1.085)"/>
+      </g>
+      <circle cx="210" cy="46" r="9.8" fill="#e7824a"/>
+    </g>
+    <path id="size32Blade" d="M-23.094 -56H67.882A88 88 0 0 0 -4.691 -87.875Z"/>
+    <g id="size32">
+      <use xlink:href="#case"/>
+      <circle cx="128" cy="128" r="97" fill="url(#matte)"/>
+      <circle cx="128" cy="128" r="90" fill="#161719"/>
+      <g transform="translate(128 128)">
+        <use xlink:href="#size32Blade" transform="rotate(0)" fill="url(#lensb0)"/>
+        <use xlink:href="#size32Blade" transform="rotate(60)" fill="url(#lensb1)"/>
+        <use xlink:href="#size32Blade" transform="rotate(120)" fill="url(#lensb2)"/>
+        <use xlink:href="#size32Blade" transform="rotate(180)" fill="url(#lensb3)"/>
+        <use xlink:href="#size32Blade" transform="rotate(240)" fill="url(#lensb4)"/>
+        <use xlink:href="#size32Blade" transform="rotate(300)" fill="url(#lensb5)"/>
+        <use xlink:href="#letter" transform="scale(1.2)"/>
+      </g>
+      <circle cx="212" cy="44" r="12.4" fill="#e7824a"/>
+    </g>
+    <path id="size16Blade" d="M-20.785 -58H64.846A87 87 0 0 0 -4.097 -86.903Z"/>
+    <g id="size16">
+      <use xlink:href="#case"/>
+      <circle cx="128" cy="128" r="97" fill="url(#matte)"/>
+      <circle cx="128" cy="128" r="89" fill="#161719"/>
+      <g transform="translate(128 128)">
+        <use xlink:href="#size16Blade" transform="rotate(0)" fill="url(#lensb0)"/>
+        <use xlink:href="#size16Blade" transform="rotate(60)" fill="url(#lensb1)"/>
+        <use xlink:href="#size16Blade" transform="rotate(120)" fill="url(#lensb2)"/>
+        <use xlink:href="#size16Blade" transform="rotate(180)" fill="url(#lensb3)"/>
+        <use xlink:href="#size16Blade" transform="rotate(240)" fill="url(#lensb4)"/>
+        <use xlink:href="#size16Blade" transform="rotate(300)" fill="url(#lensb5)"/>
+        <use xlink:href="#letter" transform="scale(1.36)"/>
+      </g>
+      <circle cx="214" cy="42" r="15" fill="#e7824a"/>
+    </g>
+  </defs>
+  <use xlink:href="#master"/>
+</svg>

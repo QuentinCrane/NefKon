@@ -16,3 +16,6 @@ base64 = "0.22"
 pdf-writer = "0.16"
 ab_glyph = "0.2.33"
 tiff = { version = "0.11", default-features = false, features = ["lzw"] }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+nefkon-apple = { path = "../apple" }

@@ -45,11 +45,11 @@
 以下脚本覆盖编辑区核心工具、对焦框坐标映射、局部/几何调整与原片哈希保护：
 
 ```powershell
-.\scripts\check-editor-focus.ps1
-.\scripts\check-editor-local.ps1
-.\scripts\check-editor-advanced.ps1
-.\scripts\check-editor-geometry.ps1
-.\scripts\check-gui-trial.ps1
+.\scripts\windows\check-editor-focus.ps1
+.\scripts\windows\check-editor-local.ps1
+.\scripts\windows\check-editor-advanced.ps1
+.\scripts\windows\check-editor-geometry.ps1
+.\scripts\windows\check-gui-trial.ps1
 ```
 
 更细粒度的控件交互与尺寸规范见[编辑控件规格](EDITOR_COMPONENTS.md)；与 NX Studio 1.11.0 的逐项差距追踪见[兼容性验收表](PARITY_MATRIX.csv)。

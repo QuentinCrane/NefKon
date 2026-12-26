@@ -1,6 +1,6 @@
 # 构建、调试与测试指南
 
-[返回首页](../README.md) · [Windows 打包](WINDOWS.md) · [兼容性验收](PARITY.md) · [项目进度](STATUS.md)
+[返回首页](../README.md) · [macOS 构建和安装](macos/README.md) · [Windows 打包](windows/README.md) · [兼容性验收](PARITY.md) · [项目进度](STATUS.md)
 
 本文档面向参与构建、调试与回归测试的开发者，说明本地开发环境、Cargo 工作区结构、`nefkon-lab` 命令行工具以及各模块的自动化验证入口。
 
@@ -26,11 +26,16 @@ cargo build --workspace --release --locked
 
 | 目录 | Crate / 职责 |
 | --- | --- |
-| [crates/app](../crates/app) | `nefkon` 桌面应用：三套界面外观、目录浏览器、连拍工作台、多图比较、选中状态、预览代次调度与后台导出 |
+| [apps/desktop](../apps/desktop) | `nefkon` 桌面应用：三套界面外观、目录浏览器、连拍工作台、多图比较、选中状态、预览代次调度与后台导出 |
 | [crates/core](../crates/core) | `nefkon-core` 与 `nefkon-lab`：RAW/RGB 解码、独立显影管线、目录配对、本地配方与版本、XMP/EXIF 元数据、导入、PDF 排版与图像编码 |
-| [crates/desktop](../crates/desktop) | `nefkon-desktop`：Windows 窄安全平台层（多显示器工作区查询、窗口定位、本地音频播放与系统打印对话框） |
-| [packaging/windows](../packaging/windows) | 应用图标、NSIS 安装向导脚本与离线上手说明 |
-| [scripts](https://github.com/QuentinCrane/NefKon/tree/main/scripts) | PowerShell 桌面自动化回归、布局测量、性能基准与 Windows 打包脚本 |
+| [crates/desktop](../crates/desktop) | `nefkon-desktop`：Windows 和 macOS 系统接口，负责窗口、音频、打印等桌面功能 |
+| [crates/apple](../crates/apple) | Apple 芯片专用的 Metal 和 NEON 加速 |
+| [assets/icons](../assets/icons) | 桌面应用与各平台打包流程共用的图标 |
+| [packaging/macos](../packaging/macos) | 应用元数据、安装配置和中英文引导 |
+| [packaging/windows](../packaging/windows) | Windows ICO、NSIS 安装向导脚本与离线上手说明 |
+| [scripts](../scripts/) | 根目录保留桌面打包和检查入口。实现按 `macos/`、`windows/` 和 `common/` 分组 |
+
+Windows 与 macOS 共用一个桌面应用和 Rust 核心。构建时由 Cargo 按目标系统和处理器选择依赖。[Android 平板方案](android/ANDROID_TABLET.md)规划在 `apps/android/` 放置原生界面，通过 `crates/android-bridge/` 访问核心。这两个模块尚未创建。
 
 ---
 
@@ -42,10 +47,10 @@ cargo build --workspace --release --locked
 cargo fmt --all -- --check
 cargo test --workspace --locked --release
 cargo clippy --workspace --all-targets --release --locked -- -D warnings
-.\scripts\check-parity.ps1
+.\scripts\windows\check-parity.ps1
 ```
 
-> 说明：GUI 回归脚本会启动真实 Windows 窗口并通过 UI Automation 操作，请**逐个顺序运行**，且始终指向隔离的照片副本。可用 `scripts/make-demo-images.py` 生成不含隐私的浏览演示图（不用于 RAW 显影或机型兼容验收）。
+> 说明：GUI 回归脚本会启动真实 Windows 窗口并通过 UI Automation 操作，请**逐个顺序运行**，且始终指向隔离的照片副本。可用 `scripts/common/make-demo-images.py` 生成不含隐私的浏览演示图（不用于 RAW 显影或机型兼容验收）。
 
 ---
 
@@ -91,51 +96,51 @@ $icc = "$env:WINDIR\System32\spool\drivers\color\sRGB Color Space Profile.icm"
 
 ### 核心显影、引擎与机内观感估算
 ```powershell
-.\scripts\check-z30.ps1
-.\scripts\check-engines.ps1
-.\scripts\check-camera-fit.ps1 -AllSamples
-.\scripts\check-camera-reference.ps1 -ReferenceRoot 'D:\测试\工坊参考'
-.\scripts\check-camera-samples.ps1 -Source 'D:\测试\公开样片' -EstimateCamera
+.\scripts\windows\check-z30.ps1
+.\scripts\windows\check-engines.ps1
+.\scripts\windows\check-camera-fit.ps1 -AllSamples
+.\scripts\windows\check-camera-reference.ps1 -ReferenceRoot 'D:\测试\工坊参考'
+.\scripts\windows\check-camera-samples.ps1 -Source 'D:\测试\公开样片' -EstimateCamera
 ```
 
 ### 工作区、视图、菜单与界面缩放
 ```powershell
-.\scripts\check-views.ps1
-.\scripts\check-viewer-interactions.ps1
-.\scripts\check-reference-ui.ps1
-.\scripts\check-studio-ui.ps1
-.\scripts\check-ui-scale.ps1
-.\scripts\check-menus.ps1
-.\scripts\check-shooting-card.ps1
-.\scripts\check-labels.ps1
-.\scripts\check-multi-monitor.ps1 -ExePath .\target\release\nefkon.exe
+.\scripts\windows\check-views.ps1
+.\scripts\windows\check-viewer-interactions.ps1
+.\scripts\windows\check-reference-ui.ps1
+.\scripts\windows\check-studio-ui.ps1
+.\scripts\windows\check-ui-scale.ps1
+.\scripts\windows\check-menus.ps1
+.\scripts\windows\check-shooting-card.ps1
+.\scripts\windows\check-labels.ps1
+.\scripts\windows\check-multi-monitor.ps1 -ExePath .\target\release\nefkon.exe
 ```
 
 ### 编辑工具、相册与普通图像
 ```powershell
-.\scripts\check-gui-trial.ps1
-.\scripts\check-rgb.ps1
-.\scripts\check-editor-focus.ps1
-.\scripts\check-editor-local.ps1
-.\scripts\check-editor-advanced.ps1
-.\scripts\check-editor-geometry.ps1
-.\scripts\check-albums.ps1
-.\scripts\check-utilities.ps1
-.\scripts\check-local-location-video.ps1
+.\scripts\windows\check-gui-trial.ps1
+.\scripts\windows\check-rgb.ps1
+.\scripts\windows\check-editor-focus.ps1
+.\scripts\windows\check-editor-local.ps1
+.\scripts\windows\check-editor-advanced.ps1
+.\scripts\windows\check-editor-geometry.ps1
+.\scripts\windows\check-albums.ps1
+.\scripts\windows\check-utilities.ps1
+.\scripts\windows\check-local-location-video.ps1
 ```
 
 ### 连拍审片、幻灯片与打印样张
 ```powershell
 # 连拍审片与整组撤销/重做
 cargo test -p nefkon --locked --release cull::
-.\scripts\check-culling.ps1 -ExePath .\target\release\nefkon.exe
+.\scripts\windows\check-culling.ps1 -ExePath .\target\release\nefkon.exe
 
 # 全屏幻灯片（需可用音频输出设备，勿与其他全屏脚本并行）
 cargo test -p nefkon-desktop --locked --release silent_pcm_play_pause_close -- --ignored
-.\scripts\check-slides.ps1
+.\scripts\windows\check-slides.ps1
 
 # 选片样张 PDF 与系统打印对话框取消检查
-.\scripts\check-print.ps1 -CheckDialog
+.\scripts\windows\check-print.ps1 -CheckDialog
 ```
 
 如需额外验证 Windows `Microsoft Print to PDF` 虚拟打印输出（不会触发任何实体打印机）：
@@ -153,15 +158,15 @@ cargo test -p nefkon-desktop --locked --release virtual_output -- --ignored
 需要在 `samples/` 中准备 `DSC_4301`、`DSC_4333`、`DSC_4335`、`DSC_4345` 的 NEF 及 `DSC_4301.JPG`（脚本仅操作独立副本）：
 
 ```powershell
-.\scripts\check-preferences-export.ps1
-.\scripts\check-export-queue.ps1
-.\scripts\check-export-folders.ps1
-.\scripts\check-export-recovery.ps1 -RawBatch
-.\scripts\check-export-recovery.ps1
-.\scripts\check-batch-cancel.ps1
-.\scripts\check-xmp-presets.ps1
-.\scripts\check-xmp-delivery.ps1
-.\scripts\check-metadata-export.ps1
+.\scripts\windows\check-preferences-export.ps1
+.\scripts\windows\check-export-queue.ps1
+.\scripts\windows\check-export-folders.ps1
+.\scripts\windows\check-export-recovery.ps1 -RawBatch
+.\scripts\windows\check-export-recovery.ps1
+.\scripts\windows\check-batch-cancel.ps1
+.\scripts\windows\check-xmp-presets.ps1
+.\scripts\windows\check-xmp-delivery.ps1
+.\scripts\windows\check-metadata-export.ps1
 ```
 
 - 跨版本队列升级测试可向 `check-export-recovery.ps1` 同时传入 `-PreviousExePath` 与 `-ExePath`。
@@ -172,20 +177,20 @@ cargo test -p nefkon-desktop --locked --release virtual_output -- --ignored
 
 ```powershell
 # 旁文件差异核对
-.\scripts\check-sidecar-review.ps1 -SidecarDirectory 'D:\验收副本\NKSC_PARAM'
+.\scripts\windows\check-sidecar-review.ps1 -SidecarDirectory 'D:\验收副本\NKSC_PARAM'
 
 # 曝光往返同步（DSC_4301.NEF + 工坊回传 +0.75 EV 旁文件）
-.\scripts\check-exposure-sync.ps1 -Source 'D:\验收副本' -ReturnedSidecar 'D:\工坊回传\NKSC_PARAM\DSC_4301.NEF.nksc'
+.\scripts\windows\check-exposure-sync.ps1 -Source 'D:\验收副本' -ReturnedSidecar 'D:\工坊回传\NKSC_PARAM\DSC_4301.NEF.nksc'
 
 # 星级与九色标签同步（参照文件命名约定：DSC_4345 的 initial / label-0..9 / only5 / only8 及工坊回传 two.nksc；可选联合目录 DSC_4301 的 red / pink / one）
-.\scripts\check-selection-sync.ps1 -Source 'D:\测试\Z30' -ReferenceDirectory 'D:\测试\选片' -CombinedDirectory 'D:\测试\联合' -ReturnedSidecar 'D:\测试\回传\two.nksc'
+.\scripts\windows\check-selection-sync.ps1 -Source 'D:\测试\Z30' -ReferenceDirectory 'D:\测试\选片' -CombinedDirectory 'D:\测试\联合' -ReturnedSidecar 'D:\测试\回传\two.nksc'
 
 # 拆分配对后仅重命名 NEF 及其旁文件
-.\scripts\check-pair-rename.ps1 -Source 'D:\测试\Z30'
+.\scripts\windows\check-pair-rename.ps1 -Source 'D:\测试\Z30'
 ```
 
 ### 性能基准测试
 ```powershell
-.\scripts\check-large-gallery.ps1
-.\scripts\benchmark-viewer.ps1 -Candidate .\target\release\nefkon.exe -Iterations 30 -FullJpeg
+.\scripts\windows\check-large-gallery.ps1
+.\scripts\windows\benchmark-viewer.ps1 -Candidate .\target\release\nefkon.exe -Iterations 30 -FullJpeg
 ```

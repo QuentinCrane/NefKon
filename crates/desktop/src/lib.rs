@@ -1,6 +1,7 @@
-//! Windows work areas, own-process window positioning and local audio.
+//! Desktop work areas, own-process window positioning and local audio.
 //! All application and image processing code keeps forbid(unsafe_code).
 #![deny(unsafe_op_in_unsafe_fn)]
+#[cfg_attr(target_os = "macos", path = "audio_macos.rs")]
 pub mod audio;
 pub mod printer;
 
@@ -154,7 +155,15 @@ mod native {
         (unsafe { SetWindowPos(h, std::ptr::null_mut(), r[0], r[1], r[2], r[3], 0x4014) }) != 0
     }
 }
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod native;
+#[cfg(target_os = "macos")]
+pub use native::{
+    embedded_preview, jpeg_thumbnail, photo_menu, raw_available, raw_rgb16, rotate_rgba,
+};
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod native {
     use super::Screen;
     pub fn screens() -> Vec<Screen> {

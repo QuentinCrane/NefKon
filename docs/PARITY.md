@@ -22,10 +22,10 @@
 
 ```powershell
 # 查看当前各状态统计与未通过项数量
-.\scripts\check-parity.ps1
+.\scripts\windows\check-parity.ps1
 
 # 正式版发布门禁（只要存在任意非 passed 项即失败）
-.\scripts\check-parity.ps1 -Formal
+.\scripts\windows\check-parity.ps1 -Formal
 ```
 
 **门禁原则**：只有全部 60 项均真实达成 `passed` 才允许签发正式版；不通过放宽门槛、跳过条目或引入未获授权的专有资源来消除差距。

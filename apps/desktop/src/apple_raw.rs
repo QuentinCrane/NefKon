@@ -1,0 +1,99 @@
+//! Explicit desktop option. Keep existing Auto queues and Rust recipes reproducible.
+use nefkon_core::{
+    Result, Rgb16,
+    catalog::Edits,
+    decode,
+    engine::{Prepared, Provider, Quality, Registry},
+    render,
+};
+use std::{path::Path, sync::Arc};
+
+pub fn registry() -> Registry {
+    if nefkon_desktop::raw_available() {
+        Registry::with_alternate(Arc::new(AppleRaw)).expect("valid Core Image provider")
+    } else {
+        Registry::default()
+    }
+}
+
+struct AppleRaw;
+
+impl Provider for AppleRaw {
+    fn id(&self) -> &'static str {
+        "Core Image"
+    }
+    fn automatic(&self) -> bool {
+        false
+    }
+    fn supports(&self, path: &Path, edits: &Edits) -> bool {
+        decode::is_raw(path) && edits.validate().is_ok() && edits.camera_fit.is_none()
+    }
+    fn prepare(&self, path: &Path, quality: Quality) -> Result<Box<dyn Prepared>> {
+        let edge = match quality {
+            Quality::Full => 0,
+            Quality::Preview(n) => n.max(1),
+        };
+        let ([w, h], pixels) = nefkon_desktop::raw_rgb16(path, edge)
+            .ok_or("macOS 无法显影此 RAW，请检查相机型号、压缩格式和文件完整性")?;
+        Ok(Box::new(ApplePrepared {
+            info: format!("macOS   {w} × {h}"),
+            pixels: Rgb16::from_raw(w, h, pixels).ok_or("Core Image 像素尺寸无效")?,
+        }))
+    }
+}
+
+struct ApplePrepared {
+    info: String,
+    pixels: Rgb16,
+}
+impl Prepared for ApplePrepared {
+    fn description(&self) -> &str {
+        &self.info
+    }
+    fn render(&self, edits: &Edits) -> Result<Rgb16> {
+        self.render_with_progress(edits, &|_| {})
+    }
+    fn render_with_progress(&self, edits: &Edits, report: &render::Reporter<'_>) -> Result<Rgb16> {
+        if edits.camera_fit.is_some() {
+            return Err("请先移除针对独立显影的机内观感估算".into());
+        }
+        let image = image::DynamicImage::ImageRgb16(self.pixels.clone());
+        Ok(render::adjust_rgb_with_progress(image, edits, report)?.into_rgb16())
+    }
+}
+
+#[test]
+fn core_image_is_never_implicitly_selected() {
+    use nefkon_core::engine::Mode;
+    let engines = registry();
+    let path = Path::new("sample.NEF");
+    for mode in [Mode::Independent, Mode::Auto] {
+        assert_eq!(
+            engines
+                .select(mode, path, &Edits::default())
+                .unwrap()
+                .source
+                .provider,
+            "rust"
+        );
+    }
+    if nefkon_desktop::raw_available() {
+        assert_eq!(
+            engines
+                .select(Mode::AlternateRequired, path, &Edits::default())
+                .unwrap()
+                .source
+                .provider,
+            "Core Image"
+        );
+        assert!(
+            engines
+                .select(
+                    Mode::AlternateRequired,
+                    Path::new("photo.jpg"),
+                    &Edits::default()
+                )
+                .is_err()
+        );
+    }
+}

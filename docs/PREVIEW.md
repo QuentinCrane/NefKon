@@ -1,6 +1,6 @@
 # NefKon 0.1.0-preview.17 预览版说明
 
-[返回首页](../README.md) · [安装与打包](WINDOWS.md) · [上手指南](GUIDE.md) · [60 项验收表](PARITY_MATRIX.csv)
+[返回首页](../README.md) · [安装与打包](windows/README.md) · [上手指南](GUIDE.md) · [60 项验收表](PARITY_MATRIX.csv)
 
 `0.1.0-preview.17` 是 NefKon 的 Windows x64 本地预览版，安装版与便携版包含同一次构建的可执行文件。当前版本围绕两种日常需求：审片时直接试调 RAW 并判断保留价值；选片后继续无损修图、多图对比、XMP/IPTC 整理与批量交付。以下整理本版本的主要能力、已知限制以及本机验证与性能记录。
 
@@ -19,7 +19,7 @@
 - 对具有 D65 矩阵和有效白平衡的三色 Bayer RAW，先在整个有效区完成插值，再按预览采样位置做色彩转换。全尺寸显影在原缓冲区内完成默认裁切与校色。其余文件保留通用显影流程。
 - 100% 查看后导出同一张 RAW 时，程序核对原片 SHA-256，复用仍在内存中的全尺寸线性图像，按导出时的调整重新渲染。切换到适图或其他照片后可释放这份数据。
 - JPEG、TIFF 等普通图片在原有 16 位缓冲区内应用调整。显示和直方图使用分块并行处理。
-- Windows 安装包精简为单页安装，原地升级会先检查程序是否正在使用。另有可独立试用的便携包，详见[安装与回退说明](WINDOWS.md)。
+- Windows 安装包精简为单页安装，原地升级会先检查程序是否正在使用。另有可独立试用的便携包，详见[安装与回退说明](windows/README.md)。
 
 ### 审片与连拍工作台
 - **[整组撤销与重做](GUIDE.md#整组撤销与重做)**（Preview 13 新增）：一键撤回或恢复整组曝光、阴影、亮部、对比度、冷暖和色调微调；只还原受影响参数，完整保留后来逐张做的星级、颜色标签与裁切，最多保留 32 步历史，并在外部修改或单张同参数冲突时自动拦截。
@@ -80,19 +80,19 @@
 | 验证领域 | 实测覆盖摘要 | 对应入口 |
 | --- | --- | --- |
 | Rust 单元与集成测试 | Preview 17 通过 158 项常规测试，7 项专项测试默认跳过。新增导出进度、计时、状态栏高度和编码写入检查。 | [DEVELOPMENT.md](DEVELOPMENT.md) |
-| RAW 解码与显影 | 10 张本地 Z30 14-bit NEF 重复显影像素差为 0；公开样片 8/9 份解码显影通过（Z 8 高效率压缩 1 份失败） | [CAMERAS.md](CAMERAS.md) · [check-z30.ps1](../scripts/check-z30.ps1) |
+| RAW 解码与显影 | 10 张本地 Z30 14-bit NEF 重复显影像素差为 0；公开样片 8/9 份解码显影通过（Z 8 高效率压缩 1 份失败） | [CAMERAS.md](CAMERAS.md) · [check-z30.ps1](../scripts/windows/check-z30.ps1) |
 | 机内观感估算 | 10 张本地 Z30 与 8 张可解码公开样片预留区误差均下降；桌面撤销、重做、重启与 TIFF 导出通过 | [CAMERA_FIT.md](CAMERA_FIT.md) |
-| 连拍审片与多图检焦 | 4 张 Z30 副本验证整组调色、逐张评星与整组撤销/重做；6 张副本验证跨批固定、100% 视口继承与候选替换 | [check-culling.ps1](../scripts/check-culling.ps1) |
-| RAW / JPEG / TIFF 主流程 | 编辑、重启恢复、选择性粘贴、全尺寸 JPEG（5568 × 3712）、缩图 16-bit TIFF、旋转导出与原片哈希校验通过 | [check-gui-trial.ps1](../scripts/check-gui-trial.ps1) · [check-rgb.ps1](../scripts/check-rgb.ps1) |
-| 旁文件核对与双向同步 | NX Studio 1.11.0 实机往返验证曝光（1.00 → 0.50 → 0.75 → 0.25 EV）、12 份选片旁文件逐字节核对、冲突暂停与拆分改名 | [EXPOSURE_SYNC.md](EXPOSURE_SYNC.md) · [check-pair-rename.ps1](../scripts/check-pair-rename.ps1) |
-| XMP/IPTC 预设与嵌入 | 预设增删改、导入套用、多语言与未知 XML 保留、并发拦截，以及 Windows 解码器读回 JPEG / TIFF 成片中文元数据 | [check-xmp-presets.ps1](../scripts/check-xmp-presets.ps1) · [check-xmp-delivery.ps1](../scripts/check-xmp-delivery.ps1) |
-| 批量队列与中断恢复 | 多级中文目录递归导出、批次重名、磁盘离线补导、模拟进程强杀重启续传、预览版 8→9 队列跨版本恢复与安全取消 | [check-export-folders.ps1](../scripts/check-export-folders.ps1) · [check-export-recovery.ps1](../scripts/check-export-recovery.ps1) |
-| 幻灯片与打印样张 | 幻灯片转场像素核对、循环、静音 WAV/MP3 播放暂停与退出还原视图；A4/A5 PDF 输出、设置恢复、过密拦截与取消打印 | [check-slides.ps1](../scripts/check-slides.ps1) · [check-print.ps1](../scripts/check-print.ps1) |
+| 连拍审片与多图检焦 | 4 张 Z30 副本验证整组调色、逐张评星与整组撤销/重做；6 张副本验证跨批固定、100% 视口继承与候选替换 | [check-culling.ps1](../scripts/windows/check-culling.ps1) |
+| RAW / JPEG / TIFF 主流程 | 编辑、重启恢复、选择性粘贴、全尺寸 JPEG（5568 × 3712）、缩图 16-bit TIFF、旋转导出与原片哈希校验通过 | [check-gui-trial.ps1](../scripts/windows/check-gui-trial.ps1) · [check-rgb.ps1](../scripts/windows/check-rgb.ps1) |
+| 旁文件核对与双向同步 | NX Studio 1.11.0 实机往返验证曝光（1.00 → 0.50 → 0.75 → 0.25 EV）、12 份选片旁文件逐字节核对、冲突暂停与拆分改名 | [EXPOSURE_SYNC.md](EXPOSURE_SYNC.md) · [check-pair-rename.ps1](../scripts/windows/check-pair-rename.ps1) |
+| XMP/IPTC 预设与嵌入 | 预设增删改、导入套用、多语言与未知 XML 保留、并发拦截，以及 Windows 解码器读回 JPEG / TIFF 成片中文元数据 | [check-xmp-presets.ps1](../scripts/windows/check-xmp-presets.ps1) · [check-xmp-delivery.ps1](../scripts/windows/check-xmp-delivery.ps1) |
+| 批量队列与中断恢复 | 多级中文目录递归导出、批次重名、磁盘离线补导、模拟进程强杀重启续传、预览版 8→9 队列跨版本恢复与安全取消 | [check-export-folders.ps1](../scripts/windows/check-export-folders.ps1) · [check-export-recovery.ps1](../scripts/windows/check-export-recovery.ps1) |
+| 幻灯片与打印样张 | 幻灯片转场像素核对、循环、静音 WAV/MP3 播放暂停与退出还原视图；A4/A5 PDF 输出、设置恢复、过密拦截与取消打印 | [check-slides.ps1](../scripts/windows/check-slides.ps1) · [check-print.ps1](../scripts/windows/check-print.ps1) |
 | Windows 安装包与升级 | 本机中文路径完成 Preview 1 至 Preview 13 连续 12 轮升级、同版覆盖、版本回退与保留用户数据的卸载测试 | [check-windows.ps1](../scripts/check-windows.ps1) |
 
 ### 桌面响应性能基准
 
-在 Intel Core Ultra 7 155H 的 Windows 主机上，使用同一工作区优化前后的 release 构建交替运行 [桌面测试](../scripts/benchmark-viewer.ps1)，每版 10 轮。每轮新建进程，使用 4 张 Z30 NEF 副本，包含 Windows UI 自动化查询开销，未清空系统文件缓存。下表是各步骤的中位耗时。
+在 Intel Core Ultra 7 155H 的 Windows 主机上，使用同一工作区优化前后的 release 构建交替运行 [桌面测试](../scripts/windows/benchmark-viewer.ps1)，每版 10 轮。每轮新建进程，使用 4 张 Z30 NEF 副本，包含 Windows UI 自动化查询开销，未清空系统文件缓存。下表是各步骤的中位耗时。
 
 | 操作 | 优化前 | Preview 16 |
 | --- | ---: | ---: |
@@ -114,4 +114,4 @@
 - **待补真实样片/硬件证据 (`blocked-evidence`)**：9 项
 - **受授权边界限制 (`blocked-authorization`)**：1 项
 
-运行 `.\scripts\check-parity.ps1 -Formal` 会按预期拦截正式版发布判定。完整阶段路线见[开发计划](PLAN.md)与[项目进度总览](STATUS.md)。
+运行 `.\scripts\windows\check-parity.ps1 -Formal` 会按预期拦截正式版发布判定。完整阶段路线见[开发计划](PLAN.md)与[项目进度总览](STATUS.md)。

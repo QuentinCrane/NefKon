@@ -144,17 +144,17 @@ NefKon 将**界面比例**与**照片显示倍率**彻底解耦：
 ### 相关回归与测量脚本
 
 ```powershell
-.\scripts\check-workspace-parity.ps1
-.\scripts\check-views.ps1
-.\scripts\check-viewer-interactions.ps1
-.\scripts\check-reference-ui.ps1
-.\scripts\check-ui-scale.ps1
-.\scripts\check-menus.ps1
-.\scripts\check-shooting-card.ps1
-.\scripts\check-labels.ps1
-.\scripts\check-culling.ps1 -ExePath .\target\release\nefkon.exe
-.\scripts\check-multi-monitor.ps1 -ExePath .\target\release\nefkon.exe
-.\scripts\measure-file-menu.ps1 -Strict
+.\scripts\windows\check-workspace-parity.ps1
+.\scripts\windows\check-views.ps1
+.\scripts\windows\check-viewer-interactions.ps1
+.\scripts\windows\check-reference-ui.ps1
+.\scripts\windows\check-ui-scale.ps1
+.\scripts\windows\check-menus.ps1
+.\scripts\windows\check-shooting-card.ps1
+.\scripts\windows\check-labels.ps1
+.\scripts\windows\check-culling.ps1 -ExePath .\target\release\nefkon.exe
+.\scripts\windows\check-multi-monitor.ps1 -ExePath .\target\release\nefkon.exe
+.\scripts\windows\measure-file-menu.ps1 -Strict
 ```
 
 ### Windows 后台截图与验证
@@ -163,13 +163,13 @@ NefKon 将**界面比例**与**照片显示倍率**彻底解耦：
 
 ```powershell
 $work = Join-Path $env:TEMP ('NefKon-background-' + [guid]::NewGuid().ToString('N'))
-py -3 scripts/capture-background.py --ui studio --fit samples/DSC_4345.NEF "$work/studio.png"
-py -3 scripts/capture-background.py --ui reference samples/DSC_4345.NEF "$work/single.png"
-py -3 scripts/capture-background.py --menu file --size 1600x900 samples/DSC_4345.NEF "$work/file.png"
-py -3 scripts/capture-background.py --menu tools --scale 125 samples/DSC_4345.NEF "$work/tools.png"
-py -3 scripts/capture-background.py --ui studio --check-panels samples "$work/panels"
-.\scripts\check-gallery-navigation.ps1 -PrepareOnly -WorkRoot "$work/fixture"
-py -3 scripts/capture-background.py --ui studio --check-gallery "$work/fixture/jpeg-1000" "$work/gallery"
+py -3 scripts/windows/capture-background.py --ui studio --fit samples/DSC_4345.NEF "$work/studio.png"
+py -3 scripts/windows/capture-background.py --ui reference samples/DSC_4345.NEF "$work/single.png"
+py -3 scripts/windows/capture-background.py --menu file --size 1600x900 samples/DSC_4345.NEF "$work/file.png"
+py -3 scripts/windows/capture-background.py --menu tools --scale 125 samples/DSC_4345.NEF "$work/tools.png"
+py -3 scripts/windows/capture-background.py --ui studio --check-panels samples "$work/panels"
+.\scripts\windows\check-gallery-navigation.ps1 -PrepareOnly -WorkRoot "$work/fixture"
+py -3 scripts/windows/capture-background.py --ui studio --check-gallery "$work/fixture/jpeg-1000" "$work/gallery"
 ```
 
 多屏检查需要至少两块显示器，检查分组定位、窗口是否重叠、保存与重启恢复、收回窗口。图库检查使用项目 JPG 的 1,000 份独立编码裁片和一张故意损坏的图片，检查首屏纹理、读取失败提示、翻页、首尾跳转及缩略图信息开关。脚本时间包含 Windows 辅助功能调用与等待时间，不能用作纯解码耗时。这组数据也不能替代 1,000 张不同 NEF 的实拍压力测试。

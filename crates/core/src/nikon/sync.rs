@@ -508,7 +508,7 @@ impl Plan {
         let mut backup = None;
         let replacement = if value != self.current.values() {
             if fs::metadata(&snapshot.path)?.permissions().readonly() {
-                return Err("尼康记录为只读，解除只读后可按 Ctrl+S 重试".into());
+                return Err("尼康记录为只读，解除只读后可重新保存".into());
             }
             let xml = replacement(snapshot, self.scope(), self.current.values(), value)?;
             let folder = self.root.join("backups").join(&self.current.photo);

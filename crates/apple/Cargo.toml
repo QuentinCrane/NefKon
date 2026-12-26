@@ -1,0 +1,10 @@
+[package]
+name = "nefkon-apple"
+version.workspace = true
+edition.workspace = true
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+rayon = "1"
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
