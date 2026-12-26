@@ -6,6 +6,20 @@ use std::{
     process::Command,
 };
 
+pub fn window_icon() -> eframe::egui::IconData {
+    // Keep the bundle's multi-resolution Dock icon. Otherwise eframe replaces
+    // it with the unpadded desktop PNG on the first frame.
+    #[cfg(target_os = "macos")]
+    if std::env::current_exe().is_ok_and(|exe| {
+        exe.parent()
+            .is_some_and(|dir| dir.ends_with("Contents/MacOS"))
+    }) {
+        return eframe::egui::IconData::default();
+    }
+    eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icons/nefkon.png"))
+        .expect("valid application icon")
+}
+
 pub fn initial_size() -> [f32; 2] {
     #[cfg(target_os = "macos")]
     if let Some(screen) = nefkon_desktop::screens().first() {

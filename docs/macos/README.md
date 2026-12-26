@@ -23,6 +23,8 @@ open artifacts/NefKon.app
 
 脚本同时生成可直接运行的应用和 `artifacts/NefKon-<版本>-<架构>.pkg`。使用实际可执行文件的架构和最低系统版本生成安装条件。相同版本与架构再次打包会替换原文件。构建产物不进 Git。
 
+图标使用 `assets/icons/nefkon.svg` 作为统一源文件。macOS 安装包直接复制已随仓库提供的 `packaging/macos/NefKon.icns`（16–1024 像素，多分辨率，外留 10% 边距）；应用包启动时保留系统的原生图标，不再用单一 PNG 覆盖 Dock 图标。Windows 的 ICO、应用内品牌标识和安装器共享同一设计。只有维护者更改图标时才需要 Node.js 与 librsvg（`rsvg-convert`），在 Mac 上运行 `node scripts/common/make-icons.mjs` 重新生成全部导出文件，普通构建不需要这些工具。
+
 正式分发时，先在钥匙串中配置两张 Developer ID 证书和公证凭据。将下面三个值替换为本机证书名称与已有的 notarytool 配置名。设置公证配置后，脚本会把安装包提交给 Apple，等待结果并装订、验证公证票据。只设置两张证书时仅签名。
 
 ```sh
@@ -109,7 +111,7 @@ NEFKON_DISABLE_METAL_PREVIEW=1 artifacts/NefKon.app/Contents/MacOS/NefKon "/path
 
 ## 复测
 
-在有图形会话的 Mac 上运行 `./scripts/check-macos.sh`。脚本会执行格式和 Clippy 检查、工作区测试、合成 JPEG 基准、打包、安装选项与升级路径检查，并解包核对应用和本地化资源。截图测试直接启动解包后的应用并验证签名，不实际写入“应用程序”。arm64 上还会穷举测试 sRGB 表覆盖的 176,160,768 个浮点输入，对照高斯滤波结果，并在真实 GPU 上核对八种 EXIF 方向、显示取整边界和直方图。可选环境变量使用绝对路径，按需提供其中任意几项。
+在有图形会话的 Mac 上运行 `./scripts/check-macos.sh`。脚本会执行格式和 Clippy 检查、工作区测试、合成 JPEG 基准、打包、安装选项与升级路径检查，并解包核对应用、本地化资源和十份多分辨率图标。图标回归通过 AppKit 比较访达与渲染首帧后的运行图标。截图测试直接启动解包后的应用并验证签名，不实际写入“应用程序”。arm64 上还会穷举测试 sRGB 表覆盖的 176,160,768 个浮点输入，对照高斯滤波结果，并在真实 GPU 上核对八种 EXIF 方向、显示取整边界和直方图。可选环境变量使用绝对路径，按需提供其中任意几项。
 
 ```sh
 NEFKON_BENCH_NEF="/path/to/Z30.NEF" \

@@ -799,7 +799,7 @@ impl Workspace {
                     vec2(if ui.available_width() < 600. { 1. } else { 4. }, 0.);
             }
             if modern {
-                menu_style::brand(ui);
+                menu_style::brand(ui, &mut self.menu_icon);
             }
             let menu = |ui: &mut Ui, label: &str, body: &mut dyn FnMut(&mut Ui)| {
                 menu_style::root(ui, label, modern, reference, body);

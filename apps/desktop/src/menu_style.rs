@@ -58,7 +58,7 @@ pub(super) fn popup(s: &mut egui::Style) {
     s.spacing.icon_spacing = 5.;
 }
 
-pub(super) fn brand(ui: &mut Ui) {
+pub(super) fn brand(ui: &mut Ui, menu_icon: &mut Option<TextureHandle>) {
     if ui.available_width() < 620. {
         ui.spacing_mut().button_padding.x = 4.;
         return;
@@ -66,22 +66,26 @@ pub(super) fn brand(ui: &mut Ui) {
     let (r, _) = ui.allocate_exact_size(vec2(89., 24.), egui::Sense::hover());
     let p = ui.painter();
     let c = r.left_center() + vec2(12., 0.);
-    // Six blades surrounding a clear aperture.
-    let ray = |i: usize| egui::Vec2::angled(i as f32 * std::f32::consts::TAU / 6.);
-    for i in 0..6 {
-        let v = ray(i);
-        let w = ray(i + 1);
-        p.add(egui::Shape::convex_polygon(
-            vec![
-                c + v * 8.5,
-                c + w * 8.5 - v * 0.65,
-                c + w * 3.5 - v * 0.7,
-                c + v * 3.5,
-            ],
-            ACTIVE,
-            Stroke::NONE,
-        ));
-    }
+    let icon = menu_icon.get_or_insert_with(|| {
+        let png = eframe::icon_data::from_png_bytes(include_bytes!(
+            "../../../assets/icons/nefkon-menu.png"
+        ))
+        .expect("valid menu icon");
+        ui.ctx().load_texture(
+            "NefKon",
+            egui::ColorImage::from_rgba_unmultiplied(
+                [png.width as usize, png.height as usize],
+                &png.rgba,
+            ),
+            egui::TextureOptions::LINEAR,
+        )
+    });
+    p.image(
+        icon.id(),
+        Rect::from_center_size(c, Vec2::splat(18.)),
+        Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+        Color32::WHITE,
+    );
     p.text(
         c + vec2(14., 0.),
         Align2::LEFT_CENTER,

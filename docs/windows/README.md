@@ -85,7 +85,8 @@ Preview 17 基于主工作区，未合并主题实验分支的自定义壁纸、
 打包流程说明：
 - 默认产物输出到 `artifacts\windows`；若目录中已有同名文件，脚本会拒绝覆盖，可通过 `-OutputDirectory` 指定新路径。
 - 脚本会以 `--locked` 编译 release 版本，核对两个程序的 x64 架构，汇总第三方声明，检查便携版的文件清单、哈希和文档链接。安装程序编译完成后，安装版、便携版与 `SHA256SUMS.txt` 才会写入输出目录。
-- 应用图标由 `scripts\windows\make-icon.ps1` 生成。脚本调用系统 .NET Framework 的 64 位 C# 编译器，将 WPF 界面、雪山背景和 NSIS 安装程序封装进一个 EXE。安装过程无需联网。
+- 应用图标使用仓库内的 `packaging/windows/nefkon.ico` 与 `assets/icons/nefkon.png`，与 macOS 共享 `assets/icons/nefkon.svg` 源文件，无需在构建时重新生成。若维护者需更新图标，可安装 Node.js 与 librsvg（`rsvg-convert`），运行 `scripts\windows\make-icon.ps1`；macOS 上执行 `node scripts/common/make-icons.mjs` 可同时更新 ICNS。
+- 打包脚本调用系统 .NET Framework 的 64 位 C# 编译器，将 WPF 界面、雪山背景和 NSIS 安装程序封装进一个 EXE。安装过程无需联网。
 
 ### 独立复测打包产物
 

@@ -54,12 +54,7 @@ const DIVIDER: Color32 = Color32::from_gray(79);
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_icon(
-                eframe::icon_data::from_png_bytes(include_bytes!(
-                    "../../../assets/icons/nefkon.png"
-                ))
-                .expect("valid application icon"),
-            )
+            .with_icon(platform::window_icon())
             .with_inner_size(platform::initial_size())
             .with_min_inner_size([920., 620.]),
         renderer: eframe::Renderer::Wgpu,
@@ -545,6 +540,7 @@ struct Workspace {
     browser: browser::Browser,
     reveal_selected: bool,
     gallery_ui: gallery_ui::GalleryUi,
+    menu_icon: Option<TextureHandle>,
     export_dialog: bool,
     favorites: Vec<PathBuf>,
     show_navigation: bool,
@@ -1601,6 +1597,7 @@ impl Workspace {
             browser: browser::Browser::default(),
             reveal_selected: false,
             gallery_ui: Default::default(),
+            menu_icon: None,
             export_dialog: false,
             favorites: Vec::new(),
             show_navigation: true,

@@ -50,6 +50,13 @@ app="$component/Payload/NefKon.app"
 [[ $(xmllint --xpath 'string(//options/@hostArchitectures)' "$work/expanded/Distribution") == "$arch" ]]
 diff -qr packaging/macos/resources "$work/expanded/Resources"
 diff -qr artifacts/NefKon.app "$app"
+icon="$app/Contents/Resources/NefKon.icns"
+cmp packaging/macos/NefKon.icns "$icon"
+iconutil -c iconset "$icon" -o "$work/NefKon.iconset"
+for size in 16 32 128 256 512; do
+    test -s "$work/NefKon.iconset/icon_${size}x${size}.png"
+    test -s "$work/NefKon.iconset/icon_${size}x${size}@2x.png"
+done
 mkdir "$work/测试照片"
 for i in 1 2 3 4; do
     cp assets/icons/nefkon.png "$work/测试照片/$i.png"
@@ -67,4 +74,7 @@ capture grid --view=grid "$work/测试照片"
 capture viewer --view=single "$work/测试照片/1.png"
 capture compare --view=four "$work/测试照片"
 capture broken --view=single "$work/测试照片/broken.NEF"
+mkdir "$work/icon-probe"
+swiftc scripts/macos/check-app-icon.swift -o "$work/check-app-icon"
+"$work/check-app-icon" "$app" "$work/测试照片/1.png" "$work/icon-probe"
 codesign --verify --strict --verbose "$app"

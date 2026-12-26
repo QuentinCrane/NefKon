@@ -15,18 +15,9 @@ stage=$(mktemp -d "$PWD/artifacts/.macos.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 app="$stage/root/NefKon.app"
 contents="$app/Contents"
-mkdir -p "$contents/MacOS" "$contents/Resources" "$stage/NefKon.iconset"
+mkdir -p "$contents/MacOS" "$contents/Resources"
 install -m 755 target/release/nefkon "$contents/MacOS/NefKon"
-for size in 16 32 128 256 512; do
-    for scale in 1 2; do
-        pixels=$((size * scale))
-        suffix=""
-        if [[ $scale == 2 ]]; then suffix="@2x"; fi
-        sips -z "$pixels" "$pixels" assets/icons/nefkon.png \
-            --out "$stage/NefKon.iconset/icon_${size}x${size}${suffix}.png" >/dev/null
-    done
-done
-iconutil -c icns "$stage/NefKon.iconset" -o "$contents/Resources/NefKon.icns"
+install -m 644 packaging/macos/NefKon.icns "$contents/Resources/NefKon.icns"
 sed -e "s/@SHORT_VERSION@/${version%%-*}/g" -e "s/@BUILD_VERSION@/${version##*.}/g" \
     packaging/macos/Info.plist.in > "$contents/Info.plist"
 plutil -lint "$contents/Info.plist"
