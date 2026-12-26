@@ -16,6 +16,7 @@ mod lightroom;
 mod menu_style;
 mod menus;
 mod monitors;
+mod platform;
 mod review;
 mod shooting;
 mod sidecar;
@@ -55,7 +56,7 @@ fn main() -> eframe::Result {
                 ))
                 .expect("valid application icon"),
             )
-            .with_inner_size([1540., 920.])
+            .with_inner_size(platform::initial_size())
             .with_min_inner_size([920., 620.]),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
@@ -67,18 +68,23 @@ fn main() -> eframe::Result {
             let ctx = &cc.egui_ctx;
             ctx.set_theme(egui::ThemePreference::Dark);
             let mut fonts = egui::FontDefinitions::default();
-            if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/msyh.ttc") {
-                fonts
-                    .font_data
-                    .insert("yahei".into(), egui::FontData::from_owned(bytes).into());
+            #[cfg(target_os = "macos")]
+            let font_path = "/System/Library/Fonts/STHeiti Light.ttc";
+            #[cfg(not(target_os = "macos"))]
+            let font_path = "C:/Windows/Fonts/msyh.ttc";
+            if let Ok(bytes) = std::fs::read(font_path) {
+                fonts.font_data.insert(
+                    "system-cjk".into(),
+                    egui::FontData::from_owned(bytes).into(),
+                );
                 for family in fonts.families.values_mut() {
-                    family.push("yahei".into());
+                    family.push("system-cjk".into());
                 }
             }
             let mut card_fonts = fonts.families[&egui::FontFamily::Proportional].clone();
-            if fonts.font_data.contains_key("yahei") {
-                card_fonts.retain(|name| name != "yahei");
-                card_fonts.insert(0, "yahei".into());
+            if fonts.font_data.contains_key("system-cjk") {
+                card_fonts.retain(|name| name != "system-cjk");
+                card_fonts.insert(0, "system-cjk".into());
             }
             fonts.families.insert(shooting::font_family(), card_fonts);
             ctx.set_fonts(fonts);
@@ -181,13 +187,9 @@ fn main() -> eframe::Result {
                     break;
                 }
             }
-            let dir = first.map(PathBuf::from).unwrap_or_else(|| {
-                if Path::new("samples").is_dir() {
-                    "samples".into()
-                } else {
-                    ".".into()
-                }
-            });
+            let dir = first
+                .map(PathBuf::from)
+                .unwrap_or_else(platform::start_folder);
             if let Some((w, h)) =
                 capture_size.filter(|(w, h)| *w >= 920. && *h >= 620. && *w <= 3840. && *h <= 2160.)
             {
@@ -1053,7 +1055,9 @@ fn edit_icon(ui: &mut Ui, kind: EditIcon, label: &str, enabled: bool, active: bo
                 p.line_segment([at(0., -7.), at(0., 7.)], s);
             }
         }
-        response.on_hover_text(label).clicked()
+        response
+            .on_hover_text(platform::shortcut(label).as_ref())
+            .clicked()
     })
     .inner
 }
@@ -1190,7 +1194,9 @@ fn toolbar_icon(ui: &mut Ui, kind: ToolbarIcon, label: &str, active: bool) -> bo
             }
         }
     }
-    response.on_hover_text(label).clicked()
+    response
+        .on_hover_text(platform::shortcut(label).as_ref())
+        .clicked()
 }
 #[allow(clippy::too_many_arguments, reason = "shared viewing-option flags")]
 fn viewer_marks(
@@ -1932,15 +1938,22 @@ impl Workspace {
                     self.shown_edits = *shown;
                     self.preview_pixels = Some(img.clone());
                     self.histogram = *histogram;
-                    self.canvas = Some(ctx.load_texture(
-                        "viewer",
-                        img,
-                        if native {
-                            egui::TextureOptions::NEAREST
-                        } else {
-                            egui::TextureOptions::LINEAR
-                        },
-                    ));
+                    let options = if native {
+                        egui::TextureOptions::NEAREST
+                    } else {
+                        egui::TextureOptions::LINEAR
+                    };
+                    // A full set allocates a new Metal texture in egui-wgpu.
+                    // Update in place on slider drags, never a detached compare pane.
+                    if cfg!(target_os = "macos")
+                        && self.compare_view.is_none()
+                        && let Some(texture) = &mut self.canvas
+                        && texture.size() == img.size
+                    {
+                        texture.set_partial([0, 0], img, options);
+                    } else {
+                        self.canvas = Some(ctx.load_texture("viewer", img, options));
+                    }
                     self.info = if failed {
                         format!("{info}   {}", self.info)
                     } else {
@@ -3148,7 +3161,10 @@ impl Workspace {
                     }
                 });
                 ui.weak(
-                    "即时保存。Ctrl + / − 调整界面，Ctrl + Shift + 0 恢复 100%。照片倍率独立。",
+                    platform::shortcut(
+                        "即时保存。Ctrl + / − 调整界面，Ctrl + Shift + 0 恢复 100%。照片倍率独立。",
+                    )
+                    .as_ref(),
                 );
                 ui.separator();
                 ui.checkbox(&mut self.show_navigation, "保存导航面板可见");
@@ -3231,16 +3247,11 @@ impl Workspace {
         self.preference_dialog = open;
     }
     fn open_explorer(&mut self) {
-        #[cfg(target_os = "windows")]
-        {
-            if let Err(e) = std::process::Command::new("explorer.exe")
-                .arg(&self.current_dir)
-                .spawn()
-            {
-                self.status = format!("打开资源管理器失败：{e}");
-            }
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Err(e) = platform::open_local(&self.current_dir) {
+            self.status = format!("打开文件夹失败：{e}");
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             self.status = "当前平台未接入系统目录浏览器".into();
         }
@@ -3593,7 +3604,7 @@ impl Workspace {
                     studio::flat_controls(ui);
                     if ui
                         .button("浏览…")
-                        .on_hover_text("选择照片文件夹  Ctrl+O")
+                        .on_hover_text(platform::shortcut("选择照片文件夹  Ctrl+O").as_ref())
                         .clicked()
                     {
                         self.request_folder_picker(ui.ctx());
@@ -4927,7 +4938,9 @@ impl Workspace {
                     r.widget_info(|| {
                         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "搜索工具")
                     });
-                    if r.on_hover_text("搜索调整工具 Ctrl+F").clicked() {
+                    if r.on_hover_text(platform::shortcut("搜索调整工具 Ctrl+F").as_ref())
+                        .clicked()
+                    {
                         self.tool_search_open = !self.tool_search_open;
                         if !self.tool_search_open {
                             self.tool_search.clear();
@@ -5054,7 +5067,7 @@ impl Workspace {
                 let search = ui.add(
                     egui::TextEdit::singleline(&mut self.tool_search)
                         .id(id)
-                        .hint_text("搜索调整工具 · Ctrl+F")
+                        .hint_text(platform::shortcut("搜索调整工具 · Ctrl+F").as_ref())
                         .desired_width((ui.available_width() - 27.).max(60.)),
                 );
                 if std::mem::take(&mut self.focus_tool_search) {
@@ -6319,7 +6332,7 @@ fn alt_pressed(input: &egui::InputState, key: Key) -> bool {
 impl eframe::App for Workspace {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         if std::mem::take(&mut self.choose_folder) {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if let Some(folder) = rfd::FileDialog::new()
                 .set_parent(_frame)
                 .set_title("选择照片文件夹")
@@ -6328,7 +6341,7 @@ impl eframe::App for Workspace {
             {
                 self.open(folder);
             }
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             self.request_directory_input(ctx);
         }
         if self.slide_run.is_none() {

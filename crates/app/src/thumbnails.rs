@@ -29,6 +29,24 @@ struct ResultImage {
 
 type Pool = Arc<(Mutex<Queue>, Condvar)>;
 
+fn gallery_image(path: &Path) -> Option<egui::ColorImage> {
+    #[cfg(target_os = "macos")]
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
+        && let Some(([w, h], bytes)) = nefkon_desktop::jpeg_thumbnail(path)
+    {
+        if h <= 140 {
+            return Some(egui::ColorImage::from_rgba_premultiplied([w, h], &bytes));
+        }
+        let pixels = image::RgbaImage::from_raw(w as u32, h as u32, bytes)?;
+        let thumb = image::DynamicImage::ImageRgba8(pixels).thumbnail(200, 140);
+        return Some(super::jobs::to_color(&thumb));
+    }
+    let small = nefkon_core::decode::thumbnail(path).ok()?;
+    Some(super::jobs::to_color(&small))
+}
+
 fn worker(pool: Pool, send: mpsc::SyncSender<ResultImage>, ctx: Context) {
     loop {
         let (generation, path) = {
@@ -43,12 +61,9 @@ fn worker(pool: Pool, send: mpsc::SyncSender<ResultImage>, ctx: Context) {
             q.active.insert(path.clone());
             (q.generation, path)
         };
-        let image = std::panic::catch_unwind(|| {
-            let small = nefkon_core::decode::thumbnail(&path).ok()?;
-            Some(super::jobs::to_color(&small))
-        })
-        .ok()
-        .flatten();
+        let image = std::panic::catch_unwind(|| gallery_image(&path))
+            .ok()
+            .flatten();
         if send
             .send(ResultImage {
                 generation,
@@ -375,6 +390,89 @@ mod tests {
             start.elapsed().as_secs_f64() * 1000.,
             items.len(),
             t.cache.len()
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mac_tests {
+    use super::*;
+    use image::{ImageEncoder, Rgb, RgbImage, codecs::jpeg::JpegEncoder};
+
+    #[test]
+    fn image_io_respects_orientation_channels_and_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("测试 图.JPEG");
+        let image = RgbImage::from_fn(600, 400, |x, y| {
+            Rgb([
+                if x < 300 { 255 } else { 0 },
+                if y < 200 { 255 } else { 0 },
+                0,
+            ])
+        });
+        let mut enc = JpegEncoder::new(std::fs::File::create(&file).unwrap());
+        // Little-endian IFD0, orientation 6 (90 degrees clockwise).
+        enc.set_exif_metadata(
+            b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0".to_vec(),
+        )
+        .unwrap();
+        enc.encode_image(&image).unwrap();
+        drop(enc);
+        assert!(nefkon_desktop::jpeg_thumbnail(&file).is_some());
+        let thumb = gallery_image(&file).unwrap();
+        let [w, h] = thumb.size;
+        assert!(w < h && h == 140);
+        let [r, g, b, a] = thumb[(w / 4, h / 4)].to_array();
+        assert!(r > 220 && g < 20 && b < 20 && a == 255);
+        image
+            .save_with_format(&file, image::ImageFormat::Png)
+            .unwrap();
+        assert!(nefkon_desktop::jpeg_thumbnail(&file).is_none());
+        assert_eq!(gallery_image(&file).unwrap().size, [200, 133]);
+        std::fs::write(&file, b"broken").unwrap();
+        assert!(gallery_image(&file).is_none());
+    }
+
+    #[test]
+    #[ignore = "release timing, synthetic 24 MP JPEG"]
+    fn macos_gallery_benchmark() {
+        use std::time::Instant;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("24mp.jpg");
+        RgbImage::from_fn(6000, 4000, |x, y| {
+            Rgb([(x / 8) as u8, (y / 8) as u8, (x ^ y) as u8])
+        })
+        .save(&file)
+        .unwrap();
+        assert!(nefkon_desktop::jpeg_thumbnail(&file).is_some());
+        let legacy =
+            || super::super::jobs::to_color(&nefkon_core::decode::thumbnail(&file).unwrap());
+        let native = || gallery_image(&file).unwrap();
+        let measure = |decode: &dyn Fn() -> egui::ColorImage| {
+            let start = Instant::now();
+            let image = decode();
+            assert_eq!(image.size, [200, 133]);
+            std::hint::black_box(image);
+            start.elapsed()
+        };
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        for i in 0..12 {
+            if i % 2 == 0 {
+                old.push(measure(&legacy));
+                new.push(measure(&native));
+            } else {
+                new.push(measure(&native));
+                old.push(measure(&legacy));
+            }
+        }
+        old.remove(0);
+        new.remove(0);
+        old.sort();
+        new.sort();
+        println!(
+            "24 MP JPEG gallery n=11 median Rust={:?} ImageIO={:?}",
+            old[5], new[5]
         );
     }
 }

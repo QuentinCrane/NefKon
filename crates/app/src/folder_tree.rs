@@ -15,6 +15,10 @@ fn list(path: &Path) -> Listing {
         .map_err(|error| error.to_string())?
         .flatten()
     {
+        #[cfg(target_os = "macos")]
+        if entry.file_name().as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             paths.push(entry.path());
         }
@@ -222,6 +226,31 @@ impl FolderTree {
 
     // Switching drives only browses the tree. It never scans photos or discards a selection.
     fn drive_bar(&mut self, ui: &mut Ui, current: &Path) {
+        #[cfg(target_os = "macos")]
+        ui.horizontal_wrapped(|ui| {
+            let width = ((ui.available_width() - 10.) / 3.).max(44.);
+            for label in ["当前", "图片", "磁盘"] {
+                let response = crate::studio::text_tab(ui, label, label, false, width);
+                if response.clicked() {
+                    let root = match label {
+                        "图片" => crate::platform::start_folder(),
+                        "磁盘" => PathBuf::from("/Volumes"),
+                        _ => current.to_owned(),
+                    };
+                    // A shortcut only expands the tree. Re-read /Volumes on
+                    // demand so newly mounted cards appear without polling.
+                    for ancestor in root.ancestors() {
+                        if ancestor == root || !self.branches.expanded.contains(ancestor) {
+                            self.expand(ancestor);
+                        }
+                    }
+                    self.branches.rebuild(&root);
+                    self.browsing = (root != current).then_some(root);
+                    self.reveal = true;
+                    ui.ctx().request_repaint();
+                }
+            }
+        });
         if !cfg!(windows) {
             return;
         }

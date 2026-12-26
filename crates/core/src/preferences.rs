@@ -117,10 +117,13 @@ impl Preferences {
     }
 }
 pub fn default_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
+    #[cfg(target_os = "macos")]
+    let root = std::env::home_dir().map(|p| p.join("Library/Application Support"));
+    #[cfg(not(target_os = "macos"))]
+    let root = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("APPDATA"))
-        .map(PathBuf::from)
-        .map(|p| p.join("NefKon").join("preferences.toml"))
+        .map(PathBuf::from);
+    root.map(|p| p.join("NefKon").join("preferences.toml"))
 }
 pub fn load(path: &Path) -> Result<Preferences> {
     let f = match File::open(path) {

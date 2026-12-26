@@ -197,14 +197,22 @@ pub(super) fn button(
     let (name, keys) = key_hint(label);
     let mut button = egui::Button::new(name);
     if !keys.is_empty() {
-        button = button.right_text(RichText::new(keys).size(12.).color(MUTED));
+        button = button.right_text(
+            RichText::new(crate::platform::shortcut(keys).as_ref())
+                .size(12.)
+                .color(MUTED),
+        );
     }
     if let Some(active) = selected {
         button = button.selected(active);
     }
     let response = ui.add_enabled(enabled, button);
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled && ui.is_enabled(), label)
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            enabled && ui.is_enabled(),
+            crate::platform::shortcut(label).as_ref(),
+        )
     });
     response
 }
@@ -368,7 +376,9 @@ pub(super) fn tool(
         CommandIcon::Print => "打印    Ctrl+P",
         _ => label,
     };
-    res.on_hover_text(hint).clicked() && enabled
+    res.on_hover_text(crate::platform::shortcut(hint).as_ref())
+        .clicked()
+        && enabled
 }
 
 #[cfg(test)]

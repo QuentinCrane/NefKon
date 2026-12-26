@@ -480,7 +480,7 @@ mod tests {
             assert!(p.nikon.auto_kelvin.is_none());
             let no = dir.path().join(format!("no-metadata.{ext}"));
             export(&no, pixels.clone(), None).unwrap();
-            assert!(crate::photo::read(&no).map_or_else(|_| true, |p| p.model.is_empty()));
+            assert!(crate::photo::read(&no).map_or(true, |p| p.model.is_empty()));
         }
     }
     #[test]

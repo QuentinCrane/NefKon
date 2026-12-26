@@ -522,6 +522,14 @@ pub fn scan(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 pub fn is_photo(path: &Path) -> bool {
+    // Finder stores AppleDouble metadata beside photos on removable media.
+    #[cfg(target_os = "macos")]
+    if path
+        .file_name()
+        .is_some_and(|n| n.as_encoded_bytes().starts_with(b"._"))
+    {
+        return false;
+    }
     is_raw(path) || is_jpeg(path) || has_extension(path, &["tiff", "tif", "png"])
 }
 fn has_extension(path: &Path, extensions: &[&str]) -> bool {
@@ -835,4 +843,18 @@ mod tests {
             4
         );
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn apple_double_files_are_not_photos_or_import_candidates() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["._IMG.NEF", "._IMG.JPG", "IMG.NEF"] {
+        std::fs::write(dir.path().join(name), []).unwrap();
+    }
+    assert_eq!(scan(dir.path()).unwrap(), [dir.path().join("IMG.NEF")]);
+    assert_eq!(
+        crate::ingest::inventory(dir.path(), true).unwrap(),
+        [PathBuf::from("IMG.NEF")]
+    );
 }

@@ -97,7 +97,11 @@ impl FileRows {
             },
         );
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, accessible)
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                enabled,
+                platform::shortcut(accessible).as_ref(),
+            )
         });
         let p = ui.painter();
         if enabled && (response.hovered() || response.has_focus()) {
@@ -116,7 +120,7 @@ impl FileRows {
             p.text(
                 rect.right_center() - vec2(3., 0.),
                 egui::Align2::RIGHT_CENTER,
-                shortcut,
+                platform::shortcut(shortcut).as_ref(),
                 font,
                 color,
             );

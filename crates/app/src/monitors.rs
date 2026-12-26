@@ -50,6 +50,9 @@ impl Panel {
         }
         let delay = Duration::from_millis(240);
         self.check = Some((target, now + delay, attempts + 1));
+        #[cfg(target_os = "macos")]
+        native::move_window(title(role), target);
+        #[cfg(not(target_os = "macos"))]
         std::thread::spawn(move || {
             native::move_window(title(role), target);
         });

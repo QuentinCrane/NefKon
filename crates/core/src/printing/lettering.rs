@@ -8,6 +8,19 @@ fn face(bold: bool) -> Result<&'static FontArc> {
     static BOLD: OnceLock<Option<FontArc>> = OnceLock::new();
     let cell = if bold { &BOLD } else { &NORMAL };
     cell.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        let fonts = if bold {
+            [
+                "/System/Library/Fonts/STHeiti Medium.ttc",
+                "/System/Library/Fonts/STHeiti Light.ttc",
+            ]
+        } else {
+            [
+                "/System/Library/Fonts/STHeiti Light.ttc",
+                "/System/Library/Fonts/STHeiti Medium.ttc",
+            ]
+        };
+        #[cfg(not(target_os = "macos"))]
         let fonts = if bold {
             [
                 "C:/Windows/Fonts/msyhbd.ttc",

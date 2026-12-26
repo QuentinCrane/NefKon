@@ -551,11 +551,7 @@ fn save(
     let dest = output_path(source, edit, ext)?;
     let (pixels, label) = progress.render(source, &edit, mode, engines)?;
     let pixels = progress.resize(pixels, edge, false)?;
-    let profile = std::env::var_os("WINDIR")
-        .map(PathBuf::from)
-        .map(|dir| dir.join("System32/spool/drivers/color/sRGB Color Space Profile.icm"))
-        .map(std::fs::read)
-        .transpose()?;
+    let profile = crate::platform::srgb_profile()?;
     output::export_with_progress(
         &dest,
         pixels,

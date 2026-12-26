@@ -82,7 +82,12 @@ impl Workspace {
         let title = format!("界面 {}%", self.ui_scale);
         ui.menu_button(title, |ui| self.scale_choices(ui))
             .response
-            .on_hover_text("缩放菜单、文字和控件    Ctrl + / −    Ctrl + Shift + 0 恢复 100%");
+            .on_hover_text(
+                platform::shortcut(
+                    "缩放菜单、文字和控件    Ctrl + / −    Ctrl + Shift + 0 恢复 100%",
+                )
+                .as_ref(),
+            );
         if let Some(error) = &self.ui_scale_error {
             ui.colored_label(ACCENT, "未保存").on_hover_text(error);
         }
@@ -96,7 +101,7 @@ impl Workspace {
             .show(ui, |ui| {
                 for percent in STEPS {
                     let label = match percent {
-                        100 => "100%    Ctrl+Shift+0".to_owned(),
+                        100 => platform::shortcut("100%    Ctrl+Shift+0").into_owned(),
                         125 => "125%    推荐".to_owned(),
                         _ => format!("{percent}%"),
                     };

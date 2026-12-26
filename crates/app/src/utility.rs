@@ -505,13 +505,7 @@ impl Utility {
             let mut completed = std::collections::HashSet::new();
             let result = (|| -> nefkon_core::Result<(usize, Vec<String>)> {
                 let profile = if form.embed {
-                    std::env::var_os("WINDIR")
-                        .map(PathBuf::from)
-                        .map(|p| {
-                            p.join("System32/spool/drivers/color/sRGB Color Space Profile.icm")
-                        })
-                        .map(std::fs::read)
-                        .transpose()?
+                    crate::platform::srgb_profile()?
                 } else {
                     None
                 };
@@ -635,7 +629,7 @@ impl Utility {
                 }
                 if let Some(s)=&report{ui.label(s);}
                 if ui.add_enabled(valid,egui::Button::new("使用系统播放器打开")).clicked()
-                    && let Err(e)=std::fs::canonicalize(&path).and_then(|p|std::process::Command::new("explorer.exe").arg(p).spawn()){
+                    && let Err(e)=std::fs::canonicalize(&path).and_then(|p|crate::platform::open_local(&p)){
                     report=Some(format!("无法打开：{e}"));
                 }
                 ui.weak("本地读取容器信息；使用系统播放器播放。无内部视频剪辑或 Nikon AF 视频功能。");
@@ -712,7 +706,7 @@ impl Utility {
                 ui.separator();
                 ui.horizontal(|ui|{ui.selectable_value(&mut form.format,0,"JPEG");ui.selectable_value(&mut form.format,1,"TIFF 16 位");ui.selectable_value(&mut form.format,2,"TIFF 8 位");});
                 if form.format==0{ui.add(egui::Slider::new(&mut form.quality,1..=100).text("JPEG 质量"));}else{ui.checkbox(&mut form.lzw,"LZW 压缩");}
-                ui.checkbox(&mut form.embed,"嵌入 Windows sRGB 配置");
+                ui.checkbox(&mut form.embed,"嵌入系统 sRGB 配置");
                 ui.checkbox(&mut form.metadata,"保留标准拍摄 EXIF（不含 GPS、序列号和 MakerNote）");
                 let mut embed_xmp=form.xmp.is_some();
                 if ui.checkbox(&mut embed_xmp,"嵌入已保存的本地 XMP（含地点文字）").changed(){
@@ -890,25 +884,16 @@ impl Utility {
             let mut go = false;
             egui::Window::new("其他应用 · 本地打开方式").open(&mut open).default_width(470.).show(ctx,|ui|{
                 ui.label(format!("照片：{}",photo.display()));
-                ui.label("选择本机应用的绝对 .exe 路径");
+                ui.label(if cfg!(target_os = "macos") { "输入本机应用的绝对 .app 路径" } else { "选择本机应用的绝对 .exe 路径" });
                 text_input(ui,egui::Id::new("external-program"),"本机应用路径",&mut application);
                 ui.weak("只有点击打开才会启动所选程序，并把当前照片路径交给它；外部程序的修改由用户控制。");
                 go=ui.add_enabled(!application.trim().is_empty(),egui::Button::new("用指定外部应用打开")).clicked();
             });
             if go {
                 let app = PathBuf::from(application);
-                self.report = if !app.is_absolute()
-                    || !app.is_file()
-                    || !app
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-                {
-                    "拒绝启动：请选择本机存在的绝对 .exe 路径".into()
-                } else {
-                    match std::process::Command::new(app).arg(&photo).spawn() {
-                        Ok(_) => "已启动用户指定的本地应用".into(),
-                        Err(e) => format!("打开外部应用失败：{e}"),
-                    }
+                self.report = match crate::platform::open_with(&app, &photo) {
+                    Ok(()) => "已请求使用指定应用打开照片".into(),
+                    Err(e) => format!("打开外部应用失败：{e}"),
                 };
             } else if open {
                 self.external = Some((photo, application));

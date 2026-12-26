@@ -427,7 +427,7 @@ impl Workspace {
             State::Unlinked => return Ok(None),
             State::Incoming => return Err("尼康关联字段已变化，请重新打开或手动核对".into()),
             State::Outgoing => {
-                return Err("本地关联字段尚未同步，可按 Ctrl+S 重试或手动核对".into());
+                return Err("本地关联字段尚未同步，可重新保存或手动核对".into());
             }
             State::Conflict => return Err("两端都改过关联字段，已暂停同步".into()),
             State::OtherChanges => return Err("尼康记录有其他变化，已暂停同步".into()),
@@ -455,7 +455,7 @@ impl Workspace {
             let mut choice = None;
             let mut cancel = false;
             egui::Window::new("选择保存方式").open(&mut open).collapsible(false).default_width(460.).show(ctx,|ui|{
-                ui.label("Ctrl+S 与自动保存都会更新独立配方。两种方式均不写原片。");
+                ui.label("手动保存与自动保存都会更新独立配方。两种方式均不写原片。");
                 if let Some(preview)=&self.sync.preview{ui.label(preview);}
                 ui.separator();
                 if ui.button("独立保存，手动同步").clicked(){choice=Some(sync::Mode::Independent);}

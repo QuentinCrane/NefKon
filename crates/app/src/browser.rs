@@ -462,7 +462,14 @@ impl Workspace {
             self.utility.new_folder(&self.current_dir);
         }
         if ui
-            .add_enabled(dir, egui::Button::new("在资源管理器中查看"))
+            .add_enabled(
+                dir,
+                egui::Button::new(if cfg!(target_os = "macos") {
+                    "在访达中查看"
+                } else {
+                    "在资源管理器中查看"
+                }),
+            )
             .clicked()
         {
             self.open_explorer();

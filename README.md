@@ -4,6 +4,8 @@
 
 简体中文 · [English](README.en.md)
 
+> **macOS 开发分支** · 在 Mac 上运行 `./scripts/package-macos.sh`，双击生成的 `artifacts/NefKon.app`。详见 [macOS 构建、快捷键与性能实测](docs/MACOS.md)。下文的预览版与机型验证记录来自 Windows。
+
 **轻量、快速的 Windows 本地 RAW 审片与无损修图工作台。**
 
 *A fast, independent Rust RAW culling & non-destructive photo editor for Windows — designed around Nikon NEF/NRW and NX Studio workflows.*

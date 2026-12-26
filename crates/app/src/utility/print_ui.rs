@@ -414,14 +414,14 @@ impl Utility {
             ui.horizontal_wrapped(|ui|{
                 let ready=!self.busy()&&start.is_some();
                 if ui.add_enabled(ready&&!f.destination.trim().is_empty(),egui::Button::new("输出打印 PDF")).clicked(){start.as_mut().unwrap().1=Some(false);}
-                if ui.add_enabled(ready&&cfg!(windows),egui::Button::new("系统打印…")).clicked(){start.as_mut().unwrap().1=Some(true);}
+                if cfg!(windows) && ui.add_enabled(ready,egui::Button::new("系统打印…")).clicked(){start.as_mut().unwrap().1=Some(true);}
                 if let Some(path)=self.print_path()&&ui.button("保存打印设置").clicked(){
                     f.note=match remember(&path,&f.options){Ok(())=>"已保存排版和文字，下次启动时恢复".into(),Err(e)=>e.to_string()};
                 }
                 if ui.button("恢复默认").clicked(){f.options=Options::default();f.note.clear();}
             });
             if !f.note.is_empty(){ui.label(&f.note);}
-            ui.weak("PDF 不覆盖已有文件。系统打印将打开 Windows 对话框，按可打印区域适配。保存设置会保留填写的文字。");
+            ui.weak(if cfg!(target_os = "macos") { "PDF 不覆盖已有文件。用“预览”打开生成的 PDF，按 Cmd+P 打印。" } else { "PDF 不覆盖已有文件。系统打印将打开 Windows 对话框，按可打印区域适配。保存设置会保留填写的文字。" });
         });
         if f.options.cells().is_ok() {
             self.last_print = Some(f.options.clone());

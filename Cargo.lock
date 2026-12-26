@@ -2278,6 +2278,8 @@ dependencies = [
 name = "nefkon-desktop"
 version = "0.1.0-preview.17"
 dependencies = [
+ "cc",
+ "rfd",
  "windows-sys 0.61.2",
 ]
 
