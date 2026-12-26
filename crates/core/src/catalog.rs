@@ -563,12 +563,13 @@ pub fn visible(files: &[PathBuf], edits: &HashMap<PathBuf, Edits>, filter: &Filt
         .filter(|file| !hidden.contains(*file))
         .filter_map(|file| {
             if !filter.format.matches(file)
-                || !file
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .contains(&query)
+                || (!query.is_empty()
+                    && !file
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .contains(&query))
             {
                 return None;
             }
@@ -590,8 +591,8 @@ pub fn visible(files: &[PathBuf], edits: &HashMap<PathBuf, Edits>, filter: &Filt
             .to_lowercase()
     };
     match filter.sort {
-        Sort::NameAsc => result.sort_by_key(name_key),
-        Sort::NameDesc => result.sort_by_key(|i| std::cmp::Reverse(name_key(i))),
+        Sort::NameAsc => result.sort_by_cached_key(name_key),
+        Sort::NameDesc => result.sort_by_cached_key(|i| std::cmp::Reverse(name_key(i))),
         Sort::FileType => result.sort_by_cached_key(|i| {
             (
                 i.path.extension().unwrap_or_default().to_ascii_lowercase(),

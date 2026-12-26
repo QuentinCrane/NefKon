@@ -1,14 +1,24 @@
 //! Folder navigation and background inventory of the active directory's descendants.
 use super::*;
 use nefkon_core::{nikon, recipe};
-use std::sync::mpsc;
+use std::sync::{atomic::AtomicUsize, mpsc};
 
 #[derive(Default)]
 pub(super) struct Browser {
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
     scan: Option<Scan>,
+    opening: Option<Opening>,
     recursive: bool,
+}
+
+struct Opening {
+    _ticket: Arc<()>,
+    receiver: mpsc::Receiver<Photos>,
+    total: usize,
+    progress: Arc<AtomicUsize>,
+    focus: Option<PathBuf>,
+    marked: HashSet<PathBuf>,
 }
 
 struct Scan {
@@ -29,16 +39,33 @@ pub(super) struct Photos {
 
 impl Photos {
     pub(super) fn read(paths: Vec<PathBuf>) -> Self {
-        Self::load(paths, || false).expect("synchronous load cannot be cancelled")
+        Self::load(paths, || false, None).expect("synchronous load cannot be cancelled")
     }
 
-    fn load(paths: Vec<PathBuf>, cancelled: impl Fn() -> bool) -> Option<Self> {
+    fn load(
+        paths: Vec<PathBuf>,
+        cancelled: impl Fn() -> bool,
+        progress: Option<&AtomicUsize>,
+    ) -> Option<Self> {
         let mut result = Self::default();
-        for path in &paths {
+        // Only skip known absent directories. Saving always rechecks the snapshot.
+        let mut folders = HashMap::new();
+        for (i, path) in paths.iter().enumerate() {
+            if let Some(done) = progress
+                && i.is_multiple_of(32)
+            {
+                done.store(i, Ordering::Relaxed);
+            }
             if cancelled() {
                 return None;
             }
-            if let Some(record) = nikon::sidecar_for(path)
+            let parent = path.parent().unwrap_or(Path::new(""));
+            let (nikon_records, recipes) = *folders.entry(parent).or_insert_with(|| {
+                let possible = |name: &str| parent.join(name).try_exists().unwrap_or(true);
+                (possible("NKSC_PARAM"), possible("NefKon Edits"))
+            });
+            if nikon_records
+                && let Some(record) = nikon::sidecar_for(path)
                 && record.is_file()
             {
                 match nikon::read(&record) {
@@ -60,6 +87,12 @@ impl Photos {
                     }
                     Err(_) => result.failed += 1,
                 }
+            }
+            if !recipes {
+                result
+                    .snapshots
+                    .insert(path.clone(), recipe::Snapshot::default());
+                continue;
             }
             match recipe::load(path) {
                 Ok((snapshot, edit)) => {
@@ -86,21 +119,21 @@ impl Photos {
             workspace.status =
                 format!("部分独立记录无法读取，禁止覆盖：{}", self.errors.join("；"));
         }
-        workspace.edits.extend(self.edits);
-        workspace.snapshots.extend(self.snapshots);
-        workspace.files.extend(self.paths);
-        let missing = workspace
-            .files
-            .iter()
-            .filter(|p| !workspace.thumbs.contains_key(*p))
-            .cloned()
-            .collect::<Vec<_>>();
-        workspace.jobs.folder(&missing);
+        if workspace.files.is_empty() {
+            workspace.edits = self.edits;
+            workspace.snapshots = self.snapshots;
+            workspace.files = self.paths;
+        } else {
+            workspace.edits.extend(self.edits);
+            workspace.snapshots.extend(self.snapshots);
+            workspace.files.extend(self.paths);
+        }
     }
 }
 
 impl Browser {
     pub(super) fn cancel(&mut self) {
+        self.opening = None;
         self.scan = None;
         self.recursive = false;
     }
@@ -111,8 +144,29 @@ impl Browser {
             self.forward.clear();
         }
     }
+    pub(super) fn opening(&self) -> bool {
+        self.opening.is_some()
+    }
+
+    pub(super) fn progress(&self) -> Option<(usize, usize)> {
+        self.opening
+            .as_ref()
+            .map(|task| (task.progress.load(Ordering::Relaxed), task.total))
+    }
+
+    pub(super) fn restore_after_open(
+        &mut self,
+        focus: &Option<PathBuf>,
+        marked: &HashSet<PathBuf>,
+    ) {
+        if let Some(task) = &mut self.opening {
+            task.focus.clone_from(focus);
+            task.marked.clone_from(marked);
+        }
+    }
+
     pub(super) fn scanning(&self) -> bool {
-        self.scan.is_some()
+        self.opening() || self.scan.is_some()
     }
 
     pub(super) fn recursive(&self) -> bool {
@@ -121,6 +175,69 @@ impl Browser {
 }
 
 impl Workspace {
+    // Never expose a half-read set of edits to the inspector or the save path.
+    pub(super) fn open_records(&mut self, files: Vec<PathBuf>, focus: Option<PathBuf>) {
+        self.filter.clear();
+        self.visible.clear();
+        self.select(None);
+        if files.len() < 256 {
+            self.finish_open(Photos::read(files), focus);
+            return;
+        }
+        let ticket = Arc::new(());
+        let weak = Arc::downgrade(&ticket);
+        let (sender, receiver) = mpsc::channel();
+        self.status = format!("正在读取 {} 张照片的调整记录…", files.len());
+        let progress = Arc::new(AtomicUsize::new(0));
+        self.browser.opening = Some(Opening {
+            progress: progress.clone(),
+            total: files.len(),
+            _ticket: ticket,
+            receiver,
+            focus,
+            marked: HashSet::new(),
+        });
+        std::thread::spawn(move || {
+            if let Some(photos) = Photos::load(files, || weak.strong_count() == 0, Some(&progress))
+            {
+                let _ = sender.send(photos);
+            }
+        });
+    }
+
+    pub(super) fn poll_open(&mut self, ctx: &Context) {
+        let Some(task) = self.browser.opening.as_ref() else {
+            return;
+        };
+        match task.receiver.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16))
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.browser.opening = None;
+                self.status = "照片读取中断，请重新打开目录".into();
+            }
+            Ok(photos) => {
+                let task = self.browser.opening.take().unwrap();
+                self.marked = task.marked;
+                self.status = format!("已读取 {} 张照片", photos.paths.len());
+                self.finish_open(photos, task.focus);
+            }
+        }
+    }
+
+    fn finish_open(&mut self, photos: Photos, focus: Option<PathBuf>) {
+        let view = self.current_view();
+        let zoom = self.fixed_zoom_percent;
+        photos.apply(self);
+        self.refresh_focused(focus.as_deref());
+        if view.count() > 0 {
+            self.compare_view = None;
+            self.set_view(view);
+        }
+        self.fixed_zoom_percent = zoom;
+    }
+
     fn browse_history(&mut self, forward: bool) {
         let destination = if forward {
             &self.browser.forward
@@ -148,7 +265,10 @@ impl Workspace {
     }
 
     pub(super) fn start_subfolders(&mut self, ctx: &Context, reload: bool) {
-        if self.active_album.is_some() || (!reload && self.browser.recursive()) {
+        if self.browser.opening()
+            || self.active_album.is_some()
+            || (!reload && self.browser.recursive())
+        {
             return;
         }
         let root = self.current_dir.clone();
@@ -172,7 +292,7 @@ impl Workspace {
                         .filter(|p| reload || p.components().count() > 1)
                         .map(|p| root.join(p))
                         .collect();
-                    Photos::load(files, cancelled).ok_or_else(|| "已取消".into())
+                    Photos::load(files, cancelled, None).ok_or_else(|| "已取消".into())
                 });
             if sender.send(result).is_ok() {
                 ctx.request_repaint();
@@ -243,11 +363,9 @@ impl Workspace {
         self.files.retain(|p| p.parent() == Some(root));
         self.edits.retain(|p, _| p.parent() == Some(root));
         self.snapshots.retain(|p, _| p.parent() == Some(root));
-        self.thumbs.retain(|p, _| p.parent() == Some(root));
         self.history.retain(|p, _| p.parent() == Some(root));
         self.reference = None;
         self.compare_view = None;
-        self.jobs.folder(&self.files);
         self.refresh();
         self.status = "仅显示当前目录".into();
     }
@@ -340,12 +458,8 @@ impl Workspace {
             self.open(path);
         }
         ui.separator();
-        if ui
-            .add_enabled(dir, egui::Button::new("新建文件夹 Ctrl+N"))
-            .clicked()
-        {
+        if menus::action(ui, dir, "新建文件夹 Ctrl+N") {
             self.utility.new_folder(&self.current_dir);
-            ui.close();
         }
         if ui
             .add_enabled(dir, egui::Button::new("在资源管理器中查看"))
@@ -357,7 +471,7 @@ impl Workspace {
         let mut recursive = self.browser.recursive();
         if ui
             .add_enabled(
-                dir,
+                dir && !self.browser.opening(),
                 egui::Checkbox::new(&mut recursive, "显示子文件夹中的文件"),
             )
             .changed()
@@ -370,15 +484,12 @@ impl Workspace {
             ui.close();
         }
         ui.separator();
-        if ui
-            .add_enabled(
-                self.selected.is_some() && self.marked.len() <= 1,
-                egui::Button::new("重命名照片 F2"),
-            )
-            .clicked()
-        {
+        if menus::action(
+            ui,
+            self.selected.is_some() && self.marked.len() <= 1,
+            "重命名照片 F2",
+        ) {
             self.rename_current();
-            ui.close();
         }
         if ui
             .add_enabled(
@@ -397,4 +508,74 @@ impl Workspace {
             ui.close();
         }
     }
+}
+
+#[test]
+fn fresh_folder_fast_path_preserves_existing_and_concurrently_created_recipes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let first = tmp.path().join("fresh.NEF");
+    let other = tmp.path().join("sub").join("existing.NEF");
+    let saved = Edits {
+        rating: 4,
+        ..Default::default()
+    };
+    recipe::save(&other, &recipe::Snapshot::default(), saved).unwrap();
+    let photos = Photos::read(vec![first.clone(), other.clone()]);
+    assert_eq!(photos.edits[&other], saved);
+    assert!(photos.snapshots[&first].verify(&first).is_ok());
+    recipe::save(&first, &recipe::Snapshot::default(), saved).unwrap();
+    assert!(photos.snapshots[&first].verify(&first).is_err());
+}
+
+#[test]
+fn large_folder_open_is_cancellable_and_preserves_focus_filter_and_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let first = dir.path().join("first");
+    let last = dir.path().join("last");
+    for folder in [&first, &last] {
+        std::fs::create_dir(folder).unwrap();
+        for i in 0..260 {
+            std::fs::write(folder.join(format!("{i:03}.jpg")), []).unwrap();
+        }
+    }
+    let focus = last.join("259.jpg");
+    let edit = Edits {
+        rating: 5,
+        ..Default::default()
+    };
+    recipe::save(&focus, &Default::default(), edit).unwrap();
+    let mut ws = Workspace::new(&ctx, first, Mode::Independent, None);
+    assert!(ws.browser.opening() && ws.files.is_empty());
+    ws.open(focus.clone());
+    ws.set_view(ViewMode::Two);
+    let wait = |ws: &mut Workspace| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ws.browser.opening() {
+            ws.poll_open(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(ws.files.len(), 260);
+        assert!(ws.files.iter().all(|p| p.starts_with(&last)));
+        assert_eq!(ws.selected.as_ref(), Some(&focus));
+        assert_eq!(ws.edits[&focus], edit);
+    };
+    wait(&mut ws);
+    assert!(
+        ws.compare_view
+            .as_ref()
+            .unwrap()
+            .panes
+            .iter()
+            .all(|p| p.path.is_some())
+    );
+    ws.set_view(ViewMode::Grid);
+    ws.filter.search = "25".into();
+    ws.refresh();
+    ws.marked.insert(focus.clone());
+    ws.reload_gallery(&ctx);
+    wait(&mut ws);
+    assert_eq!(ws.filter.search, "25");
+    assert_eq!(ws.marked, HashSet::from([focus.clone()]));
 }

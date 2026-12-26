@@ -241,7 +241,7 @@ mod tests {
         let mut v = packet.values.clone();
         v[0] = "入队标题".into();
         let packet = state.save(&packet, &v).unwrap();
-        q.prepare().unwrap();
+        q.prepare(|_, _| {}).unwrap();
         let mut j = Journal::begin(&path, &q, false).unwrap();
         j.complete(1).unwrap();
         drop(j);

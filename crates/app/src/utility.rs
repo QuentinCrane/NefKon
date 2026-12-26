@@ -91,7 +91,6 @@ enum Message {
     Progress(String),
     Pending(ExportQueue),
     Done(String, Option<PathBuf>),
-    Delivered(String, Option<PathBuf>),
 }
 enum FileJob {
     Create(PathBuf),
@@ -127,9 +126,9 @@ pub struct Utility {
     slides: Option<super::slides::Settings>,
     files: Option<FileForm>,
     active: Option<Active>,
+    pub progress: Option<crate::export_progress::Progress>,
     report: String,
     imported: Option<PathBuf>,
-    delivered: bool,
 }
 fn send(ctx: &Context, tx: &Sender<Message>, m: Message) {
     if tx.send(m).is_ok() {
@@ -155,6 +154,10 @@ pub(crate) fn text_input(ui: &mut egui::Ui, id: egui::Id, label: &str, text: &mu
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, ui.is_enabled(), label));
 }
 impl Utility {
+    pub fn needs_paths(&self) -> bool {
+        self.exporter.is_some() || self.printer.is_some() || self.slides.is_some()
+    }
+
     pub fn video_info(&mut self) {
         self.video = Some((String::new(), None, false));
     }
@@ -273,6 +276,9 @@ impl Utility {
     pub fn busy(&self) -> bool {
         self.active.is_some()
     }
+    pub fn exporting(&self) -> bool {
+        self.progress.as_ref().is_some_and(|p| p.running())
+    }
     pub fn poll(&mut self, ctx: &Context) -> Option<String> {
         let mut end = None;
         if let Some(a) = &mut self.active {
@@ -280,13 +286,7 @@ impl Utility {
                 match a.receive.try_recv() {
                     Ok(Message::Progress(s)) => a.latest = s,
                     Ok(Message::Pending(queue)) => self.pending = Some(queue),
-                    Ok(Message::Delivered(s, d)) => {
-                        self.delivered = true;
-                        end = Some((s, d));
-                        break;
-                    }
                     Ok(Message::Done(s, d)) => {
-                        self.delivered = false;
                         end = Some((s, d));
                         break;
                     }
@@ -302,8 +302,14 @@ impl Utility {
             }
         }
         if let Some((s, d)) = end {
-            self.report = s.clone();
-            self.imported = d;
+            if let Some(p) = self.progress.as_mut().filter(|p| p.running()) {
+                p.finish(&s, d);
+                self.report.clear();
+                self.imported = None;
+            } else {
+                self.report = s.clone();
+                self.imported = d;
+            }
             self.active = None;
             Some(s)
         } else {
@@ -452,17 +458,23 @@ impl Utility {
         let journal_path = self.journal.clone();
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let progress = crate::export_progress::Progress::new(
+            queue.items.len(),
+            queue.form.format == 0,
+            Some(stop.clone()),
+        );
+        self.progress = Some(progress.clone());
         self.active = Some(Active {
             receive: rx,
-            stop: Some(stop.clone()),
-            latest: "正在准备导出…".into(),
+            stop: None,
+            latest: String::new(),
         });
         let ctx = ctx.clone();
         let engines = engines.clone();
         thread::spawn(move || {
             let mut journal = match (|| -> nefkon_core::Result<_> {
                 if !retry {
-                    queue.prepare()?;
+                    queue.prepare(|i, p| progress.metadata(i, p))?;
                 }
                 journal_path
                     .as_deref()
@@ -506,26 +518,14 @@ impl Utility {
                 let inputs = delivery::Inputs::new(snapshot.iter().map(|(_, p, _)| p.as_path()));
                 let mut errors = Vec::new();
                 let mut ok = 0;
-                for (i, (number, p, e)) in snapshot.iter().enumerate() {
+                for (number, p, e) in &snapshot {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    send(
-                        &ctx,
-                        &tx,
-                        Message::Progress(format!("导出 {}/{}", i + 1, snapshot.len())),
-                    );
+                    progress.file(p);
                     let item = (|| -> nefkon_core::Result<()> {
-                        let img = if nefkon_core::decode::is_raw(p) {
-                            engines
-                                .select(mode, p, e)?
-                                .prepare(p, nefkon_core::engine::Quality::Full)?
-                                .render(e)?
-                        } else {
-                            nefkon_core::render::adjust_rgb(nefkon_core::decode::preview(p)?, e)?
-                                .into_rgb16()
-                        };
-                        let img = nefkon_core::render::limit_delivery(
+                        let (img, _) = progress.render(p, e, mode, &engines)?;
+                        let img = progress.resize(
                             img,
                             (form.resize != 0).then_some(form.edge),
                             form.resize == 2,
@@ -535,7 +535,7 @@ impl Utility {
                             .metadata
                             .then(|| nefkon_core::photo::read(p).ok())
                             .flatten();
-                        nefkon_core::output::export_with_records(
+                        nefkon_core::output::export_with_progress(
                             &dest,
                             img,
                             profile.clone(),
@@ -548,8 +548,10 @@ impl Utility {
                             form.xmp
                                 .as_ref()
                                 .and_then(|data| data.get(&number.to_string())),
+                            &progress.encoding(),
                         )
                     })();
+                    progress.processed(item.is_ok());
                     match item {
                         Ok(()) => {
                             ok += 1;
@@ -599,7 +601,7 @@ impl Utility {
                 );
             }
             drop(journal);
-            send(&ctx, &tx, Message::Delivered(message, dir));
+            send(&ctx, &tx, Message::Done(message, dir));
         });
     }
     #[allow(
@@ -912,7 +914,7 @@ impl Utility {
                 self.external = Some((photo, application));
             }
         }
-        if self.busy() || !self.report.is_empty() {
+        if !self.exporting() && (self.busy() || !self.report.is_empty()) {
             let mut open = true;
             let active = &self.active;
             egui::Window::new("本地任务进度")
@@ -933,13 +935,7 @@ impl Utility {
                     } else {
                         ui.label(&self.report);
                         if let Some(path) = &self.imported
-                            && ui
-                                .button(if self.delivered {
-                                    "浏览导出目标"
-                                } else {
-                                    "浏览导入目标"
-                                })
-                                .clicked()
+                            && ui.button("浏览导入目标").clicked()
                         {
                             action = Some(Action::OpenFolder(path.clone()));
                         }

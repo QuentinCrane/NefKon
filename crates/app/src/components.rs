@@ -1,5 +1,5 @@
 //! Independent desktop editing components, not copied proprietary UI resources.
-use crate::{FIELD, GOLD, PANEL};
+use crate::{ACCENT, FIELD, PANEL};
 use eframe::egui::{self, Align, Color32, Context, Id, RichText, Stroke, Ui, vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8,9 +8,9 @@ pub enum Appearance {
     Studio,
     Classic,
 }
-const CARD: Color32 = Color32::from_gray(36);
-const OUTER: Color32 = Color32::from_gray(43);
-const OUTLINE: Color32 = Color32::from_gray(60);
+const CARD: Color32 = OUTER;
+const OUTER: Color32 = Color32::from_rgb(32, 34, 37);
+const OUTLINE: Color32 = Color32::from_rgb(50, 52, 55);
 const TEXT: Color32 = Color32::from_gray(218);
 const MUTED: Color32 = Color32::from_gray(159);
 
@@ -33,8 +33,20 @@ pub fn mode(ctx: &Context) -> Appearance {
             .unwrap_or(Appearance::Classic)
     })
 }
+pub fn studio(ctx: &Context) -> bool {
+    mode(ctx) == Appearance::Studio
+}
 pub fn modern(ctx: &Context) -> bool {
     mode(ctx) != Appearance::Classic
+}
+fn workshop_menus(ctx: &Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<bool>(Id::new("workshop-menus"))
+            .unwrap_or_default()
+    })
+}
+pub fn modern_menus(ctx: &Context) -> bool {
+    modern(ctx) && !workshop_menus(ctx)
 }
 pub fn reference(ctx: &Context) -> bool {
     mode(ctx) == Appearance::Reference
@@ -65,11 +77,22 @@ pub fn set_mode(ctx: &Context, value: Appearance) {
         }
     });
     let mut s = base;
+    let accent = if workshop_menus(ctx) {
+        Color32::from_rgb(252, 234, 23)
+    } else {
+        crate::menu_style::ACTIVE
+    };
     if value == Appearance::Reference {
         s.spacing.item_spacing = vec2(4., 4.);
         s.spacing.interact_size = vec2(26., 21.);
         s.spacing.button_padding = vec2(5., 2.);
         s.spacing.indent = 11.;
+        s.visuals.widgets.hovered.weak_bg_fill = Color32::from_gray(78);
+        s.visuals.widgets.hovered.bg_stroke = Stroke::new(1_f32, Color32::from_gray(130));
+        s.visuals.widgets.active.bg_stroke = Stroke::new(1_f32, accent);
+        s.visuals.widgets.open.bg_stroke = Stroke::new(1_f32, Color32::from_gray(150));
+        s.visuals.selection.bg_fill = Color32::from_gray(82);
+        s.visuals.selection.stroke = Stroke::new(1_f32, accent);
         s.visuals.override_text_color = Some(Color32::from_gray(205));
         s.visuals.widgets.inactive.weak_bg_fill = Color32::from_gray(64);
         s.visuals.widgets.inactive.bg_stroke = Stroke::new(1_f32, Color32::from_gray(84));
@@ -79,12 +102,17 @@ pub fn set_mode(ctx: &Context, value: Appearance) {
     } else if value == Appearance::Studio {
         s.spacing.item_spacing = vec2(5., 4.);
         s.spacing.interact_size = vec2(36., 23.);
-        s.spacing.button_padding = vec2(8., 3.);
+        s.spacing.button_padding = vec2(6., 3.);
+        for k in [egui::TextStyle::Body, egui::TextStyle::Button] {
+            s.text_styles.insert(k, egui::FontId::proportional(12.5));
+        }
         s.spacing.indent = 10.;
         let v = &mut s.visuals;
         v.panel_fill = OUTER;
         v.window_fill = OUTER;
-        v.extreme_bg_color = Color32::from_gray(26);
+        v.extreme_bg_color = Color32::from_rgb(21, 22, 24);
+        v.menu_corner_radius = egui::CornerRadius::same(7);
+        v.window_corner_radius = egui::CornerRadius::same(9);
         v.faint_bg_color = CARD;
         v.override_text_color = Some(TEXT);
         v.widgets.noninteractive.fg_stroke = Stroke::new(1_f32, MUTED);
@@ -92,15 +120,15 @@ pub fn set_mode(ctx: &Context, value: Appearance) {
         for (w, fill, stroke) in [
             (
                 &mut v.widgets.inactive,
-                Color32::from_gray(47),
-                Color32::from_gray(67),
+                Color32::from_rgb(52, 55, 59),
+                Color32::from_rgb(62, 65, 69),
             ),
             (
                 &mut v.widgets.hovered,
                 Color32::from_gray(62),
                 Color32::from_gray(95),
             ),
-            (&mut v.widgets.active, Color32::from_gray(58), GOLD),
+            (&mut v.widgets.active, Color32::from_gray(58), accent),
             (
                 &mut v.widgets.open,
                 Color32::from_gray(50),
@@ -113,8 +141,8 @@ pub fn set_mode(ctx: &Context, value: Appearance) {
             w.bg_stroke = Stroke::new(1_f32, stroke);
             w.fg_stroke = Stroke::new(1.3_f32, TEXT);
         }
-        v.selection.bg_fill = Color32::from_rgb(75, 68, 36);
-        v.selection.stroke = Stroke::new(1_f32, GOLD);
+        v.selection.bg_fill = crate::studio::SELECTED;
+        v.selection.stroke = Stroke::new(1_f32, accent);
         v.widgets.active.fg_stroke.color = Color32::WHITE;
     }
     ctx.set_style_of(egui::Theme::Dark, s);
@@ -122,58 +150,31 @@ pub fn set_mode(ctx: &Context, value: Appearance) {
     ctx.request_repaint();
 }
 pub fn tab(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
-    let r = ui.add_sized(
-        [ui.available_width(), 30.],
-        egui::Button::new(
-            RichText::new(label)
-                .size(12.5)
-                .color(if active { TEXT } else { MUTED }),
-        )
-        .fill(if active { CARD } else { OUTER })
-        .stroke(Stroke::NONE)
-        .corner_radius(egui::CornerRadius::same(4)),
-    );
-    r.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, label)
-    });
-    if active {
-        ui.painter().line_segment(
-            [
-                egui::pos2(r.rect.left() + 7., r.rect.bottom() - 2.),
-                egui::pos2(r.rect.right() - 7., r.rect.bottom() - 2.),
-            ],
-            (2., GOLD),
-        );
-    }
-    r
+    crate::studio::text_tab(ui, label, label, active, ui.available_width())
 }
 pub fn icon_surface(ui: &Ui, r: &egui::Response, active: bool) {
     let p = ui.painter();
     if reference(ui.ctx()) {
-        if r.hovered() || r.has_focus() {
-            p.rect_filled(r.rect, 1., Color32::from_gray(72));
+        if active || r.hovered() || r.has_focus() {
+            let fill = if r.is_pointer_button_down_on() {
+                28
+            } else if r.hovered() {
+                78
+            } else {
+                62
+            };
+            p.rect_filled(r.rect, 2., Color32::from_gray(fill));
+            if r.has_focus() {
+                p.rect_stroke(r.rect, 2., (1., ACCENT), egui::StrokeKind::Inside);
+            }
         }
         return;
     }
-    if active || r.hovered() || r.has_focus() {
-        let color = if active {
-            Color32::from_rgb(83, 75, 40)
-        } else {
-            Color32::from_gray(65)
-        };
-        p.rect_filled(r.rect, 5., color);
-    }
-    if active {
-        p.line_segment(
-            [
-                egui::pos2(r.rect.left() + 7., r.rect.bottom() - 2.),
-                egui::pos2(r.rect.right() - 7., r.rect.bottom() - 2.),
-            ],
-            (1.7, GOLD),
-        );
+    if r.hovered() || r.has_focus() {
+        p.rect_filled(r.rect, 4., Color32::from_gray(60));
     }
     if r.has_focus() {
-        p.rect_stroke(r.rect, 5., (1., GOLD), egui::StrokeKind::Inside);
+        p.rect_stroke(r.rect, 4., (1., ACCENT), egui::StrokeKind::Inside);
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,15 +226,15 @@ impl Module {
     pub fn terms(self) -> &'static str {
         match self {
             Self::Picture => {
-                "优化校准 picture control raw 风格 快速锐化 中等锐化 清晰度 对比度 高光 阴影 白电平 黑电平 曲线"
+                "优化校准 picture control raw 风格 快速锐化 中等锐化 纹理 清晰度 对比度 高光 阴影 白电平 黑电平 白色色阶 黑色色阶 曲线"
             }
-            Self::WhiteBalance => "白平衡 wb white balance 色温 冷暖 绿 品红 灰点 kelvin",
-            Self::Exposure => "曝光 曝光补偿 ev exposure",
+            Self::WhiteBalance => "白平衡 wb white balance 色温 冷暖 色调 绿 品红 灰点 kelvin",
+            Self::Exposure => "曝光 曝光度 曝光补偿 ev exposure",
             Self::Dynamic => "动态 d-lighting 动态范围 高光 阴影",
             Self::Color => "亮度 色彩 高光 阴影 对比度 饱和度 color",
-            Self::Dehaze => "去雾 dehaze",
+            Self::Dehaze => "去雾 去朦胧 dehaze",
             Self::Curve => "曲线 rgb 分通道 色阶 调色 tone curve",
-            Self::Lch => "色相 色度 色明度 颜色增强 lch",
+            Self::Lch => "色相 色度 色明度 颜色增强 鲜艳度 lch",
             Self::PortraitNotice => "皮肤 人像 柔化 印象",
             Self::Detail => "降噪 锐化 颗粒 清晰度 detail noise grain",
             Self::Portrait => "人像 肤色 柔化 肤色色域",
@@ -290,16 +291,13 @@ pub fn section(ui: &mut Ui, module: Module, body: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
         .fill(field(ui.ctx()))
         .inner_margin(if studio { 7 } else { 5 })
-        .corner_radius(if studio { 6 } else { 0 })
-        .stroke(if studio {
-            Stroke::new(1_f32, OUTLINE)
-        } else {
-            Stroke::NONE
-        })
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             body(ui);
         });
+    if studio {
+        ui.separator();
+    }
 }
 pub fn collapse(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
     egui::CollapsingHeader::new(title)
@@ -327,12 +325,13 @@ pub fn studio_slider(
     let mut reset_requested = false;
     let mut step_delta = 0.;
     ui.push_id(("studio-slider", key), |ui| {
+        crate::studio::flat_controls(ui);
         ui.spacing_mut().item_spacing = vec2(3., 1.);
         ui.spacing_mut().interact_size.y = 19.;
         ui.horizontal(|ui| {
             let modified = (display - reset_value).abs() > 0.00001;
             ui.label(RichText::new("•").size(10.).color(if modified {
-                GOLD
+                ACCENT
             } else {
                 Color32::TRANSPARENT
             }));
@@ -377,6 +376,7 @@ pub fn studio_slider(
                 let value = ui
                     .scope(|ui| {
                         ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
+                        ui.visuals_mut().widgets.inactive.weak_bg_fill = crate::studio::STRIP;
                         ui.add_sized(
                             [57., 20.],
                             egui::DragValue::new(&mut display)
@@ -465,20 +465,27 @@ pub fn studio_slider(
         if touched {
             p.line_segment(
                 [egui::pos2(zero, cy), egui::pos2(x, cy)],
-                (3., if ui.is_enabled() { GOLD } else { Color32::GRAY }),
+                (
+                    3.,
+                    if ui.is_enabled() {
+                        ACCENT
+                    } else {
+                        Color32::GRAY
+                    },
+                ),
             );
         }
         p.circle_filled(
             egui::pos2(x, cy),
             5.,
             if ui.is_enabled() {
-                if touched { GOLD } else { TEXT }
+                if touched { ACCENT } else { TEXT }
             } else {
                 MUTED
             },
         );
         if r.has_focus() || r.dragged() {
-            p.circle_stroke(egui::pos2(x, cy), 7., (1., GOLD));
+            p.circle_stroke(egui::pos2(x, cy), 7., (1., ACCENT));
         }
         r.on_hover_text(format!(
             "范围 {lo} – {hi}，步长 {step} · 方向键微调，双击复位"

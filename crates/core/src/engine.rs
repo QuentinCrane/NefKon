@@ -2,7 +2,10 @@
 //! An optional native adapter must be registered explicitly by its authorized host;
 //! this crate has no discovery, SDK bindings, or Nikon code.
 use crate::{Result, Rgb16, catalog::Edits, decode, render};
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, Weak},
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Mode {
@@ -21,6 +24,9 @@ pub enum Quality {
 pub trait Prepared: Send {
     fn description(&self) -> &str;
     fn render(&self, edits: &Edits) -> Result<Rgb16>;
+    fn render_with_progress(&self, edits: &Edits, _report: &render::Reporter<'_>) -> Result<Rgb16> {
+        self.render(edits)
+    }
 }
 pub trait Provider: Send + Sync + std::panic::RefUnwindSafe {
     fn id(&self) -> &'static str;
@@ -31,7 +37,7 @@ pub trait Provider: Send + Sync + std::panic::RefUnwindSafe {
 }
 pub struct Independent;
 struct RustPrepared {
-    rgb: render::LinearRgb,
+    rgb: Arc<render::LinearRgb>,
     info: String,
 }
 impl Prepared for RustPrepared {
@@ -40,6 +46,9 @@ impl Prepared for RustPrepared {
     }
     fn render(&self, edits: &Edits) -> Result<Rgb16> {
         self.rgb.render_edits(edits)
+    }
+    fn render_with_progress(&self, edits: &Edits, report: &render::Reporter<'_>) -> Result<Rgb16> {
+        self.rgb.render_with_progress(edits, report)
     }
 }
 impl Provider for Independent {
@@ -50,6 +59,11 @@ impl Provider for Independent {
         decode::is_raw(p) && e.validate().is_ok()
     }
     fn prepare(&self, p: &Path, q: Quality) -> Result<Box<dyn Prepared>> {
+        Ok(Box::new(RustPrepared::load(p, q)?))
+    }
+}
+impl RustPrepared {
+    fn load(p: &Path, q: Quality) -> Result<Self> {
         let raw = decode::sensor(p)?;
         let bits = decode::sensor_tags(p)
             .map(|(v, _)| format!("{v} bit"))
@@ -58,11 +72,45 @@ impl Provider for Independent {
             "{}   {} × {}   {bits}",
             raw.clean_model, raw.width, raw.height
         );
-        let mut rgb = render::develop(&raw)?;
-        if let Quality::Preview(n) = q {
-            rgb = rgb.preview(n);
+        let rgb = render::develop_owned(
+            raw,
+            match q {
+                Quality::Preview(n) => Some(n),
+                Quality::Full => None,
+            },
+        )?;
+        Ok(Self {
+            rgb: Arc::new(rgb),
+            info,
+        })
+    }
+}
+
+// Only the viewer can populate this slot. Batch/compare jobs can borrow the
+// unedited full-resolution source, but never evict it or extend its idle lifetime.
+#[derive(Clone)]
+struct NativeSource {
+    path: PathBuf,
+    hash: String,
+    rgb: Weak<render::LinearRgb>,
+    info: String,
+}
+type NativeSlot = Mutex<Option<NativeSource>>;
+impl NativeSource {
+    fn reuse(slot: &NativeSlot, path: &Path) -> Option<RustPrepared> {
+        let entry = slot.lock().ok()?.clone()?;
+        if path != entry.path {
+            return None;
         }
-        Ok(Box::new(RustPrepared { rgb, info }))
+        let rgb = entry.rgb.upgrade()?;
+        // Never rely on the viewer's timestamp-based preview key for export.
+        if decode::file_digest(path).ok()? != entry.hash {
+            return None;
+        }
+        Some(RustPrepared {
+            rgb,
+            info: entry.info,
+        })
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,22 +130,56 @@ impl Source {
 pub struct Selection<'a> {
     pub source: Source,
     provider: &'a dyn Provider,
+    native: Option<&'a NativeSlot>,
 }
 impl Selection<'_> {
     pub fn prepare(&self, p: &Path, q: Quality) -> Result<Box<dyn Prepared>> {
+        if q == Quality::Full
+            && let Some(slot) = self.native
+            && let Some(data) = NativeSource::reuse(slot, p)
+        {
+            return Ok(Box::new(data));
+        }
         self.provider.prepare(p, q)
+    }
+
+    pub fn prepare_for_view(&self, p: &Path, q: Quality) -> Result<Box<dyn Prepared>> {
+        let Some(slot) = self.native.filter(|_| q == Quality::Full) else {
+            return self.provider.prepare(p, q);
+        };
+        let stamp = || {
+            let meta = std::fs::metadata(p).ok()?;
+            Some((meta.modified().ok()?, meta.len()))
+        };
+        let before = stamp();
+        let data = RustPrepared::load(p, q)?;
+        if before.is_some()
+            && let Ok(hash) = decode::file_digest(p)
+            && before == stamp()
+            && let Ok(mut guard) = slot.lock()
+        {
+            *guard = Some(NativeSource {
+                path: p.to_owned(),
+                hash,
+                rgb: Arc::downgrade(&data.rgb),
+                info: data.info.clone(),
+            });
+        }
+        Ok(Box::new(data))
     }
 }
 #[derive(Clone)]
 pub struct Registry {
     primary: Arc<dyn Provider>,
     alternate: Option<Arc<dyn Provider>>,
+    native: Arc<NativeSlot>,
 }
 impl Default for Registry {
     fn default() -> Self {
         Self {
             primary: Arc::new(Independent),
             alternate: None,
+            native: Arc::default(),
         }
     }
 }
@@ -127,6 +209,7 @@ impl Registry {
                             fallback: None,
                         },
                         provider: alt.as_ref(),
+                        native: None,
                     });
                 }
                 Some(_) => fallback = Some("alternate does not support this input or edit"),
@@ -145,12 +228,44 @@ impl Registry {
                 fallback,
             },
             provider: self.primary.as_ref(),
+            native: Some(&self.native),
         })
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires local Nikon RAW sample"]
+    fn native_reuse_requires_same_content_and_a_live_view() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/DSC_4301.NEF");
+        let path = tmp.path().join("photo.NEF");
+        std::fs::copy(input, &path).unwrap();
+        let engines = Registry::default();
+        let selected = engines
+            .select(Mode::Independent, &path, &Edits::default())
+            .unwrap();
+        let preview = selected
+            .prepare_for_view(&path, Quality::Preview(2048))
+            .unwrap();
+        assert!(NativeSource::reuse(&engines.native, &path).is_none());
+        drop(preview);
+        let viewer = selected.prepare_for_view(&path, Quality::Full).unwrap();
+        let export = selected.prepare(&path, Quality::Full).unwrap();
+        let weak = engines.native.lock().unwrap().as_ref().unwrap().rgb.clone();
+        assert_eq!(weak.strong_count(), 2);
+        assert!(NativeSource::reuse(&engines.native, &tmp.path().join("other.NEF")).is_none());
+        let bytes = std::fs::read(&path).unwrap();
+        let mut changed = bytes.clone();
+        changed[0] ^= 1;
+        std::fs::write(&path, changed).unwrap();
+        assert!(NativeSource::reuse(&engines.native, &path).is_none());
+        std::fs::write(&path, bytes).unwrap();
+        drop(export);
+        drop(viewer);
+        assert!(NativeSource::reuse(&engines.native, &path).is_none());
+    }
     struct TestAlternate {
         supported: bool,
         broken: bool,

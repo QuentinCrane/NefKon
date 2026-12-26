@@ -136,7 +136,9 @@ fn lines(p: &Photo) -> Vec<String> {
 pub(super) fn card(ui: &mut Ui, area: egui::Rect, meta: Option<&Photo>, slot: usize) {
     let Some(p) = meta else { return };
     let lines = lines(p);
-    let compact = area.width() < 390. || area.height() < lines.len() as f32 * 23.5 + 33.;
+    let compact = area.width() < 390.
+        || (components::reference(ui.ctx()) && (area.width() < 560. || area.height() < 490.))
+        || area.height() < lines.len() as f32 * 23.5 + 33.;
     let (inset, pitch, padding, minimum, size) = if compact {
         (11., 15., 7., 135., 10.5)
     } else {

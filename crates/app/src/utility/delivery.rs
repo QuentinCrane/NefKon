@@ -252,7 +252,7 @@ impl ExportForm {
 }
 
 impl ExportQueue {
-    pub(super) fn prepare(&mut self) -> Result<()> {
+    pub(super) fn prepare(&mut self, report_xmp: impl Fn(usize, &Path)) -> Result<()> {
         if self.form.location == Location::Original {
             // Keep a valid legacy destination, even if the unused text field was cleared.
             self.form.destination = self
@@ -275,7 +275,8 @@ impl ExportQueue {
         }
         if let Some(data) = &mut self.form.xmp {
             let mut size = 0;
-            for (n, path, _) in &self.items {
+            for (i, (n, path, _)) in self.items.iter().enumerate() {
+                report_xmp(i + 1, path);
                 if let Some(record) = nefkon_core::xmp::delivery::Fields::snapshot(path)
                     .map_err(|e| format!("{}：{e}", path.display()))?
                 {
@@ -381,13 +382,13 @@ mod tests {
             source.join("CON/a.nef"),
         ] {
             queue.items[1].1 = path;
-            assert!(queue.prepare().is_err());
+            assert!(queue.prepare(|_, _| {}).is_err());
             assert!(!Path::new(&queue.form.destination).exists());
         }
         queue.items[1].1 = source.join("sub/b.nef");
         for name in ["..", "a/b", "D:foo", "NUL", "tail."] {
             queue.form.batch = Some(name.into());
-            assert!(queue.prepare().is_err());
+            assert!(queue.prepare(|_, _| {}).is_err());
         }
     }
 
@@ -409,7 +410,7 @@ mod tests {
                 (2, root.join("2/3/a.nef"), Edits::default()),
             ],
         };
-        q.prepare().unwrap();
+        q.prepare(|_, _| {}).unwrap();
         let path = tmp.path().join("pending.toml");
         let mut j = Journal::begin(&path, &q, false).unwrap();
         j.complete(1).unwrap();

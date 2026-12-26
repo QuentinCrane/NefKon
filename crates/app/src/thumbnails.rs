@@ -1,0 +1,380 @@
+//! Demand-driven thumbnail decoding. Only the UI thread owns textures.
+use crate::{Context, Item, TextureHandle, egui};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, mpsc},
+    thread,
+};
+
+const CACHE_SIZE: usize = 384;
+const UPLOADS: usize = 8;
+const AHEAD: usize = 24;
+
+#[derive(Default)]
+struct Queue {
+    generation: u64,
+    pending: VecDeque<PathBuf>,
+    // Includes completed images until the UI acknowledges them.
+    active: HashSet<PathBuf>,
+    closed: bool,
+}
+
+struct ResultImage {
+    generation: u64,
+    path: PathBuf,
+    image: Option<egui::ColorImage>,
+}
+
+type Pool = Arc<(Mutex<Queue>, Condvar)>;
+
+fn worker(pool: Pool, send: mpsc::SyncSender<ResultImage>, ctx: Context) {
+    loop {
+        let (generation, path) = {
+            let mut q = pool.0.lock().unwrap();
+            while q.pending.is_empty() && !q.closed {
+                q = pool.1.wait(q).unwrap();
+            }
+            if q.closed {
+                return;
+            }
+            let path = q.pending.pop_front().unwrap();
+            q.active.insert(path.clone());
+            (q.generation, path)
+        };
+        let image = std::panic::catch_unwind(|| {
+            let small = nefkon_core::decode::thumbnail(&path).ok()?;
+            Some(super::jobs::to_color(&small))
+        })
+        .ok()
+        .flatten();
+        if send
+            .send(ResultImage {
+                generation,
+                path,
+                image,
+            })
+            .is_err()
+        {
+            return;
+        }
+        ctx.request_repaint();
+    }
+}
+
+pub(super) struct Thumbnails {
+    pool: Pool,
+    ready: mpsc::Receiver<ResultImage>,
+    // A failed decode is cached as well, so corrupt files cannot cause a retry loop.
+    cache: HashMap<PathBuf, (u64, Option<TextureHandle>)>,
+    wanted: HashSet<PathBuf>,
+    epoch: u64,
+    last: Option<(Range<usize>, Option<PathBuf>)>,
+}
+
+impl Drop for Thumbnails {
+    fn drop(&mut self) {
+        self.pool.0.lock().unwrap().closed = true;
+        self.pool.1.notify_all();
+    }
+}
+
+impl Thumbnails {
+    pub fn new(ctx: &Context) -> Self {
+        let pool = Pool::default();
+        let (send, ready) = mpsc::sync_channel(UPLOADS * 2);
+        let count = thread::available_parallelism().map_or(2, usize::from);
+        // Leave room for the main viewer, export and the OS.
+        for _ in 0..(count / 2).clamp(1, 4) {
+            let args = (pool.clone(), send.clone(), ctx.clone());
+            thread::spawn(move || worker(args.0, args.1, args.2));
+        }
+        Self {
+            pool,
+            ready,
+            cache: HashMap::new(),
+            wanted: HashSet::new(),
+            epoch: 0,
+            last: None,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        let mut q = self.pool.0.lock().unwrap();
+        q.generation += 1;
+        q.pending.clear();
+        q.active.clear();
+        self.cache.clear();
+        self.wanted.clear();
+        self.last = None;
+    }
+
+    pub fn invalidate_order(&mut self) {
+        self.last = None;
+    }
+
+    pub fn get(&self, path: &Path) -> Option<&TextureHandle> {
+        self.cache.get(path)?.1.as_ref()
+    }
+
+    pub fn failed(&self, path: &Path) -> bool {
+        self.cache
+            .get(path)
+            .is_some_and(|(_, texture)| texture.is_none())
+    }
+
+    pub fn viewport_ready(&self, items: &[Item]) -> bool {
+        self.last.as_ref().is_some_and(|(range, _)| {
+            items
+                .get(range.clone())
+                .is_some_and(|cells| cells.iter().all(|item| self.cache.contains_key(&item.path)))
+        })
+    }
+
+    pub fn plan(&mut self, items: &[Item], range: Range<usize>, selected: Option<&Path>) {
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|(r, s)| *r == range && s.as_deref() == selected)
+        {
+            return;
+        }
+        self.last = Some((range.clone(), selected.map(Path::to_owned)));
+        self.epoch += 1;
+        self.wanted.clear();
+        let mut q = self.pool.0.lock().unwrap();
+        q.pending.clear();
+        let mut want = |path: &Path| {
+            if !self.wanted.insert(path.to_owned()) {
+                return;
+            }
+            if let Some(entry) = self.cache.get_mut(path) {
+                entry.0 = self.epoch;
+            } else if !q.active.contains(path) {
+                q.pending.push_back(path.to_owned());
+            }
+        };
+        if let Some(path) = selected {
+            want(path);
+        }
+        for item in &items[range.clone()] {
+            want(&item.path);
+        }
+        // Interleave both directions after the visible region.
+        for i in 0..AHEAD {
+            if let Some(item) = items.get(range.end + i) {
+                want(&item.path);
+            }
+            if let Some(j) = range.start.checked_sub(i + 1) {
+                want(&items[j].path);
+            }
+        }
+        let wake = !q.pending.is_empty();
+        drop(q);
+        if self.cache.len() > CACHE_SIZE {
+            self.cache.retain(|_, (age, _)| *age == self.epoch);
+        }
+        if wake {
+            self.pool.1.notify_all();
+        }
+    }
+
+    pub fn receive(&mut self, ctx: &Context) {
+        for _ in 0..UPLOADS {
+            let Ok(result) = self.ready.try_recv() else {
+                return;
+            };
+            {
+                let mut q = self.pool.0.lock().unwrap();
+                if q.generation != result.generation {
+                    continue;
+                }
+                q.active.remove(&result.path);
+            }
+            if !self.wanted.contains(&result.path) {
+                continue;
+            }
+            let texture = result
+                .image
+                .map(|img| ctx.load_texture("thumb", img, egui::TextureOptions::LINEAR));
+            self.cache.insert(result.path, (self.epoch, texture));
+            let limit = CACHE_SIZE.max(self.wanted.len());
+            if self.cache.len() > limit
+                && let Some(old) = self
+                    .cache
+                    .iter()
+                    .filter(|(_, (age, _))| *age != self.epoch)
+                    .min_by_key(|(_, (age, _))| *age)
+                    .map(|(p, _)| p.clone())
+            {
+                self.cache.remove(&old);
+            }
+        }
+        ctx.request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn files(n: usize) -> Vec<Item> {
+        (0..n)
+            .map(|i| Item {
+                path: PathBuf::from(format!("{i}.jpg")),
+                jpeg: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn jump_replaces_backlog_and_reset_rejects_old_results() {
+        let (tx, ready) = mpsc::sync_channel(3);
+        let mut t = Thumbnails {
+            pool: Pool::default(),
+            ready,
+            cache: HashMap::new(),
+            wanted: HashSet::new(),
+            epoch: 0,
+            last: None,
+        };
+        let items = files(10_000);
+        t.plan(&items, 0..32, None);
+        t.plan(&items, 9000..9012, Some(&items[9007].path));
+        {
+            let q = t.pool.0.lock().unwrap();
+            assert_eq!(q.pending.len(), 12 + 2 * AHEAD);
+            assert_eq!(q.pending[0], items[9007].path);
+            assert_eq!(q.pending[1], items[9000].path);
+            assert_eq!(q.pending[12], items[9012].path);
+        }
+        t.clear();
+        t.plan(&items, 0..1, None);
+        for (generation, i) in [(0, 0), (1, 9000), (1, 2)] {
+            tx.send(ResultImage {
+                generation,
+                path: items[i].path.clone(),
+                image: None,
+            })
+            .unwrap();
+        }
+        t.receive(&Context::default());
+        assert_eq!(t.cache.len(), 1);
+        assert!(!t.viewport_ready(&items));
+        assert!(t.cache.contains_key(&items[2].path));
+    }
+
+    #[test]
+    fn scrolling_bounds_cache_and_recovers_after_a_bad_image() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut t = Thumbnails::new(&ctx);
+        let mut items = files(500);
+        let src = tmp.path().join("source.jpg");
+        image::DynamicImage::new_rgb8(32, 24).save(&src).unwrap();
+        for (i, item) in items.iter_mut().enumerate() {
+            item.path = tmp.path().join(&item.path);
+            if i != 3 {
+                std::fs::copy(&src, &item.path).unwrap();
+            }
+        }
+        for start in (0..500).step_by(50).chain([0]) {
+            t.plan(&items, start..start + 50, Some(&items[start].path));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !t.wanted.iter().all(|p| t.cache.contains_key(p)) {
+                assert!(std::time::Instant::now() < deadline);
+                t.receive(&ctx);
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(t.viewport_ready(&items));
+            assert!(t.cache.len() <= CACHE_SIZE);
+            for (i, item) in items.iter().enumerate().skip(start).take(50) {
+                assert_eq!(t.get(&item.path).is_some(), i != 3);
+            }
+        }
+    }
+
+    #[test]
+    fn selecting_distant_photos_reveals_their_cells_in_all_layouts() {
+        use crate::{GalleryLayout, Mode, Workspace, vec2};
+        for layout in [
+            GalleryLayout::Grid,
+            GalleryLayout::List,
+            GalleryLayout::Vertical,
+            GalleryLayout::Horizontal,
+        ] {
+            let ctx = Context::default();
+            let mut ws =
+                Workspace::new(&ctx, "missing-test-folder".into(), Mode::Independent, None);
+            ws.visible = files(10_000);
+            let mut tick = 0;
+            for index in [0, 9999, 5000, 1] {
+                ws.select(Some(ws.visible[index].path.clone()));
+                for _ in 0..12 {
+                    tick += 1;
+                    let input = egui::RawInput {
+                        time: Some(tick as f64 / 15.),
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(660., 480.),
+                        )),
+                        ..Default::default()
+                    };
+                    let _ = ctx.run(input, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| ws.gallery(ui, layout));
+                    });
+                }
+                let range = &ws.thumbs.last.as_ref().unwrap().0;
+                assert!(range.contains(&index), "selected {index} outside {range:?}");
+                assert!(range.len() < 40);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires local RAW samples, release-mode benchmark"]
+    fn raw_gallery_sweep() {
+        let ctx = Context::default();
+        let mut t = Thumbnails::new(&ctx);
+        let dir = std::env::var_os("NEFKON_GALLERY_DIR").expect("set NEFKON_GALLERY_DIR");
+        let paths = nefkon_core::catalog::scan(Path::new(&dir)).unwrap();
+        let items: Vec<_> = paths
+            .into_iter()
+            .filter(|p| nefkon_core::decode::is_raw(p))
+            .map(|path| Item { path, jpeg: None })
+            .collect();
+        assert!(items.len() >= 1000);
+        let start = std::time::Instant::now();
+        let mut times = Vec::new();
+        let last = items.len() - 40;
+        for page in [0, last].into_iter().chain((40..last).step_by(40)) {
+            let tick = std::time::Instant::now();
+            let range = page..if page == last {
+                items.len()
+            } else {
+                (page + 40).min(last)
+            };
+            t.plan(&items, range.clone(), Some(&items[page].path));
+            while items[range.clone()]
+                .iter()
+                .any(|i| t.get(&i.path).is_none())
+            {
+                assert!(tick.elapsed().as_secs() < 20, "timeout at {page}");
+                let _ = ctx.run(Default::default(), |ctx| t.receive(ctx));
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
+            times.push(tick.elapsed().as_secs_f64() * 1000.);
+            assert!(t.viewport_ready(&items));
+            assert!(t.cache.len() <= CACHE_SIZE);
+        }
+        println!(
+            "first_40_ms={:.2} jump_last_40_ms={:.2} total_ms={:.2} count={} cache={}",
+            times[0],
+            times[1],
+            start.elapsed().as_secs_f64() * 1000.,
+            items.len(),
+            t.cache.len()
+        );
+    }
+}

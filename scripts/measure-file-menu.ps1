@@ -17,7 +17,7 @@ if(!$Candidate){
     $run=New-Item -ItemType Directory -Path (Join-Path $WorkRoot ([guid]::NewGuid().ToString('N')))
     $empty=New-Item -ItemType Directory -Path (Join-Path $run 'Empty')
     $Candidate=Join-Path $run 'frame.png'
-    $proc=Start-Process -FilePath (Resolve-Path -LiteralPath $ExePath).Path -ArgumentList ('--capture-size=1160x780 --capture-file-menu --capture-ui "'+$Candidate+'" "'+$empty+'"') -WindowStyle Hidden -PassThru
+    $proc=Start-Process -FilePath (Resolve-Path -LiteralPath $ExePath).Path -ArgumentList ('--capture-size=1160x780 --ui=reference --workshop-menus --capture-file-menu --capture-ui "'+$Candidate+'" "'+$empty+'"') -WindowStyle Hidden -PassThru
     try {
         Wait-ForControl '文件(F)'
         Invoke-Control '文件(F)'

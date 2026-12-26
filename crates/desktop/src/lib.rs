@@ -3,6 +3,19 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 pub mod audio;
 pub mod printer;
+
+/// Enumerate drive letters without probing the media or waking network shares.
+pub fn drive_letters() -> u32 {
+    #[cfg(windows)]
+    // SAFETY: GetLogicalDrives takes no arguments and returns a bit mask by value.
+    unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetLogicalDrives()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Screen {
     pub work: [i32; 4],

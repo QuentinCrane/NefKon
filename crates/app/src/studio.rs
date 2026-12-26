@@ -1,0 +1,386 @@
+//! Workspace chrome and context-sensitive controls for the photo desk.
+use super::*;
+use egui::{Align, Align2, FontId, Rect, Sense, StrokeKind};
+
+pub(super) const ORANGE: Color32 = Color32::from_rgb(255, 139, 60);
+pub(super) const SELECTED: Color32 = Color32::from_rgb(76, 51, 37);
+pub(super) const BAR: Color32 = Color32::from_rgb(37, 39, 42);
+pub(super) const STRIP: Color32 = Color32::from_rgb(24, 26, 28);
+pub(super) const CANVAS: Color32 = Color32::from_gray(17);
+pub(super) const INSPECTOR_MIN: f32 = 282.;
+const MUTED: Color32 = Color32::from_rgb(183, 187, 194);
+
+pub(super) fn film_height(thumb: f32, height: f32) -> f32 {
+    (104. * thumb / 168.).clamp(68., (height * 0.18).clamp(70., 158.))
+}
+
+fn page(view: ViewMode, pinned: bool) -> ViewMode {
+    match view {
+        ViewMode::Grid | ViewMode::List => ViewMode::Grid,
+        ViewMode::Single if !pinned => ViewMode::Single,
+        _ => ViewMode::Two,
+    }
+}
+
+fn panel_button(ui: &mut Ui, left: bool, active: bool) -> bool {
+    let label = if left {
+        "折叠或展开导航栏"
+    } else {
+        "折叠或展开调整栏"
+    };
+    let (r, response) = ui.allocate_exact_size(vec2(31., 28.), Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, label));
+    let p = ui.painter();
+    let c = if active {
+        Color32::from_gray(224)
+    } else {
+        Color32::GRAY
+    };
+    if response.hovered() || response.has_focus() {
+        p.rect_filled(r, 5., Color32::from_gray(67));
+    }
+    let icon = Rect::from_center_size(r.center(), vec2(17., 14.));
+    p.rect_stroke(icon, 2., (1.3, c), StrokeKind::Inside);
+    let x = if left {
+        icon.left() + 4.5
+    } else {
+        icon.right() - 4.5
+    };
+    p.rect_filled(
+        Rect::from_center_size(egui::pos2(x, icon.center().y), vec2(3., 8.)),
+        1.,
+        c,
+    );
+    response.on_hover_text(label).clicked()
+}
+
+pub(super) fn text_tab(
+    ui: &mut Ui,
+    label: &str,
+    accessible: &str,
+    active: bool,
+    width: f32,
+) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(width, 28.), Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            active,
+            accessible,
+        )
+    });
+    let p = ui.painter();
+    let color = if active {
+        ORANGE
+    } else if resp.hovered() || resp.has_focus() {
+        Color32::WHITE
+    } else {
+        MUTED
+    };
+    p.text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(12.5),
+        color,
+    );
+    if active || resp.has_focus() || resp.hovered() {
+        let dx = (r.width() * 0.32).min(19.);
+        p.hline(
+            r.center().x - dx..=r.center().x + dx,
+            r.bottom() - 0.5,
+            (if active { 2. } else { 1. }, color),
+        );
+    }
+    resp
+}
+
+pub(super) fn flat_controls(ui: &mut Ui) {
+    let w = &mut ui.visuals_mut().widgets.inactive;
+    w.bg_stroke = egui::Stroke::NONE;
+    w.weak_bg_fill = Color32::TRANSPARENT;
+}
+
+impl Workspace {
+    fn switch_panel(&mut self, ui: &mut Ui, left: bool) {
+        let ctx = ui.ctx();
+        let floating = ui_scale::floating_panels(ctx);
+        let single = ui_scale::single_panel(ctx);
+        let (role, panel) = if left {
+            (monitors::Role::Browser, FloatingPanel::Navigation)
+        } else {
+            (monitors::Role::Inspector, FloatingPanel::Inspector)
+        };
+        let inspector = self.show_inspector && !self.monitors.open(monitors::Role::Inspector);
+        let active = if floating {
+            self.floating_panel == Some(panel)
+        } else if left {
+            self.show_navigation && (!single || !inspector)
+        } else {
+            inspector
+        };
+        if ui
+            .add_enabled_ui(!self.monitors.open(role), |ui| {
+                panel_button(ui, left, active)
+            })
+            .inner
+        {
+            if floating {
+                self.floating_panel = (!active).then_some(panel);
+            } else if left {
+                self.show_navigation = !active;
+                if single && !active {
+                    self.show_inspector = false;
+                }
+            } else {
+                self.show_inspector = !active;
+            }
+        }
+    }
+
+    pub(super) fn studio_bar(&mut self, ui: &mut Ui, commands: &[(CommandIcon, &str); 8]) {
+        flat_controls(ui);
+        let width = ui.available_width();
+        let small = width < 770.;
+        let icons = width < 970. || self.icons_only;
+        self.switch_panel(ui, true);
+        self.draw_command(ui, commands[0], icons, true);
+        // Keep the workspace selector still when commands are hidden.
+        if !small {
+            for &item in &commands[1..=3] {
+                self.draw_command(ui, item, true, true);
+            }
+        }
+        if width >= 535. {
+            let tab = if small { 55. } else { 71. };
+            let center = ui.ctx().content_rect().center().x;
+            ui.add_space((center - tab * 1.5 - 6. - ui.next_widget_position().x).max(0.));
+            let selected = page(self.current_view(), self.reference.is_some());
+            for (target, label) in [
+                (ViewMode::Grid, "图库"),
+                (ViewMode::Single, "单图"),
+                (ViewMode::Two, "对比"),
+            ] {
+                let active = selected == target;
+                if text_tab(ui, label, &format!("{label}工作区"), active, tab).clicked() && !active
+                {
+                    self.set_view(target);
+                }
+            }
+        }
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            self.switch_panel(ui, false);
+            self.draw_command(ui, commands[7], icons, true);
+            if small {
+                ui.menu_button("•••", |ui| {
+                    ui.set_min_width(158.);
+                    for &item in &commands[1..7] {
+                        self.draw_command(ui, item, false, true);
+                    }
+                })
+                .response
+                .on_hover_text("更多工具");
+            } else {
+                for &item in commands[4..7].iter().rev() {
+                    self.draw_command(ui, item, true, true);
+                }
+            }
+        });
+    }
+
+    pub(super) fn context_bar(&mut self, ctx: &Context, ui: &mut Ui) {
+        flat_controls(ui);
+        let width = ui.available_width();
+        let comparison = self.compare_view.is_some();
+        let modes: &[ViewMode] = if !self.show_toolbar || ctx.content_rect().width() < 580. {
+            &[
+                ViewMode::Grid,
+                ViewMode::List,
+                ViewMode::Single,
+                ViewMode::Two,
+                ViewMode::Four,
+                ViewMode::BeforeAfter,
+            ]
+        } else if self.grid {
+            &[ViewMode::Grid, ViewMode::List]
+        } else if comparison || self.reference.is_some() {
+            &[ViewMode::Two, ViewMode::Four, ViewMode::BeforeAfter]
+        } else {
+            &[]
+        };
+        let mut stack = false;
+        let compact = width < if comparison { 665. } else { 566. };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.;
+            for &mode in modes {
+                if viewer_mode_icon(
+                    ui,
+                    mode,
+                    self.current_view() == mode && self.reference.is_none(),
+                ) {
+                    self.set_view(mode);
+                }
+            }
+            if !self.grid {
+                let caption = if self.reference.is_some() {
+                    "退出对比"
+                } else {
+                    "固定对比"
+                };
+                if ui
+                    .add_enabled(
+                        self.canvas.is_some() || self.reference.is_some(),
+                        egui::Button::new(caption).frame(false),
+                    )
+                    .clicked()
+                {
+                    self.pin_reference();
+                }
+            }
+            if chrome::expand(ui, "全屏", false) {
+                self.toggle_full_frame(ctx);
+            }
+            ui.separator();
+            self.compare_menu(ui);
+            if compact && !self.grid && comparison {
+                ui.menu_button("更多", |ui| {
+                    ui.set_min_width(159.);
+                    self.filter_row(ui, false);
+                });
+            } else {
+                self.filter_row(ui, false);
+            }
+            if ui.available_width() > 210. {
+                self.zoom_row(ui, false);
+            } else {
+                stack = true;
+            }
+        });
+        if stack {
+            ui.horizontal(|ui| self.zoom_row(ui, false));
+        }
+    }
+
+    pub(super) fn studio_footer(&mut self, ctx: &Context, ui: &mut Ui) {
+        flat_controls(ui);
+        let width = ui.available_width();
+        let index = self
+            .visible
+            .iter()
+            .position(|item| Some(&item.path) == self.selected.as_ref())
+            .map_or(0, |i| i + 1);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.;
+            if self.grid && width >= 475. {
+                let count = if self.marked.len() > 1 {
+                    format!("已选 {} 张", self.marked.len())
+                } else {
+                    format!("{} 张照片", self.visible.len())
+                };
+                ui.label(RichText::new(count).color(MUTED));
+            } else if width >= 475. {
+                if toolbar_icon(ui, ToolbarIcon::Film, "胶片", self.show_strip) {
+                    self.show_strip = !self.show_strip;
+                }
+                if toolbar_icon(ui, ToolbarIcon::Info, "拍摄信息", self.show_overlay) {
+                    self.show_overlay = !self.show_overlay;
+                }
+                if toolbar_icon(ui, ToolbarIcon::Focus, "焦点显示", self.show_focus) {
+                    self.show_focus = !self.show_focus;
+                    self.status = if self.show_focus {
+                        "已显示相机记录的焦点（有记录时）"
+                    } else {
+                        "已隐藏焦点显示"
+                    }
+                    .into();
+                }
+                if toolbar_icon(ui, ToolbarIcon::Grid, "参考网格", self.show_grid) {
+                    self.show_grid = !self.show_grid;
+                }
+                if toolbar_icon(ui, ToolbarIcon::Histogram, "直方图", self.viewer_histogram) {
+                    self.viewer_histogram = !self.viewer_histogram;
+                }
+            }
+            if !self.grid {
+                ui.menu_button("•••", |ui| {
+                    ui.set_min_width(174.);
+                    ui.checkbox(&mut self.show_strip, "显示胶片");
+                    ui.checkbox(&mut self.strip_vertical, "左侧胶片");
+                    if width < 475. {
+                        ui.checkbox(&mut self.show_overlay, "拍摄信息");
+                        ui.checkbox(&mut self.show_grid, "参考网格");
+                        ui.checkbox(&mut self.show_focus, "焦点显示");
+                    }
+                    ui.checkbox(&mut self.show_focus_box, "对焦区域框");
+                    ui.checkbox(&mut self.show_focus_center, "记录中心点");
+                    ui.separator();
+                    ui.checkbox(&mut self.viewer_histogram, "图上直方图");
+                    ui.menu_button("直方图通道", |ui| {
+                        for (i, label) in ["RGB", "红色通道", "绿色通道", "蓝色通道"]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            if ui
+                                .selectable_value(&mut self.viewer_channel, i, label)
+                                .clicked()
+                            {
+                                self.viewer_histogram = true;
+                                ui.close();
+                            }
+                        }
+                    });
+                    if ui
+                        .checkbox(&mut self.filter.pair, "合并 RAW + JPEG")
+                        .changed()
+                    {
+                        self.refresh();
+                    }
+                })
+                .response
+                .on_hover_text("查看器选项");
+            }
+            if width >= 740. {
+                let hist = self.selected.as_ref().and_then(|p| self.history.get(p));
+                let undo = hist.is_some_and(|h| !h.undo.is_empty());
+                let redo = hist.is_some_and(|h| !h.redo.is_empty());
+                for (enabled, icon, title, forward) in [
+                    (undo, ToolbarIcon::Undo, "撤销 Ctrl+Z", false),
+                    (redo, ToolbarIcon::Redo, "重做 Ctrl+Y", true),
+                ] {
+                    if ui
+                        .add_enabled_ui(enabled, |ui| toolbar_icon(ui, icon, title, false))
+                        .inner
+                    {
+                        self.history_step(forward);
+                    }
+                }
+            }
+            let space =
+                (ui.available_width() - width * 0.5 - if width >= 740. { 127. } else { 70. })
+                    .max(0.);
+            ui.add_space(space);
+            self.review_bar(ui, ctx, index, width < 650.);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn page_preserves_subviews_and_pins() {
+        assert!(page(ViewMode::List, false) == ViewMode::Grid);
+        for view in [ViewMode::Two, ViewMode::Four, ViewMode::BeforeAfter] {
+            assert!(page(view, false) == ViewMode::Two);
+        }
+        assert!(page(ViewMode::Single, true) == ViewMode::Two);
+        assert!(page(ViewMode::Single, false) == ViewMode::Single);
+    }
+    #[test]
+    fn strip_scales_with_thumbnails_but_leaves_room_for_photo() {
+        assert!(film_height(250., 420.) < 80.);
+        assert!(film_height(250., 960.) > film_height(100., 960.));
+    }
+}

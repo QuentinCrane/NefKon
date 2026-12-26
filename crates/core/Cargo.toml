@@ -9,6 +9,7 @@ toml = "0.8"
 tempfile = "3"
 sha2 = "0.10"
 rawler.workspace = true
+rayon = "1"
 image.workspace = true
 roxmltree = "0.21"
 base64 = "0.22"

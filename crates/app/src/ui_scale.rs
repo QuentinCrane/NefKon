@@ -36,7 +36,7 @@ fn step(current: u16, larger: bool) -> u16 {
 impl Workspace {
     pub(super) fn reveal_inspector(&mut self, ctx: &Context) {
         self.show_inspector = true;
-        if floating_panels(ctx) {
+        if floating_panels(ctx) && !self.monitors.open(monitors::Role::Inspector) {
             self.floating_panel = Some(FloatingPanel::Inspector);
         }
     }
@@ -84,7 +84,7 @@ impl Workspace {
             .response
             .on_hover_text("缩放菜单、文字和控件    Ctrl + / −    Ctrl + Shift + 0 恢复 100%");
         if let Some(error) = &self.ui_scale_error {
-            ui.colored_label(GOLD, "未保存").on_hover_text(error);
+            ui.colored_label(ACCENT, "未保存").on_hover_text(error);
         }
     }
 

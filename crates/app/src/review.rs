@@ -143,7 +143,7 @@ fn star(ui: &Ui, r: &Response, value: i8, target: i8, visible: bool) -> Option<C
     };
     if visible || r.has_focus() {
         let c = if r.hovered() || r.has_focus() {
-            GOLD
+            ACCENT
         } else if lit {
             Color32::WHITE
         } else {

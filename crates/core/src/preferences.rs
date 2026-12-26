@@ -6,6 +6,14 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
 };
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum AdjustmentLayout {
+    #[default]
+    Workshop,
+    Lightroom,
+}
+
 pub const DEFAULT_UI_SCALE: u16 = 125;
 pub const MIN_UI_SCALE: u16 = 80;
 pub const MAX_UI_SCALE: u16 = 175;
@@ -54,6 +62,7 @@ pub struct Preferences {
     pub show_overlay: bool,
     pub show_grid: bool,
     pub histogram_open: bool,
+    pub adjustment_layout: AdjustmentLayout,
     pub thumb_size: f32,
     pub automatic_engine: bool,
     pub favorites: Vec<PathBuf>,
@@ -73,11 +82,12 @@ impl Default for Preferences {
             show_albums: true,
             show_inspector: true,
             show_strip: true,
-            strip_vertical: true,
+            strip_vertical: false,
             show_focus: false,
-            show_overlay: true,
+            show_overlay: false,
             show_grid: false,
-            histogram_open: false,
+            histogram_open: true,
+            adjustment_layout: AdjustmentLayout::Workshop,
             thumb_size: 168.,
             automatic_engine: false,
             favorites: vec![],
@@ -131,6 +141,14 @@ pub fn save(path: &Path, p: &Preferences) -> Result<()> {
     write_preferences(path, |_| p.clone()).map(|_| ())
 }
 
+pub fn update_adjustment_layout(path: &Path, layout: AdjustmentLayout) -> Result<()> {
+    write_preferences(path, |mut current| {
+        current.adjustment_layout = layout;
+        current
+    })
+    .map(|_| ())
+}
+
 pub fn update_monitors(path: &Path, panels: Vec<MonitorPanel>) -> Result<()> {
     write_preferences(path, |mut p| {
         p.monitor_panels = panels;
@@ -161,6 +179,7 @@ pub fn update_ui_scale(path: &Path, percent: u16) -> Result<()> {
 /// Preserve live settings changed by other windows.
 pub fn save_options(path: &Path, mut options: Preferences) -> Result<Vec<PathBuf>> {
     let saved = write_preferences(path, |current| {
+        options.adjustment_layout = current.adjustment_layout;
         options.favorites = current.favorites;
         options.ui_scale_percent = current.ui_scale_percent;
         options.monitor_panels = current.monitor_panels;
@@ -232,6 +251,21 @@ mod tests {
         assert_eq!(load(&path).unwrap().monitor_panels, panels);
         save_options(&path, Preferences::default()).unwrap();
         assert_eq!(load(&path).unwrap().monitor_panels, panels);
+    }
+    #[test]
+    fn panel_layout_upgrades_old_settings_and_survives_other_saves() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("preferences.toml");
+        fs::write(&path, "version = 1\nui_scale_percent = 150").unwrap();
+        assert_eq!(
+            load(&path).unwrap().adjustment_layout,
+            AdjustmentLayout::Workshop
+        );
+        update_adjustment_layout(&path, AdjustmentLayout::Lightroom).unwrap();
+        save_options(&path, Preferences::default()).unwrap();
+        let restored = load(&path).unwrap();
+        assert_eq!(restored.adjustment_layout, AdjustmentLayout::Lightroom);
+        assert_eq!(restored.ui_scale_percent, 150);
     }
     #[test]
     fn previous_settings_keep_toolbar_visible_until_explicitly_hidden() {

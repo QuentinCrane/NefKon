@@ -1,32 +1,46 @@
-# 与尼康工坊相关的开源项目
+# 开源依赖与技术参考
 
-## 已进入 Cargo 工作区
+[返回首页](../README.md) · [显影引擎架构](ENGINE_PROVIDER.md) · [构建与测试](DEVELOPMENT.md)
 
-| 项目 | 用途 | 当前边界 |
+本文档列出 NefKon 工作区已集成的核心开源组件，以及在研究公开图像格式与摄影工作流时参考的外部开源生态项目。
+
+---
+
+## 1. 工作区核心开源依赖
+
+完整的 270+ 传递依赖许可声明由 `scripts/collect-notices.ps1` 自动汇总并随包附带于 `ThirdPartyNotices.txt`。以下为关键直接依赖：
+
+| 组件 | 作用 | 许可与工程注意事项 |
 | --- | --- | --- |
-| [dnglab / rawler](https://github.com/dnglab/dnglab) | NEF 传感器解码、内嵌图、TIFF 标签、去马赛克与相机矩阵 | 0.8.0，清单声明 LGPL-2.1。将算法与接口隔开，分发前核对链接、重链接和源码提供等要求。 |
-| [image](https://github.com/image-rs/image) | TIFF、JPEG 编解码，读取和嵌入 ICC | 编码器嵌入 ICC 与执行色彩转换是两步。实验路径只编码 sRGB。 |
-| [roxmltree](https://github.com/RazrFalcon/roxmltree) | 用 XML 名字空间解析 XMP 和内层 NineEdits | 按字节定位已验证的曝光值，保留其他字段原文。 |
-| [RustCrypto sha2](https://github.com/RustCrypto/hashes) | 核对原片、曝光之外的记录和原始备份 | 仅用于内容校验，不能验证文件来源。 |
-| [egui / eframe](https://github.com/emilk/egui) | 桌面窗口、控件和 wgpu 画布 | 显影基线依然由 CPU 计算。 |
+| [dnglab / rawler](https://github.com/dnglab/dnglab) (`0.8`) | NEF/NRW 传感器解码、内嵌预览读取、TIFF 标签、去马赛克与相机矩阵 | 声明为 **LGPL-2.1**；已在架构上与显影接口隔离，公开发行二进制前需核对静态/动态重新链接及源码提供要求 |
+| [image](https://github.com/image-rs/image) (`0.25`) | JPEG、TIFF、PNG 编解码与 ICC 读写 | 编码器嵌入 ICC 与色彩空间转换分离，当前导出管线按 sRGB 输出 |
+| [roxmltree](https://github.com/RazrFalcon/roxmltree) (`0.21`) | 基于 XML 命名空间解析 XMP 与内层 `NineEdits` | 支持按精确字节范围定位并替换已验证字段，保持其余原文不变 |
+| [RustCrypto / sha2](https://github.com/RustCrypto/hashes) (`0.10`) | 校验原片、旁文件未修改区与备份完整性 | 仅用于文件防误改与一致性校验 |
+| [egui / eframe](https://github.com/emilk/egui) (`0.33`) | 桌面窗口、界面控件与 `wgpu` 硬件绘制画布 | 画布纹理与缩放使用 GPU 绘制，核心显影算法目前运行在 CPU 上 |
 
-## 优先对照
+---
 
-| 项目 | 可以直接借鉴的部分 | 复核方式 |
+## 2. 外部生态与格式研究参考
+
+以下项目仅作为公开格式、测试思路与领域知识的外部对照（**未合并其源码或素材**；若未来计划引入任何外部依赖，均须先核查版本、许可与可复现测试）：
+
+| 项目 | 许可 | 参考价值与对照方式 |
 | --- | --- | --- |
-| [nksc-edit](https://github.com/pzychotic/nksc-edit) | MIT，曝光、旋转、裁切、白平衡的 XML 结构和改写范围 | 对一份独立副本执行导出 XML，对照 Rust 读取结果。写入前后逐字节比较未编辑区域，再经原厂重开、续修。 |
-| [ExifTool](https://github.com/exiftool/exiftool) | [Nikon 标签目录](https://exiftool.org/TagNames/Nikon.html) 及 XMP-nine、XMP-ast、MakerNote | 独立核对压缩、拍摄参数、评级和标签。单个命名空间中的零值须与其他记录及原厂显示交叉比对。 |
-| [DarkBridge](https://github.com/fmezou/darkbridge) 和 [nkscgeosync](https://github.com/a-roach/nkscgeosync) | GPL 系列，跨软件附属记录与地理数据同步 | 参考缺文件、孤立记录和字段迁移测试。保持为外部对照，不直接合并源码。 |
-| [nikon-flexible-color-picture-control](https://github.com/ssssota/nikon-flexible-color-picture-control) | MIT，TypeScript 的 NP3 读写 | 生成自有参数的文件，双向读写，比较曲线节点和颜色编辑器，再由原厂导入验证。 |
-| [NikonPictureControlsDev](https://github.com/horshack-dpreview/NikonPictureControlsDev) | NCP 曲线、线性响应实验思路 | 用自建灰阶和折线测高光、黑位、量化，单独检查预设的使用条件。 |
-| [nikon-picture-control-matcher](https://github.com/gerard662/nikon-picture-control-matcher) | MIT，色卡色块、固定显影条件和参数扫描方法 | 其调用原厂渲染的方案依赖 macOS。Windows 单独采集 1.11.0 的原厂输出，结果按全图像素裁决。 |
-| [NikonRawView](https://github.com/rayfalling/NikonRawView) | 利用真实 RAW 与相机 JPEG 配对分析颜色 | 现有十张同名 JPEG 来自内嵌图，不能充当独立直出对照。 |
-| [LibRaw](https://github.com/LibRaw/LibRaw) 与 [RawSpeed](https://github.com/darktable-org/rawspeed) | 替代解码器和机型数据 | 逐张比较原始采样、行列、黑白电平、有效区域，遇到差异先核对对齐与缩放。 |
-| [darktable camera-support](https://github.com/darktable-org/camera-support) 与 [img2nef](https://github.com/horshack-dpreview/img2nef) | 机型清单生成与合成 NEF 测试 | 合成图只定位算法差异，机型验收需要真实 RAW。 |
+| [ExifTool](https://github.com/exiftool/exiftool) | Artistic / GPL | [Nikon 标签表](https://exiftool.org/TagNames/Nikon.html)及 XMP-nine、XMP-ast、MakerNote 公开定义，用于交叉核对拍摄参数与压缩标识 |
+| [nksc-edit](https://github.com/pzychotic/nksc-edit) | MIT | 参考曝光、旋转、裁切与白平衡的 XML 结构；写入校验采用逐字节比对与原厂重启复核 |
+| [DarkBridge](https://github.com/fmezou/darkbridge) / [nkscgeosync](https://github.com/a-roach/nkscgeosync) | GPL 系列 | 参考跨软件旁文件同步中的缺文件、孤立记录与字段迁移边界用例（仅作外部参照） |
+| [nikon-flexible-color-picture-control](https://github.com/ssssota/nikon-flexible-color-picture-control) | MIT | 参考 `.NP3` 文件结构与双向读写校验方法 |
+| [NikonPictureControlsDev](https://github.com/horshack-dpreview/NikonPictureControlsDev) | 开源研究 | 参考 `.NCP` 曲线与线性响应实验思路 |
+| [nikon-picture-control-matcher](https://github.com/gerard662/nikon-picture-control-matcher) | MIT | 参考色卡色块采样与参数扫描方法 |
+| [LibRaw](https://github.com/LibRaw/LibRaw) / [RawSpeed](https://github.com/darktable-org/rawspeed) | LGPL / CDDL / LGPL | 作为备用解码器与机型参数对照（核对有效区域、黑白电平与行列对齐） |
+| [darktable camera-support](https://github.com/darktable-org/camera-support) / [img2nef](https://github.com/horshack-dpreview/img2nef) | 开源工具 | 参考机型支持矩阵维护与合成 NEF 算法定位方法 |
+| [NikonRawView](https://github.com/rayfalling/NikonRawView) | 开源参考 | 参考真实 RAW 与机内直出 JPEG 的色彩配对分析思路 |
 
-外部项目列入对照清单不代表其代码或素材已引入。引入新依赖前登记版本、许可证、来源和可复现测试。第三方预设、镜头数据库、色彩配置及相机样本各自核验。没有项目级授权时保留外部链接。
+---
 
-### 本轮实际使用的公开规格
-根据 [ExifTool Nikon 标签表](https://exiftool.org/TagNames/Nikon.html)和[公开字段定义](https://github.com/exiftool/exiftool/blob/master/lib/Image/ExifTool/Nikon.pm)，独立读取明文拍摄信息。使用 MakerNote 内部 TIFF 字节序，读取白平衡模式（0x0005）、微调（0x003F，旧字段 0x000B）、自动色温（0x004F）、画幅（0x001B）、RAW 大小档位（0x003E）、有效区域（0x0045）及快门类型（0x0034）。标准曝光补偿来自 EXIF 0x9204。源元数据只读，未扩展导出白名单。用本机原片和原厂截图核对，未引入 ExifTool 代码或运行时。
+## 3. 独立解析的公开尼康字段说明
 
-[ExifTool Nikon AFInfo2V0300 字段表](https://exiftool.org/TagNames/Nikon.html#AFInfo2V0300) 给出了 AF 记录的参考画幅、中心坐标和区域宽高。此版只读已识别的明文字段，不使用 ExifTool 二进制或拷贝其实现；用本机 Z30 的 10 个 NEF 和方向映射测试核对。它解决的是元数据定位，不是工坊的色彩显影一致性。
+依据 [ExifTool Nikon 标签文档](https://exiftool.org/TagNames/Nikon.html)与公开字段定义，NefKon 在纯 Rust 中独立只读解析以下明文信息（未引入 ExifTool 代码或运行时，也不将 MakerNote 写入导出成片）：
+
+- **拍摄参数**（使用 MakerNote 内部 TIFF 字节序）：白平衡模式（`0x0005`）、白平衡微调（`0x003F` / 旧字段 `0x000B`）、自动色温（`0x004F`）、画幅（`0x001B`）、RAW 尺寸档位（`0x003E`）、有效区域（`0x0045`）、快门类型（`0x0034`），以及标准 EXIF 曝光补偿（`0x9204`）。
+- **对焦区域**：依据 [AFInfo2V0300 公开字段表](https://exiftool.org/TagNames/Nikon.html#AFInfo2V0300) 读取参考画幅、对焦中心坐标与区域宽高，已在本地 10 张 Z30 NEF 及方向映射测试中验证。

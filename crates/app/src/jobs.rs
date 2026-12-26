@@ -1,4 +1,7 @@
-use crate::utility::journal::{Journal, Queue};
+use crate::{
+    export_progress::Progress,
+    utility::journal::{Journal, Queue},
+};
 use eframe::egui::{ColorImage, Context};
 use nefkon_core::{
     Result,
@@ -28,7 +31,8 @@ pub struct Request {
 
 #[derive(Clone)]
 pub struct Frame {
-    pub image: ColorImage,
+    pub image: Arc<ColorImage>,
+    pub histogram: Box<[[u32; 256]; 3]>,
     pub label: String,
     pub native: bool,
 }
@@ -43,15 +47,13 @@ pub enum PreviewState {
 pub enum Event {
     Preview(u64, Frame, Box<Edits>, PreviewState),
     Failed(u64, String),
-    Thumb(PathBuf, ColorImage),
-    Progress(String),
     Export(String),
     BatchDone(String, Option<Batch>),
     Comparison(u64, std::result::Result<Frame, String>),
 }
 
 enum Delivery {
-    Single(PathBuf, Box<Edits>, PathBuf, Option<u32>, Mode),
+    Single(PathBuf, Box<Edits>, String, Option<u32>, Mode),
     Batch(Batch, Option<PathBuf>, bool),
 }
 
@@ -217,11 +219,11 @@ pub struct Jobs {
     pub events: Receiver<Event>,
     pub generation: Arc<AtomicU64>,
     pub preview: Sender<Request>,
+    pub interim: Sender<(u64, PathBuf)>,
     pub comparison: Sender<(Request, std::sync::Weak<()>)>,
-    thumbs: Sender<(u64, PathBuf)>,
-    folder: Arc<AtomicU64>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
-    export: Sender<Delivery>,
+    export: Sender<(Delivery, Progress)>,
+    pub progress: Option<Progress>,
 }
 
 fn publish(ctx: &Context, tx: &Sender<Event>, event: Event) {
@@ -230,9 +232,48 @@ fn publish(ctx: &Context, tx: &Sender<Event>, event: Event) {
     }
 }
 
-fn to_color(image: &image::DynamicImage) -> ColorImage {
+pub(super) fn to_color(image: &image::DynamicImage) -> ColorImage {
+    use eframe::egui::Color32;
+    use rayon::prelude::*;
+    let size = [image.width() as usize, image.height() as usize];
+    match image {
+        image::DynamicImage::ImageRgb8(rgb) => return ColorImage::from_rgb(size, rgb),
+        image::DynamicImage::ImageRgb16(rgb)
+            if rgb.color_space() == image::metadata::Cicp::SRGB
+                && rgb.as_raw().len() == size[0] * size[1] * 3 =>
+        {
+            // Match image's full-range u16 rounding directly in the RGBA buffer.
+            let display = |p: &[u16; 3]| {
+                let [r, g, b] = p.map(|v| ((u32::from(v) + 128) / 257) as u8);
+                Color32::from_rgb(r, g, b)
+            };
+            let src = rgb.as_raw().as_chunks::<3>().0;
+            let pixels = if src.len() < 65536 {
+                src.iter().map(display).collect()
+            } else {
+                src.par_iter().with_min_len(16384).map(display).collect()
+            };
+            return ColorImage::new(size, pixels);
+        }
+        _ => {}
+    }
     let rgb = image.to_rgb8();
-    ColorImage::from_rgb([rgb.width() as usize, rgb.height() as usize], &rgb)
+    ColorImage::from_rgb(size, &rgb)
+}
+
+#[test]
+fn display_matches_rgb8_and_histogram_at_every_u16_value() {
+    let src = nefkon_core::Rgb16::from_fn(256, 256, |x, y| {
+        let n = (x + y * 256) as u16;
+        image::Rgb([n, !n, n.rotate_left(5)])
+    });
+    let img = image::DynamicImage::ImageRgb16(src);
+    let reference = ColorImage::from_rgb([256, 256], &img.to_rgb8());
+    assert_eq!(to_color(&img), reference);
+    let mut bins = [257; 256];
+    bins[0] = 129;
+    bins[255] = 129;
+    assert_eq!(crate::image_histogram(&reference), [bins; 3]);
 }
 
 fn texture_limit(ctx: &Context) -> u32 {
@@ -254,7 +295,8 @@ fn frame(img: &image::DynamicImage, mut label: String, full: bool, limit: u32) -
         to_color(img)
     };
     Frame {
-        image,
+        histogram: Box::new(crate::image_histogram(&image)),
+        image: Arc::new(image),
         label,
         native,
     }
@@ -290,15 +332,20 @@ struct FrameKey {
     limit: u32,
 }
 impl FrameKey {
-    fn for_request(r: &Request, ctx: &Context, provider: Option<&'static str>) -> Option<Self> {
+    fn for_request(
+        r: &Request,
+        ctx: &Context,
+        provider: Option<&'static str>,
+        fingerprint: Option<(std::time::SystemTime, u64)>,
+    ) -> Option<Self> {
         if r.full_pixels {
             return None;
         }
-        let m = std::fs::metadata(&r.path).ok()?;
+        let (modified, len) = fingerprint?;
         Some(Self {
             file: r.path.clone(),
-            modified: m.modified().ok()?,
-            len: m.len(),
+            modified,
+            len,
             edit: r.edit.appearance(),
             provider,
             mode: r.mode,
@@ -337,7 +384,18 @@ impl Cache {
             .ok()
             .and_then(|m| Some((m.modified().ok()?, m.len())));
         let provider = choice.as_ref().map(|c| c.source.provider);
-        let key = FrameKey::for_request(r, ctx, provider);
+        // Release the previous linear buffer even on fitted frame hits or
+        // switching to a raster file, before allocating any new pixels.
+        if self.data.is_some()
+            && (r.path != self.file
+                || fingerprint.is_none()
+                || self.source_info != fingerprint
+                || r.full_pixels != self.full_pixels
+                || self.provider != provider)
+        {
+            self.data = None;
+        }
+        let key = FrameKey::for_request(r, ctx, provider, fingerprint);
         if let Some(key) = key.as_ref()
             && let Some(i) = self.ready.iter().position(|(k, _)| k == key)
         {
@@ -358,7 +416,11 @@ impl Cache {
             return Ok(());
         }
         if !raw {
-            let img = render::adjust_rgb(decode::preview(&r.path)?, &r.edit)?;
+            let decoded = decode::preview(&r.path)?;
+            if active.load(Ordering::Acquire) != r.id {
+                return Ok(());
+            }
+            let img = render::adjust_rgb(decoded, &r.edit)?;
             if active.load(Ordering::Acquire) == r.id {
                 let info = format!(
                     "图像    {} × {}    独立 sRGB  {:+.2} EV",
@@ -384,52 +446,22 @@ impl Cache {
             }
             return Ok(());
         }
-        if r.path != self.file
-            || self.source_info != fingerprint
-            || r.embedded
-            || r.full_pixels != self.full_pixels
-            || choice.as_ref().map(|c| c.source.provider) != self.provider
-        {
-            self.data = None;
-            self.file = PathBuf::new();
-            self.source_info = None;
-            let embedded = decode::preview(&r.path);
-            match embedded {
-                Ok(img) => {
-                    let desc = if raw { "NEF 内嵌预览" } else { "图像" };
-                    let info = format!("{desc}    {} × {}", img.width(), img.height());
-                    if active.load(Ordering::Acquire) != r.id {
-                        return Ok(());
-                    }
+        if self.data.is_none() {
+            if r.embedded {
+                let img = decode::preview(&r.path)?;
+                if active.load(Ordering::Acquire) == r.id {
+                    let info = format!("NEF 内嵌预览    {} × {}", img.width(), img.height());
+                    let rendered = frame(&img, info, r.full_pixels, texture_limit(ctx));
                     publish(
                         ctx,
                         tx,
-                        Event::Preview(
-                            r.id,
-                            // The interim embedded JPEG must never report RAW 1:1 readiness.
-                            frame(
-                                &img,
-                                info,
-                                r.full_pixels && (!raw || r.embedded),
-                                texture_limit(ctx),
-                            ),
-                            Box::default(),
-                            if raw && !r.embedded {
-                                PreviewState::Loading
-                            } else {
-                                PreviewState::Ready
-                            },
-                        ),
+                        Event::Preview(r.id, rendered, Box::default(), PreviewState::Ready),
                     );
                 }
-                Err(e) if !raw || r.embedded => return Err(e),
-                Err(_) => {}
-            }
-            if !raw || r.embedded || active.load(Ordering::Acquire) != r.id {
                 return Ok(());
             }
             let Some(c) = &choice else { return Ok(()) };
-            let prepared = c.prepare(
+            let prepared = c.prepare_for_view(
                 &r.path,
                 if r.full_pixels {
                     Quality::Full
@@ -437,9 +469,8 @@ impl Cache {
                     Quality::Preview(2048)
                 },
             )?;
-            if active.load(Ordering::Acquire) != r.id {
-                return Ok(());
-            }
+            // A later edit may still need the exact same decoded source. Keep
+            // its fingerprint, but never publish pixels for an obsolete id.
             self.info = prepared.description().to_owned();
             self.provider = Some(c.source.provider);
             self.data = Some(prepared);
@@ -451,6 +482,9 @@ impl Cache {
             && active.load(Ordering::Acquire) == r.id
         {
             let rgb = data.render(&r.edit)?;
+            if active.load(Ordering::Acquire) != r.id {
+                return Ok(());
+            }
             let source = choice
                 .as_ref()
                 .map(|c| c.source.label())
@@ -487,7 +521,7 @@ impl Cache {
     }
 }
 
-pub fn output_path(path: &Path, e: Edits, ext: &str) -> Result<PathBuf> {
+fn output_path(path: &Path, e: Edits, ext: &str) -> Result<PathBuf> {
     let dir = path
         .parent()
         .unwrap_or(Path::new("."))
@@ -507,30 +541,31 @@ pub fn output_path(path: &Path, e: Edits, ext: &str) -> Result<PathBuf> {
 fn save(
     source: &Path,
     edit: Edits,
-    dest: &Path,
+    ext: &str,
     edge: Option<u32>,
     mode: Mode,
     engines: &Registry,
-) -> Result<String> {
-    let (pixels, label) = if decode::is_raw(source) {
-        let selected = engines.select(mode, source, &edit)?;
-        (
-            selected.prepare(source, Quality::Full)?.render(&edit)?,
-            selected.source.label(),
-        )
-    } else {
-        (
-            render::adjust_rgb(decode::preview(source)?, &edit)?.into_rgb16(),
-            "RGB · sRGB".to_owned(),
-        )
-    };
+    progress: &Progress,
+) -> Result<(String, PathBuf)> {
+    progress.file(source);
+    let dest = output_path(source, edit, ext)?;
+    let (pixels, label) = progress.render(source, &edit, mode, engines)?;
+    let pixels = progress.resize(pixels, edge, false)?;
     let profile = std::env::var_os("WINDIR")
         .map(PathBuf::from)
         .map(|dir| dir.join("System32/spool/drivers/color/sRGB Color Space Profile.icm"))
         .map(std::fs::read)
         .transpose()?;
-    output::export(dest, render::limit_edge(pixels, edge)?, profile)?;
-    Ok(label)
+    output::export_with_progress(
+        &dest,
+        pixels,
+        profile,
+        output::Options::default(),
+        None,
+        None,
+        &progress.encoding(),
+    )?;
+    Ok((label, dest))
 }
 
 impl Jobs {
@@ -538,6 +573,45 @@ impl Jobs {
         let (send, events) = mpsc::channel();
         let (preview, requests) = mpsc::channel::<Request>();
         let generation = Arc::new(AtomicU64::new(0));
+        let finished = Arc::new(AtomicU64::new(0));
+        let (interim, intake) = mpsc::channel::<(u64, PathBuf)>();
+        let active = generation.clone();
+        let done = finished.clone();
+        let ctx = context.clone();
+        let tx = send.clone();
+        // Camera previews must not wait behind a previous photo's demosaic.
+        // One decoder only, even while the user holds down the arrow key.
+        thread::spawn(move || {
+            for (id, path) in intake {
+                let needed =
+                    || active.load(Ordering::Acquire) == id && done.load(Ordering::Acquire) != id;
+                if !needed() {
+                    continue;
+                }
+                // Give ready-frame cache hits a chance to cancel the redundant JPEG decode.
+                thread::sleep(std::time::Duration::from_millis(10));
+                if !needed() {
+                    continue;
+                }
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let img = decode::preview(&path).ok()?;
+                    if !needed() {
+                        return None;
+                    }
+                    let info = format!("NEF 内嵌预览    {} × {}", img.width(), img.height());
+                    Some(frame(&img, info, false, texture_limit(&ctx)))
+                }));
+                if let Ok(Some(img)) = result
+                    && needed()
+                {
+                    publish(
+                        &ctx,
+                        &tx,
+                        Event::Preview(id, img, Box::default(), PreviewState::Loading),
+                    );
+                }
+            }
+        });
         let active = generation.clone();
         let ctx = context.clone();
         let tx = send.clone();
@@ -551,7 +625,7 @@ impl Jobs {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     cache.display(&r, &tx, &ctx, &active, &preview_engines)
                 })) {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(())) => finished.store(r.id, Ordering::Release),
                     Ok(Err(e)) => publish(&ctx, &tx, Event::Failed(r.id, e.to_string())),
                     Err(_) => {
                         cache = Cache::default();
@@ -574,10 +648,16 @@ impl Jobs {
                 let result = std::panic::catch_unwind(|| -> Result<Frame> {
                     if !decode::is_raw(&r.path) || r.embedded {
                         let img = decode::preview(&r.path)?;
+                        if ticket.strong_count() == 0 {
+                            return Err("已取消".into());
+                        }
                         if decode::is_raw(&r.path) {
                             return Ok(frame(&img, "内嵌预览".into(), r.full_pixels, limit));
                         }
                         let rendered = render::adjust_rgb(img, &r.edit)?;
+                        if ticket.strong_count() == 0 {
+                            return Err("已取消".into());
+                        }
                         return Ok(frame(&rendered, "图像".into(), r.full_pixels, limit));
                     }
                     let choice = compare_engines.select(r.mode, &r.path, &r.edit)?;
@@ -591,6 +671,10 @@ impl Jobs {
                         return Err("已取消".into());
                     }
                     let rendered = prepared.render(&r.edit)?;
+                    drop(prepared);
+                    if ticket.strong_count() == 0 {
+                        return Err("已取消".into());
+                    }
                     Ok(frame(
                         &image::DynamicImage::ImageRgb16(rendered),
                         choice.source.label(),
@@ -608,37 +692,14 @@ impl Jobs {
                 }
             }
         });
-        let (thumbs, queue) = mpsc::channel::<(u64, PathBuf)>();
-        let folder = Arc::new(AtomicU64::new(0));
-        let current = folder.clone();
-        let ctx = context.clone();
-        let tx = send.clone();
-        thread::spawn(move || {
-            for (id, path) in queue {
-                if id != current.load(Ordering::Acquire) {
-                    continue;
-                }
-                if let Ok(Ok(img)) = std::panic::catch_unwind(|| decode::preview(&path))
-                    && id == current.load(Ordering::Acquire)
-                {
-                    publish(
-                        &ctx,
-                        &tx,
-                        Event::Thumb(path, to_color(&img.thumbnail(200, 140))),
-                    );
-                }
-            }
-        });
-        let (export, queue) = mpsc::channel::<Delivery>();
+        let (export, queue) = mpsc::channel::<(Delivery, Progress)>();
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = cancel.clone();
         let ctx = context.clone();
         thread::spawn(move || {
-            for job in queue {
-                let (path, edit, dest, edge, mode) = match job {
-                    Delivery::Single(path, edit, dest, edge, mode) => {
-                        (path, *edit, dest, edge, mode)
-                    }
+            for (job, progress) in queue {
+                let (path, edit, ext, edge, mode) = match job {
+                    Delivery::Single(path, edit, ext, edge, mode) => (path, *edit, ext, edge, mode),
                     Delivery::Batch(batch, path, retry) => {
                         let mut journal = match path
                             .as_deref()
@@ -666,26 +727,15 @@ impl Jobs {
                         let mut errors = Vec::new();
                         let mut sources = std::collections::BTreeSet::new();
                         let pending = batch.run(|id, p, e| {
-                            let n = ok + fail + 1;
                             if journal_error.is_some() || stop.load(Ordering::Acquire) {
                                 return None;
                             }
-                            publish(
-                                &ctx,
-                                &send,
-                                Event::Progress(format!(
-                                    "批量导出 {}/{} · {}",
-                                    n,
-                                    total,
-                                    p.file_name().unwrap_or_default().to_string_lossy()
-                                )),
-                            );
-                            let r = std::panic::catch_unwind(|| -> Result<String> {
-                                let out = output_path(p, e, &ext)?;
-                                save(p, e, &out, edge, mode, &engines)
+                            let r = std::panic::catch_unwind(|| {
+                                save(p, e, &ext, edge, mode, &engines, &progress)
                             });
+                            progress.processed(matches!(r, Ok(Ok(_))));
                             match r {
-                                Ok(Ok(source)) => {
+                                Ok(Ok((source, _))) => {
                                     ok += 1;
                                     sources.insert(source);
                                     if let Some(j) = journal.as_mut()
@@ -740,10 +790,12 @@ impl Jobs {
                         continue;
                     }
                 };
-                let message = match std::panic::catch_unwind(|| {
-                    save(&path, edit, &dest, edge, mode, &engines)
-                }) {
-                    Ok(Ok(source)) => format!(
+                let result = std::panic::catch_unwind(|| {
+                    save(&path, edit, &ext, edge, mode, &engines, &progress)
+                });
+                progress.processed(matches!(result, Ok(Ok(_))));
+                let message = match result {
+                    Ok(Ok((source, dest))) => format!(
                         "已导出 {:+.2} EV   {}   [{source}]",
                         edit.effective().ev,
                         dest.display()
@@ -758,29 +810,29 @@ impl Jobs {
             events,
             generation,
             preview,
+            interim,
             comparison,
-            thumbs,
-            folder,
             cancel,
             export,
+            progress: None,
         }
     }
-    pub fn batch(&self, batch: Batch, path: Option<PathBuf>, retry: bool) {
+    pub fn batch(&mut self, batch: Batch, path: Option<PathBuf>, retry: bool) {
         self.cancel.store(false, Ordering::Release);
-        let _ = self.export.send(Delivery::Batch(batch, path, retry));
-    }
-    pub fn cancel_batch(&self) {
-        self.cancel.store(true, Ordering::Release);
-    }
-    pub fn folder(&self, files: &[PathBuf]) {
-        let id = self.folder.fetch_add(1, Ordering::AcqRel) + 1;
-        for path in files {
-            let _ = self.thumbs.send((id, path.clone()));
-        }
-    }
-    pub fn export(&self, path: PathBuf, edit: Edits, dest: PathBuf, edge: Option<u32>, mode: Mode) {
+        let progress = Progress::new(
+            batch.items.len(),
+            batch.ext == "jpg",
+            Some(self.cancel.clone()),
+        );
+        self.progress = Some(progress.clone());
         let _ = self
             .export
-            .send(Delivery::Single(path, Box::new(edit), dest, edge, mode));
+            .send((Delivery::Batch(batch, path, retry), progress));
+    }
+    pub fn export(&mut self, path: PathBuf, edit: Edits, ext: &str, edge: Option<u32>, mode: Mode) {
+        let progress = Progress::new(1, ext == "jpg", None);
+        self.progress = Some(progress.clone());
+        let job = Delivery::Single(path, Box::new(edit), ext.to_owned(), edge, mode);
+        let _ = self.export.send((job, progress));
     }
 }

@@ -1,38 +1,43 @@
-# 增量独立功能验收 · Windows 2026-12-24
+# 独立工作流能力与验证清单
 
-本阶段在原 Rust 程序上继续实现公开可测试的功能，不引入尼康 SDK，不触发真实打印，不修改项目原片。严格 1:1 状态仍以 PARITY_MATRIX.csv 为准，不把独立功能标作原厂同等。
+[返回首页](../README.md) · [上手指南](GUIDE.md) · [构建与测试](DEVELOPMENT.md) · [60 项验收表](PARITY_MATRIX.csv)
 
-| 项目 | 真实结果 |
-|---|---|
-| 导入 | check-utilities.ps1：合成 JPG 源和目标，复制 2、跳过重名1、错误0，原图和重名目标哈希不变，包含嵌套目录 |
-| PDF | 同一实机脚本 A4两张打印PDF生成2840 bytes，仅本地文件不访问实体打印机 |
-| 幻灯片 | [多选与全屏](GUIDE.md#全屏播放选片)、单曲配乐、循环、暂停、结束页与重播。[Windows 脚本](../scripts/check-slides.ps1)核对过渡帧方向和颜色 |
-| XMP/IPTC | 同一实机脚本显式读取源 XMP、修改标题、另存副本，未知字段、未知属性和另一语言保留，源XMP哈希不变；17个独立标准字段 |
-| 文件管理 | 实机新建文件夹、多选两张、三星保存、复制两张及独立旁文件、选中复制件安全改名、配方跟随及关键字过滤，原始份不变 |
-| 局部及构图 | check-editor-local.ps1：真实Z30独立动态范围、颗粒种子、局部圆形羽化点、控制点旁路、1:1裁剪和旁路保留、负片，5568×3712 RGB16两次自身输出逐像素相同；不是与原厂对照 |
-| 白平衡/自由曲线 | check-editor-advanced.ps1：独立3000K预设、旁路保留、自由曲线(0.25,0.3)/(0.5,0.7)，全尺寸RGB16输出和原片SHA256保护 |
-| 首选项/高级导出 | check-preferences-export.ps1：独立设置重启恢复焦点状态；高级短边输出TIFF8，2667×2000 RGB8每通道、压缩1，独立指定前缀/目录，源JPG不变 |
-| 六种主视图 | 文件管理回归后再跑 check-views.ps1，全通过且四张NEF哈希不变 |
-| 独立性能30轮 | nefkon-lab bench 文件 DSC_4301.NEF 30：重新prepare preview p50/p95 351.526/405.211ms；warm preview render 72.776/74.990ms；warm full RGB16 render 655.706/682.804ms。未清系统磁盘缓存、内存渲染不含编码/显示；非GPU测试 |
+本页汇总 NefKon 不依赖任何原厂专有组件即可独立运行的端到端工作流，以及对应的 Windows 实机回归验证入口。
 
-高级导出通过临时文件编码、同步及防覆写提交，JPEG质量、TIFF8/16、LZW、可选嵌入Windows sRGB、长边/短边、目标和前缀；普通照片从自身像素读取，RAW从独立配方重新显影。元数据完整导出、实际 ICC 转换、HEIF/HDR和原厂专属算法未齐全。添加或移除收藏夹会即时更新独立配置，其他选项在用户明确保存后写入。程序不修改尼康的偏好设置，原厂双向同步不可选。真实原厂配方写入与正式0像素差门槛仍不通过。
+---
 
-以上每个脚本均使用真实GUI和隔离副本或合成图；程序本地路径 target/release/nefkon.exe，截图只允许裁切工具区域，不包含用户样片内容。
+## 1. 独立工作流验证矩阵
 
-## 本轮新增真实验证
-- check-editor-geometry.ps1：真实 Z30 副本；LCh、肤色范围、局部克隆、手动畸变/暗角/透视。对焦中心从 [0.19881466,0.34401938] 映射为 [0.18852752,0.33869177]，RGB16，文件哈希不变。
-- check-albums.ps1：跨目录虚拟相册、重启加载、独立保护拒绝改名、多图粘贴+.75EV；两张真实RAW副本未修改。
-- check-editor-focus.ps1：实际单图 100% 3712×5568 RAW 纹理；返回适窗、原始焦点/旋转/色阶/16位导出全过。GPU尺寸限值明确，非多图全尺寸验证。
-- 对照模式进入时冻结左侧当前值，右侧可实时调整；可切零调整后恢复。具名版本写独立记录，可重启恢复真实EV/曲线与WB。
-- 标准拍摄EXIF可选保留的8项白名单（make/model/lens/time/ISO/shutter/aperture/focal），出图方向=1，不复制原始GPS、序列号及MakerNote。JPEG/TIFF实际编码及重读取单元测试通过。不是原厂元数据全互通。
-- 39 个 Rust 单元测试；正式门槛独立于功能测试。严格 NX 双EV复测：0 EV 全20,668,416像素不等，最大通道差56,996；+1 EV 20,668,413像素不等，最大差61,628。
+所有脚本均在隔离副本或合成测试图上启动真实桌面窗口，并在结束后校验原片 SHA-256 未发生任何改动：
 
-- 只在选中照片信息页展开 GPS 时，独立标准GPS位置被本机读取，不加入普通 metadata 日志、不联网，默认与可选普通 EXIF 导出均不复制 GPS。独立 TIFF 与 JPEG 合成位置单元测试通过。
-- 标准 ISO BMFF/QuickTime 的本地 MP4/MOV/M4V 容器信息，读取时长、首个视频轨画面尺寸和文件大小，手动系统播放器打开；不伪装原厂视频编辑/AF等能力。合成容器及截断输入单元测试通过。
-- 本地便携试用包脚本输出两个可执行文件、清单、SHA256及试用说明，不附用户照片/参考图/SDK。该目录不等同正式可分发安装包。
+| 工作流 | 已验证能力 | 自动化验证脚本 |
+| --- | --- | --- |
+| **照片导入与模板套用** | 递归复制支持格式、跳过同名文件、保留目录层级、按参考 RAW 生成独立配方（不带入星级/标签）、套用 XMP 预设 | [check-utilities.ps1](../scripts/check-utilities.ps1) · [check-menus.ps1](../scripts/check-menus.ps1) · [check-xmp-presets.ps1](../scripts/check-xmp-presets.ps1) |
+| **文件管理与相册** | 新建文件夹、跨目录虚拟相册与重启恢复、独立保护拒绝重命名、复制与配方跟随改名、关键字筛选、另存为独立副本 | [check-utilities.ps1](../scripts/check-utilities.ps1) · [check-albums.ps1](../scripts/check-albums.ps1) · [check-menus.ps1](../scripts/check-menus.ps1) |
+| **多视图与连拍审片** | 六种主视图、全屏与返回、双/四图 100% 联动与独立平移、三屏原生副窗；连拍工作台时间分组、跨批固定、一键换候选、整组微调与 32 步整组撤销/重做 | [check-views.ps1](../scripts/check-views.ps1) · [check-culling.ps1](../scripts/check-culling.ps1) · [check-multi-monitor.ps1](../scripts/check-multi-monitor.ps1) |
+| **独立局部与色彩编辑** | 独立动态明暗、可复现种子颗粒、8 个局部羽化控制点与克隆斑点、白平衡预设、四通道自由曲线、CIE Lab/LCh、肤色调整、手动畸变/暗角/透视与对焦框坐标联动、裁切旁路、负片、具名版本与选择性粘贴 | [check-editor-local.ps1](../scripts/check-editor-local.ps1) · [check-editor-advanced.ps1](../scripts/check-editor-advanced.ps1) · [check-editor-geometry.ps1](../scripts/check-editor-geometry.ps1) · [check-editor-focus.ps1](../scripts/check-editor-focus.ps1) |
+| **元数据与隐私保护** | 17 项 XMP/IPTC 本地保存与另存副本（保留未知 XML 与多语言）；可选 8 项标准拍摄 EXIF 白名单（机身/镜头/时间/ISO/快门/光圈/焦距，导出方向规范为 1，不复制 GPS、序列号与 MakerNote）；信息页 GPS 折叠后按需本地读取；本地 MP4/MOV/M4V 时长与画面尺寸读取 | [check-xmp-delivery.ps1](../scripts/check-xmp-delivery.ps1) · [check-metadata-export.ps1](../scripts/check-metadata-export.ps1) · [check-local-location-video.ps1](../scripts/check-local-location-video.ps1) |
+| **高级导出与容错队列** | JPEG 质量、TIFF 8/16 位与 LZW、长/短边缩放、嵌入 sRGB ICC、分层保留原目录、批次子目录、前缀与连续编号、临时文件原子防覆写提交、强制退出后重启手动续传与安全取消 | [check-preferences-export.ps1](../scripts/check-preferences-export.ps1) · [check-export-folders.ps1](../scripts/check-export-folders.ps1) · [check-export-queue.ps1](../scripts/check-export-queue.ps1) · [check-export-recovery.ps1](../scripts/check-export-recovery.ps1) · [check-batch-cancel.ps1](../scripts/check-batch-cancel.ps1) |
+| **幻灯片与打印样张** | 多选/筛选全屏放映、四种转场、单曲 WAV/MP3 配乐、循环与结束页重播、退出恢复原视图；A4/A5 选片联系样张 PDF、排版设置保存、过密拦截与系统打印对话框取消 | [check-slides.ps1](../scripts/check-slides.ps1) · [check-print.ps1](../scripts/check-print.ps1) |
 
-## 最终候选包 GUI 实测
-- 最新包：artifacts/portable-trial-20261224-final/nefkon.exe；SHA256 C30B901898E1C81B62E6885063EBFAC7DBFCEB45945E022B476E030FA78813A7。原 target/release/nefkon.exe 的复制目标被占用，未强制关闭任何进程、未覆盖。新构建内部链接产物与便携包文件哈希一致。
-- 41项测试全过，Clippy -D warnings 全过。发布别名复制返回 Windows 拒绝访问；内部链接本身成功，便携独立拷贝随后实机测试通过。
-- check-metadata-export.ps1 两种实际GUI独立输出成功，真实Z30副本8项标准拍摄EXIF，JPEG/TIFF16方向=1，未复制MakerNote，原始NEF哈希不变。证据目录：E:/Dev-tmp/Temp/NefKon-Metadata-GUI/523ca85b57a341b8ab00c21158748fc1。
-- check-local-location-video.ps1 合成GPS仅显式折叠披露时显示，签名坐标正确；2秒 H264 320×240、时长2.000秒实际界面读取通过，未自动外启播放器，两个输入哈希不变。证据：E:/Dev-tmp/Temp/NefKon-GPS-Video-GUI-862578421f114eeaa41d619f665ca689。
+---
+
+## 2. 核心渲染单机基准参考
+
+在本地 Z30 样片（`DSC_4301.NEF`，`5568 × 3712`）上运行 30 轮无界面纯 CPU 内存渲染基准（`nefkon-lab bench DSC_4301.NEF 30`，未清空系统磁盘缓存，不含文件编码与屏幕绘制开销）：
+
+| 阶段 | 中位数 (p50) | 第 95 百分位 (p95) |
+| --- | ---: | ---: |
+| 重新准备预览管线 (`prepare preview`) | `351.5 ms` | `405.2 ms` |
+| 热缓存预览渲染 (`warm preview render`) | `72.8 ms` | `75.0 ms` |
+| 热缓存全尺寸 16 位 RGB 渲染 (`warm full RGB16`) | `655.7 ms` | `682.8 ms` |
+
+桌面端 30 轮端到端操作与千张目录筛选性能见[预览版说明](PREVIEW.md#桌面响应性能基准)。
+
+---
+
+## 3. 隐私与交付安全边界
+
+- **本地数据隔离**：添加/移除收藏夹即时落盘独立设置，其余偏好显式保存；全程不修改 NX Studio 自身偏好，未建立同步关联时绝不触碰原厂旁文件。
+- **元数据脱敏默认**：高级导出默认关闭 XMP 嵌入，可选 EXIF 白名单默认剔除 GPS、序列号与 MakerNote；GPS 坐标仅在用户于信息页手动展开时本地读取，不写入普通日志、不发起任何网络请求。
+- **原厂差距边界**：上述全部独立能力通过实测不代表达成 NX Studio 1:1 色彩与全参数互通，正式版门槛仍以 [PARITY_MATRIX.csv](PARITY_MATRIX.csv) 为准。

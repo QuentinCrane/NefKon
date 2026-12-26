@@ -29,7 +29,7 @@ function Invoke-Control($name){
     Start-Sleep -Milliseconds 450
 }
 function Start-Trial{
-    $script:proc=Start-Process -FilePath $exe -ArgumentList ('--settings-dir "'+$settings+'" "'+$raw+'"') -WindowStyle Hidden -PassThru
+    $script:proc=Start-Process -FilePath $exe -ArgumentList ('--ui=reference --settings-dir "'+$settings+'" "'+$raw+'"') -WindowStyle Hidden -PassThru
     Wait-ForControl 'RAW 显影*'
 }
 function Close-Trial{

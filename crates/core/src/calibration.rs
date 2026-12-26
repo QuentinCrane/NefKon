@@ -552,8 +552,7 @@ pub fn estimate(path: &Path) -> Result<Measurement> {
         return Err("需要 NEF 或 NRW".into());
     }
     let raw = decode::sensor(path)?;
-    let linear = render::develop(&raw)?;
-    drop(raw);
+    let linear = render::develop_owned(raw, None)?;
     let a = linear.render(0.)?;
     drop(linear);
     let b = decode::preview(path)?.into_rgb8();

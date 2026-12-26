@@ -52,6 +52,25 @@ pub fn export_with_records(
     metadata: Option<&Photo>,
     xmp: Option<&crate::xmp::delivery::Fields>,
 ) -> Result<()> {
+    export_with_progress(path, rgb, profile, opts, metadata, xmp, &|_| {})
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    /// Bytes produced by the encoder, including any TIFF directory rewrites.
+    Encoded(u64),
+    Saving,
+}
+
+pub fn export_with_progress(
+    path: &Path,
+    rgb: Rgb16,
+    profile: Option<Vec<u8>>,
+    opts: Options,
+    metadata: Option<&Photo>,
+    xmp: Option<&crate::xmp::delivery::Fields>,
+    report: &dyn Fn(Progress),
+) -> Result<()> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -67,7 +86,15 @@ pub fn export_with_records(
         .map(|x| x.packet(matches!(ext.as_str(), "jpeg" | "jpg")))
         .transpose()?;
     publish(path, |file| {
-        encode(file, &ext, rgb, profile, opts, metadata, bytes.as_deref())
+        encode(
+            file,
+            &ext,
+            rgb,
+            profile,
+            opts,
+            (metadata, bytes.as_deref()),
+            report,
+        )
     })
 }
 
@@ -87,36 +114,79 @@ fn publish(path: &Path, write: impl FnOnce(&mut std::fs::File) -> Result<()>) ->
     Ok(())
 }
 
+// Count downstream of buffering. JPEG writes many small chunks, and JPEG
+// with XMP is encoded into memory before the packet is inserted.
+struct Meter<'a, W> {
+    inner: W,
+    bytes: u64,
+    report: &'a dyn Fn(Progress),
+}
+
+impl<W: Write> Write for Meter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        let old = self.bytes;
+        self.bytes += n as u64;
+        if self.bytes / 65536 != old / 65536 {
+            (self.report)(Progress::Encoded(self.bytes));
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<W: Seek> Seek for Meter<'_, W> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
 fn encode(
     sink: impl Write + Seek,
     ext: &str,
     rgb: Rgb16,
     profile: Option<Vec<u8>>,
     opts: Options,
-    metadata: Option<&Photo>,
-    xmp: Option<&[u8]>,
+    (metadata, xmp): (Option<&Photo>, Option<&[u8]>),
+    report: &dyn Fn(Progress),
 ) -> Result<()> {
-    let mut file = BufWriter::new(sink);
     if matches!(ext, "jpg" | "jpeg") {
         let img = DynamicImage::ImageRgb16(rgb).into_rgb8();
-        let mut encoded = Vec::new();
-        let target: &mut dyn Write = if xmp.is_some() {
-            &mut encoded
-        } else {
-            &mut file
+        let jpeg = |target: &mut dyn Write| -> Result<()> {
+            let mut file = BufWriter::new(Meter {
+                inner: target,
+                bytes: 0,
+                report,
+            });
+            let mut enc = JpegEncoder::new_with_quality(&mut file, opts.jpeg_quality);
+            if let Some(icc) = profile {
+                enc.set_icc_profile(icc)?;
+            }
+            if let Some(meta) = metadata {
+                enc.set_exif_metadata(exif_packet(meta, img.width(), img.height())?)?;
+            }
+            enc.encode_image(&img)?;
+            file.flush()?;
+            Ok(())
         };
-        let mut enc = JpegEncoder::new_with_quality(target, opts.jpeg_quality);
-        if let Some(icc) = profile {
-            enc.set_icc_profile(icc)?;
-        }
-        if let Some(meta) = metadata {
-            enc.set_exif_metadata(exif_packet(meta, img.width(), img.height())?)?;
-        }
-        enc.encode_image(&img)?;
+        let mut file = sink;
         if let Some(packet) = xmp {
+            let mut encoded = Vec::new();
+            jpeg(&mut encoded)?;
+            report(Progress::Saving);
             crate::xmp::delivery::write_jpeg(&mut file, &encoded, packet)?;
+        } else {
+            jpeg(&mut file)?;
+            report(Progress::Saving);
         }
     } else {
+        let mut file = BufWriter::new(Meter {
+            inner: sink,
+            bytes: 0,
+            report,
+        });
         let mut enc = TiffEncoder::new(&mut file)?.with_compression(if opts.lzw {
             Compression::Lzw
         } else {
@@ -154,8 +224,9 @@ fn encode(
             }
             page.write_data(rgb.as_raw())?;
         }
+        file.flush()?;
+        report(Progress::Saving);
     }
-    file.flush()?;
     Ok(())
 }
 
@@ -228,6 +299,47 @@ fn exif_packet(meta: &Photo, w: u32, h: u32) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_tracks_real_output_before_publication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = Rgb16::from_fn(512, 384, |x, y| {
+            let a = (x + y * 512).wrapping_mul(2654435761);
+            image::Rgb([a as u16, (a >> 16) as u16, (a >> 8) as u16])
+        });
+        for (ext, tiff8) in [("jpg", false), ("tif", false), ("tif", true)] {
+            let target = tmp.path().join(format!("progress-{tiff8}.{ext}"));
+            let events = std::cell::RefCell::new(Vec::new());
+            let opts = Options {
+                tiff8,
+                ..Options::default()
+            };
+            export_with_progress(&target, image.clone(), None, opts, None, None, &|event| {
+                assert!(!target.exists());
+                events.borrow_mut().push(event);
+            })
+            .unwrap();
+            let mut events = events.into_inner();
+            assert_eq!(events.pop(), Some(Progress::Saving));
+            assert!(!events.is_empty());
+            let mut previous = 0;
+            for event in events {
+                let Progress::Encoded(n) = event else {
+                    panic!("premature save")
+                };
+                assert!(n > previous);
+                previous = n;
+            }
+            assert!(target.exists());
+            assert!(
+                export_with_progress(&target, image.clone(), None, opts, None, None, &|_| panic!(
+                    "target already exists"
+                ))
+                .is_err()
+            );
+        }
+    }
+
     struct Limited<'a> {
         file: &'a mut std::fs::File,
         remaining: usize,
@@ -293,7 +405,7 @@ mod tests {
                         kind,
                         failed: &mut failed,
                     };
-                    encode(sink, ext, image.clone(), None, opts, None, None)
+                    encode(sink, ext, image.clone(), None, opts, (None, None), &|_| {})
                 });
                 assert!(failed && result.is_err(), "{ext} {opts:?} {remaining}");
                 assert!(!target.exists());

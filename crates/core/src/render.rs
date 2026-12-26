@@ -1,4 +1,6 @@
 use crate::{Result, Rgb16, catalog::Edits};
+mod bayer;
+pub(crate) use bayer::develop_owned;
 use rawler::{
     RawImage,
     imgop::develop::{Intermediate, ProcessingStep, RawDevelop},
@@ -28,28 +30,50 @@ pub fn develop(raw: &RawImage) -> Result<LinearRgb> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    /// Each completed block contributes its own pixel count, in any order.
+    ColorBlock {
+        pixels: usize,
+        total: usize,
+    },
+    Local,
+    Denoise,
+    Sharpen,
+    Clarity,
+    Grain,
+    Geometry,
+}
+
+pub type Reporter<'a> = dyn Fn(Progress) + Sync + 'a;
+
 /// File decoders have already applied EXIF orientation. Raster edits assume
 /// sRGB transfer; do not run a second demosaic or a camera matrix.
 pub fn adjust_rgb(img: image::DynamicImage, edit: &Edits) -> Result<image::DynamicImage> {
+    adjust_rgb_with_progress(img, edit, &|_| {})
+}
+
+pub fn adjust_rgb_with_progress(
+    img: image::DynamicImage,
+    edit: &Edits,
+    report: &Reporter<'_>,
+) -> Result<image::DynamicImage> {
     let e = edit.effective();
     if e.appearance() == Edits::default() {
         return Ok(img);
     }
     let rgb = img.into_rgb16();
-    let (width, height) = rgb.dimensions();
     let table = linear_table();
-    let pixels = rgb
-        .pixels()
-        .map(|p| p.0.map(|v| table[usize::from(v)]))
-        .collect();
-    drop(rgb);
-    let linear = LinearRgb {
-        width,
-        height,
-        pixels,
-        orientation: image::metadata::Orientation::NoTransforms,
-    };
-    Ok(image::DynamicImage::ImageRgb16(linear.render_edits(edit)?))
+    // Raster inputs are owned. Decode one pixel at a time into linear space
+    // and write the adjusted sample back into the same 16-bit buffer.
+    let out = render_into(
+        rgb,
+        image::metadata::Orientation::NoTransforms,
+        edit,
+        report,
+        |_, p| p.map(|v| table[usize::from(v)]),
+    )?;
+    Ok(image::DynamicImage::ImageRgb16(out))
 }
 
 pub(crate) fn linear_table() -> &'static [f32] {
@@ -151,8 +175,8 @@ pub fn limit_delivery(img: Rgb16, limit: Option<u32>, short: bool) -> Result<Rgb
     ))
 }
 /// Independent display-referred tonal shaping. Not a Nikon curve or recovered sensor highlights.
-fn extra_tone(rgb: [u16; 3], e: &Edits) -> [u16; 3] {
-    if e.shadows == 0.
+fn neutral_tone(e: &Edits) -> bool {
+    e.shadows == 0.
         && e.highlights == 0.
         && e.contrast == 0.
         && e.saturation == 0.
@@ -163,7 +187,9 @@ fn extra_tone(rgb: [u16; 3], e: &Edits) -> [u16; 3] {
         && e.color_boost == 0.
         && e.dynamic_tone == 0.
         && !e.negative
-    {
+}
+fn extra_tone(rgb: [u16; 3], e: &Edits) -> [u16; 3] {
+    if neutral_tone(e) {
         return rgb;
     }
     let shape = |c: u16| {
@@ -221,15 +247,8 @@ fn lch_adjust(rgb: [u16; 3], a: [f32; 3]) -> [u16; 3] {
     if a == [0.; 3] {
         return rgb;
     }
-    let lin = |v: u16| {
-        let v = v as f32 / 65535.;
-        if v <= 0.04045 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    let [r, g, b] = rgb.map(lin);
+    let table = linear_table();
+    let [r, g, b] = rgb.map(|v| table[usize::from(v)]);
     let x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047;
     let y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b;
     let z = (0.0193339 * r + 0.119_192 * g + 0.9503041 * b) / 1.08883;
@@ -327,17 +346,19 @@ fn curve_tables(e: &Edits) -> Option<[Vec<u16>; 4]> {
             .collect()
     }))
 }
-fn detail(mut img: Rgb16, e: &Edits) -> Rgb16 {
-    for (sigma, amount, sharpen) in [
-        (1.25, e.denoise, false),
-        (1.25, e.sharpness, true),
-        (2.4, e.mid_sharp * 0.55, true),
-        (0.8, e.quick_sharp * 0.6, true),
-        (4.0, e.clarity * 0.55, true),
+fn detail(mut img: Rgb16, e: &Edits, report: &Reporter<'_>) -> Rgb16 {
+    for (sigma, amount, step) in [
+        (1.25, e.denoise, Progress::Denoise),
+        (1.25, e.sharpness, Progress::Sharpen),
+        (2.4, e.mid_sharp * 0.55, Progress::Sharpen),
+        (0.8, e.quick_sharp * 0.6, Progress::Sharpen),
+        (4.0, e.clarity * 0.55, Progress::Clarity),
     ] {
         if amount == 0. {
             continue;
         }
+        report(step);
+        let sharpen = step != Progress::Denoise;
         let blur = image::imageops::blur(&img, sigma);
         for (p, b) in img.pixels_mut().zip(blur.pixels()) {
             for c in 0..3 {
@@ -646,43 +667,82 @@ impl LinearRgb {
         })
     }
     pub fn render_edits(&self, e: &Edits) -> Result<Rgb16> {
-        e.validate()?;
-        let effective = e.effective();
-        let e = &effective;
-        let tables = curve_tables(e);
-        let gain = e.ev.exp2();
-        let warmth = e.warmth
-            + if e.wb_kelvin == 0 {
-                0.
-            } else {
-                ((1. / 5500. - 1. / e.wb_kelvin as f32) * 1.0e6 / 180.).clamp(-1., 1.)
+        self.render_with_progress(e, &|_| {})
+    }
+    pub(crate) fn render_with_progress(&self, e: &Edits, report: &Reporter<'_>) -> Result<Rgb16> {
+        render_into(
+            Rgb16::new(self.width, self.height),
+            self.orientation,
+            e,
+            report,
+            |i, _| self.pixels[i],
+        )
+    }
+}
+
+fn render_into(
+    mut pixels: Rgb16,
+    orientation: image::metadata::Orientation,
+    e: &Edits,
+    report: &Reporter<'_>,
+    sample: impl Fn(usize, [u16; 3]) -> [f32; 3] + Sync,
+) -> Result<Rgb16> {
+    e.validate()?;
+    let (width, height) = pixels.dimensions();
+    let effective = e.effective();
+    let e = &effective;
+    let tables = curve_tables(e);
+    let gain = e.ev.exp2();
+    let warmth = e.warmth
+        + if e.wb_kelvin == 0 {
+            0.
+        } else {
+            ((1. / 5500. - 1. / e.wb_kelvin as f32) * 1.0e6 / 180.).clamp(-1., 1.)
+        };
+    let gains = [
+        (warmth * 0.65 + e.tint * 0.2).exp2() * gain,
+        (-e.tint * 0.4).exp2() * gain,
+        (-warmth * 0.65 + e.tint * 0.2).exp2() * gain,
+    ];
+    let middle = 0.5 + e.mid * 0.4;
+    let calibration = e.camera_fit.filter(|c| c.tone).map(|c| (c, c.lut()));
+    let radial = calibration
+        .as_ref()
+        .filter(|(c, _)| c.corner_ev != 0.)
+        .map(|(c, _)| {
+            let norm = ((width - 1) as f32).powi(2) + ((height - 1) as f32).powi(2);
+            let axis = |n: u32| {
+                (0..n)
+                    .map(|i| {
+                        (c.corner_ev * (2. * i as f32 - (n - 1) as f32).powi(2) / norm.max(1.))
+                            .exp2()
+                    })
+                    .collect::<Vec<_>>()
             };
-        let gains = [
-            (warmth * 0.65 + e.tint * 0.2).exp2() * gain,
-            (-e.tint * 0.4).exp2() * gain,
-            (-warmth * 0.65 + e.tint * 0.2).exp2() * gain,
-        ];
-        let middle = 0.5 + e.mid * 0.4;
-        let calibration = e.camera_fit.filter(|c| c.tone).map(|c| (c, c.lut()));
-        let radial = calibration
-            .as_ref()
-            .filter(|(c, _)| c.corner_ev != 0.)
-            .map(|(c, _)| {
-                let norm = ((self.width - 1) as f32).powi(2) + ((self.height - 1) as f32).powi(2);
-                let axis = |n: u32| {
-                    (0..n)
-                        .map(|i| {
-                            (c.corner_ev * (2. * i as f32 - (n - 1) as f32).powi(2) / norm.max(1.))
-                                .exp2()
-                        })
-                        .collect::<Vec<_>>()
-                };
-                (axis(self.width), axis(self.height))
-            });
-        let mut samples = Vec::with_capacity(self.pixels.len() * 3);
-        for (index, rgb) in self.pixels.iter().enumerate() {
+            (axis(width), axis(height))
+        });
+    // Each pixel uses only its own source sample and immutable tables.
+    // Keep global indices for radial calibration and preserve arithmetic order.
+    use rayon::prelude::*;
+    let len = width as usize * height as usize;
+    let samples = &mut pixels.as_mut()[..len * 3];
+    let simple = calibration.is_none()
+        && tables.is_none()
+        && e.mid == 0.
+        && e.lch == [0.; 3]
+        && neutral_tone(e);
+    const BLOCK: usize = 16384;
+    let convert = |block: usize, dest: &mut [u16]| -> Result<()> {
+        let offset = block * BLOCK;
+        for (i, target) in dest.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let index = offset + i;
+            let rgb = sample(index, *target);
             if !rgb.iter().all(|v| v.is_finite()) {
                 return Err("non-finite linear sample".into());
+            }
+            if simple {
+                *target = std::array::from_fn(|i| srgb(rgb[i] * gains[i]));
+                continue;
             }
             let radial_gain = radial
                 .as_ref()
@@ -708,55 +768,105 @@ impl LinearRgb {
                     out[i] = t[i + 1][t[0][out[i] as usize] as usize];
                 }
             }
-            samples.extend(out);
+            target.copy_from_slice(&out);
         }
-        let pixels =
-            Rgb16::from_raw(self.width, self.height, samples).ok_or("invalid RGB dimensions")?;
-        let mut out = image::DynamicImage::ImageRgb16(pixels);
-        out.apply_orientation(self.orientation);
-        let mut oriented = out.into_rgb16();
-        clone_patches(&mut oriented, e);
-        skin_adjust(&mut oriented, e);
-        vignette(&mut oriented, e);
-        local_color(&mut oriented, e);
-        let mut img = detail(oriented, e);
-        film_grain(&mut img, e);
-        img = match e.turns {
-            1 => image::imageops::rotate90(&img),
-            2 => image::imageops::rotate180(&img),
-            3 => image::imageops::rotate270(&img),
-            _ => img,
-        };
-        if e.straighten != 0. {
-            img = straighten(&img, e.straighten);
-        }
-        if e.perspective != [0.; 2]
-            || e.distortion != 0.
-            || e.camera_fit
-                .is_some_and(|fit| fit.geometry && fit.has_radial())
-        {
-            img = warp_geometry(&img, e);
-        }
-        if e.crop == [0.; 4] {
-            return Ok(img);
-        }
-        let (w, h) = img.dimensions();
-        let [left, top, right, bottom] = e.crop;
-        let x = ((w as f32 * left).floor() as u32).min(w - 1);
-        let y = ((h as f32 * top).floor() as u32).min(h - 1);
-        let cw = (w - x)
-            .saturating_sub((w as f32 * right).floor() as u32)
-            .max(1);
-        let ch = (h - y)
-            .saturating_sub((h as f32 * bottom).floor() as u32)
-            .max(1);
-        Ok(image::imageops::crop_imm(&img, x, y, cw, ch).to_image())
+        report(Progress::ColorBlock {
+            pixels: dest.len() / 3,
+            total: len,
+        });
+        Ok(())
+    };
+    if len < BLOCK * 4 {
+        convert(0, samples)?;
+    } else {
+        samples
+            .par_chunks_mut(BLOCK * 3)
+            .enumerate()
+            .try_for_each(|(block, dest)| convert(block, dest))?;
     }
+    report(Progress::Local);
+    let mut out = image::DynamicImage::ImageRgb16(pixels);
+    out.apply_orientation(orientation);
+    let mut oriented = out.into_rgb16();
+    clone_patches(&mut oriented, e);
+    skin_adjust(&mut oriented, e);
+    vignette(&mut oriented, e);
+    local_color(&mut oriented, e);
+    let mut img = detail(oriented, e, report);
+    if e.grain != 0. {
+        report(Progress::Grain);
+    }
+    film_grain(&mut img, e);
+    report(Progress::Geometry);
+    img = match e.turns {
+        1 => image::imageops::rotate90(&img),
+        2 => image::imageops::rotate180(&img),
+        3 => image::imageops::rotate270(&img),
+        _ => img,
+    };
+    if e.straighten != 0. {
+        img = straighten(&img, e.straighten);
+    }
+    if e.perspective != [0.; 2]
+        || e.distortion != 0.
+        || e.camera_fit
+            .is_some_and(|fit| fit.geometry && fit.has_radial())
+    {
+        img = warp_geometry(&img, e);
+    }
+    if e.crop == [0.; 4] {
+        return Ok(img);
+    }
+    let (w, h) = img.dimensions();
+    let [left, top, right, bottom] = e.crop;
+    let x = ((w as f32 * left).floor() as u32).min(w - 1);
+    let y = ((h as f32 * top).floor() as u32).min(h - 1);
+    let cw = (w - x)
+        .saturating_sub((w as f32 * right).floor() as u32)
+        .max(1);
+    let ch = (h - y)
+        .saturating_sub((h as f32 * bottom).floor() as u32)
+        .max(1);
+    Ok(image::imageops::crop_imm(&img, x, y, cw, ch).to_image())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn in_place_raster_matches_linear_pipeline_across_block_boundaries() {
+        let src = Rgb16::from_fn(389, 249, |x, y| {
+            image::Rgb([(x * 227 + y) as u16, (y * 331 + x) as u16, (x * y) as u16])
+        });
+        let table = linear_table();
+        let linear = LinearRgb {
+            width: src.width(),
+            height: src.height(),
+            orientation: image::metadata::Orientation::NoTransforms,
+            pixels: src
+                .pixels()
+                .map(|p| p.0.map(|v| table[usize::from(v)]))
+                .collect(),
+        };
+        let basic = Edits {
+            ev: 0.65,
+            warmth: -0.2,
+            ..Default::default()
+        };
+        for edit in [
+            basic,
+            Edits {
+                turns: 3,
+                contrast: 0.5,
+                lch: [0.2, -0.2, 0.4],
+                crop: [0.1, 0., 0.05, 0.1],
+                ..basic
+            },
+        ] {
+            let got = adjust_rgb(image::DynamicImage::ImageRgb16(src.clone()), &edit).unwrap();
+            assert_eq!(got.into_rgb16(), linear.render_edits(&edit).unwrap());
+        }
+    }
     #[test]
     fn independent_lch_clone_and_skin() {
         let rgb = [41000, 24000, 16000];

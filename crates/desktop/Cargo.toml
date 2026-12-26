@@ -4,4 +4,4 @@ version.workspace = true
 edition.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Graphics_Gdi", "Win32_Storage_Xps", "Win32_Media_Multimedia", "Win32_UI_Controls_Dialogs"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_Storage_Xps", "Win32_Media_Multimedia", "Win32_UI_Controls_Dialogs"] }

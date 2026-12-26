@@ -12,8 +12,8 @@ const COMMANDS: [(CommandIcon, &str); 8] = [
     (CommandIcon::Export, "导出"),
 ];
 
-fn action(ui: &mut Ui, enabled: bool, label: &str) -> bool {
-    let response = ui.add_enabled(enabled, egui::Button::new(label));
+pub(super) fn action(ui: &mut Ui, enabled: bool, label: &str) -> bool {
+    let response = menu_style::command(ui, enabled, label);
     if response.clicked() && components::first_action(ui.ctx(), response.id) {
         ui.close();
         return true;
@@ -24,14 +24,15 @@ fn action(ui: &mut Ui, enabled: bool, label: &str) -> bool {
 // Each row has separate caption and shortcut columns. Keep the same accessible
 // names in all three workspaces, including when a command is disabled.
 struct FileRows {
+    modern: bool,
     reference: bool,
     width: f32,
     scale: f32,
 }
 
 impl FileRows {
-    fn begin(ui: &mut Ui) -> Self {
-        let reference = components::reference(ui.ctx());
+    fn begin(ui: &mut Ui, modern: bool) -> Self {
+        let reference = !modern && components::reference(ui.ctx());
         let scale = 0.8 * (ui.ctx().content_rect().height() / 450.).clamp(0.75, 1.);
         let width = 248.;
         if reference {
@@ -53,6 +54,7 @@ impl FileRows {
             );
         }
         Self {
+            modern,
             reference,
             width,
             scale,
@@ -143,38 +145,65 @@ impl FileRows {
 
 impl Workspace {
     pub(super) fn command_bar(&mut self, ui: &mut Ui) {
-        let mut draw = |ui: &mut Ui, (command, label)| {
-            if self.hidden_commands.contains(&command) {
-                return;
-            }
-            let enabled = match command {
-                CommandIcon::PixelShift | CommandIcon::PictureControl => false,
-                CommandIcon::Import | CommandIcon::Video => true,
-                CommandIcon::Slides => !self.visible.is_empty(),
-                _ => self.selected.is_some(),
-            };
-            if command_icon(ui, command, label, enabled, self.icons_only) {
-                match command {
-                    CommandIcon::Import => self.utility.import(&self.current_dir),
-                    CommandIcon::Export => self.utility.export(&self.current_dir),
-                    CommandIcon::Print => self.utility.print(&self.current_dir),
-                    CommandIcon::Slides => self.utility.slideshow(),
-                    CommandIcon::Video => self.utility.video_info(),
-                    CommandIcon::External => {
-                        if let Some(p) = self.selected.as_deref() {
-                            self.utility.external(p);
-                        }
-                    }
-                    CommandIcon::PixelShift | CommandIcon::PictureControl => {}
-                }
-            }
-        };
-        draw(ui, COMMANDS[0]);
+        let modern = components::modern_menus(ui.ctx());
+        let icons = self.icons_only || (modern && ui.available_width() < 780.);
+        if modern {
+            ui.spacing_mut().item_spacing.x = 3.;
+        }
+        if components::studio(ui.ctx()) {
+            self.studio_bar(ui, &COMMANDS);
+            return;
+        }
+        self.draw_command(ui, COMMANDS[0], icons, modern);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             for &item in COMMANDS[1..].iter().rev() {
-                draw(ui, item);
+                self.draw_command(ui, item, icons, modern);
+            }
+            if modern
+                && ui.available_width() > 160.
+                && let Some(path) = &self.selected
+            {
+                menu_style::filename(ui, path, self.dirty.contains(path));
             }
         });
+    }
+
+    pub(super) fn draw_command(
+        &mut self,
+        ui: &mut Ui,
+        (command, label): (CommandIcon, &str),
+        icons: bool,
+        modern: bool,
+    ) {
+        if self.hidden_commands.contains(&command) {
+            return;
+        }
+        let enabled = match command {
+            CommandIcon::PixelShift | CommandIcon::PictureControl => false,
+            CommandIcon::Import | CommandIcon::Video => true,
+            CommandIcon::Slides => !self.visible.is_empty(),
+            _ => self.selected.is_some(),
+        };
+        let clicked = if modern {
+            menu_style::tool(ui, command, label, enabled, icons)
+        } else {
+            command_icon(ui, command, label, enabled, self.icons_only)
+        };
+        if clicked {
+            match command {
+                CommandIcon::Import => self.utility.import(&self.current_dir),
+                CommandIcon::Export => self.utility.export(&self.current_dir),
+                CommandIcon::Print => self.utility.print(&self.current_dir),
+                CommandIcon::Slides => self.utility.slideshow(),
+                CommandIcon::Video => self.utility.video_info(),
+                CommandIcon::External => {
+                    if let Some(p) = self.selected.as_deref() {
+                        self.utility.external(p);
+                    }
+                }
+                CommandIcon::PixelShift | CommandIcon::PictureControl => {}
+            }
+        }
     }
 
     fn window_menu(&mut self, ctx: &Context, ui: &mut Ui) {
@@ -239,7 +268,23 @@ impl Workspace {
             }
         });
         ui.separator();
-        ui.label("组件外观");
+        ui.menu_button("调整面板样式", |ui| {
+            for (style, label) in [
+                (crate::AdjustmentLayout::Workshop, "尼康工坊"),
+                (crate::AdjustmentLayout::Lightroom, "Lightroom"),
+            ] {
+                if ui
+                    .selectable_label(self.adjustment_layout == style, label)
+                    .clicked()
+                {
+                    self.set_adjustment_layout(style);
+                    self.inspector = crate::Inspector::Adjust;
+                    self.reveal_inspector(ctx);
+                    ui.close();
+                }
+            }
+        });
+        ui.weak("组件外观");
         for (style, label) in [
             (Appearance::Reference, "工坊布局"),
             (Appearance::Studio, "NefKon 现代工作区"),
@@ -342,7 +387,7 @@ impl Workspace {
 
     pub(super) fn reload_gallery(&mut self, ctx: &Context) {
         let recursive = self.browser.recursive();
-        if !self.flush() {
+        if self.browser.opening() || !self.flush() {
             return;
         }
         if recursive {
@@ -358,6 +403,10 @@ impl Workspace {
             self.open(self.current_dir.clone());
         }
         self.filter = filter;
+        if self.browser.opening() {
+            self.browser.restore_after_open(&selected, &marked);
+            return;
+        }
         self.marked = marked;
         self.refresh();
         if let Some(path) = selected
@@ -386,6 +435,25 @@ impl Workspace {
             self.step_photo(1);
         }
         ui.separator();
+        ui.menu_button("快速定位", |ui| {
+            for (label, key) in [
+                ("第一项    Home", Key::Home),
+                ("上一页    Page Up", Key::PageUp),
+                ("下一页    Page Down", Key::PageDown),
+                ("最后一项    End", Key::End),
+            ] {
+                let enabled = index.is_some_and(|i| {
+                    if matches!(key, Key::Home | Key::PageUp) {
+                        i > 0
+                    } else {
+                        i + 1 < self.visible.len()
+                    }
+                });
+                if action(ui, enabled, label) {
+                    self.gallery_jump(key, false);
+                }
+            }
+        });
         ui.menu_button("查看器", |ui| {
             for mode in [
                 ViewMode::Grid,
@@ -400,9 +468,7 @@ impl Workspace {
                     ViewMode::Single => "图像查看器    Alt+9",
                     _ => mode.name(),
                 };
-                if ui
-                    .selectable_label(self.current_view() == mode, label)
-                    .clicked()
+                if menu_style::button(ui, true, label, Some(self.current_view() == mode)).clicked()
                 {
                     self.set_view(mode);
                     ui.close();
@@ -433,6 +499,7 @@ impl Workspace {
                 }
             }
         });
+        self.gallery_ui.menu(ui);
         if ui
             .checkbox(&mut self.filter.pair, "将 RAW 和 JPEG 对显示为单个图像")
             .changed()
@@ -494,11 +561,22 @@ impl Workspace {
     fn file_menu(&mut self, ctx: &Context, ui: &mut Ui) {
         let selected = self.selected.is_some();
         let single = selected && self.marked.len() <= 1;
-        let rows = FileRows::begin(ui);
+        let rows = FileRows::begin(ui, components::modern_menus(ctx));
+        if rows.modern {
+            ui.set_min_width(244.);
+            if action(ui, true, "打开文件夹…    Ctrl+O") {
+                self.request_folder_picker(ctx);
+            }
+            if action(ui, true, "输入照片或文件夹路径…    Ctrl+L") {
+                self.request_directory_input(ctx);
+            }
+        }
         if rows.item(ui, true, "传输照片(T)", "", "传输照片…") {
             self.utility.import(&self.current_dir);
         }
-        rows.separator(ui);
+        if !rows.modern {
+            rows.separator(ui);
+        }
         let template = self
             .selected
             .as_ref()
@@ -514,17 +592,19 @@ impl Workspace {
         {
             self.utility.import_adjusted(&self.current_dir, edit);
         }
-        rows.separator(ui);
-        rows.pending(ui, "正在执行像素变化合并(8)...", "尚未支持像素变化合并");
-        rows.separator(ui);
-        rows.pending(ui, "导入自定义优化校准(I)...", "尚未支持原厂优化校准文件");
-        rows.pending(ui, "导出自定义优化校准(E)...", "尚未支持原厂优化校准文件");
-        rows.separator(ui);
-        rows.pending(
-            ui,
-            "编辑视频(V)",
-            "尚未配置视频编辑器。普通视频信息可从工具栏查看",
-        );
+        if !rows.modern {
+            rows.separator(ui);
+            rows.pending(ui, "正在执行像素变化合并(8)...", "尚未支持像素变化合并");
+            rows.separator(ui);
+            rows.pending(ui, "导入自定义优化校准(I)...", "尚未支持原厂优化校准文件");
+            rows.pending(ui, "导出自定义优化校准(E)...", "尚未支持原厂优化校准文件");
+            rows.separator(ui);
+            rows.pending(
+                ui,
+                "编辑视频(V)",
+                "尚未配置视频编辑器。普通视频信息可从工具栏查看",
+            );
+        }
         let original = ui.spacing().button_padding;
         if rows.reference {
             ui.spacing_mut().button_padding = vec2(24., 0.);
@@ -543,7 +623,10 @@ impl Workspace {
             {
                 self.utility.external(path);
             }
-            if action(ui, true, "打开照片或文件夹    Ctrl+O") {
+            if !rows.modern && action(ui, true, "打开文件夹…    Ctrl+O") {
+                self.request_folder_picker(ctx);
+            }
+            if !rows.modern && action(ui, true, "输入照片或文件夹路径…    Ctrl+L") {
                 self.request_directory_input(ctx);
             }
             if action(ui, true, "普通视频信息…") {
@@ -598,11 +681,15 @@ impl Workspace {
         ) {
             self.save_as_current();
         }
-        rows.separator(ui);
+        if !rows.modern {
+            rows.separator(ui);
+        }
         if rows.item(ui, true, "导出(E)...", "Ctrl+E", "导出… Ctrl+E") {
             self.open_export();
         }
-        rows.separator(ui);
+        if !rows.modern {
+            rows.separator(ui);
+        }
         rows.pending(ui, "弹出(1)", "尚未支持从程序内弹出可移动设备");
         rows.separator(ui);
         let setup = rows.item(
@@ -616,15 +703,32 @@ impl Workspace {
         if setup || print {
             self.utility.print(&self.current_dir);
         }
+        if rows.modern {
+            ui.menu_button("更多工具", |ui| {
+                for (caption, reason) in [
+                    ("像素变化合并", "尚未支持像素变化合并"),
+                    ("导入自定义优化校准", "尚未支持原厂优化校准文件"),
+                    ("导出自定义优化校准", "尚未支持原厂优化校准文件"),
+                    ("编辑视频", "普通视频信息可从工具栏查看"),
+                    ("弹出设备", "尚未支持从程序内弹出可移动设备"),
+                ] {
+                    ui.add_enabled(false, egui::Button::new(caption))
+                        .on_disabled_hover_text(reason);
+                }
+            });
+        }
         rows.separator(ui);
         if rows.item(ui, true, "退出(X)", "Ctrl+Q", "退出    Ctrl+Q") {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if self.capture_file_menu && self.capture.is_some() && self.capture_attempts < 6 {
+    }
+
+    pub(super) fn capture_open_menu(&mut self, ctx: &Context) {
+        if self.capture.is_some() && self.capture_attempts < 6 {
             if self.capture_attempts == 0 {
                 self.capture_attempts = 1;
                 self.capture_last = std::time::Instant::now();
-            } else if self.capture_last.elapsed() >= std::time::Duration::from_millis(420) {
+            } else if self.capture_last.elapsed() >= std::time::Duration::from_millis(3200) {
                 self.capture_attempts += 1;
                 self.capture_last = std::time::Instant::now();
                 self.capture_sent = true;
@@ -651,10 +755,16 @@ impl Workspace {
         }
     }
 
-    pub(super) fn menu_bar(&mut self, ctx: &egui::Context, ui: &mut Ui) {
-        let reference = components::reference(ctx);
+    pub(super) fn menu_bar(&mut self, ctx: &egui::Context, ui: &mut Ui) -> bool {
+        let mut in_menu = false;
+        let modern = components::modern_menus(ctx);
+        let reference = components::reference(ctx) && !modern;
         let mut bar = egui::MenuBar::new();
-        if reference {
+        if modern {
+            bar = bar
+                .style(menu_style::bar)
+                .config(egui::containers::menu::MenuConfig::new().style(menu_style::popup));
+        } else if reference {
             let config =
                 egui::containers::menu::MenuConfig::new().style(|style: &mut egui::Style| {
                     egui::containers::menu::menu_style(style);
@@ -684,15 +794,17 @@ impl Workspace {
                 ui.spacing_mut().button_padding =
                     vec2(if ui.available_width() < 600. { 1. } else { 4. }, 0.);
             }
-            let title = |label: &str| {
-                let text = RichText::new(label);
-                if reference { text.size(13.5) } else { text }
+            if modern {
+                menu_style::brand(ui);
+            }
+            let menu = |ui: &mut Ui, label: &str, body: &mut dyn FnMut(&mut Ui)| {
+                menu_style::root(ui, label, modern, reference, body);
             };
-            ui.menu_button(title("文件(F)"), |ui| self.file_menu(ctx, ui));
-            ui.menu_button(title("编辑(E)"), |ui| self.edit_menu(ui));
-            ui.menu_button(title("浏览器(B)"), |ui| self.browser_menu(ui));
+            menu(ui, "文件(F)", &mut |ui| self.file_menu(ctx, ui));
+            menu(ui, "编辑(E)", &mut |ui| self.edit_menu(ui));
+            menu(ui, "浏览器(B)", &mut |ui| self.browser_menu(ui));
             ui.add_enabled_ui(!self.visible.is_empty(), |ui| {
-                ui.menu_button(title("图像(I)"), |ui| {
+                menu(ui, "图像(I)", &mut |ui| {
                     let can_rotate = self.can_rotate();
                     for (label, steps) in [
                         ("顺时针旋转 90°    Ctrl+R", 1),
@@ -744,7 +856,7 @@ impl Workspace {
                 });
             });
             ui.add_enabled_ui(self.selected.is_some(), |ui| {
-                ui.menu_button(title("调整(A)"), |ui| {
+                menu(ui, "调整(A)", &mut |ui| {
                     if action(ui, true, "复制所有调整 Ctrl+Shift+C")
                         && let Some(p) = &self.selected
                     {
@@ -774,6 +886,7 @@ impl Workspace {
                             }
                         });
                     });
+                    ui.separator();
                     if let Some(p) = self.selected.as_deref().filter(|p| decode::is_raw(p)) {
                         let e = self.edits.get(p).copied().unwrap_or_default();
                         let available = self.camera_tool.available() && !self.embedded && !e.bypass;
@@ -793,18 +906,42 @@ impl Workspace {
                             );
                         }
                     }
+                    if components::modern(ctx) {
+                        ui.menu_button("定位调整工具", |ui| {
+                            if action(ui, true, "搜索工具    Ctrl+F") {
+                                self.locate_tool(ctx, "");
+                            }
+                            ui.separator();
+                            for query in [
+                                "优化校准",
+                                "白平衡",
+                                "曝光补偿",
+                                "曲线",
+                                "裁剪",
+                                "旋转",
+                                "透视",
+                                "镜头",
+                                "版本",
+                            ] {
+                                if action(ui, true, query) {
+                                    self.locate_tool(ctx, query);
+                                }
+                            }
+                        });
+                    }
                     if action(ui, true, "打开调整面板") {
                         self.reveal_inspector(ctx);
                         self.inspector = Inspector::Adjust;
                     }
+                    ui.separator();
                     if action(ui, !self.dirty.is_empty(), "保存独立配方") {
                         self.flush();
                     }
                 });
             });
-            ui.menu_button(title("显示(V)"), |ui| self.view_menu(ctx, ui));
-            ui.menu_button(title("窗口(W)"), |ui| self.window_menu(ctx, ui));
-            ui.menu_button(title("帮助(H)"), |ui| {
+            menu(ui, "显示(V)", &mut |ui| self.view_menu(ctx, ui));
+            menu(ui, "窗口(W)", &mut |ui| self.window_menu(ctx, ui));
+            menu(ui, "帮助(H)", &mut |ui| {
                 ui.strong(concat!("NefKon  ", env!("CARGO_PKG_VERSION")));
                 ui.hyperlink_to(
                     "快速上手",
@@ -814,12 +951,54 @@ impl Workspace {
                 ui.label(self.sync.label());
                 ui.weak("不具备尼康原厂全部功能或像素一致性");
             });
+            if components::studio(ctx)
+                && ui.available_width() > 365.
+                && self.export_width() == 0.
+                && let Some(path) = &self.selected
+            {
+                let remaining = ui.available_width();
+                let x = ctx.content_rect().center().x;
+                if x - ui.next_widget_position().x > 128. && remaining > 480. {
+                    menu_style::filename(ui, path, self.dirty.contains(path));
+                    ui.add_space((x + 130. - ui.next_widget_position().x).max(0.));
+                }
+            }
             if ui.available_width() >= 106. {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     self.scale_selector(ui);
+                    if self.status_shown != self.status {
+                        self.status_shown.clone_from(&self.status);
+                        self.status_since = std::time::Instant::now();
+                        ctx.request_repaint_after(std::time::Duration::from_secs(4));
+                    }
+                    let required = self.export_width();
+                    if required > 0. && !self.save_error {
+                        if components::modern(ctx) && ui.available_width() >= required {
+                            self.export_line(ui);
+                            in_menu = true;
+                        }
+                        return;
+                    }
+                    let persistent = self.save_error || self.browser.scanning() || self.exporting;
+                    if !self.status.is_empty()
+                        && ui.available_width() > 90.
+                        && (persistent || self.status_since.elapsed().as_secs() < 4)
+                    {
+                        let color = if self.save_error {
+                            ACCENT
+                        } else {
+                            Color32::LIGHT_GRAY
+                        };
+                        ui.add(
+                            egui::Label::new(RichText::new(&self.status).size(12.).color(color))
+                                .truncate(),
+                        )
+                        .on_hover_text(&self.status);
+                    }
                 });
             }
         });
+        in_menu
     }
 
     fn album_menu(&mut self, ui: &mut Ui) {

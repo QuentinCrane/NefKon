@@ -1,5 +1,5 @@
 //! The tree can browse other branches without changing the active photo directory.
-use crate::{GOLD, components, name};
+use crate::{ACCENT, components, name};
 use eframe::egui::{self, Color32, Context, Ui, vec2};
 use std::{
     collections::{HashMap, HashSet},
@@ -72,11 +72,20 @@ impl Branches {
 
 pub struct FolderTree {
     branches: Branches,
+    browsing: Option<PathBuf>,
+    drives: u32,
+    checked_drives: std::time::Instant,
     requests: Sender<PathBuf>,
     results: Receiver<(PathBuf, Listing)>,
     loading: HashSet<PathBuf>,
     reveal: bool,
     viewport_height: f32,
+}
+
+fn drive_roots(mask: u32) -> impl Iterator<Item = PathBuf> {
+    (b'A'..=b'Z')
+        .filter(move |c| mask & (1 << (c - b'A')) != 0)
+        .map(|c| PathBuf::from(format!("{}:\\", char::from(c))))
 }
 
 const HEIGHT: f32 = 23.;
@@ -97,6 +106,9 @@ impl FolderTree {
         });
         Self {
             branches: Branches::default(),
+            browsing: None,
+            drives: nefkon_desktop::drive_letters(),
+            checked_drives: std::time::Instant::now(),
             requests,
             results,
             loading: HashSet::new(),
@@ -113,6 +125,7 @@ impl FolderTree {
     }
 
     pub fn select(&mut self, current: &Path) {
+        self.browsing = None;
         for path in current.ancestors() {
             if !self.branches.expanded.contains(path)
                 || path == current
@@ -125,7 +138,7 @@ impl FolderTree {
         self.reveal = true;
     }
 
-    pub fn show(&mut self, ui: &mut Ui, current: &Path) -> Option<PathBuf> {
+    fn poll(&mut self, current: &Path) {
         let mut changed = false;
         for (path, listing) in self.results.try_iter() {
             self.loading.remove(&path);
@@ -134,7 +147,146 @@ impl FolderTree {
             changed = true;
         }
         if changed {
-            self.branches.rebuild(current);
+            self.branches
+                .rebuild(self.browsing.as_deref().unwrap_or(current));
+        }
+    }
+
+    // Share the background listing with the tree even when the navigation pane is hidden.
+    pub fn film_folders(&mut self, ui: &mut Ui, current: &Path, side: f32) -> Option<PathBuf> {
+        self.poll(current);
+        let children = self.branches.listings.get(current)?.as_ref().ok()?;
+        let mut open = None;
+        egui::ScrollArea::vertical()
+            .id_salt(("film-folders", current))
+            .show_rows(ui, side + 92., children.len(), |ui, visible| {
+                for index in visible {
+                    let path = &children[index];
+                    let (rect, r) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), side + 92.),
+                        egui::Sense::click(),
+                    );
+                    r.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            ui.is_enabled(),
+                            format!("胶片文件夹 {}", name(path)),
+                        )
+                    });
+                    if r.clicked() {
+                        open = Some(path.clone());
+                    }
+                    let p = ui.painter_at(rect);
+                    let frame =
+                        egui::Rect::from_min_size(rect.min + vec2(30.5, 18.5), vec2(side, side));
+                    if index == 0 || r.hovered() || r.has_focus() {
+                        let color = if r.hovered() || r.has_focus() {
+                            ACCENT
+                        } else {
+                            Color32::WHITE
+                        };
+                        p.rect_stroke(frame, 0., (2.6, color), egui::StrokeKind::Inside);
+                    }
+                    let at = |x, y| frame.min + vec2(x, y) * side;
+                    let back = Color32::from_rgb(246, 178, 21);
+                    let radius = (side * 0.05) as u8;
+                    p.rect_filled(
+                        egui::Rect::from_min_max(at(0.09, 0.16), at(0.44, 0.40)),
+                        radius,
+                        back,
+                    );
+                    p.rect_filled(
+                        egui::Rect::from_min_max(at(0.09, 0.25), at(0.91, 0.81)),
+                        radius,
+                        back,
+                    );
+                    let front = egui::Rect::from_min_max(at(0.09, 0.30), at(0.91, 0.79));
+                    p.rect_filled(front, radius, Color32::from_rgb(255, 212, 87));
+                    p.hline(
+                        front.shrink(radius as f32).x_range(),
+                        front.top(),
+                        (1., Color32::from_rgb(255, 241, 189)),
+                    );
+                    p.text(
+                        frame.left_bottom() + vec2(4., 29.),
+                        egui::Align2::LEFT_TOP,
+                        name(path),
+                        egui::FontId::proportional(12.),
+                        Color32::LIGHT_GRAY,
+                    );
+                    r.on_hover_text(path.display().to_string());
+                }
+            });
+        open
+    }
+
+    // Switching drives only browses the tree. It never scans photos or discards a selection.
+    fn drive_bar(&mut self, ui: &mut Ui, current: &Path) {
+        if !cfg!(windows) {
+            return;
+        }
+        let interval = std::time::Duration::from_secs(3);
+        if self.checked_drives.elapsed() >= interval {
+            self.drives = nefkon_desktop::drive_letters();
+            self.checked_drives = std::time::Instant::now();
+            if self
+                .browsing
+                .as_ref()
+                .is_some_and(|root| !drive_roots(self.drives).any(|p| p == *root))
+            {
+                self.browsing = None;
+                self.branches.rebuild(current);
+                self.reveal = true;
+            }
+        }
+        ui.ctx().request_repaint_after(interval);
+        if self.drives == 0 {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(1., 0.);
+            let width = ((ui.available_width() + 1.) / self.drives.count_ones() as f32 - 1.)
+                .clamp(25., 38.);
+            for root in drive_roots(self.drives) {
+                let label = root.to_string_lossy();
+                let here = self
+                    .browsing
+                    .as_deref()
+                    .unwrap_or(current)
+                    .starts_with(&root);
+                let r = crate::studio::text_tab(
+                    ui,
+                    &label[..2],
+                    &format!("浏览磁盘 {}", &label[..2]),
+                    here,
+                    width,
+                );
+                if r.on_hover_text(format!("浏览 {label}，点文件夹名打开图库"))
+                    .clicked()
+                {
+                    self.browsing = Some(root.clone());
+                    self.expand(&root);
+                    self.branches
+                        .rebuild(self.browsing.as_deref().unwrap_or(current));
+                    self.reveal = true;
+                    ui.ctx().request_repaint();
+                }
+            }
+        });
+        if let Some(root) = self.browsing.as_ref()
+            && !self.loading.contains(root)
+            && let Some(Err(reason)) = self.branches.listings.get(root)
+        {
+            ui.weak(format!("无法访问 {}，点盘符重试", root.display()))
+                .on_hover_text(reason);
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, current: &Path) -> Option<PathBuf> {
+        self.poll(current);
+        self.drive_bar(ui, current);
+        if self.drives != 0 {
+            ui.add_space(4.);
         }
         let rows = &self.branches.rows;
         ui.spacing_mut().item_spacing.y = 0.;
@@ -147,7 +299,9 @@ impl FolderTree {
             self.viewport_height = height;
         }
         if std::mem::take(&mut self.reveal)
-            && let Some(index) = rows.iter().position(|(path, _)| path == current)
+            && let Some(index) = rows
+                .iter()
+                .position(|(path, _)| path == self.browsing.as_deref().unwrap_or(current))
         {
             let offset = (index as f32 * HEIGHT - (ui.available_height() * 0.33).floor()).max(0.);
             area = area.vertical_scroll_offset(offset);
@@ -186,7 +340,8 @@ impl FolderTree {
                 if !self.branches.expanded.remove(&path) {
                     self.expand(&path);
                 }
-                self.branches.rebuild(current);
+                self.branches
+                    .rebuild(self.browsing.as_deref().unwrap_or(current));
                 ui.ctx().request_repaint();
                 None
             }
@@ -229,11 +384,15 @@ fn row(
             } else {
                 4.
             },
-            Color32::from_gray(if selected { 61 } else { 47 }),
+            if components::studio(ui.ctx()) && selected {
+                crate::studio::SELECTED
+            } else {
+                Color32::from_gray(if selected { 61 } else { 47 })
+            },
         );
     }
     if response.has_focus() {
-        p.rect_stroke(body, 2., (1., GOLD), egui::StrokeKind::Inside);
+        p.rect_stroke(body, 2., (1., ACCENT), egui::StrokeKind::Inside);
     }
     if let Some(open) = expanded {
         let mut arrow = r;
@@ -243,7 +402,7 @@ fn row(
         let title = format!("{}文件夹 {}", if open { "收起" } else { "展开" }, label);
         toggle.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &title));
         let color = if toggle.hovered() || toggle.has_focus() {
-            GOLD
+            ACCENT
         } else {
             Color32::from_gray(171)
         };
@@ -261,16 +420,42 @@ fn row(
         }
     }
     let f = body.left();
-    p.rect_filled(
-        egui::Rect::from_min_size(egui::pos2(f, cy - 6.), vec2(7., 4.)),
-        1.,
-        Color32::from_rgb(197, 155, 66),
-    );
-    p.rect_filled(
-        egui::Rect::from_min_size(egui::pos2(f, cy - 3.), vec2(14., 10.)),
-        1.,
-        Color32::from_rgb(224, 189, 92),
-    );
+    let desk = components::studio(ui.ctx());
+    if desk {
+        let tint = if selected {
+            ACCENT
+        } else {
+            Color32::from_rgb(149, 155, 164)
+        };
+        let corner = egui::pos2(f, cy);
+        let shape = [
+            (0., 5.),
+            (0., -5.),
+            (5., -5.),
+            (7., -3.),
+            (14., -3.),
+            (14., 5.),
+            (0., 5.),
+        ];
+        p.add(egui::Shape::line(
+            shape.iter().map(|&(x, y)| corner + vec2(x, y)).collect(),
+            (1.3, tint),
+        ));
+        if selected {
+            p.vline(r.left() + 1., cy - 6. ..=cy + 6., (2., ACCENT));
+        }
+    } else {
+        p.rect_filled(
+            egui::Rect::from_min_size(egui::pos2(f, cy - 6.), vec2(7., 4.)),
+            1.,
+            Color32::from_rgb(197, 155, 66),
+        );
+        p.rect_filled(
+            egui::Rect::from_min_size(egui::pos2(f, cy - 3.), vec2(14., 10.)),
+            1.,
+            Color32::from_rgb(224, 189, 92),
+        );
+    }
     let color = if selected {
         Color32::WHITE
     } else {
@@ -292,7 +477,7 @@ fn row(
     if let Some(status) = state {
         tip.push('\n');
         tip.push_str(status);
-        p.circle_filled(egui::pos2(f + 12., cy + 4.), 2.5, GOLD);
+        p.circle_filled(egui::pos2(f + 12., cy + 4.), 2.5, ACCENT);
     }
     (response.on_hover_text(tip).clicked() && components::first_action(ui.ctx(), id))
         .then_some(Action::Select)
@@ -301,6 +486,15 @@ fn row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_mask_is_sorted_and_ignores_reserved_bits() {
+        assert_eq!(drive_roots(0).count(), 0);
+        assert_eq!(
+            drive_roots((1 << 31) | (1 << 25) | 20).collect::<Vec<_>>(),
+            ["C:\\", "E:\\", "Z:\\"].map(PathBuf::from)
+        );
+    }
 
     #[test]
     fn expand_a_different_branch_without_moving_the_active_directory() {

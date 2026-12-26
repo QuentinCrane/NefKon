@@ -1,5 +1,5 @@
 //! Vector controls for the reference workspace. Dimensions are logical points.
-use super::{GOLD, PANEL, ViewMode};
+use super::{PANEL, ViewMode};
 use eframe::egui::{self, Color32, Pos2, Rect, Response, Stroke, Ui, Vec2, vec2};
 use nefkon_core::catalog::Edits;
 
@@ -18,7 +18,7 @@ pub fn mode_button(ui: &mut Ui, mode: ViewMode, active: bool) -> bool {
     let r = hit(ui, mode.name(), vec2(32.5, 38.), active);
     let p = ui.painter();
     let c = if active {
-        GOLD
+        ui.visuals().selection.stroke.color
     } else {
         Color32::from_gray(200)
     };
@@ -95,13 +95,26 @@ pub fn triangle(p: &egui::Painter, center: Pos2, down: bool, reverse: bool, c: C
 pub fn heading(ui: &mut Ui, label: &str, open: &mut bool, height: f32) {
     let response = hit(ui, label, vec2(ui.available_width(), height), *open);
     let r = response.rect;
-    triangle(
-        ui.painter(),
-        r.left_center() + vec2(7., 0.),
-        *open,
-        false,
-        Color32::from_gray(160),
-    );
+    if super::components::studio(ui.ctx()) {
+        let c = r.left_center() + vec2(7., 0.);
+        let pts = if *open {
+            [vec2(-3.5, -1.75), vec2(0., 1.75), vec2(3.5, -1.75)]
+        } else {
+            [vec2(-1.75, -3.5), vec2(1.75, 0.), vec2(-1.75, 3.5)]
+        };
+        ui.painter().add(egui::Shape::line(
+            pts.map(|p| c + p).to_vec(),
+            (1.4, Color32::LIGHT_GRAY),
+        ));
+    } else {
+        triangle(
+            ui.painter(),
+            r.left_center() + vec2(7., 0.),
+            *open,
+            false,
+            Color32::from_gray(160),
+        );
+    }
     ui.painter().text(
         r.left_center() + vec2(19., 0.),
         egui::Align2::LEFT_CENTER,
@@ -181,7 +194,7 @@ pub fn expand(ui: &mut Ui, label: &str, fit: bool) -> bool {
 
 pub fn filter(ui: &Ui, r: &Response, active: bool) {
     let c = if active {
-        GOLD
+        ui.visuals().selection.stroke.color
     } else {
         Color32::from_gray(194)
     };
@@ -207,7 +220,11 @@ pub fn filter(ui: &Ui, r: &Response, active: bool) {
 
 pub fn film(ui: &mut Ui, on: bool) -> bool {
     let r = hit(ui, "胶片", vec2(25., 28.), on);
-    let c = if on { GOLD } else { Color32::from_gray(194) };
+    let c = if on {
+        ui.visuals().selection.stroke.color
+    } else {
+        Color32::from_gray(194)
+    };
     let p = ui.painter();
     let at = |x, y| r.rect.center() + vec2(x, y);
     for y in [-8., -2., 4.] {
@@ -225,8 +242,14 @@ pub fn film(ui: &mut Ui, on: bool) -> bool {
 use super::review::{self, Change};
 pub fn review(ui: &mut Ui, edit: Edits, rgb: Option<[u8; 3]>) -> Option<Change> {
     let mut action = None;
+    let desk = super::components::studio(ui.ctx());
+    let show_rgb = !desk || ui.ctx().content_rect().width() > 1400. && ui.available_width() > 420.;
     egui::Frame::new()
-        .fill(Color32::from_gray(25))
+        .fill(if desk {
+            Color32::TRANSPARENT
+        } else {
+            Color32::from_gray(25)
+        })
         .inner_margin(3)
         .corner_radius(3.)
         .show(ui, |ui| {
@@ -236,7 +259,11 @@ pub fn review(ui: &mut Ui, edit: Edits, rgb: Option<[u8; 3]>) -> Option<Change> 
             let lock = hit(ui, "切换照片保护", vec2(19., 21.), edit.protected);
             let p = ui.painter();
             let m = lock.rect.center();
-            let color = if edit.protected { GOLD } else { c };
+            let color = if edit.protected {
+                ui.visuals().selection.stroke.color
+            } else {
+                c
+            };
             p.rect_stroke(
                 Rect::from_center_size(m, Vec2::splat(16.)),
                 0.,
@@ -249,6 +276,9 @@ pub fn review(ui: &mut Ui, edit: Edits, rgb: Option<[u8; 3]>) -> Option<Change> 
             p.line_segment([m + vec2(4., 0.), m + vec2(4., 3.)], (1., PANEL));
             if lock.clicked() {
                 action = Some(Change::Protect(!edit.protected));
+            }
+            if !show_rgb {
+                return;
             }
             ui.separator();
             let (r, response) = ui.allocate_exact_size(vec2(117., 21.), egui::Sense::hover());
@@ -276,11 +306,13 @@ pub fn arrow(ui: &mut Ui, label: &str, previous: bool, enabled: bool) -> bool {
     ui.add_enabled_ui(enabled, |ui| {
         let r = hit(ui, label, vec2(27., 22.), false);
         let p = ui.painter();
-        p.rect_filled(
-            r.rect,
-            2.,
-            Color32::from_gray(if r.hovered() { 92 } else { 67 }),
-        );
+        if !super::components::studio(ui.ctx()) {
+            p.rect_filled(
+                r.rect,
+                2.,
+                Color32::from_gray(if r.hovered() { 92 } else { 67 }),
+            );
+        }
         let d = if previous { -1. } else { 1. };
         let m = r.rect.center();
         p.add(egui::Shape::line(
@@ -294,4 +326,23 @@ pub fn arrow(ui: &mut Ui, label: &str, previous: bool, enabled: bool) -> bool {
         r.clicked()
     })
     .inner
+}
+
+pub fn format_badge(p: &egui::Painter, start: Pos2, text: &str) {
+    let tint = Color32::from_gray(174);
+    let width = (text.len() as f32 * 5.8 + 7.).max(27.);
+    let rect = Rect::from_min_size(start, vec2(width, 14.));
+    p.rect_stroke(
+        rect,
+        1.,
+        (1., Color32::from_gray(114)),
+        egui::StrokeKind::Inside,
+    );
+    p.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(9.5),
+        tint,
+    );
 }

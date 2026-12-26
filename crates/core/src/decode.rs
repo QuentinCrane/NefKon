@@ -3,6 +3,23 @@ use image::{DynamicImage, ImageDecoder, ImageReader};
 use rawler::{RawImage, RawImageData, rawsource::RawSource};
 use std::path::Path;
 
+/// A content key for operations that must also detect same-size replacements.
+pub(crate) fn file_digest(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut input = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0; 128 * 1024];
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", h.finalize()))
+}
+
 // The orientation for a NEF can be in IFD0 even when the decoder
 // returns Normal for the sensor IFD. Apply it after the sensor crop.
 fn orientation(path: &Path) -> Result<Option<rawler::Orientation>> {
@@ -50,6 +67,60 @@ pub fn sensor_tags(path: &Path) -> Result<(u32, u32)> {
 pub fn is_raw(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("nef") || e.eq_ignore_ascii_case("nrw"))
+}
+
+/// Gallery only: many NEFs have a tiny uncompressed RGB image in IFD0.
+/// Never use this for editing, inspection at 100%, or export.
+fn small_raw_thumbnail(path: &Path) -> Result<DynamicImage> {
+    use tiff::{
+        ColorType,
+        decoder::{Decoder, DecodingResult},
+        tags::Tag,
+    };
+    let mut d = Decoder::new(std::io::BufReader::new(std::fs::File::open(path)?))?;
+    let (w, h) = d.dimensions()?;
+    if !(96..=512).contains(&w)
+        || !(64..=512).contains(&h)
+        || d.get_tag_unsigned::<u32>(Tag::NewSubfileType)? != 1
+        || d.get_tag_unsigned::<u16>(Tag::Compression)? != 1
+        || d.colortype()? != ColorType::RGB(8)
+    {
+        return Err("no small RGB thumbnail".into());
+    }
+    let orientation =
+        image::metadata::Orientation::from_exif(d.get_tag_unsigned(Tag::Orientation)?)
+            .ok_or("invalid thumbnail orientation")?;
+    let DecodingResult::U8(data) = d.read_image()? else {
+        return Err("unsupported thumbnail samples".into());
+    };
+    let mut rgb = image::RgbImage::from_raw(w, h, data).ok_or("invalid thumbnail length")?;
+    // The common 160x120 Nikon container pads its 3:2 picture with black rows.
+    if (w, h) == (160, 120) {
+        let pad = 7 * 160 * 3;
+        let bytes = rgb.as_raw();
+        if bytes[..pad]
+            .iter()
+            .chain(&bytes[bytes.len() - pad..])
+            .all(|&b| b == 0)
+        {
+            rgb = image::imageops::crop_imm(&rgb, 0, 7, 160, 106).to_image();
+        }
+    }
+    let mut img = DynamicImage::ImageRgb8(rgb);
+    img.apply_orientation(orientation);
+    Ok(img)
+}
+
+pub fn thumbnail(path: &Path) -> Result<DynamicImage> {
+    if is_raw(path)
+        && let Ok(img) = small_raw_thumbnail(path)
+    {
+        if img.width() <= 200 && img.height() <= 140 {
+            return Ok(img);
+        }
+        return Ok(img.thumbnail(200, 140));
+    }
+    Ok(preview(path)?.thumbnail(200, 140))
 }
 
 pub fn preview(path: &Path) -> Result<DynamicImage> {
@@ -120,4 +191,18 @@ pub fn describe(raw: &RawImage) -> String {
         raw.active_area,
         raw.crop_area
     )
+}
+
+#[test]
+#[ignore = "requires local Z30 samples"]
+fn nikon_gallery_thumbnail_is_small_and_oriented() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples");
+    for (name, expected) in [("DSC_4301.NEF", (160, 106)), ("DSC_4345.NEF", (106, 160))] {
+        let path = root.join(name);
+        let img = small_raw_thumbnail(&path).unwrap();
+        assert_eq!((img.width(), img.height()), expected);
+        let small = thumbnail(&path).unwrap();
+        assert!(small.width() <= 200 && small.height() <= 140);
+        assert_eq!(small.width() < small.height(), expected.0 < expected.1);
+    }
 }

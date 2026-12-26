@@ -148,7 +148,7 @@ try{
     (Find-Control '导入目标目录').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($library)
     Start-Sleep -Milliseconds 350
     Invoke-Control '开始复制导入'
-    Wait-ForControl '导入完成：复制 1，跳过重名 0，错误 0*套用调整 1 张'
+    Wait-ForControl '导入完成：复制 1，跳过重名 0，错误 0，套用调整 1 张，写入独立 XMP 0 份'
     $import=Join-Path $library 'DSC_4301.NEF'
     Assert-Record $import 'turns = 2'
     Assert-Record $import 'rating = 0'

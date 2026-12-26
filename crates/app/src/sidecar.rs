@@ -196,7 +196,7 @@ impl Workspace {
                         ui.weak("空白、无法识别或越界的字段不会清空本地值。其他调整继续保留。");
                     }
                     Err(e) => {
-                        ui.colored_label(GOLD, e);
+                        ui.colored_label(ACCENT, e);
                     }
                 }
                 ui.separator();
@@ -252,7 +252,7 @@ impl Workspace {
                     unlink=ui.button("解除当前照片的同步关联").clicked();
                 }
                 if let Some(e) = &review.error {
-                    ui.colored_label(GOLD, e);
+                    ui.colored_label(ACCENT, e);
                 }
                 ui.horizontal_wrapped(|ui| {
                     apply = ui

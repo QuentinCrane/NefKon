@@ -1,7 +1,7 @@
 //! Per-user field agreements for existing, verified NX Studio sidecars.
 //! A photo directory alone must never grant permission to automatically write.
 use super::*;
-use crate::recipe;
+use crate::{decode::file_digest as identity, recipe};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -113,19 +113,6 @@ fn hundredths(value: f32) -> Result<i16> {
 }
 fn digest(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
-}
-fn identity(photo: &Path) -> Result<String> {
-    let mut input = File::open(photo)?;
-    let mut h = Sha256::new();
-    let mut buf = vec![0; 128 * 1024];
-    loop {
-        let n = input.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(format!("{:x}", h.finalize()))
 }
 fn bounded(path: &Path) -> Result<Option<String>> {
     let f = match File::open(path) {
