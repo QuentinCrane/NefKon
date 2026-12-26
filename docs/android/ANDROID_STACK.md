@@ -1,62 +1,33 @@
-# NefKon 安卓平板版技术栈决策
+# NefKon Android 技术栈
 
-[实施计划](ANDROID_TABLET.md) · [触摸与性能验收](ANDROID_TOUCH_PERFORMANCE.md)
+[手机与平板使用指南](../../apps/android/README.md) · [后续路线图](ANDROID_TABLET.md) · [手势和性能验收](ANDROID_TOUCH_PERFORMANCE.md)
 
-**首版采用原生 Kotlin / Jetpack Compose，Rust 继续负责照片处理，通过 JNI 连接。** 本文确定首轮开发基线。已核对本机工具、依赖元数据及官方兼容表，尚未创建安卓工程或编译 APK。版本号是建工程时要写入的值，实际解析结果由 A0 验证。
+## 1.0.2 构建基线
 
-## 1. 工具链与版本
+| 模块 | 实际配置 |
+| --- | --- |
+| [Android 工程](../../apps/android/app/build.gradle.kts) | 单个 `:app` 模块。Android 11 起，最低 API 30、目标 API 37、编译 SDK 37.1 |
+| 构建 | JDK 17、Gradle 9.5.1、AGP 9.3.1、Build Tools 36.0.0、NDK 28.2.13676358 |
+| 界面 | 内置 Kotlin、Compose Compiler 插件 2.4.21、Compose BOM 2026.11.01、Activity Compose 1.13.0、Lifecycle 2.11.1 |
+| [数据与任务](../../apps/android/app/src/main/java/io/github/quentincrane/nefkon) | ViewModel、StateFlow、Kotlin 协程、系统 SQLite、Storage Access Framework |
+| [JNI](../../crates/android-bridge) | Rust 2024、NDK Bitmap API、`libnefkon_android.so`，一个 APK 同时提供 arm64-v8a 与 x86_64 |
+| [Rust 显影](../../crates/core) | 共用桌面端的解码、调整配方、显影与 JPEG 输出，依赖版本由 [Cargo.lock](../../Cargo.lock) 锁定 |
 
-| 位置 | 选定版本 | 约定 |
-| --- | --- | --- |
-| 系统 | 最低 Android 11（API 30），目标 API 37，编译 SDK 37.1 | 最低版本是首版产品取舍。先覆盖 64 位平板，暂不设 RAM 或处理器型号门槛 |
-| Gradle Kotlin DSL | JDK 17、Gradle Wrapper 9.5.1、Android Gradle Plugin 9.3.1、Build Tools 36.0.0 | 单独的 `apps/android/` 工程，用 `gradle/libs.versions.toml` 统一声明版本 |
-| Kotlin | Kotlin 2.4.21、Compose Compiler 插件 2.4.21、KSP2 插件 2.3.13 | 启用 AGP 内置 Kotlin，通过 Compose 插件对齐 Kotlin 版本。KSP 仅用于 Room |
-| UI | Compose BOM 2026.11.01、Activity Compose 1.13.0、Lifecycle 2.11.1 | 本机 BOM 映射为 UI / Foundation 1.13.0、Material 3 1.5.0。由 BOM 管理这三项 |
-| 并发与数据 | Kotlin Coroutines 1.11.0、Room 2.8.5、Preferences DataStore 1.3.0 | Room 编译器与运行库同版，保存数据库迁移测试及结构快照 |
-| 原生编译 | Rust 1.100.1、Edition 2024、NDK 28.2.13676358、JNI 接口库 `jni` 0.22.5 | 沿用仓库 Cargo 工作区与锁文件，安卓桥接库独立编译为 `libnefkon_android.so` |
-| 测试 | Compose UI Test 随 BOM、AndroidX Macrobenchmark 1.5.0、Perfetto | 功能测试与性能测试分开，性能用接近发布配置的可分析构建 |
+## 界面和触摸
 
-**版本选择依据**。本机缓存的 Compose UI 与 Foundation 1.13.0 的 AAR 元数据要求编译 SDK 37.1。[Android 工具兼容表](https://developer.android.com/build/releases/about-agp)列出 37.1 对应的最低 AGP 为 9.3.1。[AGP 9.3 的要求](https://developer.android.com/build/releases/agp-9-3-0-release-notes)与 [Kotlin 2.4.21 的完整支持范围](https://kotlinlang.org/docs/gradle-configure-project.html)均覆盖选定组合。Gradle 9.5.1 已在本机缓存。具体接入遵循 [内置 Kotlin 版本选择](https://developer.android.com/build/migrate-to-built-in-kotlin)、[Compose BOM](https://developer.android.com/develop/ui/compose/bom)和 [KSP 发布记录](https://github.com/google/ksp/releases/tag/2.3.13)。首次构建仍需解析缺少的插件和依赖。
+图库、审片、调整分别由 `MainActivity.kt`、`Review.kt` 和 `Editor.kt` 组织。布局依据可用窗口尺寸切换，竖屏时在画面下方调整参数，横屏宽度足够时使用侧栏。
 
-## 2. 每一层负责什么
+缩放和平移由 Compose 画布更新视口。选择联动时，两个画布共用缩放中心和偏移量。画面适屏时左右滑动翻片，放大后滑动平移。按住临时检焦，松手恢复。手势冲突和性能目标见[验收清单](ANDROID_TOUCH_PERFORMANCE.md)。
 
-| 首版模块 | 技术选择 | 职责 |
-| --- | --- | --- |
-| `apps/android/:app` 界面 | 单 Activity、Compose Material 3、LazyVerticalGrid、LazyRow | 图库、单图、双图、调色面板共享一次拍摄会话。模式切换保留选片和缩放状态 |
-| 触摸与画布 | Compose Foundation 的 pointerInput、Canvas、graphicsLayer | 自定义手势判定、双图联动、图层变换、裁切框和对焦标记。首版使用安卓硬件加速绘制 |
-| 会话状态 | ViewModel、StateFlow、单向数据流、构造函数注入 | 保存当前照片、筛选、基准、调整版本和任务状态。逐帧手势数据留在画布内，手势结束才提交最终视口 |
-| 存储与任务 | Storage Access Framework、ContentResolver、协程、Room | 外接介质只读、渐进索引、缓存、离线复制与导出。按照片记录进度，退出后重新打开续做 |
-| `crates/android-bridge/` | Rust cdylib、JNI、Android NDK Bitmap API | 处理描述符、显影会话句柄和像素缓冲区。隔离平台相关及必须使用 unsafe 的代码 |
-| `crates/core/` | 现有 Rust 核心、rawler 0.8.0、image 0.25.10、tiff 0.11.3、Rayon 1.12.0 | 预览定位、传感器解码、CPU 显影、参数验证和 sRGB JPEG 编码。保留核心禁止 unsafe 的约束 |
-| 跨端项目文件 | Rust 统一读写，Serde + TOML 0.8.23，SHA-256 核对原片 | 版本化增量，首版扩展名 `.nefkon`。Windows 与安卓共用解析和校验，桌面独立配方仍按现有规则保存 |
-| `apps/android/:benchmark` | Macrobenchmark、UI Automator、Perfetto | 重放切图、双图捏合、调色和导出操作，定位读取、显影、纹理上传和掉帧耗时 |
+## 从存储卡读取到导出
 
-首版安卓工程只有应用和基准测试两个模块。应用内部按图库、画布、编辑、数据、原生接口分包。Windows 继续使用现有桌面界面。安卓不引入 Flutter、桌面 egui、第二套 RAW 引擎或独立 C++ 项目。
+1. `Library.kt` 保存系统选择器授予的目录读取权限，递归扫描，分批更新索引。通过文件描述符读取缩略图和内嵌预览。
+2. `Studio.kt` 将需要显影的原片暂存到应用目录，计算 SHA-256，用互斥锁串行执行重型任务。预览复用准备结果，检焦和原尺寸导出使用完整显影。
+3. JNI 校验 Bitmap 尺寸、格式和行跨度，把显示像素写入 Kotlin 提供的缓冲区。原生图像计算留在 Rust。
+4. `Archive.kt` 通过 SQLiteOpenHelper 保存来源、索引、评分、配方和任务进度。用户选择的离线原片与可重建缓存分开存放。
+5. JPEG 先写入私有临时文件，再发布到系统相册或授权的目标目录。发布前后核对内容。批量任务在前台处理，中断后可继续。
+6. `Transfer.kt` 将独立配方、相对路径和原片校验信息打包成 ZIP。在 Windows 或 macOS 放入对应原片后打开目录。原片单独传输。
 
-## 3. 触摸、显影和文件读取各走哪条路径
+## 回归验证
 
-### 移动手指时
-
-每个画布持有自己的视口和已显示图层。双指中心、缩放和偏移在本地计算，两个画布共享联动坐标。把频繁变化的属性放进 [graphicsLayer](https://developer.android.com/develop/ui/compose/graphics/draw/modifiers) 的变换逻辑，标记和裁切框独立绘制。每次手指移动都可以立刻更新已显示的图层，无需等待 JNI、重读文件或重做显影。
-
-当可见区域或目标画质变化时，后台只保留最新请求。若稳定复现超时帧，先用跟踪确认瓶颈。只有绘制或上传成为主要耗时，才原型验证分块纹理或专用渲染表面。首版不写 Vulkan 显影管线。
-
-### 画面需要新像素时
-
-1. **输入**。Kotlin 负责 [SAF 授权](https://developer.android.com/training/data-storage/shared/documents-files)与[只读描述符](https://developer.android.com/reference/android/content/ContentResolver)。每个读取任务独立打开，JNI 同步调用期间借用描述符，返回后由 Kotlin 关闭，Rust 不留存。顺序流和可随机定位的文件分别按实施计划处理。
-2. **准备**。Kotlin 在后台工作线程调用少量粗粒度 JNI 接口，分别用于索引、获取预览、准备 RAW、渲染、导出及释放。完整 RAW 先按需暂存单张再复用现有路径入口。Rust 用带代次的句柄表保存线性图，跨语言只传 ID 和参数。取消、断连和失效结果不提交到画布。
-3. **输出**。Kotlin 分配尚未显示的可写 ARGB_8888 Bitmap。桥接层通过 [NDK Bitmap API](https://developer.android.com/ndk/reference/group/bitmap) 核对格式、尺寸与行跨度，锁定后写入 sRGB 显示像素，再解锁发布。测试红蓝通道、透明度、横竖方向和行尾填充。禁止改写仍在显示的图像。全尺寸浮点 RGB 和 RGB16 留在 Rust。
-4. **并发**。主线程只处理输入与显示。目录和外接读取由 IO 协程调度，重型 RAW 队列首版只运行一张，Rayon 负责这一张内部的并行计算。快速预览独立排队，交互优先。取消协程后仍按任务代次检查原生返回值，耗时阶段间检查取消信号。
-
-### 哪些数据能清除
-
-[Room](https://developer.android.com/jetpack/androidx/releases/room) 存项目、来源、照片索引、评分、配方变化、离线副本清单和逐张任务进度。[DataStore](https://developer.android.com/jetpack/androidx/releases/datastore) 只存惯用手、手势偏好和缓存上限。内存缓存按字节计量，磁盘缓存只存可再生数据。用户选择带走的原片独立保存，不参与缓存淘汰。首版按前台会话加持久队列实现，不承诺后台无人值守导出。
-
-## 4. 开工时的首批检查
-
-- **构建**。使用既有 Android SDK、Gradle 缓存和 JDK。新增 [Rust 安卓目标](https://doc.rust-lang.org/rustc/platform-support/android.html) 后，由 Gradle 任务调用 Cargo 和 NDK Clang，按构建变体和 ABI 输出到构建目录。只编译桥接库及其依赖。核对 APK 中的原生库及 [16 KB 页对齐](https://developer.android.com/guide/practices/page-sizes)。
-- **设备**。发布目标为 `arm64-v8a`，调试额外构建 `x86_64`，复用本机 API 36 的 `medium_phone` 顺序跑基础回归。真实 ARM64 平板负责读卡器、硬盘、双手握持、高刷新率和温升验收。最低系统版本还要单独覆盖。
-- **正确性**。同一横图和竖图分别在 Windows 与安卓核对方向、尺寸、选片记录、基础调整和编码前像素差异。用坏文件、权限失效、拔盘和取消任务检查句柄及临时文件释放。
-- **性能**。用 [Macrobenchmark](https://developer.android.com/jetpack/androidx/releases/benchmark) 与 [Perfetto](https://developer.android.com/topic/performance/tracing) 跑[触摸与性能验收表](ANDROID_TOUCH_PERFORMANCE.md)。记录应用内存、原生内存和图形资源，分别报告首次准备与缓存命中结果。
-
-当前只完成选型与静态核对。Rust 本机仅安装 Windows 目标，KSP 插件和基准测试依赖尚未完整缓存，安卓编译、加载及实机性能均待验证。
+[打包脚本](../../scripts/android/package.ps1)核对应用图标、签名证书、ABI、ZIP 与 ELF 对齐以及依赖清单。模拟器覆盖手机横竖屏和大屏布局。真机验收包括 ARM64 运行、外接存储、连续手势、高刷新率与温升。后续性能采集计划使用 Macrobenchmark 和 Perfetto。

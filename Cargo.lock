@@ -2259,6 +2259,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nefkon-android"
+version = "0.1.0-preview.17"
+dependencies = [
+ "image",
+ "nefkon-core",
+]
+
+[[package]]
 name = "nefkon-apple"
 version = "0.1.0-preview.17"
 dependencies = [

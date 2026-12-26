@@ -301,11 +301,11 @@ fn frame(img: &image::DynamicImage, mut label: String, full: bool, limit: u32) -
     }
     let edge = if full { limit } else { limit.min(2048) };
     let image = if side > edge {
+        let thumbnail = || to_color(&img.thumbnail(edge, edge));
         #[cfg(target_os = "macos")]
-        let fitted = mac_raster::preview(img, &Edits::default(), edge);
-        #[cfg(not(target_os = "macos"))]
-        let fitted: Option<ColorImage> = None;
-        fitted.unwrap_or_else(|| to_color(&img.thumbnail(edge, edge)))
+        let thumbnail =
+            || mac_raster::preview(img, &Edits::default(), edge).unwrap_or_else(thumbnail);
+        thumbnail()
     } else {
         to_color(img)
     };

@@ -1,50 +1,72 @@
-![NefKon RAW photo workspace](docs/media/cover.png)
+![NefKon · RAW photo editor and color grading](docs/media/cover.png)
 
 # NefKon
 
-[简体中文](README.md) · English
+[简体中文](README.md) · English　|　[User guide](docs/GUIDE.md) · [Camera support](docs/CAMERAS.md) · [Documentation](docs/README.md) · [Report an issue](https://github.com/QuentinCrane/NefKon/issues)
 
-> **macOS developer preview (Apple Silicon)** · [Download the PKG installer](artifacts/NefKon-0.1.0-preview.17-arm64.pkg) · [Download the app ZIP](artifacts/NefKon-0.1.0-preview.17-arm64.app.zip). This local development build is ad-hoc signed and not notarized. See the [macOS download, build guide and benchmark](docs/macos/README.md). The preview and camera results below describe the Windows build.
+**NefKon is a local RAW photo editor and culling tool for Nikon NEF and NRW files.** Pick your favorites on an Android phone or tablet straight from a card reader. On Windows or Mac, compare a burst at 100%, refine the color and crop, then export the set.
 
-[Documentation index (中文)](docs/README.md)
+All three platforms share a Rust image processing engine. Edits are stored separately so the original pixels stay intact.
 
-NefKon is a local RAW photo editor and culling tool for Windows, built with Rust. If you use Nikon NX Studio, try NefKon for the part of your workflow where you compare a burst, adjust exposure and decide which frames to keep.
+## Downloads
 
-**Windows x64 preview.** The full workflow has been tested primarily with Nikon Z 30 NEF files. Check the [camera sample report](docs/CAMERAS.md) for NEF and NRW decoding results, including failed samples. NefKon develops RAW files independently, so color and tone can differ substantially from NX Studio. Start with copies of your photos and sidecars.
+| Platform | Version | Download | Guide |
+| --- | --- | --- | --- |
+| Windows x64 | 0.1.0-preview.17 | [Installer](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/windows/NefKon-0.1.0-preview.17-windows-x64-setup.exe) · [Portable ZIP](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/windows/NefKon-0.1.0-preview.17-windows-x64-portable.zip) · [SHA-256](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/windows/NefKon-0.1.0-preview.17-windows-x64-SHA256SUMS.txt) | [Setup](docs/windows/README.md) |
+| macOS · Apple silicon | 0.1.0-preview.17 | [Installer PKG](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/macos/NefKon-0.1.0-preview.17-arm64.pkg) · [App ZIP](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/macos/NefKon-0.1.0-preview.17-arm64.app.zip) | [Setup and shortcuts](docs/macos/README.md) |
+| Android 11+ · ARM64 / x86_64 | 1.0.2 | [Universal APK](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/android/NefKon-1.0.2-android.apk) · [SHA-256](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/android/NefKon-1.0.2-android.apk.sha256) | [Phones and tablets](apps/android/README.md) |
 
-## Pick the sharpest frame
+The Windows preview is unsigned. To use the portable build, unzip the folder and run `nefkon.exe`. The macOS developer preview uses an ad hoc app signature and an unsigned installer. Neither has been notarized by Apple. The same signed Android APK runs on phones and tablets.
 
-Select several photos with Ctrl or Shift and open the burst comparison view under 编辑 → 连拍审片工作台. Pin your favorite in the first pane and page through three challengers at a time. Link zoom and pan to inspect the same detail across all four images. If another frame wins, pin it and keep going.
+The app interface and detailed guides are in Chinese. Menu names below match the app.
 
-![Four photos in the comparison view with editing controls on the right](docs/media/compare.png)
+## Pick photos in the field
 
-Adjust exposure, shadows and white balance before rating a shot. Apply a common look to the group, then undo the adjustments without losing ratings you added later. Export your picks as JPEG or 16-bit TIFF.
+Connect an SD card reader or an external drive. Once it appears in the system file manager, tap **选择照片文件夹** in NefKon and choose a folder under `DCIM`.
 
-## Build and run
+- **Compare frames.** Swipe to switch photos and double-tap to zoom. Hold to see your reference in portrait mode. On a wide landscape screen, compare two shots side by side with linked zoom.
+- **Check detail.** Lift the shadows to see what you can recover. Tap **1:1** in the editor to inspect a full-resolution area, then add stars or a color label.
+- **Work offline.** Long-press to select photos and tap **带走离线原片**. Wait for verification to finish before disconnecting the drive. Export a full-size JPEG or a copy with a long edge of up to 2048 pixels.
 
-Install stable Rust for Windows x64 (MSVC), Visual Studio C++ Build Tools and the Windows SDK. From the repository root, run
+<p align="center">
+  <img width="22%" src="docs/media/phone.png" alt="Checking detail and rating a shot on a phone">
+  <img width="75%" src="docs/media/android.png" alt="Adjusting exposure on a tablet">
+</p>
 
-```powershell
-cargo build --workspace --release --locked
-.\target\release\nefkon.exe
-```
+**Continue on the desktop.** Tap **导出桌面配方包** to export a ZIP with ratings, labels, edits and a file manifest. Transfer the originals separately. Extract the ZIP into an empty folder, copy the corresponding photos to the relative paths listed in `manifest.json`, verify their SHA-256 hashes, then open the folder in NefKon on your computer.
 
-Drag a photo folder into the window.
+## Compare a burst on the desktop
 
-| Action | Shortcut |
-| --- | --- |
-| Grid / single photo / full screen | Alt+0 / Alt+9 / F |
-| Assign a color label | 1–9 |
-| Rate a photo | Ctrl+1 through Ctrl+5 |
-| Save edits | Ctrl+S |
-| Export | Ctrl+E |
+Drag a folder into the window, select a sequence and open **编辑 → 连拍审片工作台**. Pin your favorite in the first pane and page through three more shots at a time. Link the views, zoom to 100% and drag in any pane to inspect the same detail in all four photos.
 
-NefKon stores edits in a separate `NefKon Edits` folder alongside your photos. If you enable automatic sync for a linked photo, saving can also update confirmed fields in its Nikon sidecar. Back up the edit recipes, version folders and `NKSC_PARAM` with your originals.
+![Four treatments of a mountain scene in the Windows comparison view](docs/media/compare.png)
 
-## Further reading
+Try an exposure change across the group, then rate individual frames. **撤销整组微调** undoes the group adjustment while keeping the ratings, color labels and crops you added afterward. [Burst selection guide](docs/GUIDE.md#连拍审片工作台)
 
-The [user guide](docs/GUIDE.md), [Windows setup notes](docs/windows/README.md) and [preview limitations](docs/PREVIEW.md) are in Chinese. You can [report an issue](https://github.com/QuentinCrane/NefKon/issues) on GitHub.
+## Edit and deliver a set
 
-The cover and demo kingfisher images are AI-generated. The screenshot shows JPEG browsing. RAW tests use separate camera samples.
+![Single-photo editing and color controls in NefKon for Windows](docs/media/workspace.png)
 
-NefKon is independent of Nikon. The project license is still undecided. [Third-party components](docs/OPEN_SOURCE.md) retain their respective licenses.
+- **Develop.** Use the [embedded JPEG preview](docs/CAMERA_FIT.md) to estimate a starting look for a RAW file. Refine it with curves, Lab / LCh controls, local adjustments and cloning. JPEG and TIFF edits also use separate recipes.
+- **Export.** Copy selected adjustments across the set. Keep the folder structure when exporting JPEG or 16-bit TIFF files, optionally embed [XMP / IPTC metadata](docs/XMP.md), or make a [PDF contact sheet](docs/PRINTING.md) with filenames and shooting details.
+- **Work with Nikon NX Studio.** Review and sync exposure, ratings and nine color labels for [verified Z 30 NEF sidecars](docs/EXPOSURE_SYNC.md). NefKon backs up the sidecar before writing and pauses sync if both copies change.
+
+The full workflow has been tested with 14-bit Nikon Z 30 NEF files. See the [camera sample report](docs/CAMERAS.md) for other camera and compression combinations. Mac users can also choose [Core Image](docs/macos/README.md#高效率压缩-nef) for RAW files supported by macOS.
+
+## Desktop shortcuts
+
+| Action | Windows | macOS |
+| --- | --- | --- |
+| Open a folder | `Ctrl+O` | `⌘O` |
+| Grid / single photo | `Alt+0` / `Alt+9` | `⌥0` / `⌥9` |
+| Rate / clear rating | `Ctrl+1–5` / `Ctrl+0` | `⌘1–5` / `⌘0` |
+| Undo / redo | `Ctrl+Z` / `Ctrl+Y` | `⌘Z` / `⌘⇧Z` |
+| Save edits / export | `Ctrl+S` / `Ctrl+E` | `⌘S` / `⌘E` |
+
+When moving your desktop library, keep `NefKon Edits`, `NefKon Versions`, `NefKon Metadata` and any `NKSC_PARAM` folders alongside the originals. Back up Android offline copies before uninstalling the app.
+
+## Development and licensing
+
+[Desktop](apps/desktop) · [Android](apps/android) · [Rust core](crates/core) · [Build and test](docs/DEVELOPMENT.md) · [Press kit](docs/PRESS.md)
+
+NefKon is independently developed and unaffiliated with Nikon. The project license is still undecided. [Third-party components](docs/OPEN_SOURCE.md) retain their respective licenses.

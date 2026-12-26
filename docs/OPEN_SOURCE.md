@@ -8,7 +8,7 @@
 
 ## 1. 工作区核心开源依赖
 
-完整的 270+ 传递依赖许可声明由 `scripts/windows/collect-notices.ps1` 自动汇总并随包附带于 `ThirdPartyNotices.txt`。以下为关键直接依赖：
+[收集脚本](../scripts/common/collect-notices.ps1)按目标平台读取 Cargo 元数据。Windows 发行包的 `ThirdPartyNotices.txt` 和 Android 包内的 `assets/ThirdPartyNotices.txt` 列出 Rust 依赖与许可文本。三端源码及 [Cargo.lock](../Cargo.lock) 可用于核对版本和重新构建。
 
 | 组件 | 作用 | 许可与工程注意事项 |
 | --- | --- | --- |
@@ -16,13 +16,13 @@
 | [image](https://github.com/image-rs/image) (`0.25`) | JPEG、TIFF、PNG 编解码与 ICC 读写 | 编码器嵌入 ICC 与色彩空间转换分离，当前导出管线按 sRGB 输出 |
 | [roxmltree](https://github.com/RazrFalcon/roxmltree) (`0.21`) | 基于 XML 命名空间解析 XMP 与内层 `NineEdits` | 支持按精确字节范围定位并替换已验证字段，保持其余原文不变 |
 | [RustCrypto / sha2](https://github.com/RustCrypto/hashes) (`0.10`) | 校验原片、旁文件未修改区与备份完整性 | 仅用于文件防误改与一致性校验 |
-| [egui / eframe](https://github.com/emilk/egui) (`0.33`) | 桌面窗口、界面控件与 `wgpu` 硬件绘制画布 | 画布纹理与缩放使用 GPU 绘制，核心显影算法目前运行在 CPU 上 |
+| [egui / eframe](https://github.com/emilk/egui) (`0.33`) | 桌面窗口、界面控件与 `wgpu` 硬件绘制画布 | 桌面使用 GPU 绘制，Apple 芯片还可通过 Metal 加速部分显影步骤 |
 
 ---
 
 ## 2. 外部生态与格式研究参考
 
-以下项目仅作为公开格式、测试思路与领域知识的外部对照（**未合并其源码或素材**；若未来计划引入任何外部依赖，均须先核查版本、许可与可复现测试）：
+下表记录格式研究和交叉验证时参考的工具。Android 的 Kotlin 与 Compose 版本见[工程配置](../apps/android/app/build.gradle.kts)，维护宣传图使用的工具见[媒体素材](PRESS.md)。
 
 | 项目 | 许可 | 参考价值与对照方式 |
 | --- | --- | --- |

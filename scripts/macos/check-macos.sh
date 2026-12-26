@@ -35,8 +35,10 @@ fi
 
 ./scripts/macos/package-macos.sh
 version=$(cargo pkgid --locked -p nefkon)
-arch=$(lipo -archs artifacts/NefKon.app/Contents/MacOS/NefKon)
-pkg="$PWD/artifacts/NefKon-${version##*@}-$arch.pkg"
+out="$PWD/artifacts/macos/local"
+arch=$(lipo -archs "$out/NefKon.app/Contents/MacOS/NefKon")
+base="$out/NefKon-${version##*@}-$arch"
+pkg="$base.pkg"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 # Query Installer without writing to /Applications, then launch the packaged copy.
@@ -49,7 +51,11 @@ app="$component/Payload/NefKon.app"
 [[ $(xmllint --xpath 'string(/pkg-info/upgrade-bundle/bundle/@id)' "$component/PackageInfo") == com.quentincrane.nefkon ]]
 [[ $(xmllint --xpath 'string(//options/@hostArchitectures)' "$work/expanded/Distribution") == "$arch" ]]
 diff -qr packaging/macos/resources "$work/expanded/Resources"
-diff -qr artifacts/NefKon.app "$app"
+diff -qr "$out/NefKon.app" "$app"
+ditto -x -k "$base.app.zip" "$work/archive"
+diff -qr "$work/archive/NefKon.app" "$app"
+codesign --verify --strict --verbose "$work/archive/NefKon.app"
+[[ $(plutil -extract CFBundleIconFile raw "$app/Contents/Info.plist") == NefKon.icns ]]
 icon="$app/Contents/Resources/NefKon.icns"
 cmp packaging/macos/NefKon.icns "$icon"
 iconutil -c iconset "$icon" -o "$work/NefKon.iconset"

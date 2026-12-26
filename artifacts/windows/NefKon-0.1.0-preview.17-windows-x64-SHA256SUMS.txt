@@ -1,0 +1,2 @@
+ae78b606519abe85f4a5698aa271a0ca50d6ea3a2955a8f0bde6cabf28094226  NefKon-0.1.0-preview.17-windows-x64-setup.exe
+0253bf6afb327eed64b7f00832d724aa2a8f7b4e25fd03e410c3c05c66328d0a  NefKon-0.1.0-preview.17-windows-x64-portable.zip

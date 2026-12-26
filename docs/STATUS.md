@@ -2,10 +2,9 @@
 
 [返回首页](../README.md) · [预览版说明](PREVIEW.md) · [开发路线图](PLAN.md) · [60 项验收表](PARITY_MATRIX.csv)
 
-本页汇总截至 **`0.1.0-preview.17`** 的模块交付现状、自动化验证覆盖与正式版关键缺口。
+[Windows](windows/README.md) 和 [macOS](macos/README.md) 提供 0.1.0-preview.17，[Android](../apps/android/README.md) 提供 1.0.2。三端共用 Rust 核心，版本号独立。
 
-> **当前发布判定**：**Windows x64 预览版可用；正式版（1.0）未通过。**
-> 已具备“边调边筛”高速审片与常规 RAW / JPEG / TIFF 无损修图、多图对比、元数据及批量交付的完整独立能力；但面向 1.0 正式版的全机型支持、原厂色彩逐像素一致与全参数双向同步尚未达成。
+以下统计记录 Windows 桌面端对 NX Studio 1.11.0 的兼容性。当前重点是扩展机型覆盖、对照显影色彩和验证旁文件双向同步。
 
 ---
 

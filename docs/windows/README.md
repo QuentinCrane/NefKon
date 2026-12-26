@@ -2,7 +2,7 @@
 
 [返回首页](../../README.md) · [上手指南](../GUIDE.md) · [预览版说明](../PREVIEW.md)
 
-NefKon 当前面向 **Windows x64** 提供安装版与便携版两种本地预览构建。程序完全独立运行，**无需安装 NX Studio 或任何尼康组件**。
+从[项目首页](../../README.md#下载)下载 Windows x64 预览版。安装版适合日常使用，便携版附带命令行工具和离线文档。两种版本都可以独立运行。
 
 ---
 
@@ -14,7 +14,7 @@ NefKon 当前面向 **Windows x64** 提供安装版与便携版两种本地预�
 | `-portable.zip` | 移动试用 / U 盘携带 | 解压即用，包含主程序 `nefkon.exe`、命令行工具 `nefkon-lab.exe` 与全套离线文档 |
 | `-SHA256SUMS.txt` | 完整性校验 | 记录同批次安装包与便携包的 SHA-256 哈希值 |
 
-> **安全提示**：预览版尚未进行 Authenticode 代码签名。请仅运行来源可信且通过哈希校验的文件，切勿为了运行预览程序而关闭 Windows 安全防护。
+Windows 预览版未签名，请在运行前核对下载文件的 SHA-256。
 
 ### 校验安装包完整性
 
@@ -83,10 +83,10 @@ Preview 17 基于主工作区，未合并主题实验分支的自定义壁纸、
 ```
 
 打包流程说明：
-- 默认产物输出到 `artifacts\windows`；若目录中已有同名文件，脚本会拒绝覆盖，可通过 `-OutputDirectory` 指定新路径。
+- 本地构建输出到 `artifacts\windows\local`，与仓库中的下载包分开存放；若目录中已有同名文件，脚本会拒绝覆盖，可通过 `-OutputDirectory` 指定新路径。
 - 脚本会以 `--locked` 编译 release 版本，核对两个程序的 x64 架构，汇总第三方声明，检查便携版的文件清单、哈希和文档链接。安装程序编译完成后，安装版、便携版与 `SHA256SUMS.txt` 才会写入输出目录。
 - 应用图标使用仓库内的 `packaging/windows/nefkon.ico` 与 `assets/icons/nefkon.png`，与 macOS 共享 `assets/icons/nefkon.svg` 源文件，无需在构建时重新生成。若维护者需更新图标，可安装 Node.js 与 librsvg（`rsvg-convert`），运行 `scripts\windows\make-icon.ps1`；macOS 上执行 `node scripts/common/make-icons.mjs` 可同时更新 ICNS。
-- 打包脚本调用系统 .NET Framework 的 64 位 C# 编译器，将 WPF 界面、雪山背景和 NSIS 安装程序封装进一个 EXE。安装过程无需联网。
+- 打包脚本调用系统 .NET Framework 的 64 位 C# 编译器，将 WPF 界面、调色对比图、共享图标和 NSIS 安装程序封装进一个 EXE。安装过程无需联网。
 
 ### 独立复测打包产物
 
@@ -94,7 +94,7 @@ Preview 17 基于主工作区，未合并主题实验分支的自定义壁纸、
 
 ```powershell
 .\scripts\windows\check-portable.ps1 `
-  -Archive (Get-Item .\artifacts\windows\NefKon-0.1.0-preview.17-windows-x64-portable.zip).FullName `
+  -Archive (Get-Item .\artifacts\windows\local\NefKon-0.1.0-preview.17-windows-x64-portable.zip).FullName `
   -CompareBuild .\target\release
 ```
 
@@ -102,7 +102,7 @@ Preview 17 基于主工作区，未合并主题实验分支的自定义壁纸、
 
 ```powershell
 .\scripts\check-windows.ps1 `
-  -Setup (Get-Item .\artifacts\windows\NefKon-0.1.0-preview.17-windows-x64-setup.exe).FullName
+  -Setup (Get-Item .\artifacts\windows\local\NefKon-0.1.0-preview.17-windows-x64-setup.exe).FullName
 ```
 
 > **再分发提示**：公开分发二进制包前，仍需人工复核第三方组件许可（尤其是 LGPL-2.1 的 `rawler` 重新链接与源码提供要求）、字体授权及正式版验收条件。

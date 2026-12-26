@@ -2,24 +2,21 @@
 
 [返回首页](../../README.md) · [显影引擎](../ENGINE_PROVIDER.md) · [机型记录](../CAMERAS.md)
 
-本分支基于 0.1.0-preview.17。已在 Apple M4、16 GB 内存、macOS 27.3 上构建并运行。Windows 版的机型记录可用于选择测试样片，macOS 版的实机验证范围见下文。
+在 Mac 上浏览存储卡、并排比较连拍、调整 RAW 并批量导出。桌面端共用 Rust 显影核心，Apple 芯片机型还可以用 Metal 加速预览。
 
 ## 安装与升级
 
-当前 `MacOS` 分支随源码提供两份已构建的 Apple Silicon ARM64 开发版（0.1.0-preview.17）：
+**Apple Silicon · 0.1.0-preview.17**　安装包要求 macOS 11.0 或更高版本。选择一种安装方式，在 GitHub 文件页点「Download raw file」下载。
 
 | 下载 | 使用方式 | SHA-256 |
 | --- | --- | --- |
-| [PKG 安装包](../../artifacts/NefKon-0.1.0-preview.17-arm64.pkg) | 双击安装 | `5bf0ca456df601a75b33b84bb361e57c955b096f11f45ec3e0bf90e597c2866b` |
-| [APP ZIP 便携版](../../artifacts/NefKon-0.1.0-preview.17-arm64.app.zip) | 使用访达解压后打开 `NefKon.app` | `83336704db09e51adfaaa41a4518cf18a0553319e8244a83f3929e30bf8b3004` |
+| [PKG 安装包](../../artifacts/macos/NefKon-0.1.0-preview.17-arm64.pkg) | 双击并按提示授权，安装到「应用程序」 | `5bf0ca456df601a75b33b84bb361e57c955b096f11f45ec3e0bf90e597c2866b` |
+| [APP ZIP 便携版](../../artifacts/macos/NefKon-0.1.0-preview.17-arm64.app.zip) | 在访达里解压，打开 `NefKon.app` | `83336704db09e51adfaaa41a4518cf18a0553319e8244a83f3929e30bf8b3004` |
 
-打开 GitHub 文件页面后可选择下载原始文件。ZIP 保留完整的应用包目录和可执行权限。本次分发使用临时签名，未完成 Developer ID 正式签名及 Apple 公证；其他 Mac 上可能受到系统安全检查限制。
+两种格式包含同一份应用。预览版使用本地临时签名，PKG 未签名，尚未通过 Apple 公证。macOS 可能限制打开下载的副本。
 
-在 Apple 芯片 Mac 上，双击 `artifacts/NefKon-0.1.0-preview.17-arm64.pkg`，按系统安装器提示完成管理员授权。安装完成后，从访达的“应用程序”打开 NefKon。安装器提供简体中文和英文引导。
-
-- **升级**：保存编辑并退出 NefKon，再运行新版本的安装包。安装目标固定为 `/Applications/NefKon.app`，不会替换其他目录下的开发副本。安装包只包含应用，不含照片、个人设置和安装脚本。
-- **卸载**：退出后将“应用程序”中的 NefKon 移到废纸篓。个人配置和照片旁的调整记录保留。
-- **本机开发包**：默认应用使用临时签名，安装包未签名、未公证。通过网络传输到其他 Mac 后，系统可能阻止打开。对外发布请使用下方正式签名流程。
+- **升级**前保存编辑并退出 NefKon。安装器只更新 `/Applications/NefKon.app`。便携版可直接替换原来的应用。
+- **卸载**时退出并将应用移到废纸篓。个人配置与照片旁的调整记录会保留。
 
 ## 构建与启动
 
@@ -27,14 +24,14 @@
 
 ```sh
 ./scripts/package-macos.sh
-open artifacts/NefKon.app
+open artifacts/macos/local/NefKon.app
 ```
 
-脚本同时生成可直接运行的应用和 `artifacts/NefKon-<版本>-<架构>.pkg`。使用实际可执行文件的架构和最低系统版本生成安装条件。相同版本与架构再次打包会替换原文件。除上方明确随 `MacOS` 分支提供的两份开发版快照外，其他构建产物仍不进 Git。重新打包同版本后不要误提交覆盖已发布快照。
+本机构建写入 `artifacts/macos/local/`，包含应用、`NefKon-<版本>-<架构>.pkg` 和 `NefKon-<版本>-<架构>.app.zip`。目录由 Git 忽略。重新打包会更新本机副本，保留上一级目录里的预览包。脚本从可执行文件读取处理器架构和最低系统版本。
 
-图标使用 `assets/icons/nefkon.svg` 作为统一源文件。macOS 安装包直接复制已随仓库提供的 `packaging/macos/NefKon.icns`（16–1024 像素，多分辨率，外留 10% 边距）；应用包启动时保留系统的原生图标，不再用单一 PNG 覆盖 Dock 图标。Windows 的 ICO、应用内品牌标识和安装器共享同一设计。只有维护者更改图标时才需要 Node.js 与 librsvg（`rsvg-convert`），在 Mac 上运行 `node scripts/common/make-icons.mjs` 重新生成全部导出文件，普通构建不需要这些工具。
+Dock 和访达使用 [NefKon.icns](../../packaging/macos/NefKon.icns)，包含 16 到 1024 像素的图标。维护者更改[三端共享的矢量原稿](../../assets/icons/nefkon.svg)后，可在装有 Node.js 和 librsvg 的 Mac 上运行 `node scripts/common/make-icons.mjs` 更新桌面图标。日常构建直接使用仓库里的图标文件。
 
-正式分发时，先在钥匙串中配置两张 Developer ID 证书和公证凭据。将下面三个值替换为本机证书名称与已有的 notarytool 配置名。设置公证配置后，脚本会把安装包提交给 Apple，等待结果并装订、验证公证票据。只设置两张证书时仅签名。
+正式分发时，先在钥匙串中配置两张 Developer ID 证书和公证凭据。将下面三个值替换为本机证书名称与已有的 notarytool 配置名。两张证书分别用于签署应用和安装包。配置公证凭据后，脚本会提交 PKG 给 Apple，等待结果并装订、验证 PKG 的公证票据。
 
 ```sh
 NEFKON_APP_IDENTITY='Developer ID Application: NAME (TEAMID)' \
@@ -46,7 +43,7 @@ NEFKON_NOTARY_PROFILE='nefkon-notary' \
 想用独立设置测试照片副本，可以从终端直接运行程序。将最后一个参数改为照片或目录路径。
 
 ```sh
-artifacts/NefKon.app/Contents/MacOS/NefKon \
+artifacts/macos/local/NefKon.app/Contents/MacOS/NefKon \
   --settings-dir "$(mktemp -d)" "$HOME/Pictures"
 ```
 
@@ -67,7 +64,7 @@ artifacts/NefKon.app/Contents/MacOS/NefKon \
 Core Image 影响本次会话后续的 RAW 预览、比较和导出。它提供经过系统显影的 16 位 sRGB 像素，随后应用 NefKon 调整。它与独立显影的初始色彩和高光表现可能不同。机内观感估算需要使用独立引擎。重启后想按同样方式查看配方，请再次选择 Core Image，或用以下命令启动。
 
 ```sh
-open -n artifacts/NefKon.app --args --engine=core-image "/path/to/photo.NEF"
+open -n artifacts/macos/local/NefKon.app --args --engine=core-image "/path/to/photo.NEF"
 ```
 
 ## Apple 芯片加速
@@ -81,12 +78,12 @@ open -n artifacts/NefKon.app --args --engine=core-image "/path/to/photo.NEF"
 - **细节调整**。锐化、降噪、清晰度及皮肤平滑所需的高斯滤波改为分块并行，保留边缘像素、计算顺序和中间舍入。每个工作线程只暂存当前图块的浮点值，省去两张全尺寸浮点中间图。
 - **顺序预读**。单图适窗使用独立引擎时，当前预览完成后按浏览方向提前准备一张 RAW。前台线程使用 macOS 的 `userInitiated` 优先级，预读使用 `utility`。切图时会比对文件身份、修改时间、大小、配方和纹理限制。预读结果只供适窗预览使用，跳过符号链接和标记为未下载的文件。
 
-预读会额外读取相邻照片，解码时也会暂时增加内存和 CPU 使用。使用慢速存储或需要省电时，可以用 `NEFKON_DISABLE_READ_AHEAD=1 artifacts/NefKon.app/Contents/MacOS/NefKon` 关闭。
+预读会额外读取相邻照片，解码时也会暂时增加内存和 CPU 使用。使用慢速存储或需要省电时，可以用 `NEFKON_DISABLE_READ_AHEAD=1 artifacts/macos/local/NefKon.app/Contents/MacOS/NefKon` 关闭。
 
 Metal 计算仅处理至少 262144 像素、长边不超过 2048 的适窗图。裁切、曲线、局部调整等操作及无法使用 Metal 的情况自动走原渲染流程。要对照 CPU 预览，可从终端执行以下命令。这个开关只影响 RAW 预览计算，界面仍可使用 Metal。
 
 ```sh
-NEFKON_DISABLE_METAL_PREVIEW=1 artifacts/NefKon.app/Contents/MacOS/NefKon "/path/to/photo.NEF"
+NEFKON_DISABLE_METAL_PREVIEW=1 artifacts/macos/local/NefKon.app/Contents/MacOS/NefKon "/path/to/photo.NEF"
 ```
 
 ## 性能与验证
@@ -95,7 +92,7 @@ NEFKON_DISABLE_METAL_PREVIEW=1 artifacts/NefKon.app/Contents/MacOS/NefKon "/path
 
 单图适窗调整时，应用最多缓存一张不超过 192 MiB 的已解码栅格图。曝光、色温和独立通道曲线等调整按原始色深查表，先调整再缩小。跨通道和空间处理继续走完整渲染。尺寸不变的单图可复用 Metal 纹理，固定参考图和对比图保留独立纹理。应用按设备能力申请最高 16384 像素的纹理边长。
 
-以下为上述 M4 的 release 构建实测，磁盘缓存未清空。曝光拖动从最后一次输入计时到预览提交给 egui，包含 Metal 计算和直方图统计，不含界面纹理上传和屏幕刷新。
+下表记录了 0.1.0-preview.17 在 Apple M4、16 GB 内存、macOS 27.3 上的 release 构建实测，磁盘缓存未清空。曝光拖动从最后一次输入计时到预览提交给 egui，包含 Metal 计算和直方图统计，不含界面纹理上传和屏幕刷新。
 
 | 测试 | 结果 |
 | --- | --- |
@@ -120,7 +117,7 @@ NEFKON_DISABLE_METAL_PREVIEW=1 artifacts/NefKon.app/Contents/MacOS/NefKon "/path
 
 ## 复测
 
-在有图形会话的 Mac 上运行 `./scripts/check-macos.sh`。脚本会执行格式和 Clippy 检查、工作区测试、合成 JPEG 基准、打包、安装选项与升级路径检查，并解包核对应用、本地化资源和十份多分辨率图标。图标回归通过 AppKit 比较访达与渲染首帧后的运行图标。截图测试直接启动解包后的应用并验证签名，不实际写入“应用程序”。arm64 上还会穷举测试 sRGB 表覆盖的 176,160,768 个浮点输入，对照高斯滤波结果，并在真实 GPU 上核对八种 EXIF 方向、显示取整边界和直方图。可选环境变量使用绝对路径，按需提供其中任意几项。
+在有图形会话的 Mac 上运行 `./scripts/check-macos.sh`。脚本会执行格式和 Clippy 检查、工作区测试、合成 JPEG 基准、打包、安装选项与升级路径检查，并解开 PKG 和 ZIP，核对两者包含的应用、签名、安装包本地化资源和十份多分辨率图标。图标回归通过 AppKit 比较访达与渲染首帧后的运行图标。截图测试直接启动解包后的应用并验证签名，不实际写入“应用程序”。arm64 上还会穷举测试 sRGB 表覆盖的 176,160,768 个浮点输入，对照高斯滤波结果，并在真实 GPU 上核对八种 EXIF 方向、显示取整边界和直方图。可选环境变量使用绝对路径，按需提供其中任意几项。
 
 ```sh
 NEFKON_BENCH_NEF="/path/to/Z30.NEF" \

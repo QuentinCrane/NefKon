@@ -2,6 +2,11 @@
 /samples/
 /target/
 /artifacts/*
+*.p12
+*.jks
+*.keystore
+release.properties
+signing.properties
 /research/
 /Skydive.md
 *.exe
@@ -41,6 +46,17 @@ NefKon Versions/
 
 .DS_Store
 
-# Published MacOS preview. Keep other build outputs and design experiments ignored.
-!/artifacts/NefKon-0.1.0-preview.17-arm64.app.zip
-!/artifacts/NefKon-0.1.0-preview.17-arm64.pkg
+# Curated downloads on main. Local builds and signing files stay ignored.
+!/artifacts/android/
+/artifacts/android/*
+!/artifacts/android/NefKon-1.0.2-android.apk
+!/artifacts/android/NefKon-1.0.2-android.apk.sha256
+!/artifacts/windows/
+/artifacts/windows/*
+!/artifacts/windows/NefKon-0.1.0-preview.17-windows-x64-setup.exe
+!/artifacts/windows/NefKon-0.1.0-preview.17-windows-x64-portable.zip
+!/artifacts/windows/NefKon-0.1.0-preview.17-windows-x64-SHA256SUMS.txt
+!/artifacts/macos/
+/artifacts/macos/*
+!/artifacts/macos/NefKon-0.1.0-preview.17-arm64.app.zip
+!/artifacts/macos/NefKon-0.1.0-preview.17-arm64.pkg

@@ -2,11 +2,12 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="安装 NefKon" Width="752" Height="528" WindowStartupLocation="CenterScreen"
         WindowStyle="None" ResizeMode="NoResize" AllowsTransparency="True" Background="Transparent"
-        FontFamily="Microsoft YaHei UI" FontSize="14" Foreground="#FAFCFB" UseLayoutRounding="True">
+        FontFamily="Microsoft YaHei UI" FontSize="14" Foreground="#FAFAFA" UseLayoutRounding="True">
   <Window.Resources>
+    <SolidColorBrush x:Key="Index" Color="#E7824A"/>
     <Style TargetType="Button">
       <Setter Property="Background" Value="Transparent"/>
-      <Setter Property="Foreground" Value="#F4F8F7"/>
+      <Setter Property="Foreground" Value="#F5F5F5"/>
       <Setter Property="Cursor" Value="Hand"/>
       <Setter Property="Template">
         <Setter.Value>
@@ -30,7 +31,7 @@
       </Setter>
     </Style>
     <Style TargetType="Path">
-      <Setter Property="Stroke" Value="#D4E1DF"/>
+      <Setter Property="Stroke" Value="#DADCE1"/>
       <Setter Property="StrokeThickness" Value="1.5"/>
       <Setter Property="StrokeLineJoin" Value="Round"/>
       <Setter Property="StrokeStartLineCap" Value="Round"/>
@@ -40,33 +41,19 @@
   </Window.Resources>
   <Viewbox StretchDirection="DownOnly">
     <Grid Width="752" Height="528">
-      <Border Margin="16" CornerRadius="19" Background="#101B1D">
+      <Border Margin="16" CornerRadius="19" Background="#191A1D">
         <Border.Effect><DropShadowEffect BlurRadius="24" ShadowDepth="4" Opacity=".42"/></Border.Effect>
       </Border>
       <Grid Margin="16">
         <Grid.Clip><RectangleGeometry Rect="0,0,720,496" RadiusX="18" RadiusY="18"/></Grid.Clip>
-        <Grid x:Name="Header" VerticalAlignment="Top" Height="300">
-          <Image x:Name="Mountain" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
-          <Rectangle>
-            <Rectangle.Fill>
-              <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-                <GradientStop Color="#00101B1D" Offset=".44"/>
-                <GradientStop Color="#65101B1D" Offset=".74"/>
-                <GradientStop Color="#101B1D" Offset="1"/>
-              </LinearGradientBrush>
-            </Rectangle.Fill>
-          </Rectangle>
-          <StackPanel Orientation="Horizontal" Margin="35,29,0,0" VerticalAlignment="Top">
-            <Image x:Name="Mark" Width="36" Height="36" RenderOptions.BitmapScalingMode="HighQuality"/>
-            <TextBlock x:Name="Version" VerticalAlignment="Center" FontFamily="Segoe UI Semibold" FontSize="13"
-                       Foreground="#D8E5DF" Margin="12,0,0,0"/>
-          </StackPanel>
-          <StackPanel VerticalAlignment="Top" Margin="36,99,0,0">
-            <TextBlock Text="NefKon" FontFamily="Segoe UI" FontWeight="Bold" FontSize="61" Margin="-3,0,0,0"/>
-            <TextBlock Text="RAW 影像工作区" FontSize="18" Foreground="#E1EBE9" Margin="2,3,0,0"/>
-          </StackPanel>
+        <Grid x:Name="Header" VerticalAlignment="Top" Height="246" ClipToBounds="True">
+          <Image x:Name="Grade" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"
+                 AutomationProperties.Name="NefKon · RAW 选片与无损修图"/>
+          <Border Background="#990D1218" CornerRadius="8" Margin="0,12,13,0" Width="72" Height="34"
+                  VerticalAlignment="Top" HorizontalAlignment="Right"/>
         </Grid>
-        <StackPanel Orientation="Horizontal" VerticalAlignment="Top" HorizontalAlignment="Right" Margin="0,16,17,0">
+        <Border VerticalAlignment="Top" Margin="0,245,0,0" Height="1" Background="#1AFFFFFF"/>
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Top" HorizontalAlignment="Right" Margin="0,12,13,0">
           <Button x:Name="Minimize" Width="36" Height="34" AutomationProperties.Name="最小化">
             <Path Data="M 1,7 H 13" Stroke="White"/>
           </Button>
@@ -77,13 +64,13 @@
         <Grid Margin="38,273,38,31">
           <StackPanel x:Name="Destination">
             <TextBlock Text="安装位置" FontWeight="SemiBold" FontSize="16" Margin="0,0,0,12"/>
-            <Border Background="#19282B" BorderBrush="#394B4D" BorderThickness="1" CornerRadius="10" Height="52">
+            <Border Background="#242529" BorderBrush="#414348" BorderThickness="1" CornerRadius="10" Height="52">
               <DockPanel Margin="16,0,6,0">
-                <Path DockPanel.Dock="Left" Data="M 1,4 Q 1,2 3,2 H 8 L 11,5 H 19 Q 21,5 21,7 V 16 Q 21,18 19,18 H 3 Q 1,18 1,16 Z M 1,8 H 21" Stroke="#A7BCB9"/>
-                <Button x:Name="Browse" DockPanel.Dock="Right" Content="更改" FontSize="14" Width="68" Height="38" Foreground="#F6DC64"/>
+                <Path DockPanel.Dock="Left" Data="M 1,4 Q 1,2 3,2 H 8 L 11,5 H 19 Q 21,5 21,7 V 16 Q 21,18 19,18 H 3 Q 1,18 1,16 Z M 1,8 H 21" Stroke="#B5B7BD"/>
+                <Button x:Name="Browse" DockPanel.Dock="Right" Content="更改" FontSize="14" Width="68" Height="38" Foreground="#FFAC7D"/>
                 <TextBox x:Name="Folder" FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="15" Margin="13,0,6,0"
                          AutomationProperties.Name="安装位置" Background="Transparent" BorderThickness="0"
-                         Foreground="#E6F0EE" CaretBrush="#FFE249" SelectionBrush="#697F84"
+                         Foreground="#ECEEF0" CaretBrush="{StaticResource Index}" SelectionBrush="#777A83"
                          VerticalContentAlignment="Center" MaxLength="220"/>
               </DockPanel>
             </Border>
@@ -91,38 +78,39 @@
           </StackPanel>
           <StackPanel x:Name="Status" Visibility="Collapsed" Margin="0,23,0,0">
             <StackPanel Orientation="Horizontal">
-              <Path x:Name="Check" Visibility="Collapsed" Margin="0,0,13,0" Stroke="#FFE450" StrokeThickness="2.2"
+              <Path x:Name="Check" Visibility="Collapsed" Margin="0,0,13,0" Stroke="{StaticResource Index}" StrokeThickness="2.2"
                     Data="M 13,1 A 12,12 0 1 1 12.99,1 M 7,13 L 11,17 L 19,9"/>
               <TextBlock x:Name="Heading" FontWeight="SemiBold" FontSize="22"/>
             </StackPanel>
             <Grid x:Name="Track" Height="5" Margin="0,26,0,0" ClipToBounds="True">
-              <Border Background="#2E4143" CornerRadius="2.5"/>
-              <Border Width="196" HorizontalAlignment="Left" CornerRadius="2.5" Background="#FFE354">
+              <Border Background="#393B3F" CornerRadius="2.5"/>
+              <Border Width="196" HorizontalAlignment="Left" CornerRadius="2.5" Background="{StaticResource Index}">
                 <Border.RenderTransform><TranslateTransform x:Name="Sweep" X="-196"/></Border.RenderTransform>
               </Border>
             </Grid>
           </StackPanel>
           <Grid Height="48" VerticalAlignment="Bottom">
             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-              <Path Data="M 0,1 L 8,0 V 8 H 0 Z M 10,0 L 19,-1 V 8 H 10 Z M 0,10 H 8 V 18 L 0,17 Z M 10,10 H 19 V 19 L 10,18 Z" StrokeThickness="0" Fill="#91AAA7"/>
-              <TextBlock Text="Windows x64" FontFamily="Segoe UI" FontSize="14" Margin="10,0,0,0" Foreground="#ACC1BF"/>
-              <TextBlock x:Name="Size" FontFamily="Segoe UI" FontSize="14" Foreground="#ACC1BF" VerticalAlignment="Center"/>
+              <Path Data="M 0,1 L 8,0 V 8 H 0 Z M 10,0 L 19,-1 V 8 H 10 Z M 0,10 H 8 V 18 L 0,17 Z M 10,10 H 19 V 19 L 10,18 Z" StrokeThickness="0" Fill="#A7A9AE"/>
+              <TextBlock Text="Windows x64" FontFamily="Segoe UI" FontSize="14" Margin="10,0,0,0" Foreground="#BCBEC4"/>
+              <TextBlock x:Name="Version" FontFamily="Segoe UI" FontSize="14" Margin="15,0,0,0" Foreground="#BCBEC4"/>
+              <TextBlock x:Name="Size" FontFamily="Segoe UI" FontSize="14" Foreground="#BCBEC4" VerticalAlignment="Center"/>
             </StackPanel>
-            <Button x:Name="Primary" AutomationProperties.Name="{Binding Text, ElementName=ActionText}" HorizontalAlignment="Right" Height="48" Width="183" IsDefault="True" FontSize="16" FontWeight="SemiBold" Foreground="#122020">
+            <Button x:Name="Primary" AutomationProperties.Name="{Binding Text, ElementName=ActionText}" HorizontalAlignment="Right" Height="48" Width="183" IsDefault="True" FontSize="16" FontWeight="SemiBold" Foreground="#171719">
               <Button.Template>
                 <ControlTemplate TargetType="Button">
-                  <Border x:Name="Action" Background="#FFE355" CornerRadius="11">
+                  <Border x:Name="Action" Background="{StaticResource Index}" CornerRadius="11">
                     <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                   </Border>
                   <ControlTemplate.Triggers>
-                    <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Action" Property="Background" Value="#FFEB86"/></Trigger>
+                    <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Action" Property="Background" Value="#F49761"/></Trigger>
                     <Trigger Property="IsPressed" Value="True"><Setter TargetName="Action" Property="Opacity" Value=".8"/></Trigger>
                   </ControlTemplate.Triggers>
                 </ControlTemplate>
               </Button.Template>
               <StackPanel Orientation="Horizontal">
                 <TextBlock x:Name="ActionText" Text="安装 NefKon"/>
-                <Path Data="M 1,8 H 17 M 10,1 L 17,8 L 10,15" Stroke="#122020" StrokeThickness="1.8" Margin="18,0,0,0"/>
+                <Path Data="M 1,8 H 17 M 10,1 L 17,8 L 10,15" Stroke="#171719" StrokeThickness="1.8" Margin="18,0,0,0"/>
               </StackPanel>
             </Button>
           </Grid>

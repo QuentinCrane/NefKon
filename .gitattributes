@@ -5,6 +5,15 @@
 Cargo.lock text eol=lf
 *.png binary
 *.ico binary
+*.icns binary
+*.pkg binary
+*.apk binary
+*.exe binary
+*.jar binary
+gradlew text eol=lf
+*.sha256 text eol=lf
+*-SHA256SUMS.txt text eol=lf
+*.zip binary
 *.bmp binary
 *.nsi text eol=crlf
 *.ps1 text eol=crlf

@@ -1,6 +1,6 @@
 #Requires -Version 7.2
 [CmdletBinding()]
-param([string]$MakeNSIS='makensis.exe',[string]$OutputDirectory=(Join-Path $PSScriptRoot '..\..\artifacts\windows'))
+param([string]$MakeNSIS='makensis.exe',[string]$OutputDirectory=(Join-Path $PSScriptRoot '..\..\artifacts\windows\local'))
 $ErrorActionPreference='Stop'
 $repo=Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $compiler=(Get-Command $MakeNSIS -CommandType Application).Source

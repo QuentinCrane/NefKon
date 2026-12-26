@@ -72,12 +72,17 @@ pub fn is_raw(path: &Path) -> bool {
 /// Gallery only: many NEFs have a tiny uncompressed RGB image in IFD0.
 /// Never use this for editing, inspection at 100%, or export.
 fn small_raw_thumbnail(path: &Path) -> Result<DynamicImage> {
+    small_raw_thumbnail_from(std::io::BufReader::new(std::fs::File::open(path)?))
+}
+
+/// Decode IFD0 directly from a seekable card reader without mapping the original.
+pub fn small_raw_thumbnail_from(input: impl std::io::Read + std::io::Seek) -> Result<DynamicImage> {
     use tiff::{
         ColorType,
         decoder::{Decoder, DecodingResult},
         tags::Tag,
     };
-    let mut d = Decoder::new(std::io::BufReader::new(std::fs::File::open(path)?))?;
+    let mut d = Decoder::new(input)?;
     let (w, h) = d.dimensions()?;
     if !(96..=512).contains(&w)
         || !(64..=512).contains(&h)
@@ -108,6 +113,57 @@ fn small_raw_thumbnail(path: &Path) -> Result<DynamicImage> {
     }
     let mut img = DynamicImage::ImageRgb8(rgb);
     img.apply_orientation(orientation);
+    Ok(img)
+}
+
+/// Select the small or large embedded JPEG without reading the sensor strip.
+pub fn embedded_preview(
+    mut input: impl std::io::Read + std::io::Seek,
+    large: bool,
+) -> Result<DynamicImage> {
+    use rawler::{
+        formats::tiff::{GenericTiffReader, reader::TiffReader},
+        tags::{ExifTag, TiffCommonTag},
+    };
+    let tiff = GenericTiffReader::new(&mut input, 0, 0, None, &[])?;
+    let orientation = tiff
+        .root_ifd()
+        .get_entry(TiffCommonTag::Orientation)
+        .and_then(|v| v.get_u32(0).ok().flatten())
+        .and_then(|v| image::metadata::Orientation::from_exif(v as u8));
+    let mut streams = tiff
+        .find_ifds_with_filter(|i| i.get_new_sub_file_type() == Some(1))
+        .into_iter()
+        .filter_map(|i| {
+            let entry = |tag| i.get_entry(tag)?.get_u32(0).ok().flatten();
+            Some((
+                entry(ExifTag::JPEGInterchangeFormatLength)?,
+                entry(ExifTag::JPEGInterchangeFormat)?,
+            ))
+        })
+        .filter(|(len, _)| (1..=32 * 1024 * 1024).contains(len))
+        .collect::<Vec<_>>();
+    streams.sort_unstable();
+    let &(len, offset) = if large {
+        streams.last()
+    } else {
+        streams.first()
+    }
+    .ok_or("no JPEG preview")?;
+    input.seek(std::io::SeekFrom::Start(offset.into()))?;
+    let mut bytes = vec![0; len as usize];
+    input.read_exact(&mut bytes)?;
+    let mut reader =
+        ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(12000);
+    limits.max_image_height = Some(12000);
+    limits.max_alloc = Some(192 * 1024 * 1024);
+    reader.limits(limits);
+    let mut img = reader.decode()?;
+    if let Some(transform) = orientation {
+        img.apply_orientation(transform);
+    }
     Ok(img)
 }
 

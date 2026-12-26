@@ -1,6 +1,6 @@
 # 构建、调试与测试指南
 
-[返回首页](../README.md) · [macOS 构建和安装](macos/README.md) · [Windows 打包](windows/README.md) · [兼容性验收](PARITY.md) · [项目进度](STATUS.md)
+[返回首页](../README.md) · [macOS 构建和安装](macos/README.md) · [Windows 打包](windows/README.md) · [Android 构建](../apps/android/README.md) · [兼容性验收](PARITY.md) · [项目进度](STATUS.md)
 
 本文档面向参与构建、调试与回归测试的开发者，说明本地开发环境、Cargo 工作区结构、`nefkon-lab` 命令行工具以及各模块的自动化验证入口。
 
@@ -27,15 +27,19 @@ cargo build --workspace --release --locked
 | 目录 | Crate / 职责 |
 | --- | --- |
 | [apps/desktop](../apps/desktop) | `nefkon` 桌面应用：三套界面外观、目录浏览器、连拍工作台、多图比较、选中状态、预览代次调度与后台导出 |
+| [apps/android](../apps/android) | Android 手机和平板界面、目录授权、离线副本与导出队列 |
+| [crates/android-bridge](../crates/android-bridge) | `nefkon-android` 负责 JNI、文件描述符读取和显示像素传递 |
 | [crates/core](../crates/core) | `nefkon-core` 与 `nefkon-lab`：RAW/RGB 解码、独立显影管线、目录配对、本地配方与版本、XMP/EXIF 元数据、导入、PDF 排版与图像编码 |
 | [crates/desktop](../crates/desktop) | `nefkon-desktop`：Windows 和 macOS 系统接口，负责窗口、音频、打印等桌面功能 |
 | [crates/apple](../crates/apple) | Apple 芯片专用的 Metal 和 NEON 加速 |
 | [assets/icons](../assets/icons) | 桌面应用与各平台打包流程共用的图标 |
 | [packaging/macos](../packaging/macos) | 应用元数据、安装配置和中英文引导 |
 | [packaging/windows](../packaging/windows) | Windows ICO、NSIS 安装向导脚本与离线上手说明 |
-| [scripts](../scripts/) | 根目录保留桌面打包和检查入口。实现按 `macos/`、`windows/` 和 `common/` 分组 |
+| [scripts](../scripts/) | 根目录保留桌面打包和检查入口。实现按 `macos/`、`windows/`、`android/` 和 `common/` 分组 |
 
-Windows 与 macOS 共用一个桌面应用和 Rust 核心。构建时由 Cargo 按目标系统和处理器选择依赖。[Android 平板方案](android/ANDROID_TABLET.md)规划在 `apps/android/` 放置原生界面，通过 `crates/android-bridge/` 访问核心。这两个模块尚未创建。
+Windows 和 macOS 共用桌面工程，Android 使用 Kotlin 和 Compose。三端从同一份 `Cargo.lock` 构建 Rust 核心。Android 构建会从 Gradle 调用 NDK，运行 `pwsh -File scripts/android/package.ps1` 可生成签名 APK。
+
+`artifacts/<平台>/` 存放首页提供的安装包。本地打包默认输出到对应平台的 `local/` 子目录，日常编译不会覆盖已发布文件。更新品牌资源见[媒体素材](PRESS.md)。
 
 ---
 

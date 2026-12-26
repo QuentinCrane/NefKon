@@ -24,11 +24,12 @@ foreach($file in Get-ChildItem -LiteralPath $docs -Recurse -File){
 $web='https://github.com/QuentinCrane/NefKon'
 foreach($page in Get-ChildItem -LiteralPath $dest -Recurse -File -Filter '*.md'){
  $body=Get-Content -LiteralPath $page.FullName -Raw
- $body=$body -replace '\]\((?:\.\./)*(scripts|crates|apps|assets|packaging)/', ("]($web/tree/main/" + '$1/')
+ $body=$body -replace '\]\((?:\.\./)*(Cargo\.lock|Cargo\.toml)\)', ("]($web/blob/main/" + '$1)')
+ $body=$body -replace '\]\((?:\.\./)*(scripts|crates|apps|assets|packaging|artifacts)/', ("]($web/tree/main/" + '$1/')
  Set-Content -LiteralPath $page.FullName -Value $body -NoNewline -Encoding utf8
 }
 Get-Content -Raw -Encoding utf8 -LiteralPath (Join-Path $repo 'packaging\windows\QuickStart.txt') | Set-Content -Encoding utf8BOM -LiteralPath (Join-Path $dest 'QuickStart.txt')
-& "$PSScriptRoot\collect-notices.ps1" -Output (Join-Path $dest 'ThirdPartyNotices.txt')
+& "$PSScriptRoot\..\common\collect-notices.ps1" -Output (Join-Path $dest 'ThirdPartyNotices.txt')
 Get-ChildItem -LiteralPath $dest -File -Recurse | ForEach-Object {
  [pscustomobject]@{name=$_.FullName.Substring($dest.FullName.Length+1); bytes=$_.Length; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dest 'checksums.json') -Encoding utf8

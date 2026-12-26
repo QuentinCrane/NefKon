@@ -145,9 +145,9 @@ internal static class Setup
             window = (Window)XamlReader.Load(xaml);
         window.Width = Math.Min(window.Width, SystemParameters.WorkArea.Width);
         window.Height = Math.Min(window.Height, SystemParameters.WorkArea.Height);
-        window.Icon = Find<Image>("Mark").Source = Picture("mark");
-        Find<Image>("Mountain").Source = Picture("summit");
-        Find<TextBlock>("Version").Text = "PREVIEW  " + Self.GetName().Version.Revision;
+        window.Icon = Picture("mark");
+        Find<Image>("Grade").Source = Picture("grade");
+        Find<TextBlock>("Version").Text = "Preview " + Self.GetName().Version.Revision;
         Find<TextBlock>("Size").Text = "    ·    " + ((SetupInfo.KiB + 1023) / 1024) + " MB";
         updating = upgrade;
         var folder = Find<TextBox>("Folder");

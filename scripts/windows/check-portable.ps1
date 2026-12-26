@@ -13,7 +13,7 @@ foreach($entry in $records){
  if(!$entry.name -or $index.ContainsKey($entry.name)){throw "Invalid or repeated name: $($entry.name)"}
  $index[$entry.name]=$entry
 }
-foreach($name in 'nefkon.exe','nefkon-lab.exe','QuickStart.txt','README.md','ThirdPartyNotices.txt','docs\media\cover.png','docs\media\compare.png','docs\media\workspace.png'){
+foreach($name in 'nefkon.exe','nefkon-lab.exe','QuickStart.txt','README.md','ThirdPartyNotices.txt','docs\media\cover.png','docs\media\compare.png','docs\media\workspace.png','docs\media\android.png','docs\media\phone.png'){
  if(!$index.ContainsKey($name)){throw "Missing required file: $name"}
 }
 $links=0

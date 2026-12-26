@@ -10,8 +10,10 @@ version=$(cargo pkgid --locked -p nefkon)
 version=${version##*@}
 cargo build --release --locked -p nefkon --target-dir target
 
-mkdir -p artifacts
-stage=$(mktemp -d "$PWD/artifacts/.macos.XXXXXX")
+# Never overwrite the two published files in artifacts/macos.
+out="$PWD/artifacts/macos/local"
+mkdir -p "$out"
+stage=$(mktemp -d "$out/.macos.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 app="$stage/root/NefKon.app"
 contents="$app/Contents"
@@ -61,10 +63,13 @@ if [[ -n "${NEFKON_INSTALLER_IDENTITY:-}" ]]; then
 else
     echo "Local build only. Installer package is unsigned and unnotarized."
 fi
-if [[ -e artifacts/NefKon.app ]]; then
-    mv artifacts/NefKon.app "$stage/previous.app"
+zip="NefKon-$version-$arch.app.zip"
+ditto -c -k --keepParent "$app" "$stage/$zip"
+mv -f "$stage/$pkg" "$stage/$zip" "$out/"
+if [[ -e "$out/NefKon.app" ]]; then
+    mv "$out/NefKon.app" "$stage/previous.app"
 fi
-mv "$app" artifacts/
-mv -f "$stage/$pkg" artifacts/
-echo "Built $PWD/artifacts/NefKon.app ($version)"
-echo "Installer: $PWD/artifacts/$pkg"
+mv "$app" "$out/"
+echo "Built $out/NefKon.app ($version)"
+echo "Installer: $out/$pkg"
+echo "App archive: $out/$zip"
