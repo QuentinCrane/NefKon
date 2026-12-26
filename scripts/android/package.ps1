@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param()
 $ErrorActionPreference='Stop'
-Push-Location $PSScriptRoot
+$project=Join-Path $PSScriptRoot '../../apps/android'
+Push-Location $project
 try {
     $bt=Join-Path $env:ANDROID_HOME 'build-tools/36.0.0'
     $reader=Join-Path $env:ANDROID_HOME 'ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-readelf.exe'
@@ -30,7 +31,7 @@ try {
         foreach ($entry in $zip.Entries) {
             if ($entry.FullName -match '\.(p12|jks|keystore|nef|nrw)$|release\.properties|DSC_[0-9]+\.jpg'){throw 'Private file in package'}
             if ($entry.FullName -notmatch '\.so$'){continue}
-            $check=Join-Path $PSScriptRoot 'app/build/check-elf.so'
+            $check=Join-Path $project 'app/build/check-elf.so'
             [IO.Compression.ZipFileExtensions]::ExtractToFile($entry,$check,$true)
             $loads=(& $reader -lW $check) -match '^\s*LOAD\s'
             if ($LASTEXITCODE -or !$loads) {throw 'Cannot inspect native library'}
@@ -39,7 +40,7 @@ try {
             }
         }
     } finally { $zip.Dispose() }
-    $out=New-Item -ItemType Directory -Force '../artifacts/android'
+    $out=New-Item -ItemType Directory -Force '../../artifacts/android'
     $name="NefKon-$($item.versionName)-android.apk"
     $dest=Join-Path $out.FullName $name
     Copy-Item -LiteralPath $apk -Destination $dest

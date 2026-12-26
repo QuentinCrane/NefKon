@@ -1,10 +1,10 @@
-param([string]$OutputDirectory = "$PSScriptRoot/app/build/generated/jniLibs")
+param([string]$OutputDirectory = "$PSScriptRoot/../../apps/android/app/build/generated/jniLibs")
 $ErrorActionPreference = 'Stop'
 $bin = Join-Path $env:ANDROID_HOME 'ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin'
 $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "$bin/aarch64-linux-android30-clang.cmd"
 $env:CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER = "$bin/x86_64-linux-android30-clang.cmd"
-$target = Join-Path $PSScriptRoot '../target'
-Push-Location "$PSScriptRoot/.."
+$target = Join-Path $PSScriptRoot '../../target'
+Push-Location "$PSScriptRoot/../.."
 try {
     cargo build --locked --release --target-dir $target -p nefkon-android --target aarch64-linux-android --target x86_64-linux-android
     if ($LASTEXITCODE) { throw 'Android native build failed' }

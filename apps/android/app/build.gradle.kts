@@ -10,17 +10,17 @@ val credentials = file(System.getenv("NEFKON_SIGNING_PROPERTIES")
 val jniOutput = layout.buildDirectory.dir("generated/jniLibs")
 val nativeBuild = tasks.register<Exec>("buildNative") {
     workingDir(rootDir)
-    commandLine("pwsh", "-NoProfile", "-File", "build-native.ps1", jniOutput.get().asFile)
-    inputs.files(rootProject.file("../Cargo.lock"), rootProject.file("../Cargo.toml"),
-        rootProject.file("build-native.ps1"), rootProject.file("../crates/core"),
-        rootProject.file("../crates/android-bridge"))
+    commandLine("pwsh", "-NoProfile", "-File", "../../scripts/android/build-native.ps1", jniOutput.get().asFile)
+    inputs.files(rootProject.file("../../Cargo.lock"), rootProject.file("../../Cargo.toml"),
+        rootProject.file("../../scripts/android/build-native.ps1"), rootProject.file("../../crates/core"),
+        rootProject.file("../../crates/android-bridge"))
     outputs.dir(jniOutput)
 }
 val notices = layout.buildDirectory.dir("generated/notices")
 val collectNotices = tasks.register<Exec>("collectNotices") {
-    val script = rootProject.file("../scripts/collect-notices.ps1")
+    val script = rootProject.file("../../scripts/collect-notices.ps1")
     val folder = notices.get().asFile
-    inputs.files(rootProject.file("../Cargo.lock"),script)
+    inputs.files(rootProject.file("../../Cargo.lock"),script)
     outputs.dir(folder)
     doFirst { folder.mkdirs() }
     commandLine("pwsh","-NoProfile","-File",script,"-Android","-Output",folder.resolve("ThirdPartyNotices.txt"))
