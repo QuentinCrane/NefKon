@@ -6,6 +6,15 @@
 
 ## 安装与升级
 
+当前 `MacOS` 分支随源码提供两份已构建的 Apple Silicon ARM64 开发版（0.1.0-preview.17）：
+
+| 下载 | 使用方式 | SHA-256 |
+| --- | --- | --- |
+| [PKG 安装包](../../artifacts/NefKon-0.1.0-preview.17-arm64.pkg) | 双击安装 | `5bf0ca456df601a75b33b84bb361e57c955b096f11f45ec3e0bf90e597c2866b` |
+| [APP ZIP 便携版](../../artifacts/NefKon-0.1.0-preview.17-arm64.app.zip) | 使用访达解压后打开 `NefKon.app` | `83336704db09e51adfaaa41a4518cf18a0553319e8244a83f3929e30bf8b3004` |
+
+打开 GitHub 文件页面后可选择下载原始文件。ZIP 保留完整的应用包目录和可执行权限。本次分发使用临时签名，未完成 Developer ID 正式签名及 Apple 公证；其他 Mac 上可能受到系统安全检查限制。
+
 在 Apple 芯片 Mac 上，双击 `artifacts/NefKon-0.1.0-preview.17-arm64.pkg`，按系统安装器提示完成管理员授权。安装完成后，从访达的“应用程序”打开 NefKon。安装器提供简体中文和英文引导。
 
 - **升级**：保存编辑并退出 NefKon，再运行新版本的安装包。安装目标固定为 `/Applications/NefKon.app`，不会替换其他目录下的开发副本。安装包只包含应用，不含照片、个人设置和安装脚本。
@@ -21,7 +30,7 @@
 open artifacts/NefKon.app
 ```
 
-脚本同时生成可直接运行的应用和 `artifacts/NefKon-<版本>-<架构>.pkg`。使用实际可执行文件的架构和最低系统版本生成安装条件。相同版本与架构再次打包会替换原文件。构建产物不进 Git。
+脚本同时生成可直接运行的应用和 `artifacts/NefKon-<版本>-<架构>.pkg`。使用实际可执行文件的架构和最低系统版本生成安装条件。相同版本与架构再次打包会替换原文件。除上方明确随 `MacOS` 分支提供的两份开发版快照外，其他构建产物仍不进 Git。重新打包同版本后不要误提交覆盖已发布快照。
 
 图标使用 `assets/icons/nefkon.svg` 作为统一源文件。macOS 安装包直接复制已随仓库提供的 `packaging/macos/NefKon.icns`（16–1024 像素，多分辨率，外留 10% 边距）；应用包启动时保留系统的原生图标，不再用单一 PNG 覆盖 Dock 图标。Windows 的 ICO、应用内品牌标识和安装器共享同一设计。只有维护者更改图标时才需要 Node.js 与 librsvg（`rsvg-convert`），在 Mac 上运行 `node scripts/common/make-icons.mjs` 重新生成全部导出文件，普通构建不需要这些工具。
 

@@ -4,7 +4,7 @@
 
 [简体中文](README.md) · English
 
-> **macOS development branch** · Run `./scripts/package-macos.sh` on a Mac and open the native `.pkg` in `artifacts/` to install, or run `NefKon.app` directly. See the [macOS build guide and benchmark](docs/macos/README.md). The preview and camera results below describe the Windows build.
+> **macOS developer preview (Apple Silicon)** · [Download the PKG installer](artifacts/NefKon-0.1.0-preview.17-arm64.pkg) · [Download the app ZIP](artifacts/NefKon-0.1.0-preview.17-arm64.app.zip). This local development build is ad-hoc signed and not notarized. See the [macOS download, build guide and benchmark](docs/macos/README.md). The preview and camera results below describe the Windows build.
 
 [Documentation index (中文)](docs/README.md)
 

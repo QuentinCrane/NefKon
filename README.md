@@ -4,7 +4,7 @@
 
 简体中文 · [English](README.en.md)
 
-> **macOS 开发分支** · 在 Mac 上运行 `./scripts/package-macos.sh`，在 `artifacts/` 中双击对应架构的 `.pkg` 安装，或直接打开 `NefKon.app`。详见 [macOS 构建、快捷键与性能实测](docs/macos/README.md)。下文的预览版与机型验证记录来自 Windows。
+> **macOS 开发分支（Apple Silicon）** · [下载 PKG 安装包](artifacts/NefKon-0.1.0-preview.17-arm64.pkg) · [下载 APP ZIP 便携版](artifacts/NefKon-0.1.0-preview.17-arm64.app.zip)。此版本为本地签名的开发版，未正式签名及公证。详见 [macOS 下载、构建、快捷键与性能实测](docs/macos/README.md)。下文的预览版与机型验证记录来自 Windows。
 
 [文档导航](docs/README.md)
 
