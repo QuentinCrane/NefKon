@@ -2,7 +2,7 @@
 
 [实施计划](ANDROID_TABLET.md) · [触摸与性能验收](ANDROID_TOUCH_PERFORMANCE.md)
 
-**首版采用原生 Kotlin / Jetpack Compose，Rust 继续负责照片处理，通过 JNI 连接。** 本文确定首轮开发基线。已核对本机工具、依赖元数据及官方兼容表，尚未创建安卓工程或编译 APK。版本号是建工程时要写入的值，实际解析结果由 A0 验证。
+**首版采用原生 Kotlin / Jetpack Compose，Rust 继续负责照片处理，通过 JNI 连接。** 本文保留整体选型。[Alpha 1 构建和试用说明](../android/README.md)列出已落地的子集。
 
 ## 1. 工具链与版本
 
@@ -59,4 +59,4 @@
 - **正确性**。同一横图和竖图分别在 Windows 与安卓核对方向、尺寸、选片记录、基础调整和编码前像素差异。用坏文件、权限失效、拔盘和取消任务检查句柄及临时文件释放。
 - **性能**。用 [Macrobenchmark](https://developer.android.com/jetpack/androidx/releases/benchmark) 与 [Perfetto](https://developer.android.com/topic/performance/tracing) 跑[触摸与性能验收表](ANDROID_TOUCH_PERFORMANCE.md)。记录应用内存、原生内存和图形资源，分别报告首次准备与缓存命中结果。
 
-当前只完成选型与静态核对。Rust 本机仅安装 Windows 目标，KSP 插件和基准测试依赖尚未完整缓存，安卓编译、加载及实机性能均待验证。
+Alpha 1 已编译 ARM64 和 x86_64 并通过模拟器加载。桥接使用 JNI 原生 ABI 和 NDK Bitmap API，尚未引入 jni crate、Room、KSP 或基准测试模块。ARM64 真机、读卡器与持续性能仍待验证。

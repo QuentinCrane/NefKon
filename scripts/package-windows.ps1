@@ -44,7 +44,7 @@ try{
  Get-Content "$nsis\COPYING" -Raw | Add-Content -LiteralPath "$installerPayload\ThirdPartyNotices.txt" -Encoding utf8
  $size=[math]::Ceiling(((Get-ChildItem -LiteralPath $installerPayload -File|Measure-Object Length -Sum).Sum)/1024)
  $engine=Join-Path $work 'install.exe'
- & $compiler /V2 /INPUTCHARSET UTF8 "/DOUTFILE=$engine" "/DPAYLOAD=$installerPayload" "/DVERSION=$tag" "/DNUMERIC=$numeric" "/DKIB=$size" "$repo\packaging\windows\setup.nsi"
+ & $compiler /V2 /INPUTCHARSET UTF8 "/DOUTFILE=$engine" "/DPAYLOAD=$installerPayload" "/DVERSION=$tag" "/DNUMERIC=$numeric" "/DKIB=$size" "$repo\windows\packaging\setup.nsi"
  if($LASTEXITCODE -or !(Test-Path -LiteralPath $engine)){throw 'NSIS compile failed'}
  & "$PSScriptRoot\build-setup-ui.ps1" -Engine $engine -Destination $stagedSetup -Tag $tag -Numeric $numeric -KiB $size
  if((Get-Item -LiteralPath $stagedSetup).VersionInfo.ProductVersion -ne $tag){throw 'Installer version mismatch'}

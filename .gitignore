@@ -2,6 +2,11 @@
 /samples/
 /target/
 /artifacts/
+*.p12
+*.jks
+*.keystore
+release.properties
+signing.properties
 /research/
 /Skydive.md
 *.exe

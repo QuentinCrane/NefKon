@@ -29,7 +29,7 @@ cargo build --workspace --release --locked
 | [crates/app](../crates/app) | `nefkon` 桌面应用：三套界面外观、目录浏览器、连拍工作台、多图比较、选中状态、预览代次调度与后台导出 |
 | [crates/core](../crates/core) | `nefkon-core` 与 `nefkon-lab`：RAW/RGB 解码、独立显影管线、目录配对、本地配方与版本、XMP/EXIF 元数据、导入、PDF 排版与图像编码 |
 | [crates/desktop](../crates/desktop) | `nefkon-desktop`：Windows 窄安全平台层（多显示器工作区查询、窗口定位、本地音频播放与系统打印对话框） |
-| [packaging/windows](../packaging/windows) | 应用图标、NSIS 安装向导脚本与离线上手说明 |
+| [windows/packaging](../windows/packaging) | 应用图标、NSIS 安装向导脚本与离线上手说明 |
 | [scripts](https://github.com/QuentinCrane/NefKon/tree/main/scripts) | PowerShell 桌面自动化回归、布局测量、性能基准与 Windows 打包脚本 |
 
 ---

@@ -7,7 +7,7 @@ param(
  [Parameter(Mandatory)][int]$KiB
 )
 $ErrorActionPreference='Stop'
-$source=Join-Path $PSScriptRoot '..\packaging\windows'
+$source=Join-Path $PSScriptRoot '..\windows\packaging'
 $framework=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
 $stage=Split-Path $Engine
 $metadata=Join-Path $stage 'SetupInfo.cs'

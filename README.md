@@ -4,6 +4,8 @@
 
 简体中文 · [English](README.en.md)
 
+平台入口　[Windows](windows/README.md) · [Android 平板 Alpha](android/README.md) · [macOS 规划](macos/README.md)　｜　[共享 Rust 核心](crates/core)
+
 **轻量、快速的 Windows 本地 RAW 审片与无损修图工作台。**
 
 *A fast, independent Rust RAW culling & non-destructive photo editor for Windows — designed around Nikon NEF/NRW and NX Studio workflows.*

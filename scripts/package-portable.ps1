@@ -30,7 +30,7 @@ foreach($page in Get-ChildItem -LiteralPath $dest -Recurse -File -Filter '*.md')
  $body=$body.Replace('](../crates/',"]($web/tree/main/crates/").Replace('](../packaging/',"]($web/tree/main/packaging/")
  Set-Content -LiteralPath $page.FullName -Value $body -NoNewline -Encoding utf8
 }
-Get-Content -Raw -Encoding utf8 -LiteralPath (Join-Path $repo 'packaging\windows\QuickStart.txt') | Set-Content -Encoding utf8BOM -LiteralPath (Join-Path $dest 'QuickStart.txt')
+Get-Content -Raw -Encoding utf8 -LiteralPath (Join-Path $repo 'windows\packaging\QuickStart.txt') | Set-Content -Encoding utf8BOM -LiteralPath (Join-Path $dest 'QuickStart.txt')
 & "$PSScriptRoot\collect-notices.ps1" -Output (Join-Path $dest 'ThirdPartyNotices.txt')
 Get-ChildItem -LiteralPath $dest -File -Recurse | ForEach-Object {
  [pscustomobject]@{name=$_.FullName.Substring($dest.FullName.Length+1); bytes=$_.Length; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}

@@ -51,7 +51,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_icon(
                 eframe::icon_data::from_png_bytes(include_bytes!(
-                    "../../../packaging/windows/nefkon.png"
+                    "../../../windows/packaging/nefkon.png"
                 ))
                 .expect("valid application icon"),
             )

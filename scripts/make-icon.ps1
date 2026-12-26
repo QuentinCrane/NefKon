@@ -1,6 +1,6 @@
 # Draw the application mark at each icon size, with a 4x supersampling pass.
 Add-Type -AssemblyName System.Drawing
-$root=Join-Path $PSScriptRoot '..\packaging\windows'
+$root=Join-Path $PSScriptRoot '..\windows\packaging'
 $images=@()
 $sizes=16,20,24,32,40,48,64,128,256
 foreach($size in $sizes){

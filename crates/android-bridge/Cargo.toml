@@ -1,0 +1,12 @@
+[package]
+name = "nefkon-android"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+nefkon-core = { path = "../core" }
+image.workspace = true

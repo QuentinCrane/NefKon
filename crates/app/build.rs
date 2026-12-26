@@ -1,7 +1,7 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
-    println!("cargo:rerun-if-changed=../../packaging/windows/nefkon.ico");
+    println!("cargo:rerun-if-changed=../../windows/packaging/nefkon.ico");
     println!("cargo:rerun-if-env-changed=RC");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
         || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
@@ -27,7 +27,7 @@ fn main() {
         &script,
         format!(
             r#"
-1 ICON "../../packaging/windows/nefkon.ico"
+1 ICON "../../windows/packaging/nefkon.ico"
 1 VERSIONINFO
  FILEVERSION {numeric}
  PRODUCTVERSION {numeric}
