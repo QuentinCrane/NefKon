@@ -2245,8 +2245,10 @@ dependencies = [
 name = "nefkon"
 version = "0.1.0-preview.17"
 dependencies = [
+ "bytemuck",
  "eframe",
  "image",
+ "nefkon-apple",
  "nefkon-core",
  "nefkon-desktop",
  "rayon",
@@ -2257,12 +2259,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "nefkon-apple"
+version = "0.1.0-preview.17"
+dependencies = [
+ "cc",
+ "rayon",
+]
+
+[[package]]
 name = "nefkon-core"
 version = "0.1.0-preview.17"
 dependencies = [
  "ab_glyph",
  "base64",
  "image",
+ "nefkon-apple",
  "pdf-writer",
  "rawler",
  "rayon",

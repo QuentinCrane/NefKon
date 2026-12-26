@@ -113,10 +113,7 @@ pub fn raw_rgb16(path: &Path, edge: u32) -> Option<([u32; 2], Vec<u16>)> {
     if !unsafe { nk_raw_render(image, buf.as_mut_ptr(), buf.len()) } {
         return None;
     }
-    for i in 0..pixels {
-        buf.copy_within(i * 4..i * 4 + 3, i * 3);
-    }
-    buf.truncate(pixels * 3);
+    pack_rgb16(&mut buf)?;
     Some((size.map(|n| n as u32), buf))
 }
 
@@ -151,4 +148,66 @@ pub fn embedded_preview(jpeg: &[u8], edge: usize) -> Option<([u32; 2], Vec<u8>)>
     }
     rgba.truncate(size[0] * size[1] * 4);
     Some((size.map(|n| n as u32), rgba))
+}
+
+fn pack_rgb16(buf: &mut Vec<u16>) -> Option<()> {
+    unsafe extern "C" {
+        fn nk_pack_rgb16(rgba: *mut u16, pixels: usize) -> bool;
+    }
+    let pixels = buf.len() / 4;
+    // SAFETY: buffer contains at least four u16s per pixel, exclusively
+    // borrowed until the synchronous in-place compaction completes.
+    if pixels == 0 || !unsafe { nk_pack_rgb16(buf.as_mut_ptr(), pixels) } {
+        return None;
+    }
+    buf.truncate(pixels * 3);
+    Some(())
+}
+
+/// Rotate four-channel pixels without changing color space or alpha.
+pub fn rotate_rgba(src: &[u8], dst: &mut [u8], [w, h]: [u32; 2], clockwise: bool) -> bool {
+    unsafe extern "C" {
+        fn nk_rotate_rgba(
+            src: *const u8,
+            dst: *mut u8,
+            w: usize,
+            h: usize,
+            clockwise: bool,
+        ) -> bool;
+    }
+    let (w, h) = (w as usize, h as usize);
+    if w == 0
+        || h == 0
+        || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(src.len())
+        || dst.len() != src.len()
+    {
+        return false;
+    }
+    // SAFETY: two distinct, equally sized packed images with checked extents.
+    unsafe { nk_rotate_rgba(src.as_ptr(), dst.as_mut_ptr(), w, h, clockwise) }
+}
+
+#[test]
+fn accelerate_preserves_channels_and_corner_positions() {
+    for n in [1, 3, 12, 17, 513, 100003] {
+        let mut pixels: Vec<u16> = (0..n * 4).map(|i| (i * 109) as u16).collect();
+        let expected: Vec<u16> = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| p[..3].iter().copied())
+            .collect();
+        pack_rgb16(&mut pixels).unwrap();
+        assert_eq!(pixels, expected);
+    }
+    let src: Vec<u8> = (0..24).collect();
+    for (cw, order) in [(true, [3, 0, 4, 1, 5, 2]), (false, [2, 5, 1, 4, 0, 3])] {
+        let mut got = [0u8; 24];
+        assert!(rotate_rgba(&src, &mut got, [3, 2], cw));
+        for (p, i) in got.as_chunks::<4>().0.iter().zip(order) {
+            assert_eq!(p, &src[4 * i..4 * i + 4]);
+        }
+    }
+    assert!(!rotate_rgba(&src, &mut [0; 24], [4, 2], false));
+    assert!(!rotate_rgba(&src, &mut [0; 23], [3, 2], true));
 }

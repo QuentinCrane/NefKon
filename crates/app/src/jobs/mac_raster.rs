@@ -244,10 +244,32 @@ pub(super) fn interim(path: &Path, limit: u32) -> Option<Frame> {
         ));
     }
     let ([w, h], rgba) = nefkon_desktop::embedded_preview(&bytes, limit.min(2048) as usize)?;
-    let mut img = DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, rgba)?);
-    img.apply_orientation(orientation);
-    let size = [img.width() as usize, img.height() as usize];
-    let image = ColorImage::from_rgba_premultiplied(size, img.as_bytes());
+    use image::metadata::Orientation::{NoTransforms, Rotate90, Rotate270};
+    let image = match orientation {
+        Rotate90 | Rotate270 => {
+            // Write directly into egui's aligned pixel allocation.
+            let mut dst = ColorImage::filled([h as usize, w as usize], Color32::TRANSPARENT);
+            if !nefkon_desktop::rotate_rgba(
+                &rgba,
+                bytemuck::cast_slice_mut(&mut dst.pixels),
+                [w, h],
+                orientation == Rotate90,
+            ) {
+                return None;
+            }
+            dst
+        }
+        NoTransforms => ColorImage::from_rgba_premultiplied([w as usize, h as usize], &rgba),
+        _ => {
+            let mut img = DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, rgba)?);
+            img.apply_orientation(orientation);
+            ColorImage::from_rgba_premultiplied(
+                [img.width() as usize, img.height() as usize],
+                img.as_bytes(),
+            )
+        }
+    };
+    let size = image.size;
     Some(Frame {
         histogram: Box::new(crate::image_histogram(&image)),
         image: Arc::new(image),

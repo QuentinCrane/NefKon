@@ -238,3 +238,20 @@ bool nk_raw_render(void *handle, uint16_t *rgba, size_t length) {
         return [task waitUntilCompletedAndReturnError:NULL] != nil;
     }
 }
+
+#import <Accelerate/Accelerate.h>
+
+// Treat tightly packed data as one row. Identical row strides permit
+// in-place conversion, with no extra 270 MB destination for a 45 MP photo.
+bool nk_pack_rgb16(uint16_t *rgba, size_t pixels) {
+    vImage_Buffer row = {rgba, 1, pixels, pixels * 8};
+    return vImageConvert_RGBA16UtoRGB16U(&row, &row, kvImageDoNotTile) == kvImageNoError;
+}
+
+bool nk_rotate_rgba(const uint8_t *src, uint8_t *dst, size_t w, size_t h, bool clockwise) {
+    vImage_Buffer input = {(void *)src, h, w, w*4};
+    vImage_Buffer output = {dst, w, h, h*4};
+    const Pixel_8888 clear = {0, 0, 0, 0};
+    uint8_t turn = clockwise ? kRotate90DegreesClockwise : kRotate90DegreesCounterClockwise;
+    return vImageRotate90_ARGB8888(&input, &output, turn, clear, kvImageNoFlags) == kvImageNoError;
+}

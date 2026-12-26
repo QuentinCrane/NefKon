@@ -680,6 +680,99 @@ impl LinearRgb {
     }
 }
 
+fn orient_rgb16(pixels: Rgb16, orientation: image::metadata::Orientation) -> Rgb16 {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use image::metadata::Orientation::{Rotate90, Rotate270};
+        let (w, h) = pixels.dimensions();
+        if matches!(orientation, Rotate90 | Rotate270)
+            && pixels.len() >= 3 * 65536
+            && let Some(raw) =
+                nefkon_apple::rotate_rgb16(&pixels, w as usize, h as usize, orientation == Rotate90)
+            && let Some(result) = Rgb16::from_raw(h, w, raw)
+        {
+            return result;
+        }
+    }
+    let mut out = image::DynamicImage::ImageRgb16(pixels);
+    out.apply_orientation(orientation);
+    out.into_rgb16()
+}
+
+fn linear_gains(e: &Edits) -> [f32; 3] {
+    let gain = e.ev.exp2();
+    let warmth = e.warmth
+        + if e.wb_kelvin == 0 {
+            0.
+        } else {
+            ((1. / 5500. - 1. / e.wb_kelvin as f32) * 1.0e6 / 180.).clamp(-1., 1.)
+        };
+    [
+        (warmth * 0.65 + e.tint * 0.2).exp2() * gain,
+        (-e.tint * 0.4).exp2() * gain,
+        (-warmth * 0.65 + e.tint * 0.2).exp2() * gain,
+    ]
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub struct DisplayInput<'a> {
+    pub linear: &'a [[f32; 3]],
+    pub size: [u32; 2],
+    pub orientation: u8,
+    pub gains: [f32; 3],
+    pub cuts: &'static [f32; 256],
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl LinearRgb {
+    /// Only additive EV and white balance controls reduce to linear gains.
+    /// Conservatively exclude every other field, including future edits.
+    pub fn display_input(&self, e: &Edits) -> Option<DisplayInput<'_>> {
+        e.validate().ok()?;
+        let e = e.effective().appearance();
+        let allowed = Edits {
+            ev: e.ev,
+            warmth: e.warmth,
+            tint: e.tint,
+            wb_kelvin: e.wb_kelvin,
+            wb_preset: e.wb_preset,
+            ..Default::default()
+        };
+        if e != allowed {
+            return None;
+        }
+        Some(DisplayInput {
+            linear: &self.pixels,
+            size: [self.width, self.height],
+            orientation: self.orientation.to_exif(),
+            gains: linear_gains(&e),
+            cuts: display_cuts(),
+        })
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn display_cuts() -> &'static [f32; 256] {
+    static CUTS: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    // Positive floats are sorted by their bit representation. Use the real
+    // CPU transfer curve and both rounding steps, including half-code edges.
+    CUTS.get_or_init(|| {
+        std::array::from_fn(|code| {
+            let (mut lo, mut hi) = (0, 1_f32.to_bits());
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let value = (usize::from(srgb(f32::from_bits(mid))) + 128) / 257;
+                if value < code {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            f32::from_bits(lo)
+        })
+    })
+}
+
 fn render_into(
     mut pixels: Rgb16,
     orientation: image::metadata::Orientation,
@@ -692,18 +785,7 @@ fn render_into(
     let effective = e.effective();
     let e = &effective;
     let tables = curve_tables(e);
-    let gain = e.ev.exp2();
-    let warmth = e.warmth
-        + if e.wb_kelvin == 0 {
-            0.
-        } else {
-            ((1. / 5500. - 1. / e.wb_kelvin as f32) * 1.0e6 / 180.).clamp(-1., 1.)
-        };
-    let gains = [
-        (warmth * 0.65 + e.tint * 0.2).exp2() * gain,
-        (-e.tint * 0.4).exp2() * gain,
-        (-warmth * 0.65 + e.tint * 0.2).exp2() * gain,
-    ];
+    let gains = linear_gains(e);
     let middle = 0.5 + e.mid * 0.4;
     let calibration = e.camera_fit.filter(|c| c.tone).map(|c| (c, c.lut()));
     let radial = calibration
@@ -785,9 +867,7 @@ fn render_into(
             .try_for_each(|(block, dest)| convert(block, dest))?;
     }
     report(Progress::Local);
-    let mut out = image::DynamicImage::ImageRgb16(pixels);
-    out.apply_orientation(orientation);
-    let mut oriented = out.into_rgb16();
+    let mut oriented = orient_rgb16(pixels, orientation);
     clone_patches(&mut oriented, e);
     skin_adjust(&mut oriented, e);
     vignette(&mut oriented, e);
@@ -799,9 +879,9 @@ fn render_into(
     film_grain(&mut img, e);
     report(Progress::Geometry);
     img = match e.turns {
-        1 => image::imageops::rotate90(&img),
+        1 => orient_rgb16(img, image::metadata::Orientation::Rotate90),
         2 => image::imageops::rotate180(&img),
-        3 => image::imageops::rotate270(&img),
+        3 => orient_rgb16(img, image::metadata::Orientation::Rotate270),
         _ => img,
     };
     if e.straighten != 0. {
@@ -1132,3 +1212,6 @@ mod tests {
         assert_eq!(linear.preview(2048).render(0.).unwrap(), full);
     }
 }
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+mod apple_tests;

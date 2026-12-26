@@ -22,6 +22,10 @@ pub enum Quality {
     Full,
 }
 pub trait Prepared: Send {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn display_input(&self, _: &Edits) -> Option<render::DisplayInput<'_>> {
+        None
+    }
     fn description(&self) -> &str;
     fn render(&self, edits: &Edits) -> Result<Rgb16>;
     fn render_with_progress(&self, edits: &Edits, _report: &render::Reporter<'_>) -> Result<Rgb16> {
@@ -45,6 +49,10 @@ struct RustPrepared {
     info: String,
 }
 impl Prepared for RustPrepared {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn display_input(&self, e: &Edits) -> Option<render::DisplayInput<'_>> {
+        self.rgb.display_input(e)
+    }
     fn description(&self) -> &str {
         &self.info
     }

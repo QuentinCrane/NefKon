@@ -1,5 +1,5 @@
 //! Exercise the real exposure slider and asynchronous RAW pipeline without a display.
-//! The clock stops at egui texture submission. GPU execution and scanout are outside this test.
+//! Includes preview compute, stops at egui texture submission before upload and scanout.
 use super::*;
 use nefkon_core::engine::Quality;
 use std::time::{Duration, Instant};
@@ -80,6 +80,7 @@ fn exposure_drag_latency() {
     components::set_mode(&ctx, Appearance::Reference);
     let mut ws = Workspace::new(&ctx, path.clone(), Mode::Independent, None);
     await_frame(&ctx, &mut ws, Edits::default());
+    println!("viewer path: {}", ws.info);
     // Independent synchronous reference: never shares the worker's rendered-frame cache.
     let prepared = ws
         .engines
@@ -130,6 +131,7 @@ fn exposure_drag_latency() {
         timings.push(elapsed);
         let expected = image::DynamicImage::ImageRgb16(prepared.render(&edit).unwrap()).into_rgb8();
         let got = ws.preview_pixels.as_ref().unwrap();
+        assert_eq!(ws.histogram, image_histogram(got));
         assert_eq!(
             got.size,
             [expected.width() as usize, expected.height() as usize]

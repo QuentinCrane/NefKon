@@ -715,23 +715,27 @@ fn image_histogram(img: &egui::ColorImage) -> [[u32; 256]; 3] {
     use rayon::prelude::*;
     img.pixels
         .par_chunks(65536)
-        .map(|block| {
-            let mut counts = [[0; 256]; 3];
-            for p in block {
-                let [r, g, b, _] = p.to_array();
-                counts[0][r as usize] += 1;
-                counts[1][g as usize] += 1;
-                counts[2][b as usize] += 1;
-            }
-            counts
-        })
-        .reduce_with(|mut a, b| {
-            for (x, y) in a.as_flattened_mut().iter_mut().zip(b.as_flattened()) {
-                *x += *y;
-            }
-            a
-        })
+        .map(histogram_block)
+        .reduce_with(merge_histograms)
         .unwrap_or([[0; 256]; 3])
+}
+
+fn histogram_block(block: &[Color32]) -> [[u32; 256]; 3] {
+    let mut counts = [[0; 256]; 3];
+    for p in block {
+        let [r, g, b, _] = p.to_array();
+        counts[0][r as usize] += 1;
+        counts[1][g as usize] += 1;
+        counts[2][b as usize] += 1;
+    }
+    counts
+}
+
+fn merge_histograms(mut a: [[u32; 256]; 3], b: [[u32; 256]; 3]) -> [[u32; 256]; 3] {
+    for (x, y) in a.as_flattened_mut().iter_mut().zip(b.as_flattened()) {
+        *x += *y;
+    }
+    a
 }
 
 fn viewer_hist(ui: &mut Ui, area: egui::Rect, bins: &[[u32; 256]; 3], channel: usize) {

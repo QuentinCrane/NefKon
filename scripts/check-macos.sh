@@ -9,6 +9,10 @@ fi
 cargo fmt --all -- --check
 cargo clippy --release --locked --workspace --all-targets -- -D warnings
 cargo test --release --locked --workspace
+if [[ "$(uname -m)" == arm64 ]]; then
+    cargo test --release --locked -p nefkon-apple metal_orientations_and_timing -- --ignored --nocapture
+    cargo test --release --locked -p nefkon-core metal_matches_oriented_rgb16_at_rounding_edges -- --ignored
+fi
 run_test() {
     cargo test --release --locked -p nefkon "$1" -- --ignored --nocapture
 }

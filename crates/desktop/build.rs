@@ -7,6 +7,7 @@ fn main() {
             .flag("-fobjc-arc")
             .compile("nefkon_macos");
         for framework in [
+            "Accelerate",
             "AppKit",
             "AVFoundation",
             "CoreImage",

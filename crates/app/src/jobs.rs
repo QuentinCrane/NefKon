@@ -386,6 +386,8 @@ impl FrameKey {
 }
 #[derive(Default)]
 struct Cache {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    metal: Option<nefkon_apple::MetalPreview>,
     #[cfg(target_os = "macos")]
     raster: Option<image::DynamicImage>,
     file: PathBuf,
@@ -395,6 +397,53 @@ struct Cache {
     full_pixels: bool,
     ready: std::collections::VecDeque<(FrameKey, Frame)>,
     source_info: Option<FileStamp>,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn metal_preview(
+    cache: &mut Option<nefkon_apple::MetalPreview>,
+    input: render::DisplayInput<'_>,
+    limit: u32,
+    ready: &mut std::collections::VecDeque<(FrameKey, Frame)>,
+) -> Option<(ColorImage, [[u32; 256]; 3])> {
+    use rayon::prelude::*;
+    let [w, h] = input.size;
+    if w.max(h) > limit.min(2048) || w * h < 256 * 1024 {
+        return None;
+    }
+    if cache.is_none() {
+        *cache = nefkon_apple::MetalPreview::new(input.linear, input.size);
+    }
+    let rgba = cache
+        .as_mut()?
+        .render(input.cuts, input.gains, input.orientation)?;
+    let size = if input.orientation >= 5 {
+        [h, w]
+    } else {
+        [w, h]
+    };
+    let size = size.map(|n| n as usize);
+    // Recycle only an evicted frame that no texture, reference or UI still
+    // owns. A copy is necessary because the GPU rewrites its buffer next frame.
+    let mut image = if ready.len() == 4
+        && ready
+            .back()
+            .is_some_and(|(_, f)| f.image.size == size && Arc::strong_count(&f.image) == 1)
+    {
+        Arc::try_unwrap(ready.pop_back()?.1.image).ok()?
+    } else {
+        ColorImage::filled(size, eframe::egui::Color32::TRANSPARENT)
+    };
+    let counts = image
+        .pixels
+        .par_chunks_mut(65536)
+        .zip(rgba.par_chunks(65536 * 4))
+        .map(|(dst, pixels)| {
+            bytemuck::cast_slice_mut(dst).copy_from_slice(pixels);
+            crate::histogram_block(dst)
+        })
+        .reduce_with(crate::merge_histograms)?;
+    Some((image, counts))
 }
 
 impl Cache {
@@ -424,6 +473,10 @@ impl Cache {
                 || self.provider != provider)
         {
             self.data = None;
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                self.metal = None;
+            }
         }
         #[cfg(target_os = "macos")]
         if raw || r.path != self.file || fingerprint.is_none() || fingerprint != self.source_info {
@@ -539,6 +592,13 @@ impl Cache {
                 return Ok(());
             }
             let Some(c) = &choice else { return Ok(()) };
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if !r.full_pixels
+                && c.source.provider == "rust"
+                && std::env::var_os("NEFKON_DISABLE_METAL_PREVIEW").is_none()
+            {
+                nefkon_apple::MetalPreview::warm_up();
+            }
             let prepared = c.prepare_for_view(
                 &r.path,
                 if r.full_pixels {
@@ -559,10 +619,18 @@ impl Cache {
         if let Some(data) = &self.data
             && active.load(Ordering::Acquire) == r.id
         {
-            let rgb = data.render(&r.edit)?;
-            if active.load(Ordering::Acquire) != r.id {
-                return Ok(());
-            }
+            let limit = texture_limit(ctx);
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let gpu = if !r.full_pixels
+                && std::env::var_os("NEFKON_DISABLE_METAL_PREVIEW").is_none()
+            {
+                data.display_input(&r.edit)
+                    .and_then(|input| metal_preview(&mut self.metal, input, limit, &mut self.ready))
+            } else {
+                None
+            };
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            let gpu: Option<(ColorImage, [[u32; 256]; 3])> = None;
             let source = choice
                 .as_ref()
                 .map(|c| c.source.label())
@@ -572,12 +640,25 @@ impl Cache {
                 self.info,
                 r.edit.effective().ev,
             );
-            let rendered = frame(
-                &image::DynamicImage::ImageRgb16(rgb),
-                info,
-                r.full_pixels,
-                texture_limit(ctx),
-            );
+            let rendered = if let Some((image, histogram)) = gpu {
+                Frame {
+                    histogram: Box::new(histogram),
+                    image: Arc::new(image),
+                    label: format!("{info} [Metal]"),
+                    native: false,
+                }
+            } else {
+                let rgb = data.render(&r.edit)?;
+                if active.load(Ordering::Acquire) != r.id {
+                    return Ok(());
+                }
+                frame(
+                    &image::DynamicImage::ImageRgb16(rgb),
+                    info,
+                    r.full_pixels,
+                    limit,
+                )
+            };
             if active.load(Ordering::Acquire) == r.id {
                 if let Some(key) = key {
                     self.ready.push_front((key, rendered.clone()));
@@ -695,6 +776,8 @@ impl Jobs {
         let tx = send.clone();
         let preview_engines = engines.clone();
         thread::spawn(move || {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            nefkon_apple::user_initiated_worker();
             let mut cache = Cache::default();
             for r in requests {
                 if r.id != active.load(Ordering::Acquire) {
