@@ -20,6 +20,8 @@ use std::{
     thread,
 };
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod mac_ahead;
 #[cfg(target_os = "macos")]
 mod mac_raster;
 
@@ -219,6 +221,8 @@ fn reject_untrusted_batch_paths_and_output_settings() {
 }
 
 pub struct Jobs {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    ahead: Sender<Option<mac_ahead::Plan>>,
     pub events: Receiver<Event>,
     pub generation: Arc<AtomicU64>,
     pub preview: Sender<Request>,
@@ -387,6 +391,8 @@ impl FrameKey {
 #[derive(Default)]
 struct Cache {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    ahead: mac_ahead::Slot,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     metal: Option<nefkon_apple::MetalPreview>,
     #[cfg(target_os = "macos")]
     raster: Option<image::DynamicImage>,
@@ -406,7 +412,6 @@ fn metal_preview(
     limit: u32,
     ready: &mut std::collections::VecDeque<(FrameKey, Frame)>,
 ) -> Option<(ColorImage, [[u32; 256]; 3])> {
-    use rayon::prelude::*;
     let [w, h] = input.size;
     if w.max(h) > limit.min(2048) || w * h < 256 * 1024 {
         return None;
@@ -414,9 +419,11 @@ fn metal_preview(
     if cache.is_none() {
         *cache = nefkon_apple::MetalPreview::new(input.linear, input.size);
     }
-    let rgba = cache
-        .as_mut()?
-        .render(input.cuts, input.gains, input.orientation)?;
+    let mut counts = [[0; 256]; 3];
+    let rgba =
+        cache
+            .as_mut()?
+            .render_counted(input.cuts, input.gains, input.orientation, &mut counts)?;
     let size = if input.orientation >= 5 {
         [h, w]
     } else {
@@ -434,15 +441,7 @@ fn metal_preview(
     } else {
         ColorImage::filled(size, eframe::egui::Color32::TRANSPARENT)
     };
-    let counts = image
-        .pixels
-        .par_chunks_mut(65536)
-        .zip(rgba.par_chunks(65536 * 4))
-        .map(|(dst, pixels)| {
-            bytemuck::cast_slice_mut(dst).copy_from_slice(pixels);
-            crate::histogram_block(dst)
-        })
-        .reduce_with(crate::merge_histograms)?;
+    bytemuck::cast_slice_mut(&mut image.pixels).copy_from_slice(rgba);
     Some((image, counts))
 }
 
@@ -577,6 +576,10 @@ impl Cache {
             }
             return Ok(());
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let mut predicted: Option<Frame> = None;
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let predicted: Option<Frame> = None;
         if self.data.is_none() {
             if r.embedded {
                 let img = decode::preview(&r.path)?;
@@ -599,14 +602,31 @@ impl Cache {
             {
                 nefkon_apple::MetalPreview::warm_up();
             }
-            let prepared = c.prepare_for_view(
-                &r.path,
-                if r.full_pixels {
-                    Quality::Full
-                } else {
-                    Quality::Preview(2048)
-                },
-            )?;
+            let load = || {
+                c.prepare_for_view(
+                    &r.path,
+                    if r.full_pixels {
+                        Quality::Full
+                    } else {
+                        Quality::Preview(2048)
+                    },
+                )
+            };
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let prepared = if c.source.provider == "rust"
+                && !r.full_pixels
+                && let Some(loaded) = self.ahead.take(r, fingerprint, texture_limit(ctx), active)
+            {
+                predicted = loaded.rendered;
+                loaded.data
+            } else {
+                if active.load(Ordering::Acquire) != r.id {
+                    return Ok(());
+                }
+                load()?
+            };
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            let prepared = load()?;
             // A later edit may still need the exact same decoded source. Keep
             // its fingerprint, but never publish pixels for an obsolete id.
             self.info = prepared.description().to_owned();
@@ -621,7 +641,8 @@ impl Cache {
         {
             let limit = texture_limit(ctx);
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            let gpu = if !r.full_pixels
+            let gpu = if predicted.is_none()
+                && !r.full_pixels
                 && std::env::var_os("NEFKON_DISABLE_METAL_PREVIEW").is_none()
             {
                 data.display_input(&r.edit)
@@ -640,7 +661,10 @@ impl Cache {
                 self.info,
                 r.edit.effective().ev,
             );
-            let rendered = if let Some((image, histogram)) = gpu {
+            let rendered = if let Some(mut frame) = predicted {
+                frame.label = info;
+                frame
+            } else if let Some((image, histogram)) = gpu {
                 Frame {
                     histogram: Box::new(histogram),
                     image: Arc::new(image),
@@ -724,6 +748,16 @@ fn save(
 }
 
 impl Jobs {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn plan_next(&self, ctx: &Context, next: Option<(PathBuf, Edits)>) {
+        let plan = next.map(|(path, edit)| mac_ahead::Plan {
+            path,
+            edit,
+            limit: texture_limit(ctx),
+        });
+        let _ = self.ahead.send(plan);
+    }
+
     pub fn start(context: &Context, engines: Registry) -> Self {
         let (send, events) = mpsc::channel();
         let (preview, requests) = mpsc::channel::<Request>();
@@ -775,10 +809,17 @@ impl Jobs {
         let ctx = context.clone();
         let tx = send.clone();
         let preview_engines = engines.clone();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let (ahead, slot) = mac_ahead::start(engines.clone());
         thread::spawn(move || {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             nefkon_apple::user_initiated_worker();
-            let mut cache = Cache::default();
+            let new_cache = || Cache {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                ahead: slot.clone(),
+                ..Default::default()
+            };
+            let mut cache = new_cache();
             for r in requests {
                 if r.id != active.load(Ordering::Acquire) {
                     continue;
@@ -789,7 +830,7 @@ impl Jobs {
                     Ok(Ok(())) => finished.store(r.id, Ordering::Release),
                     Ok(Err(e)) => publish(&ctx, &tx, Event::Failed(r.id, e.to_string())),
                     Err(_) => {
-                        cache = Cache::default();
+                        cache = new_cache();
                         publish(&ctx, &tx, Event::Failed(r.id, "解码失败".into()));
                     }
                 }
@@ -969,6 +1010,8 @@ impl Jobs {
         });
         Self {
             events,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            ahead,
             generation,
             preview,
             interim,

@@ -237,3 +237,95 @@ fn review_round_trip(mode: Mode) {
     assert!(adjusted == *ws.preview_pixels.as_ref().unwrap());
     assert!(std::fs::read(&input).unwrap() == std::fs::read(&path).unwrap());
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires local independently decodable RAW files"]
+fn sequential_raw_navigation() {
+    let root = tempfile::tempdir().unwrap();
+    let source = PathBuf::from(std::env::var_os("NEFKON_BENCH_NEF").unwrap());
+    let mut inputs = vec![source];
+    if let Some(path) = std::env::var_os("NEFKON_READ_AHEAD_DIR") {
+        inputs = std::fs::read_dir(path)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|p| decode::is_raw(p))
+            .collect();
+        inputs.sort();
+    }
+    assert!(!inputs.is_empty());
+    let mut paths = Vec::new();
+    for i in 0..9 {
+        let src = &inputs[i % inputs.len()];
+        let dest = root
+            .path()
+            .join(format!("{i:02}"))
+            .with_extension(src.extension().unwrap());
+        std::fs::copy(src, &dest).unwrap();
+        paths.push(dest);
+    }
+    let ctx = Context::default();
+    let mut ws = Workspace::new(&ctx, paths[0].clone(), Mode::Independent, None);
+    await_frame(&ctx, &mut ws, Edits::default());
+    let mut times = Vec::new();
+    let mut frames = Vec::new();
+    for (i, path) in paths.iter().enumerate().skip(1) {
+        std::thread::sleep(Duration::from_millis(400));
+        let start = Instant::now();
+        ws.step_photo(1);
+        await_frame(&ctx, &mut ws, Edits::default());
+        let ms = start.elapsed().as_secs_f64() * 1000.;
+        assert_eq!(ws.selected.as_ref(), Some(path));
+        println!("next {i} ready_ms={ms:.3} {}", ws.info);
+        times.push(ms);
+        frames.push((path, ws.preview_pixels.clone().unwrap(), ws.histogram));
+    }
+    for (path, pixels, histogram) in frames {
+        let want = ws
+            .engines
+            .select(Mode::Independent, path, &Edits::default())
+            .unwrap()
+            .prepare(path, Quality::Preview(2048))
+            .unwrap()
+            .render(&Edits::default())
+            .unwrap();
+        let want = jobs::to_color(&image::DynamicImage::ImageRgb16(want));
+        assert!(pixels.as_ref() == &want);
+        assert_eq!(histogram, image_histogram(&want));
+    }
+    // Race through older requests and verify that an obsolete frame
+    // cannot overwrite the final selection.
+    for _ in 0..7 {
+        ws.step_photo(-1);
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    await_frame(&ctx, &mut ws, Edits::default());
+    assert_eq!(ws.selected.as_ref(), Some(&paths[1]));
+    let edit = Edits {
+        ev: 0.65,
+        contrast: 0.35,
+        sharpness: 0.25,
+        ..Edits::default()
+    };
+    ws.change_edit(&ctx, edit);
+    await_frame(&ctx, &mut ws, edit);
+    let want = ws
+        .engines
+        .select(Mode::Independent, &paths[1], &edit)
+        .unwrap()
+        .prepare(&paths[1], Quality::Preview(2048))
+        .unwrap()
+        .render(&edit)
+        .unwrap();
+    assert!(
+        ws.preview_pixels.as_deref()
+            == Some(&jobs::to_color(&image::DynamicImage::ImageRgb16(want)))
+    );
+    times.sort_by(f64::total_cmp);
+    println!(
+        "next photo n=8 median_ms={:.3} max_ms={:.3}",
+        (times[3] + times[4]) / 2.,
+        times[7]
+    );
+}

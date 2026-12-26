@@ -534,6 +534,8 @@ impl ZoomAnchor {
 }
 
 struct Workspace {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    next_photo: Option<PathBuf>,
     jobs: Jobs,
     engines: Registry,
     mode: Mode,
@@ -1589,6 +1591,8 @@ impl Workspace {
         let engines = Registry::default();
         let mut w = Self {
             jobs: Jobs::start(ctx, engines.clone()),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            next_photo: None,
             engines,
             mode,
             dir: String::new(),
@@ -1905,13 +1909,31 @@ impl Workspace {
         self.patch_source = None;
         self.crop_start = None;
         self.camera_tool.leave();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let previous = self.selected.clone();
         self.selected = path;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            self.next_photo = None;
+        }
         // Also serve the navigator when the filmstrip is hidden.
         if let Some(path) = self.selected.as_deref()
             && let Some(index) = self.visible.iter().position(|v| v.path == path)
         {
             self.thumbs
                 .plan(&self.visible, index..index + 1, Some(path));
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                let reverse = self
+                    .visible
+                    .get(index + 1)
+                    .is_some_and(|v| Some(&v.path) == previous.as_ref());
+                self.next_photo = index
+                    .checked_add_signed(if reverse { -1 } else { 1 })
+                    .and_then(|i| self.visible.get(i))
+                    .filter(|v| decode::is_raw(&v.path))
+                    .map(|v| v.path.clone());
+            }
         }
         self.check_selected_sync();
         self.version_list = self
@@ -1991,6 +2013,26 @@ impl Workspace {
                     self.canvas_native = native;
                     if !failed {
                         self.preview_state = state;
+                    }
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    if state == PreviewState::Ready
+                        && let Some(next) = self.next_photo.take()
+                    {
+                        let enabled = !self.grid
+                            && !self.native_zoom
+                            && !self.embedded
+                            && self.compare_view.is_none()
+                            && self.mode == Mode::Independent
+                            && !self.exporting
+                            && self.selected.as_deref().is_some_and(decode::is_raw)
+                            && std::env::var_os("NEFKON_DISABLE_READ_AHEAD").is_none();
+                        self.jobs.plan_next(
+                            ctx,
+                            enabled.then(|| {
+                                let edit = self.edits.get(&next).copied().unwrap_or_default();
+                                (next, edit)
+                            }),
+                        );
                     }
                     self.shown_edits = *shown;
                     self.preview_pixels = Some(img.clone());

@@ -10,10 +10,10 @@ unsafe extern "C" {
     fn nk_preview_new(shader: *const c_char, linear: *const f32, pixels: usize) -> *mut c_void;
     fn nk_preview_render(
         handle: *mut c_void,
-        cuts: *const f32,
+        table: *const u32,
         gains: *const f32,
         params: *const u32,
-        seeds: *const u8,
+        counts: *mut u32,
     ) -> *const u8;
     fn nk_preview_drop(handle: *mut c_void);
 }
@@ -53,31 +53,53 @@ impl MetalPreview {
     }
 
     pub fn render(&mut self, cuts: &[f32; 256], gains: [f32; 3], orientation: u8) -> Option<&[u8]> {
+        self.render_counted(cuts, gains, orientation, &mut [[0; 256]; 3])
+    }
+
+    pub fn render_counted(
+        &mut self,
+        cuts: &[f32; 256],
+        gains: [f32; 3],
+        orientation: u8,
+        counts: &mut [[u32; 256]; 3],
+    ) -> Option<&[u8]> {
         let [w, h] = self.size;
         if !(1..=8).contains(&orientation) {
             return None;
         }
         let params = [w, h, u32::from(orientation)];
-        // Bins cover [2^-13, 1] plus the low tail folded into bin zero.
-        let mut seeds = [0u8; 13 * 128 + 1];
+        // Each bin covers 65536 consecutive positive f32 samples. Encode the
+        // first change as a carry into the display byte. Reject curves that
+        // have more than one boundary per bin, or a non-black low tail.
+        let mut table = [0u32; 13 * 128 + 1];
         let mut code = 0;
-        for (i, seed) in seeds.iter_mut().enumerate().skip(1) {
-            let lo = f32::from_bits((114 * 128 + i as u32) << 16);
-            while code < 255 && lo >= cuts[code + 1] {
+        if cuts[1] < f32::from_bits((114 * 128 + 1) << 16) || !gains.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        for (i, entry) in table.iter_mut().enumerate().skip(1) {
+            let lo = (114 * 128 + i as u32) << 16;
+            let hi = lo + 65536;
+            while code < 255 && cuts[code + 1].to_bits() <= lo {
                 code += 1;
             }
-            *seed = code as u8;
+            *entry = (code as u32) << 16;
+            if code < 255 && cuts[code + 1].to_bits() < hi {
+                if code < 254 && cuts[code + 2].to_bits() < hi {
+                    return None;
+                }
+                *entry += hi - cuts[code + 1].to_bits();
+            }
         }
-        // SAFETY: setBytes copies the fixed-size arrays. The GPU finishes
+        // SAFETY: native code copies the fixed-size arrays. The GPU finishes
         // before the pointer is returned, and the exclusive borrow prevents
         // reuse or destruction of the output buffer while the slice lives.
         unsafe {
             let ptr = nk_preview_render(
                 self.handle.as_ptr(),
-                cuts.as_ptr(),
+                table.as_ptr(),
                 gains.as_ptr(),
                 params.as_ptr(),
-                seeds.as_ptr(),
+                counts.as_flattened_mut().as_mut_ptr(),
             );
             if ptr.is_null() {
                 return None;
@@ -116,7 +138,11 @@ fn metal_orientations_and_timing() {
         }
         times.sort();
         println!("orient {o} dispatch: {:?}", times[times.len() / 2]);
-        let bytes = metal.render(&cuts, [1.; 3], o).unwrap();
+        let mut histogram = [[0; 256]; 3];
+        let mut reference = [[0; 256]; 3];
+        let bytes = metal
+            .render_counted(&cuts, [1.; 3], o, &mut histogram)
+            .unwrap();
         for i in 0..w * h {
             let x = i % w;
             let y = i / w;
@@ -131,11 +157,30 @@ fn metal_orientations_and_timing() {
                 8 => (y, w - 1 - x, h),
                 _ => unreachable!(),
             };
+            for (c, bins) in reference.iter_mut().enumerate() {
+                bins[((i >> (8 * c)) & 255) as usize] += 1;
+            }
             let index = (y * width + x) as usize * 4;
             assert_eq!(
                 &bytes[index..index + 4],
                 &[i as u8, (i >> 8) as u8, (i >> 16) as u8, 255]
             );
         }
+        assert_eq!(histogram, reference);
+    }
+    // Maximum contention, followed by a fresh frame without any stale counts.
+    let mut histogram = [[0; 256]; 3];
+    metal
+        .render_counted(&cuts, [0.; 3], 1, &mut histogram)
+        .unwrap();
+    for bins in histogram {
+        assert_eq!(bins[0], w * h);
+        assert_eq!(bins[1..], [0; 255]);
+    }
+    metal
+        .render_counted(&cuts, [1.; 3], 1, &mut histogram)
+        .unwrap();
+    for bins in histogram {
+        assert_eq!(bins.iter().sum::<u32>(), w * h);
     }
 }

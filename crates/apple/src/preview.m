@@ -9,7 +9,7 @@ void nk_user_initiated(void) {
 }
 
 @interface NKMetalPreview : NSObject
-@property(strong) id<MTLBuffer> linear, output;
+@property(strong) id<MTLBuffer> linear, output, table, bins;
 @property(strong) id<MTLCommandQueue> queue;
 @property(strong) id<MTLComputePipelineState> pipeline;
 @end
@@ -67,13 +67,15 @@ void *nk_preview_new(const char *shader, const float *linear, size_t pixels) {
         p.queue = [state.device newCommandQueue];
         p.linear = [state.device newBufferWithBytes:linear length:pixels*12 options:MTLResourceStorageModeShared];
         p.output = [state.device newBufferWithLength:pixels*4 options:MTLResourceStorageModeShared];
-        if (!p.queue || !p.linear || !p.output) return NULL;
+        p.table = [state.device newBufferWithLength:1665*sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        p.bins = [state.device newBufferWithLength:768*sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        if (!p.queue || !p.linear || !p.output || !p.table || !p.bins || state.maxTotalThreadsPerThreadgroup < 256) return NULL;
         return (__bridge_retained void *)p;
     }
 }
 
-const uint8_t *nk_preview_render(void *handle, const float *cuts, const float *gains,
-                                 const uint32_t *params, const uint8_t *seeds) {
+const uint8_t *nk_preview_render(void *handle, const uint32_t *table, const float *gains,
+                                 const uint32_t *params, uint32_t *counts) {
     @autoreleasepool {
         NKMetalPreview *p = (__bridge NKMetalPreview *)handle;
         id<MTLCommandBuffer> command = [p.queue commandBuffer];
@@ -83,18 +85,20 @@ const uint8_t *nk_preview_render(void *handle, const float *cuts, const float *g
         [encoder setComputePipelineState:p.pipeline];
         [encoder setBuffer:p.linear offset:0 atIndex:0];
         [encoder setBuffer:p.output offset:0 atIndex:1];
-        [encoder setBytes:cuts length:256*sizeof(float) atIndex:2];
+        memcpy(p.table.contents, table, 1665*sizeof(uint32_t));
+        [encoder setBuffer:p.table offset:0 atIndex:2];
         [encoder setBytes:gains length:3*sizeof(float) atIndex:3];
         [encoder setBytes:params length:3*sizeof(uint32_t) atIndex:4];
-        [encoder setBytes:seeds length:1665 atIndex:5];
-        NSUInteger lanes = p.pipeline.threadExecutionWidth;
-        NSUInteger rows = MIN(8, p.pipeline.maxTotalThreadsPerThreadgroup / lanes);
-        [encoder dispatchThreads:MTLSizeMake(params[0], params[1], 1)
-           threadsPerThreadgroup:MTLSizeMake(lanes, rows, 1)];
+        memset(p.bins.contents, 0, 768*sizeof(uint32_t));
+        [encoder setBuffer:p.bins offset:0 atIndex:5];
+        [encoder dispatchThreadgroups:MTLSizeMake((params[0]+63)/64, (params[1]+31)/32, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [encoder endEncoding];
         [command commit];
         [command waitUntilCompleted];
-        return command.status == MTLCommandBufferStatusCompleted ? p.output.contents : NULL;
+        if (command.status != MTLCommandBufferStatusCompleted) return NULL;
+        memcpy(counts, p.bins.contents, 768*sizeof(uint32_t));
+        return p.output.contents;
     }
 }
 
@@ -103,4 +107,8 @@ void nk_preview_drop(void *handle) {
         NKMetalPreview *p = (__bridge_transfer NKMetalPreview *)handle;
         (void)p;
     }
+}
+
+void nk_utility(void) {
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
 }

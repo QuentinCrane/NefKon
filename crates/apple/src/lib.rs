@@ -127,3 +127,14 @@ pub fn user_initiated_worker() {
         nk_user_initiated();
     }
 }
+
+/// Keep speculative decoding below interactive work in the system scheduler.
+pub fn utility_worker() {
+    unsafe extern "C" {
+        fn nk_utility();
+    }
+    // SAFETY: updates only the calling thread's scheduling hint.
+    unsafe {
+        nk_utility();
+    }
+}

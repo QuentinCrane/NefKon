@@ -1,5 +1,9 @@
 use crate::{Result, Rgb16, catalog::Edits};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod apple_detail;
 mod bayer;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod transfer;
 pub(crate) use bayer::develop_owned;
 use rawler::{
     RawImage,
@@ -359,6 +363,14 @@ fn detail(mut img: Rgb16, e: &Edits, report: &Reporter<'_>) -> Rgb16 {
         }
         report(step);
         let sharpen = step != Progress::Denoise;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if img.len() >= 3 * 65536 && img.width() >= 32 && img.height() >= 32 {
+            let k = if sharpen { amount } else { -amount.max(0.) };
+            if k != 0. {
+                img = apple_detail::filter(&img, sigma, Some(k));
+            }
+            continue;
+        }
         let blur = image::imageops::blur(&img, sigma);
         for (p, b) in img.pixels_mut().zip(blur.pixels()) {
             for c in 0..3 {
@@ -499,7 +511,15 @@ fn skin_adjust(img: &mut Rgb16, e: &Edits) {
         return;
     }
     let smooth = if e.skin_softness > 0. {
-        Some(image::imageops::blur(img, 2.5))
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let blur = if img.len() >= 3 * 65536 && img.width() >= 32 && img.height() >= 32 {
+            apple_detail::filter(img, 2.5, None)
+        } else {
+            image::imageops::blur(img, 2.5)
+        };
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let blur = image::imageops::blur(img, 2.5);
+        Some(blur)
     } else {
         None
     };
@@ -814,6 +834,15 @@ fn render_into(
         && e.lch == [0.; 3]
         && neutral_tone(e);
     const BLOCK: usize = 16384;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let transfer = (len >= 1024 * 1024).then(transfer::table);
+    let encode = |x| {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(table) = transfer {
+            return transfer::encode(table, x);
+        }
+        srgb(x)
+    };
     let convert = |block: usize, dest: &mut [u16]| -> Result<()> {
         let offset = block * BLOCK;
         for (i, target) in dest.as_chunks_mut::<3>().0.iter_mut().enumerate() {
@@ -823,13 +852,13 @@ fn render_into(
                 return Err("non-finite linear sample".into());
             }
             if simple {
-                *target = std::array::from_fn(|i| srgb(rgb[i] * gains[i]));
+                *target = std::array::from_fn(|i| encode(rgb[i] * gains[i]));
                 continue;
             }
             let radial_gain = radial
                 .as_ref()
                 .map_or(1., |(xs, ys)| xs[index % xs.len()] * ys[index / xs.len()]);
-            let mut out = std::array::from_fn(|i| srgb(rgb[i] * gains[i] * radial_gain));
+            let mut out = std::array::from_fn(|i| encode(rgb[i] * gains[i] * radial_gain));
             if let Some((fit, lut)) = &calibration {
                 out = fit.color(out.map(|v| lut[usize::from(v)]));
             }

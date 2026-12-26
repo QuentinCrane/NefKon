@@ -11,6 +11,8 @@ cargo clippy --release --locked --workspace --all-targets -- -D warnings
 cargo test --release --locked --workspace
 if [[ "$(uname -m)" == arm64 ]]; then
     cargo test --release --locked -p nefkon-apple metal_orientations_and_timing -- --ignored --nocapture
+    cargo test --release --locked -p nefkon-core detail_latency -- --ignored --nocapture
+    cargo test --release --locked -p nefkon-core compare_all_transfer_codes -- --ignored
     cargo test --release --locked -p nefkon-core metal_matches_oriented_rgb16_at_rounding_edges -- --ignored
 fi
 run_test() {
@@ -19,6 +21,7 @@ run_test() {
 run_test macos_gallery_benchmark
 run_test macos_raster_edit_latency
 if [[ -n "${NEFKON_BENCH_NEF:-}" ]]; then
+    if [[ "$(uname -m)" == arm64 ]]; then run_test sequential_raw_navigation; fi
     run_test exposure_drag_latency
     run_test macos_interim_preview
     run_test raw_review_save_reopen_and_export
