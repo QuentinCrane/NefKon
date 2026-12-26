@@ -34,9 +34,22 @@ if [[ -n "${NEFKON_GALLERY_DIR:-}" ]]; then
 fi
 
 ./scripts/package-macos.sh
-app="$PWD/artifacts/NefKon.app"
+version=$(cargo pkgid --locked -p nefkon)
+arch=$(lipo -archs artifacts/NefKon.app/Contents/MacOS/NefKon)
+pkg="$PWD/artifacts/NefKon-${version##*@}-$arch.pkg"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+# Query Installer without writing to /Applications, then launch the packaged copy.
+installer -pkg "$pkg" -target / -showChoicesXML > "$work/choices.plist"
+[[ $(plutil -extract 0.childItems.0.choiceIsSelected raw "$work/choices.plist") == 1 ]]
+pkgutil --expand-full "$pkg" "$work/expanded"
+component="$work/expanded/NefKon.pkg"
+app="$component/Payload/NefKon.app"
+[[ $(xmllint --xpath 'string(/pkg-info/@install-location)' "$component/PackageInfo") == /Applications ]]
+[[ $(xmllint --xpath 'string(/pkg-info/upgrade-bundle/bundle/@id)' "$component/PackageInfo") == com.quentincrane.nefkon ]]
+[[ $(xmllint --xpath 'string(//options/@hostArchitectures)' "$work/expanded/Distribution") == "$arch" ]]
+diff -qr packaging/macos/resources "$work/expanded/Resources"
+diff -qr artifacts/NefKon.app "$app"
 mkdir "$work/测试照片"
 for i in 1 2 3 4; do
     cp packaging/windows/nefkon.png "$work/测试照片/$i.png"

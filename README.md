@@ -4,7 +4,7 @@
 
 简体中文 · [English](README.en.md)
 
-> **macOS 开发分支** · 在 Mac 上运行 `./scripts/package-macos.sh`，双击生成的 `artifacts/NefKon.app`。详见 [macOS 构建、快捷键与性能实测](docs/MACOS.md)。下文的预览版与机型验证记录来自 Windows。
+> **macOS 开发分支** · 在 Mac 上运行 `./scripts/package-macos.sh`，在 `artifacts/` 中双击对应架构的 `.pkg` 安装，或直接打开 `NefKon.app`。详见 [macOS 构建、快捷键与性能实测](docs/MACOS.md)。下文的预览版与机型验证记录来自 Windows。
 
 [文档导航](docs/README.md)
 

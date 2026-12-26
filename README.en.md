@@ -4,7 +4,7 @@
 
 [简体中文](README.md) · English
 
-> **macOS development branch** · Run `./scripts/package-macos.sh` on a Mac and open `artifacts/NefKon.app`. See the [macOS build guide and benchmark](docs/MACOS.md). The preview and camera results below describe the Windows build.
+> **macOS development branch** · Run `./scripts/package-macos.sh` on a Mac and open the native `.pkg` in `artifacts/` to install, or run `NefKon.app` directly. See the [macOS build guide and benchmark](docs/MACOS.md). The preview and camera results below describe the Windows build.
 
 [Documentation index (中文)](docs/README.md)
 

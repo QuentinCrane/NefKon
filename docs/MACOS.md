@@ -4,16 +4,33 @@
 
 本分支基于 0.1.0-preview.17。已在 Apple M4、16 GB 内存、macOS 27.3 上构建并运行。Windows 版的机型记录可用于选择测试样片，macOS 版的实机验证范围见下文。
 
+## 安装与升级
+
+在 Apple 芯片 Mac 上，双击 `artifacts/NefKon-0.1.0-preview.17-arm64.pkg`，按系统安装器提示完成管理员授权。安装完成后，从访达的“应用程序”打开 NefKon。安装器提供简体中文和英文引导。
+
+- **升级**：保存编辑并退出 NefKon，再运行新版本的安装包。安装目标固定为 `/Applications/NefKon.app`，不会替换其他目录下的开发副本。安装包只包含应用，不含照片、个人设置和安装脚本。
+- **卸载**：退出后将“应用程序”中的 NefKon 移到废纸篓。个人配置和照片旁的调整记录保留。
+- **本机开发包**：默认应用使用临时签名，安装包未签名、未公证。通过网络传输到其他 Mac 后，系统可能阻止打开。对外发布请使用下方正式签名流程。
+
 ## 构建与启动
 
-安装 Xcode Command Line Tools 和 Rust stable，在仓库根目录运行以下命令。
+在装有 Xcode Command Line Tools 和 Rust stable 的 Mac 上，从仓库根目录运行以下命令。
 
 ```sh
 ./scripts/package-macos.sh
 open artifacts/NefKon.app
 ```
 
-脚本会按本机 Rust 工具链架构生成应用包，重复执行会替换上次的构建。应用使用本地临时签名，未用 Developer ID 签名或公证。构建产物不进 Git。
+脚本同时生成可直接运行的应用和 `artifacts/NefKon-<版本>-<架构>.pkg`。使用实际可执行文件的架构和最低系统版本生成安装条件。相同版本与架构再次打包会替换原文件。构建产物不进 Git。
+
+正式分发时，先在钥匙串中配置两张 Developer ID 证书和公证凭据。将下面三个值替换为本机证书名称与已有的 notarytool 配置名。设置公证配置后，脚本会把安装包提交给 Apple，等待结果并装订、验证公证票据。只设置两张证书时仅签名。
+
+```sh
+NEFKON_APP_IDENTITY='Developer ID Application: NAME (TEAMID)' \
+NEFKON_INSTALLER_IDENTITY='Developer ID Installer: NAME (TEAMID)' \
+NEFKON_NOTARY_PROFILE='nefkon-notary' \
+./scripts/package-macos.sh
+```
 
 想用独立设置测试照片副本，可以从终端直接运行程序。将最后一个参数改为照片或目录路径。
 
@@ -92,7 +109,7 @@ NEFKON_DISABLE_METAL_PREVIEW=1 artifacts/NefKon.app/Contents/MacOS/NefKon "/path
 
 ## 复测
 
-在有图形会话的 Mac 上运行 `./scripts/check-macos.sh`。脚本会执行格式和 Clippy 检查、工作区测试、合成 JPEG 基准、打包、签名验证和临时目录下的应用截图检查。arm64 上还会穷举测试 sRGB 表覆盖的 176,160,768 个浮点输入，对照高斯滤波结果，并在真实 GPU 上核对八种 EXIF 方向、显示取整边界和直方图。可选环境变量使用绝对路径，按需提供其中任意几项。
+在有图形会话的 Mac 上运行 `./scripts/check-macos.sh`。脚本会执行格式和 Clippy 检查、工作区测试、合成 JPEG 基准、打包、安装选项与升级路径检查，并解包核对应用和本地化资源。截图测试直接启动解包后的应用并验证签名，不实际写入“应用程序”。arm64 上还会穷举测试 sRGB 表覆盖的 176,160,768 个浮点输入，对照高斯滤波结果，并在真实 GPU 上核对八种 EXIF 方向、显示取整边界和直方图。可选环境变量使用绝对路径，按需提供其中任意几项。
 
 ```sh
 NEFKON_BENCH_NEF="/path/to/Z30.NEF" \
