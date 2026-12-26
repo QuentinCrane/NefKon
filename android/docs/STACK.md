@@ -1,8 +1,8 @@
 # NefKon 安卓平板版技术栈决策
 
-[实施计划](ANDROID_TABLET.md) · [触摸与性能验收](ANDROID_TOUCH_PERFORMANCE.md)
+[实施计划](TABLET.md) · [触摸与性能验收](TOUCH_PERFORMANCE.md)
 
-**首版采用原生 Kotlin / Jetpack Compose，Rust 继续负责照片处理，通过 JNI 连接。** 本文保留整体选型。[Android 1.0.0 构建和使用说明](../android/README.md)列出已落地的子集。
+**首版采用原生 Kotlin / Jetpack Compose，Rust 继续负责照片处理，通过 JNI 连接。** 本文保留整体选型。[Android 1.0.0 构建和使用说明](../README.md)列出已落地的子集。
 
 ## 1. 工具链与版本
 
@@ -57,6 +57,6 @@
 - **构建**。使用既有 Android SDK、Gradle 缓存和 JDK。新增 [Rust 安卓目标](https://doc.rust-lang.org/rustc/platform-support/android.html) 后，由 Gradle 任务调用 Cargo 和 NDK Clang，按构建变体和 ABI 输出到构建目录。只编译桥接库及其依赖。核对 APK 中的原生库及 [16 KB 页对齐](https://developer.android.com/guide/practices/page-sizes)。
 - **设备**。发布目标为 `arm64-v8a`，调试额外构建 `x86_64`，复用本机 API 36 的 `medium_phone` 顺序跑基础回归。真实 ARM64 平板负责读卡器、硬盘、双手握持、高刷新率和温升验收。最低系统版本还要单独覆盖。
 - **正确性**。同一横图和竖图分别在 Windows 与安卓核对方向、尺寸、选片记录、基础调整和编码前像素差异。用坏文件、权限失效、拔盘和取消任务检查句柄及临时文件释放。
-- **性能**。用 [Macrobenchmark](https://developer.android.com/jetpack/androidx/releases/benchmark) 与 [Perfetto](https://developer.android.com/topic/performance/tracing) 跑[触摸与性能验收表](ANDROID_TOUCH_PERFORMANCE.md)。记录应用内存、原生内存和图形资源，分别报告首次准备与缓存命中结果。
+- **性能**。用 [Macrobenchmark](https://developer.android.com/jetpack/androidx/releases/benchmark) 与 [Perfetto](https://developer.android.com/topic/performance/tracing) 跑[触摸与性能验收表](TOUCH_PERFORMANCE.md)。记录应用内存、原生内存和图形资源，分别报告首次准备与缓存命中结果。
 
 1.0.0 已编译 ARM64 和 x86_64 并通过模拟器加载。桥接使用 JNI 原生 ABI 和 NDK Bitmap API，持久层使用系统 SQLite，尚未引入 jni crate、Room、KSP 或基准测试模块。ARM64 真机、读卡器与持续性能仍待验证。

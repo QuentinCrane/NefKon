@@ -4,6 +4,8 @@
 
 [简体中文](README.md) · English
 
+[Windows](windows/README.md) · [Android 1.0.0](android/README.md) · [macOS plans](macos/README.md) · [Repository guide (中文)](docs/README.md)
+
 NefKon is a local RAW photo editor and culling tool for Windows, built with Rust. If you use Nikon NX Studio, try NefKon for the part of your workflow where you compare a burst, adjust exposure and decide which frames to keep.
 
 **Windows x64 preview.** The full workflow has been tested primarily with Nikon Z 30 NEF files. Check the [camera sample report](docs/CAMERAS.md) for NEF and NRW decoding results, including failed samples. NefKon develops RAW files independently, so color and tone can differ substantially from NX Studio. Start with copies of your photos and sidecars.

@@ -2,6 +2,8 @@
 
 独立安装包适用于 Android 11 及以上的 64 位 ARM 平板和 x86_64 设备。包名为 `io.github.quentincrane.nefkon`，版本代码为 2。沿用 Alpha 1 的证书。覆盖安装会迁移同一目录下可识别的旧评分。无需电脑、网络或账号。
 
+[平板路线图](docs/TABLET.md) · [技术选型](docs/STACK.md) · [手势与性能验收](docs/TOUCH_PERFORMANCE.md) · [仓库导航](../docs/README.md)
+
 ## 从相机卡到成片
 
 1. 连接 SD 读卡器或移动硬盘。先在系统文件应用确认可见，再在 NefKon 中选择 DCIM 下的拍摄目录。应用只读扫描子目录内的 NEF、NRW 和 JPEG，不写回原片或尼康旁文件。RAW 和 JPEG 保持独立。具体解码能力取决于相机与文件格式，目前样片覆盖 Nikon Z 30。
@@ -32,4 +34,4 @@ pwsh -File package.ps1
 
 API 36 的 x86_64 模拟器覆盖竖屏与横屏大窗口、目录授权、旧版升级、单图与双图、评级撤销、RAW 局部、编辑、离线副本、系统相册与自选目录导出、进程重启恢复及桌面配方交接。Windows 的 `crates/core/tests/android_delivery.rs` 可使用本机样片和模拟器导出结果复核。测试数据不打进 APK。
 
-尚未在 ARM64 平板、实际读卡器和移动硬盘上测量兼容性、温升、持续性能或真实双指手感。[平板路线图](../docs/ANDROID_TABLET.md)与[手势性能目标](../docs/ANDROID_TOUCH_PERFORMANCE.md)保留后续验收范围。
+尚未在 ARM64 平板、实际读卡器和移动硬盘上测量兼容性、温升、持续性能或真实双指手感。[平板路线图](docs/TABLET.md)与[手势性能目标](docs/TOUCH_PERFORMANCE.md)保留后续验收范围。
