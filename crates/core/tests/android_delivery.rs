@@ -52,3 +52,32 @@ fn desktop_accepts_mobile_recipes() {
         edit.validate().unwrap();
     }
 }
+
+#[test]
+#[ignore = "requires the Android tablet JPEG, original and exported v2 recipe"]
+fn tablet_jpeg_matches_exported_recipe() {
+    let photo = std::path::PathBuf::from(std::env::var_os("NEFKON_TABLET_SOURCE").unwrap());
+    let output = std::env::var_os("NEFKON_TABLET_JPEG").unwrap();
+    let (_, edit) = nefkon_core::recipe::load(&photo).unwrap();
+    let edit = edit.expect("unpack the recipe next to the source photo");
+    edit.validate().unwrap();
+    assert_ne!(edit.mid, 0.0, "exercise a new Android adjustment");
+    let original = nefkon_core::decode::preview(&photo).unwrap();
+    let rendered = nefkon_core::render::adjust_rgb(original, &edit).unwrap();
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, 95)
+        .encode_image(&rendered.into_rgb8())
+        .unwrap();
+    let expected = image::load_from_memory(&jpeg).unwrap().into_rgb8();
+    let actual = image::open(output).unwrap().into_rgb8();
+    assert_eq!(expected.dimensions(), actual.dimensions());
+    let mae = expected
+        .as_raw()
+        .iter()
+        .zip(actual.as_raw())
+        .map(|(a, b)| u64::from(a.abs_diff(*b)))
+        .sum::<u64>() as f64
+        / actual.as_raw().len() as f64;
+    println!("Desktop vs Android JPEG pixel MAE {mae:.6}");
+    assert!(mae < 0.1);
+}

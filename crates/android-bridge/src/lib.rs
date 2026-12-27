@@ -189,6 +189,22 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_develop(
     top: f32,
     right: f32,
     bottom: f32,
+    mid: f32,
+    brightness: f32,
+    dehaze: f32,
+    color_boost: f32,
+    dynamic_tone: f32,
+    grain: f32,
+    distortion: f32,
+    vignette: f32,
+    black: f32,
+    white: f32,
+    lightness: f32,
+    chroma: f32,
+    hue: f32,
+    low: f32,
+    medium: f32,
+    high: f32,
 ) -> i32 {
     std::panic::catch_unwind(|| -> Result<i32> {
         let edit = Edits {
@@ -205,6 +221,17 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_develop(
             turns: turns.try_into()?,
             style: style.try_into()?,
             crop: [left, top, right, bottom],
+            mid,
+            brightness,
+            dehaze,
+            color_boost,
+            dynamic_tone,
+            grain,
+            distortion,
+            vignette,
+            tone_ends: [black, white],
+            lch: [lightness, chroma, hue],
+            curves: [[low, medium, high], [0.; 3], [0.; 3], [0.; 3]],
             ..Default::default()
         };
         edit.validate()?;

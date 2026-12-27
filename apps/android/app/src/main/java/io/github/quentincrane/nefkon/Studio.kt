@@ -21,27 +21,44 @@ internal object Native {
     external fun develop(fd: Int, id: Long, target: Bitmap?, output: Int, edge: Int,
         ev: Float, warmth: Float, tint: Float, shadows: Float, highlights: Float,
         contrast: Float, saturation: Float, clarity: Float, sharpness: Float, denoise: Float,
-        turns: Int, style: Int, left: Float, top: Float, right: Float, bottom: Float): Int
+        turns: Int, style: Int, left: Float, top: Float, right: Float, bottom: Float,
+        mid: Float, brightness: Float, dehaze: Float, boost: Float, dynamic: Float, grain: Float,
+        distortion: Float, vignette: Float, black: Float, white: Float, l: Float, c: Float, h: Float,
+        low: Float, medium: Float, high: Float): Int
 }
 
 val tools = listOf("曝光", "色温", "色调", "阴影", "高光", "对比度", "饱和度", "清晰度", "锐化", "降噪",
-    "裁左", "裁上", "裁右", "裁下")
+    "裁左", "裁上", "裁右", "裁下", "中间调", "亮度", "去雾", "色彩增强", "动态范围", "颗粒",
+    "畸变", "暗角", "黑场", "白场", "L · 明度", "C · 彩度", "h · 色相", "曲线 25%", "曲线 50%", "曲线 75%")
+
+fun toolRange(i:Int) = when(i) {
+    0 -> -500f..500f
+    in 10..13 -> 0f..47f
+    18,19 -> 0f..100f
+    in 27..29 -> -25f..25f
+    else -> -100f..100f
+}
+
 val looks = listOf("自然", "柔和", "鲜明", "黑白")
 
 data class Recipe(val values: List<Int> = List(tools.size) { 0 }, val turns: Int = 0, val style: Int = 0) {
     fun change(i: Int, v: Int) = copy(values = values.toMutableList().apply { set(i,v) })
     fun rotate() = copy(turns = (turns + 1) % 4,
-        values = values.take(10) + values[13] + values.subList(10,13))
+        values = values.take(10) + values[13] + values.subList(10,13) + values.drop(14))
     fun encode() = (values + turns + style).joinToString(",")
     fun render(input: Int, id: Long, bitmap: Bitmap?, out: Int, edge: Int): Int {
         val v = values.map { it / 100f }
         return Native.develop(input,id,bitmap,out,edge,v[0],v[1],v[2],v[3],v[4],v[5],v[6],
-            v[7],v[8],v[9],turns,style,v[10],v[11],v[12],v[13])
+            v[7],v[8],v[9],turns,style,v[10],v[11],v[12],v[13],
+            v[14],v[15],v[16],v[17],v[18],v[19],v[20],v[21],v[22],v[23],v[24],v[25],v[26],v[27],v[28],v[29])
     }
     companion object {
         fun parse(data: String): Recipe {
             val v = data.split(",").map(String::toInt)
-            return Recipe(v.take(14),v[14],v[15])
+            // Version 1.0.x also stored turns and style as the final two numbers.
+            val values = v.dropLast(2)
+            require(values.size == 14 || values.size == tools.size)
+            return Recipe(values + List(tools.size-values.size) { 0 },v[v.lastIndex-1],v.last())
         }
     }
 }

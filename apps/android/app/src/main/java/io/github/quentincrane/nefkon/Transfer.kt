@@ -9,16 +9,23 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 // Desktop recipe v2 uses fractional values. A bundle contains no original images.
-private fun Mark.recipeText(): String = buildString {
+internal fun Mark.recipeText(): String = buildString {
     appendLine("version = 2")
     appendLine("[edits]")
     appendLine("rating = $stars")
     appendLine("label = $label")
     val fields=listOf("ev","warmth","tint","shadows","highlights","contrast","saturation","clarity","sharpness","denoise")
     fields.forEachIndexed { i,key -> appendLine("$key = ${recipe.values[i]/100f}") }
+    listOf("mid","brightness","dehaze","color_boost","dynamic_tone","grain","distortion","vignette")
+        .forEachIndexed { i,key -> appendLine("$key = ${recipe.values[14+i]/100f}") }
+    fun vector(from:Int,to:Int) = recipe.values.subList(from,to).joinToString(", ") { (it/100f).toString() }
+    appendLine("tone_ends = [${vector(22,24)}]")
+    appendLine("lch = [${vector(24,27)}]")
+    val zero = "[0.0, 0.0, 0.0]"
+    appendLine("curves = [[${vector(27,30)}], $zero, $zero, $zero]")
     appendLine("turns = ${recipe.turns}")
     appendLine("style = ${recipe.style}")
-    appendLine("crop = [${recipe.values.drop(10).joinToString(", ") { (it/100f).toString() }}]")
+    appendLine("crop = [${recipe.values.subList(10,14).joinToString(", ") { (it/100f).toString() }}]")
 }
 
 fun bundle(resolver:ContentResolver,db:Archive,studio:Studio,temp:File,output:Uri,

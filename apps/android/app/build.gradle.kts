@@ -37,8 +37,8 @@ android {
         minSdk = 30
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         targetSdk = 37
-        versionCode = 4
-        versionName = "1.0.2"
+        versionCode = 7
+        versionName = "1.2.1"
     }
     buildFeatures { compose = true }
     if (credentials.isFile) {
@@ -54,6 +54,7 @@ android {
     buildTypes.getByName("debug").applicationIdSuffix = ".debug"
 }
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation(platform("androidx.compose:compose-bom:2026.11.01"))
     implementation("androidx.compose.material3:material3")
     implementation("androidx.activity:activity-compose:1.13.0")

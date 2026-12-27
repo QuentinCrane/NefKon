@@ -42,6 +42,15 @@ class Library(app: Application) : AndroidViewModel(app) {
     val history = MutableStateFlow(0)
     val recent = MutableStateFlow(prefs.getStringSet("recent",emptySet()).orEmpty().toList())
     private val undo = ArrayDeque<Change>()
+    private val redo = ArrayDeque<Change>()
+    val redoCount = MutableStateFlow(0)
+    private fun record(p:Photo,before:Mark) {
+        redo.clear()
+        redoCount.value=0
+        undo.addLast(Change(p,before))
+        if (undo.size>100) undo.removeFirst()
+        history.value=undo.size
+    }
     private var scan: Job? = null
     private val storage = Dispatchers.IO.limitedParallelism(1)
     private val previews = Semaphore(1)
@@ -66,7 +75,7 @@ class Library(app: Application) : AndroidViewModel(app) {
         val tree = uri?.toString()
         val generation = state.value.generation + 1
         state.value = Album(message="正在读取…",scanning=true,tree=tree,generation=generation)
-        viewModelScope.launch(storage) { undo.clear();history.value=0 }
+        viewModelScope.launch(storage) { undo.clear();redo.clear();history.value=0;redoCount.value=0 }
         scan = viewModelScope.launch(Dispatchers.IO) {
             fun publish(shelf: Shelf, message: String, scanning: Boolean) {
                 ensureActive()
@@ -147,9 +156,7 @@ class Library(app: Application) : AndroidViewModel(app) {
             val after = modify(before)
             if (after == before) return@launch
             if (save(p,after)) {
-                undo.addLast(Change(p,before))
-                if (undo.size > 100) undo.removeFirst()
-                history.value = undo.size
+                record(p,before)
             }
         }
     }
@@ -171,16 +178,22 @@ class Library(app: Application) : AndroidViewModel(app) {
         val ok = save(p,before.copy(recipe=recipe,edited=recipe!=Recipe()))
         if (ok) {
             if(bitmap!=null) cache.put("proof:${p.key}:${recipe.encode()}",bitmap)
-            undo.addLast(Change(p,before))
-            history.value = undo.size
+            record(p,before)
         }
         ok
     }
-    fun undo() {
+    fun undo() = restore(undo,redo)
+    fun redo() = restore(redo,undo)
+    private fun restore(from:ArrayDeque<Change>,to:ArrayDeque<Change>) {
         viewModelScope.launch(storage) {
-            val item = undo.lastOrNull() ?: return@launch
-            if (save(item.p,item.before)) undo.removeLast()
-            history.value = undo.size
+            val item=from.lastOrNull() ?: return@launch
+            val current=state.value.marks[item.p.key] ?: return@launch
+            if (save(item.p,item.before)) {
+                from.removeLast()
+                to.addLast(Change(item.p,current))
+            }
+            history.value=undo.size
+            redoCount.value=redo.size
         }
     }
     fun notice(text: String) { progress.update { if (it.busy) it else it.copy(text=text) } }
@@ -293,6 +306,8 @@ class Library(app: Application) : AndroidViewModel(app) {
                     Bitmap.createBitmap(buffer,0,0,rect ushr 16,rect and 65535)
                         .also { if (it !== buffer) buffer.recycle() }
                 } else ImageDecoder.decodeBitmap(ImageDecoder.createSource(resolver,uri)) { decoder,info,_ ->
+                    // The tablet inspector samples the preview on a worker thread.
+                    if (mode==0 || mode==1) decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                     val size = info.size
                     val factor = minOf(1f,limit.toFloat()/maxOf(size.width,size.height))
                     decoder.setTargetSize(maxOf(1,(factor*size.width).toInt()),maxOf(1,(factor*size.height).toInt()))

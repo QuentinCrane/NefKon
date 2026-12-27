@@ -1,6 +1,8 @@
 # NefKon Android 手机与平板路线图
 
-[Android 1.0.2](../../apps/android/README.md) 支持目录浏览、联动对比、离线副本、基础调整和 JPEG 导出。本文记录后续设计，包含 RAW 与 JPEG 配对、连拍分组、桌面自动合并及真机性能目标。完整的机型验证记录见[样片矩阵](../CAMERAS.md)。
+当前实现与剩余差异见[平板工作区验收记录](DESKTOP_PARITY.md)。以下为最初设计基线。
+
+Android 1.0.2 支持目录浏览、联动对比、离线副本、基础调整和 JPEG 导出。本文记录后续设计，包含 RAW 与 JPEG 配对、连拍分组、桌面自动合并及真机性能目标。完整的机型验证记录见[样片矩阵](../CAMERAS.md)。
 
 [技术栈与版本基线](ANDROID_STACK.md) · [触摸手势、性能预算和验收表](ANDROID_TOUCH_PERFORMANCE.md) · [原型顺序](#5-按什么顺序开工)
 
