@@ -16,7 +16,7 @@
 | macOS · Apple 芯片 | 0.1.0-preview.17 | [安装包 PKG](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/macos/NefKon-0.1.0-preview.17-arm64.pkg) · [应用 ZIP](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/macos/NefKon-0.1.0-preview.17-arm64.app.zip) | [安装与快捷键](docs/macos/README.md) |
 | Android 11+ · ARM64 / x86_64 | 1.0.2 | [通用 APK](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/android/NefKon-1.0.2-android.apk) · [SHA-256](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/android/NefKon-1.0.2-android.apk.sha256) | [手机与平板](apps/android/README.md) |
 
-当前源码已采用新版三色标志。上表中的安装包发布较早，仍使用旧图标。
+macOS 安装包和 ZIP 已更新为新版三色标志。Windows 和 Android 下载包仍使用旧图标。
 
 Windows 预览版未签名，便携版解压后运行 `nefkon.exe`。macOS 开发预览版的应用使用本地临时签名，安装包未签名，均未经 Apple 公证。Android 的手机和平板共用一个签名安装包。
 

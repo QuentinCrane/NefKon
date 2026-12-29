@@ -16,7 +16,7 @@ All three platforms share a Rust image processing engine. Edits are stored separ
 | macOS · Apple silicon | 0.1.0-preview.17 | [Installer PKG](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/macos/NefKon-0.1.0-preview.17-arm64.pkg) · [App ZIP](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/macos/NefKon-0.1.0-preview.17-arm64.app.zip) | [Setup and shortcuts](docs/macos/README.md) |
 | Android 11+ · ARM64 / x86_64 | 1.0.2 | [Universal APK](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/android/NefKon-1.0.2-android.apk) · [SHA-256](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/android/NefKon-1.0.2-android.apk.sha256) | [Phones and tablets](apps/android/README.md) |
 
-The downloads above predate the new three-layer icon shown in the current source build.
+The macOS installer and ZIP include the new three-layer icon. The Windows and Android downloads still use the previous icon.
 
 The Windows preview is unsigned. To use the portable build, unzip the folder and run `nefkon.exe`. The macOS developer preview uses an ad hoc app signature and an unsigned installer. Neither has been notarized by Apple. The same signed Android APK runs on phones and tablets.
 

@@ -10,10 +10,10 @@
 
 | 下载 | 使用方式 | SHA-256 |
 | --- | --- | --- |
-| [PKG 安装包](../../artifacts/macos/NefKon-0.1.0-preview.17-arm64.pkg) | 双击并按提示授权，安装到「应用程序」 | `5bf0ca456df601a75b33b84bb361e57c955b096f11f45ec3e0bf90e597c2866b` |
-| [APP ZIP 便携版](../../artifacts/macos/NefKon-0.1.0-preview.17-arm64.app.zip) | 在访达里解压，打开 `NefKon.app` | `83336704db09e51adfaaa41a4518cf18a0553319e8244a83f3929e30bf8b3004` |
+| [PKG 安装包](../../artifacts/macos/NefKon-0.1.0-preview.17-arm64.pkg) | 双击并按提示授权，安装到「应用程序」 | `6b40bfed7a4731eafa1e3a933e082d22d32d6a48330acf52997d51cd74fa3380` |
+| [APP ZIP 便携版](../../artifacts/macos/NefKon-0.1.0-preview.17-arm64.app.zip) | 在访达里解压，打开 `NefKon.app` | `35c2b12faf3477d53d44ea922745c8c67c06911f70a7cf379a1b39a2f6bbf9a2` |
 
-两种格式包含同一份应用。预览版使用本地临时签名，PKG 未签名，尚未通过 Apple 公证。macOS 可能限制打开下载的副本。
+2026-12-29 根据源码 `3dfe82b` 重新打包，版本号仍为 preview.17。两种格式包含同一份应用。预览版使用本地临时签名，PKG 未签名，尚未通过 Apple 公证。macOS 可能限制打开下载的副本。
 
 - **升级**前保存编辑并退出 NefKon。安装器只更新 `/Applications/NefKon.app`。便携版可直接替换原来的应用。
 - **卸载**时退出并将应用移到废纸篓。个人配置与照片旁的调整记录会保留。
@@ -88,7 +88,7 @@ NEFKON_DISABLE_METAL_PREVIEW=1 artifacts/macos/local/NefKon.app/Contents/MacOS/N
 
 ## 性能与验证
 
-最新源码与上方预构建包的差异见 [M4 性能对照](M4-2026-12-29.md)。Mac 版工坊的版本、星级、色标和曝光字段见 [NX Studio 旁文件实测](NX-STUDIO-2026-12-29.md)。
+本次重建包含的 Metal 预览优化见 [M4 性能对照](M4-2026-12-29.md)。Mac 版工坊的版本、星级、色标和曝光字段见 [NX Studio 旁文件实测](NX-STUDIO-2026-12-29.md)。
 
 文件夹扫描和配方读取在后台执行。等待系统访问权限期间可以取消打开或切换目录。图库中的 JPEG 用 ImageIO 按 EXIF 方向缩小解码。RAW 载入期间会先显示内嵌 JPEG，竖片和大于 2500 万像素的内嵌图优先缩小解码后再转向。独立显影、原尺寸检焦和导出始终使用所选引擎的输出。显式开启“查看内嵌预览”时，查看器显示相机预览。
 
