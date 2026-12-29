@@ -366,8 +366,8 @@ fn compare_values(old: &Agreement, current: &Agreement, local: Values) -> State 
     }
 }
 
-// NX Studio 1.11 W changes the subject of a newly created description on
-// its second save. Accept only that direction on an incoming exposure change.
+// NX Studio (1.11 W / 1.10 M) changes the subject of a newly created description
+// on its second save. Accept only that direction on an incoming exposure change.
 // Reconstruct the previous byte stream in memory and check its full digest.
 // The packet itself and the next agreement keep NX's actual subject.
 fn exposure_subject_changed(old: &Agreement, current: &Agreement, neutral: &str) -> bool {
@@ -386,7 +386,7 @@ fn prior_subject_matches(old: &Agreement, neutral: &str) -> bool {
     let Ok(doc) = Document::parse(neutral) else {
         return false;
     };
-    let Ok(container) = exchange::verified_container(&doc, neutral) else {
+    let Ok((container, _)) = exchange::verified_container(&doc, neutral) else {
         return false;
     };
     const PREFIX: &str = "<rdf:Description rdf:about=\"";
@@ -406,7 +406,7 @@ fn prior_subject_matches(old: &Agreement, neutral: &str) -> bool {
     format!("{:x}", prior.finalize()) == old.other_fields
 }
 
-// NX 1.11 W rewrites its selection packet on a rating/label change.
+// NX Studio (1.11 W / 1.10 M) rewrites its selection packet on a rating/label change.
 // Accept only the exact previous packet, including any camera defaults
 // recovered from the same original NEF, with or without the subject change.
 fn selection_return_matches(

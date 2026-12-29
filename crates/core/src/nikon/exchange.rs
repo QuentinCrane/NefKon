@@ -5,10 +5,32 @@ use std::{fs, io::Write, path::PathBuf};
 
 const SDC: &str = "http://ns.nikon.com/sdc/1.0/";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SidecarVariant {
+    Windows111,
+    Mac110,
+}
+
+impl SidecarVariant {
+    pub(super) fn newline(self) -> &'static str {
+        match self {
+            Self::Windows111 => "\r\n",
+            Self::Mac110 => "\n",
+        }
+    }
+
+    pub(super) fn app_version(self) -> &'static str {
+        match self {
+            Self::Windows111 => "1.11 W",
+            Self::Mac110 => "1.10 M",
+        }
+    }
+}
+
 pub(super) fn verified_container<'a, 'input>(
     doc: &'a Document<'input>,
     xml: &str,
-) -> Result<Node<'a, 'input>> {
+) -> Result<(Node<'a, 'input>, SidecarVariant)> {
     let find = |ns: &str, tag: &str| -> Result<Node<'_, '_>> {
         unique(doc.descendants().filter(|n| n.has_tag_name((ns, tag))))?
             .ok_or_else(|| "missing sidecar field".into())
@@ -25,7 +47,6 @@ pub(super) fn verified_container<'a, 'input>(
         (SDC, "about", "nikon sidecar/1.0"),
         (SDC, "version", "1.1.0"),
         (SDC, "appname", "NX Studio"),
-        (SDC, "appversion", "1.11 W"),
         (NINE, "version", "2.0.0"),
     ] {
         let n = find(ns, key)?;
@@ -36,7 +57,16 @@ pub(super) fn verified_container<'a, 'input>(
             return Err("unknown NX Studio version or structure".into());
         }
     }
-    Ok(container)
+    let version = find(SDC, "appversion")?;
+    if version.parent_element() != Some(container) || version.children().count() != 1 {
+        return Err("unknown NX Studio version or structure".into());
+    }
+    let variant = match version.text() {
+        Some("1.11 W") => SidecarVariant::Windows111,
+        Some("1.10 M") if !xml.contains('\r') => SidecarVariant::Mac110,
+        _ => return Err("unknown NX Studio version or structure".into()),
+    };
+    Ok((container, variant))
 }
 impl Snapshot {
     pub(super) fn exposure_packet(&self, ev: f32) -> Result<String> {
@@ -49,7 +79,7 @@ impl Snapshot {
             .filter(|v| (-5.0..=5.0).contains(v))
             .ok_or("no active gain")?;
         let doc = Document::parse(&self.xml)?;
-        let container = verified_container(&doc, &self.xml)?;
+        let (container, _) = verified_container(&doc, &self.xml)?;
         let edits = unique(
             container
                 .children()
@@ -173,6 +203,9 @@ pub(super) mod tests {
 </rdf:Description>
 <?xpacket end="w"?>"#).replace('\n',"\r\n")
     }
+    pub(crate) fn sample_mac() -> String {
+        sample().replace("1.11 W", "1.10 M").replace("\r\n", "\n")
+    }
     pub(crate) fn snapshot(xml: String) -> Snapshot {
         Snapshot {
             path: PathBuf::new(),
@@ -182,32 +215,38 @@ pub(super) mod tests {
     }
     #[test]
     fn replacement_is_byte_exact_and_limited_to_known_writable_gain() {
-        let original = sample();
-        let s = snapshot(original.clone());
-        for v in [-5., -0.25, 0., 0.5, 1.23, 5.] {
-            assert_eq!(
-                s.exposure_packet(v).unwrap(),
-                original.replace("Gain&gt;1&lt;", &format!("Gain&gt;{v:.2}&lt;"))
-            );
-        }
-        for v in [-5.01, 5.01, 0.001, f32::NAN] {
-            assert!(s.exposure_packet(v).is_err())
-        }
-        for (a, b) in [
-            ("1.11 W", "1.12 W"),
-            ("end=\"w\"", "end=\"r\""),
-            ("true", "false"),
+        for (original, bad_versions) in [
+            (sample(), vec![("1.11 W", "1.12 W"), ("1.11 W", "1.10 W")]),
             (
-                "&lt;/userData&gt;",
-                "&lt;Gain&gt;7&lt;/Gain&gt;&lt;/userData&gt;",
+                sample_mac(),
+                vec![("1.10 M", "1.11 M"), ("1.10 M", "1.10 W"), ("\n", "\r\n")],
             ),
-            ("&lt;Gain&gt;", "&lt;Gain foo='a'&gt;"),
         ] {
-            assert!(
-                snapshot(original.replace(a, b))
-                    .exposure_packet(0.5)
-                    .is_err()
-            )
+            let s = snapshot(original.clone());
+            for v in [-5., -0.25, 0., 0.5, 1.23, 5.] {
+                assert_eq!(
+                    s.exposure_packet(v).unwrap(),
+                    original.replace("Gain&gt;1&lt;", &format!("Gain&gt;{v:.2}&lt;"))
+                );
+            }
+            for v in [-5.01, 5.01, 0.001, f32::NAN] {
+                assert!(s.exposure_packet(v).is_err())
+            }
+            for (a, b) in bad_versions.into_iter().chain([
+                ("end=\"w\"", "end=\"r\""),
+                ("true", "false"),
+                (
+                    "&lt;/userData&gt;",
+                    "&lt;Gain&gt;7&lt;/Gain&gt;&lt;/userData&gt;",
+                ),
+                ("&lt;Gain&gt;", "&lt;Gain foo='a'&gt;"),
+            ]) {
+                assert!(
+                    snapshot(original.replace(a, b))
+                        .exposure_packet(0.5)
+                        .is_err()
+                )
+            }
         }
     }
     #[test]

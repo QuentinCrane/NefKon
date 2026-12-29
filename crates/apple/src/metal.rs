@@ -8,6 +8,7 @@ const SOURCE: &str = concat!(include_str!("preview.metal"), "\0");
 unsafe extern "C" {
     fn nk_preview_warm(shader: *const c_char);
     fn nk_preview_new(shader: *const c_char, linear: *const f32, pixels: usize) -> *mut c_void;
+    fn nk_preview_update(handle: *mut c_void, linear: *const f32, pixels: usize) -> bool;
     fn nk_preview_render(
         handle: *mut c_void,
         table: *const u32,
@@ -18,10 +19,11 @@ unsafe extern "C" {
     fn nk_preview_drop(handle: *mut c_void);
 }
 
-/// Lives on the single viewer worker. The input never changes across edits.
+/// Lives on the single viewer worker. Buffers can be reused across photos via `update`.
 pub struct MetalPreview {
     handle: NonNull<c_void>,
     size: [u32; 2],
+    cached_cuts: Option<[f32; 256]>,
 }
 
 impl MetalPreview {
@@ -45,7 +47,25 @@ impl MetalPreview {
         Some(Self {
             handle: NonNull::new(raw)?,
             size,
+            cached_cuts: None,
         })
+    }
+
+    /// Reuse existing unified-memory buffers when switching photos instead of
+    /// reallocating and zero-faulting fresh Metal storage each time.
+    pub fn update(&mut self, linear: &[[f32; 3]], size: [u32; 2]) -> bool {
+        let [w, h] = size;
+        if w == 0 || h == 0 || w.max(h) > 2048 || linear.len() != (w * h) as usize {
+            return false;
+        }
+        // SAFETY: native side validates finiteness and grows buffers if needed.
+        let ok = unsafe {
+            nk_preview_update(self.handle.as_ptr(), linear.as_ptr().cast(), linear.len())
+        };
+        if ok {
+            self.size = size;
+        }
+        ok
     }
 
     pub fn render(&mut self, cuts: &[f32; 256], gains: [f32; 3], orientation: u8) -> Option<&[u8]> {
@@ -60,39 +80,47 @@ impl MetalPreview {
         counts: &mut [[u32; 256]; 3],
     ) -> Option<&[u8]> {
         let [w, h] = self.size;
-        if !(1..=8).contains(&orientation) {
+        if !(1..=8).contains(&orientation) || !gains.iter().all(|v| v.is_finite()) {
             return None;
         }
         let params = [w, h, u32::from(orientation)];
-        // Each bin covers 65536 consecutive positive f32 samples. Encode the
-        // first change as a carry into the display byte. Reject curves that
-        // have more than one boundary per bin, or a non-black low tail.
-        let mut table = [0u32; 13 * 128 + 1];
-        let mut code = 0;
-        if cuts[1] < f32::from_bits((114 * 128 + 1) << 16) || !gains.iter().all(|v| v.is_finite()) {
-            return None;
-        }
-        for (i, entry) in table.iter_mut().enumerate().skip(1) {
-            let lo = (114 * 128 + i as u32) << 16;
-            let hi = lo + 65536;
-            while code < 255 && cuts[code + 1].to_bits() <= lo {
-                code += 1;
+        let table_storage;
+        let table_ptr = if self.cached_cuts.as_ref() == Some(cuts) {
+            std::ptr::null()
+        } else {
+            // Each bin covers 65536 consecutive positive f32 samples. Encode the
+            // first change as a carry into the display byte. Reject curves that
+            // have more than one boundary per bin, or a non-black low tail.
+            let mut table = [0u32; 13 * 128 + 1];
+            let mut code = 0;
+            if cuts[1] < f32::from_bits((114 * 128 + 1) << 16) {
+                return None;
             }
-            *entry = (code as u32) << 16;
-            if code < 255 && cuts[code + 1].to_bits() < hi {
-                if code < 254 && cuts[code + 2].to_bits() < hi {
-                    return None;
+            for (i, entry) in table.iter_mut().enumerate().skip(1) {
+                let lo = (114 * 128 + i as u32) << 16;
+                let hi = lo + 65536;
+                while code < 255 && cuts[code + 1].to_bits() <= lo {
+                    code += 1;
                 }
-                *entry += hi - cuts[code + 1].to_bits();
+                *entry = (code as u32) << 16;
+                if code < 255 && cuts[code + 1].to_bits() < hi {
+                    if code < 254 && cuts[code + 2].to_bits() < hi {
+                        return None;
+                    }
+                    *entry += hi - cuts[code + 1].to_bits();
+                }
             }
-        }
-        // SAFETY: native code copies the fixed-size arrays. The GPU finishes
-        // before the pointer is returned, and the exclusive borrow prevents
+            table_storage = table;
+            self.cached_cuts = Some(*cuts);
+            table_storage.as_ptr()
+        };
+        // SAFETY: native code copies the fixed-size arrays when non-null. The GPU
+        // finishes before the pointer is returned, and the exclusive borrow prevents
         // reuse or destruction of the output buffer while the slice lives.
         unsafe {
             let ptr = nk_preview_render(
                 self.handle.as_ptr(),
-                table.as_ptr(),
+                table_ptr,
                 gains.as_ptr(),
                 params.as_ptr(),
                 counts.as_flattened_mut().as_mut_ptr(),
@@ -154,6 +182,8 @@ fn metal_source_setup_latency() {
     let cuts = std::array::from_fn(|v| v as f32 / 256.);
     let mut setup = Vec::new();
     let mut first_frame = Vec::new();
+    let mut reuse_setup = Vec::new();
+    let mut reuse_frame = Vec::new();
     for trial in 0..32 {
         let start = Instant::now();
         let mut preview = MetalPreview::new(&linear, size).unwrap();
@@ -166,7 +196,26 @@ fn metal_source_setup_latency() {
             first_frame.push(elapsed);
         }
     }
-    for (name, mut samples) in [("source", setup), ("source + first render", first_frame)] {
+    let mut reused = MetalPreview::new(&linear, size).unwrap();
+    let _ = reused.render(&cuts, [1.; 3], 8).unwrap();
+    for trial in 0..32 {
+        let start = Instant::now();
+        assert!(reused.update(&linear, size));
+        let ready = start.elapsed();
+        let bytes = reused.render(&cuts, [1.; 3], 8).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(bytes.len(), linear.len() * 4);
+        if trial >= 2 {
+            reuse_setup.push(ready);
+            reuse_frame.push(elapsed);
+        }
+    }
+    for (name, mut samples) in [
+        ("source", setup),
+        ("source + first render", first_frame),
+        ("reused update", reuse_setup),
+        ("reused update + render", reuse_frame),
+    ] {
         samples.sort_unstable();
         println!(
             "Metal {name} n=30 p50={:?} p95={:?}",

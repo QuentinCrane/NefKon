@@ -10,6 +10,7 @@ pub(super) struct Review {
     take: [bool; 4],
     selection: Option<nikon::SelectionSource>,
     curves: Option<nikon::CurveSet>,
+    curve_notice: Option<String>,
     plan: Result<sync::Plan, String>,
     confirmed: bool,
     scope: Scope,
@@ -32,7 +33,22 @@ impl Review {
             .as_ref()
             .ok()
             .and_then(|p| p.selection_source(&photo).ok());
-        let curves = packet.as_ref().ok().and_then(|p| p.curves().ok());
+        let (curves, curve_notice) = match packet.as_ref().ok().map(|p| p.inspect_curves()) {
+            Some(Ok(info)) if info.writable() => (Some(info.curves), None),
+            Some(Ok(info)) => (
+                None,
+                Some(match info.state {
+                    nikon::CurveState::InactiveStraight => {
+                        "尼康旁文件中的「色阶和色调曲线」当前未启用（active=false），暂不擅自修改 active 标记；请先在 NX Studio 中启用并保存后再同步曲线。".to_owned()
+                    }
+                    nikon::CurveState::InactiveWithNodes => {
+                        "尼康旁文件中的「色阶和色调曲线」处于停用状态（active=false）但保留了既有节点，为避免破坏未启用记录已拒绝同步。".to_owned()
+                    }
+                    nikon::CurveState::Active => unreachable!(),
+                }),
+            ),
+            _ => (None, None),
+        };
         let scope = plan.as_ref().map(|p| p.scope()).unwrap_or_default();
         Self {
             scope,
@@ -45,6 +61,7 @@ impl Review {
             take: [false; 4],
             selection,
             curves,
+            curve_notice,
             error: None,
         }
     }
@@ -256,6 +273,8 @@ impl Workspace {
                             if !local.smooth_curves && local.free_curves.iter().any(|c| c.active && c.count > 0) {
                                 ui.weak("本地使用线性插值。写回相同节点后，工坊会按平滑曲线处理。");
                             }
+                        } else if let Some(note) = &review.curve_notice {
+                            ui.weak(note);
                         }
                         if local.protected && rating == Some(-1) {
                             ui.weak("受保护的照片不能采用待删除标记。");

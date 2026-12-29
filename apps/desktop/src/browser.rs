@@ -18,7 +18,8 @@ pub(super) type FolderContents = (PathBuf, Vec<PathBuf>, Option<PathBuf>);
 
 #[cfg(target_os = "macos")]
 struct Listing {
-    receiver: mpsc::Receiver<nefkon_core::Result<FolderContents>>,
+    dir: PathBuf,
+    receiver: mpsc::Receiver<std::result::Result<FolderContents, (String, bool)>>,
     started: std::time::Instant,
     history: Option<bool>,
     restore: Option<(Option<PathBuf>, HashSet<PathBuf>)>,
@@ -35,7 +36,7 @@ struct Opening {
 
 struct Scan {
     _ticket: Arc<()>,
-    receiver: mpsc::Receiver<Result<Photos, String>>,
+    receiver: mpsc::Receiver<Result<Photos, (String, bool)>>,
     reload_at: Option<std::time::Instant>,
 }
 
@@ -312,14 +313,20 @@ impl Workspace {
         std::thread::spawn(move || {
             let cancelled = || weak.strong_count() == 0;
             let result = nefkon_core::ingest::inventory_until(&root, true, cancelled)
-                .map_err(|error| error.to_string())
+                .map_err(|error| {
+                    let missing = error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                        || !root.exists();
+                    (error.to_string(), missing)
+                })
                 .and_then(|paths| {
                     let files = paths
                         .into_iter()
                         .filter(|p| reload || p.components().count() > 1)
                         .map(|p| root.join(p))
                         .collect();
-                    Photos::load(files, cancelled, None).ok_or_else(|| "已取消".into())
+                    Photos::load(files, cancelled, None).ok_or_else(|| ("已取消".into(), false))
                 });
             if sender.send(result).is_ok() {
                 ctx.request_repaint();
@@ -333,7 +340,7 @@ impl Workspace {
         };
         let result = match scan.receiver.try_recv() {
             Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => Err("读取任务意外结束".into()),
+            Err(mpsc::TryRecvError::Disconnected) => Err(("读取任务意外结束".into(), false)),
             Ok(result) => result,
         };
         let reload_at = self.browser.scan.take().and_then(|s| s.reload_at);
@@ -371,7 +378,13 @@ impl Workspace {
                     self.select(Some(path));
                 }
             }
-            Err(e) => self.status = format!("无法读取子文件夹，保留当前图库：{e}"),
+            Err((e, missing)) => {
+                if reload_at.is_some() && missing {
+                    self.clear_offline_folder(&e);
+                } else {
+                    self.status = format!("无法读取子文件夹，保留当前图库：{e}");
+                }
+            }
         }
     }
 
@@ -623,13 +636,14 @@ impl Workspace {
         self.browser.opening = None;
         self.browser.scan = None;
         self.browser.listing = Some(Listing {
+            dir: dir.clone(),
             receiver,
             history,
             started: std::time::Instant::now(),
             restore: None,
         });
         std::thread::spawn(move || {
-            let _ = tx.send(Self::scan_folder(dir));
+            let _ = tx.send(Self::scan_folder_checked(dir));
         });
     }
 
@@ -656,13 +670,20 @@ impl Workspace {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
                 return;
             }
-            Err(mpsc::TryRecvError::Disconnected) => Err("读取目录中断".into()),
+            Err(mpsc::TryRecvError::Disconnected) => Err(("读取目录中断".into(), false)),
         };
         let task = self.browser.listing.take().unwrap();
         let (expanded, files, focus) = match result {
             Ok(contents) => contents,
-            Err(err) => {
-                self.status = format!("无法打开目录，请检查路径和访问权限。{err}");
+            Err((err, missing)) => {
+                if missing
+                    && task.dir == self.current_dir
+                    && !self.current_dir.as_os_str().is_empty()
+                {
+                    self.clear_offline_folder(&err);
+                } else {
+                    self.status = format!("无法打开目录，请检查路径和访问权限。{err}");
+                }
                 return;
             }
         };
@@ -723,6 +744,7 @@ fn stalled_directory_does_not_block_or_replace_a_later_selection() {
     let mut ws = Workspace::new(&ctx, dir.path().to_owned(), Mode::Independent, None);
     let (tx, receiver) = mpsc::channel();
     ws.browser.listing = Some(Listing {
+        dir: dir.path().to_owned(),
         receiver,
         started: std::time::Instant::now() - std::time::Duration::from_secs(2),
         history: None,
@@ -745,4 +767,109 @@ fn stalled_directory_does_not_block_or_replace_a_later_selection() {
         std::thread::yield_now();
     }
     assert_eq!(ws.current_dir, dir.path());
+}
+
+#[test]
+fn ejected_media_clears_stale_thumbnails_reports_offline_and_recovers_on_same_name_remount() {
+    let tmp = tempfile::tempdir().unwrap();
+    let card = tmp.path().join("NIKON_Z30");
+    std::fs::create_dir(&card).unwrap();
+    let a1 = card.join("DSC_0001.jpg");
+    let a2 = card.join("DSC_0002.jpg");
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        64,
+        48,
+        image::Rgb([220, 40, 40]),
+    ))
+    .save(&a1)
+    .unwrap();
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        64,
+        48,
+        image::Rgb([40, 220, 40]),
+    ))
+    .save(&a2)
+    .unwrap();
+
+    let ctx = Context::default();
+    let mut ws = Workspace::new(&ctx, card.clone(), Mode::Independent, None);
+    let wait_open = |ws: &mut Workspace| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ws.browser.opening() {
+            ws.poll_open(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    };
+    wait_open(&mut ws);
+    assert_eq!(ws.files.len(), 2);
+
+    // Populate thumbnails and viewer preview for card A.
+    ws.thumbs
+        .plan(&ws.visible, 0..ws.visible.len(), ws.selected.as_deref());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ws.thumbs.get(&a1).is_none() || ws.canvas.is_none() {
+        assert!(std::time::Instant::now() < deadline);
+        ws.receive(&ctx);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(ws.thumbs.get(&a1).is_some());
+    assert!(ws.canvas.is_some());
+
+    // Simulate ejecting card A, then clicking Refresh.
+    std::fs::remove_dir_all(&card).unwrap();
+    ws.reload_gallery(&ctx);
+    wait_open(&mut ws);
+    assert!(ws.files.is_empty(), "ejected card left stale files");
+    assert!(
+        ws.visible.is_empty(),
+        "ejected card left stale visible items"
+    );
+    assert!(
+        ws.thumbs.get(&a1).is_none(),
+        "ejected card left stale thumbnail"
+    );
+    assert!(ws.canvas.is_none(), "ejected card left stale canvas");
+    assert!(ws.status.starts_with("无法打开目录"));
+    assert!(ws.status.contains("拔出"));
+
+    // Simulate inserting a same-name card B with one different image at the same filename.
+    std::fs::create_dir(&card).unwrap();
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        80,
+        48,
+        image::Rgb([40, 60, 230]),
+    ))
+    .save(&a1)
+    .unwrap();
+    ws.reload_gallery(&ctx);
+    wait_open(&mut ws);
+    assert_eq!(ws.files, vec![a1.clone()]);
+    assert_eq!(ws.selected.as_ref(), Some(&a1));
+
+    // Simulate ejecting card B and trying to view a photo BEFORE clicking Refresh.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ws.canvas.is_none() {
+        assert!(std::time::Instant::now() < deadline);
+        ws.receive(&ctx);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    std::fs::remove_dir_all(&card).unwrap();
+    ws.request();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ws.preview_state != PreviewState::Failed {
+        assert!(std::time::Instant::now() < deadline);
+        ws.receive(&ctx);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(ws.canvas.is_none(), "offline photo must clear stale canvas");
+    assert!(
+        ws.files.is_empty(),
+        "missing card directory must clear stale gallery"
+    );
+    assert!(
+        ws.info.contains("不存在") && ws.info.contains("拔出") && !ws.info.contains("损坏"),
+        "unexpected offline info: {}",
+        ws.info
+    );
 }

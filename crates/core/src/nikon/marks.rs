@@ -1,5 +1,5 @@
-//! Selection exchange for NX Studio 1.11.0 on Windows. Initial camera
-//! packets require the original NEF. Arbitrary mixed XMP stays read-only.
+//! Selection exchange for NX Studio 1.11.0 on Windows and 1.10.1 on macOS.
+//! Initial camera packets require the original NEF. Arbitrary mixed XMP stays read-only.
 mod initial;
 use super::*;
 pub(super) use initial::CameraSelection;
@@ -95,7 +95,7 @@ struct Payload {
 impl Payload {
     fn parse(xml: &str) -> Result<Self> {
         let doc = Document::parse(xml)?;
-        let container = super::exchange::verified_container(&doc, xml)?;
+        let (container, _) = super::exchange::verified_container(&doc, xml)?;
         let packet = unique(
             doc.descendants()
                 .filter(|n| n.has_tag_name((AST, "XMLPackets"))),
@@ -213,9 +213,12 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn raw(inner: &str) -> String {
+    fn raw_from(base: String, inner: &str) -> String {
         let payload = encoded_value(inner.as_bytes());
-        super::super::exchange::tests::sample().replace("<e:NineEdits>",&format!(r#"<a:XMLPackets xmlns:a="{AST}" rdf:parseType="Resource"><rdf:value>{payload}</rdf:value></a:XMLPackets><e:NineEdits>"#))
+        base.replace("<e:NineEdits>",&format!(r#"<a:XMLPackets xmlns:a="{AST}" rdf:parseType="Resource"><rdf:value>{payload}</rdf:value></a:XMLPackets><e:NineEdits>"#))
+    }
+    fn raw(inner: &str) -> String {
+        raw_from(super::super::exchange::tests::sample(), inner)
     }
     fn inner(m: Marks) -> String {
         format!(
@@ -229,18 +232,23 @@ mod tests {
             rating: 3,
             label: 1,
         };
-        let s = super::super::exchange::tests::snapshot(raw(&inner(first)));
-        for rating in 0..=5 {
-            for label in 0..=9 {
-                let value = Marks { rating, label };
-                let changed = s.with_marks(value).unwrap();
-                assert_eq!(changed, raw(&inner(value)));
-                let restored = super::super::exchange::tests::snapshot(changed);
-                assert_eq!(
-                    restored.fields.selection(),
-                    ((rating != 0).then_some(rating), label)
-                );
-                assert_eq!(restored.with_marks(first).unwrap(), s.xml);
+        for base in [
+            super::super::exchange::tests::sample(),
+            super::super::exchange::tests::sample_mac(),
+        ] {
+            let s = super::super::exchange::tests::snapshot(raw_from(base.clone(), &inner(first)));
+            for rating in 0..=5 {
+                for label in 0..=9 {
+                    let value = Marks { rating, label };
+                    let changed = s.with_marks(value).unwrap();
+                    assert_eq!(changed, raw_from(base.clone(), &inner(value)));
+                    let restored = super::super::exchange::tests::snapshot(changed);
+                    assert_eq!(
+                        restored.fields.selection(),
+                        ((rating != 0).then_some(rating), label)
+                    );
+                    assert_eq!(restored.with_marks(first).unwrap(), s.xml);
+                }
             }
         }
     }

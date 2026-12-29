@@ -24,6 +24,7 @@ struct Queue {
 struct ResultImage {
     generation: u64,
     path: PathBuf,
+    stamp: Option<crate::jobs::FileStamp>,
     image: Option<egui::ColorImage>,
 }
 
@@ -61,13 +62,19 @@ fn worker(pool: Pool, send: mpsc::SyncSender<ResultImage>, ctx: Context) {
             q.active.insert(path.clone());
             (q.generation, path)
         };
-        let image = std::panic::catch_unwind(|| gallery_image(&path))
-            .ok()
-            .flatten();
+        let stamp = crate::jobs::FileStamp::read(&path);
+        let image = if stamp.is_some() {
+            std::panic::catch_unwind(|| gallery_image(&path))
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         if send
             .send(ResultImage {
                 generation,
                 path,
+                stamp,
                 image,
             })
             .is_err()
@@ -82,7 +89,8 @@ pub(super) struct Thumbnails {
     pool: Pool,
     ready: mpsc::Receiver<ResultImage>,
     // A failed decode is cached as well, so corrupt files cannot cause a retry loop.
-    cache: HashMap<PathBuf, (u64, Option<TextureHandle>)>,
+    // FileStamp tracks device/inode/size/mtime so same-name remounted cards never reuse stale art.
+    cache: HashMap<PathBuf, (u64, Option<crate::jobs::FileStamp>, Option<TextureHandle>)>,
     wanted: HashSet<PathBuf>,
     epoch: u64,
     last: Option<(Range<usize>, Option<PathBuf>)>,
@@ -129,14 +137,39 @@ impl Thumbnails {
         self.last = None;
     }
 
+    pub fn evict(&mut self, path: &Path) {
+        self.cache.remove(path);
+        self.wanted.remove(path);
+        self.last = None;
+    }
+
+    pub fn sync_stamp(&mut self, path: &Path, current: crate::jobs::FileStamp) {
+        let stale = self
+            .cache
+            .get(path)
+            .is_some_and(|(_, cached, _)| *cached != Some(current));
+        if !stale {
+            return;
+        }
+        self.cache.remove(path);
+        self.last = None;
+        let mut q = self.pool.0.lock().unwrap();
+        if !q.active.contains(path) {
+            q.pending.push_front(path.to_owned());
+            self.wanted.insert(path.to_owned());
+            drop(q);
+            self.pool.1.notify_all();
+        }
+    }
+
     pub fn get(&self, path: &Path) -> Option<&TextureHandle> {
-        self.cache.get(path)?.1.as_ref()
+        self.cache.get(path)?.2.as_ref()
     }
 
     pub fn failed(&self, path: &Path) -> bool {
         self.cache
             .get(path)
-            .is_some_and(|(_, texture)| texture.is_none())
+            .is_some_and(|(_, _, texture)| texture.is_none())
     }
 
     pub fn viewport_ready(&self, items: &[Item]) -> bool {
@@ -188,7 +221,7 @@ impl Thumbnails {
         let wake = !q.pending.is_empty();
         drop(q);
         if self.cache.len() > CACHE_SIZE {
-            self.cache.retain(|_, (age, _)| *age == self.epoch);
+            self.cache.retain(|_, (age, _, _)| *age == self.epoch);
         }
         if wake {
             self.pool.1.notify_all();
@@ -213,14 +246,15 @@ impl Thumbnails {
             let texture = result
                 .image
                 .map(|img| ctx.load_texture("thumb", img, egui::TextureOptions::LINEAR));
-            self.cache.insert(result.path, (self.epoch, texture));
+            self.cache
+                .insert(result.path, (self.epoch, result.stamp, texture));
             let limit = CACHE_SIZE.max(self.wanted.len());
             if self.cache.len() > limit
                 && let Some(old) = self
                     .cache
                     .iter()
-                    .filter(|(_, (age, _))| *age != self.epoch)
-                    .min_by_key(|(_, (age, _))| *age)
+                    .filter(|(_, (age, _, _))| *age != self.epoch)
+                    .min_by_key(|(_, (age, _, _))| *age)
                     .map(|(p, _)| p.clone())
             {
                 self.cache.remove(&old);
@@ -270,6 +304,7 @@ mod tests {
             tx.send(ResultImage {
                 generation,
                 path: items[i].path.clone(),
+                stamp: None,
                 image: None,
             })
             .unwrap();
@@ -278,6 +313,60 @@ mod tests {
         assert_eq!(t.cache.len(), 1);
         assert!(!t.viewport_ready(&items));
         assert!(t.cache.contains_key(&items[2].path));
+    }
+
+    #[test]
+    fn same_name_replacement_invalidates_cached_thumbnail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut t = Thumbnails::new(&ctx);
+        let photo = tmp.path().join("DSC_0001.jpg");
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            32,
+            24,
+            image::Rgb([220, 20, 20]),
+        ))
+        .save(&photo)
+        .unwrap();
+        let items = vec![Item {
+            path: photo.clone(),
+            jpeg: None,
+        }];
+        t.plan(&items, 0..1, Some(&photo));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while t.get(&photo).is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            t.receive(&ctx);
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let first_id = t.get(&photo).unwrap().id();
+        let first_stamp = crate::jobs::FileStamp::read(&photo).unwrap();
+
+        // Simulate swapping in a same-name SD card with a different image at the exact same path.
+        std::fs::remove_file(&photo).unwrap();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            48,
+            32,
+            image::Rgb([20, 20, 220]),
+        ))
+        .save(&photo)
+        .unwrap();
+        let second_stamp = crate::jobs::FileStamp::read(&photo).unwrap();
+        assert_ne!(first_stamp, second_stamp);
+
+        t.sync_stamp(&photo, second_stamp);
+        assert!(
+            t.get(&photo).is_none(),
+            "stale card A thumbnail must be evicted"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while t.get(&photo).is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            t.receive(&ctx);
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_ne!(t.get(&photo).unwrap().id(), first_id);
+        assert_eq!(t.cache[&photo].1, Some(second_stamp));
     }
 
     #[test]

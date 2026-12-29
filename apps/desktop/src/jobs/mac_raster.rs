@@ -277,6 +277,7 @@ pub(super) fn interim(path: &Path, limit: u32) -> Option<Frame> {
         label: format!("NEF 内嵌预览    {} × {}", size[0], size[1]),
         native: false,
         source_dimensions: None,
+        stamp: None,
     })
 }
 

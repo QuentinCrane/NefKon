@@ -41,6 +41,7 @@ pub struct Frame {
     pub label: String,
     pub native: bool,
     pub source_dimensions: Option<[u32; 2]>,
+    pub stamp: Option<FileStamp>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,6 +54,7 @@ pub enum PreviewState {
 pub enum Event {
     Preview(u64, Frame, Box<Edits>, PreviewState),
     Failed(u64, String),
+    Offline(u64, PathBuf, bool),
     Export(String),
     BatchDone(String, Option<Batch>),
     Comparison(u64, std::result::Result<Frame, String>),
@@ -316,6 +318,7 @@ fn frame(img: &image::DynamicImage, mut label: String, full: bool, limit: u32) -
         label,
         native,
         source_dimensions: None,
+        stamp: None,
     }
 }
 
@@ -334,24 +337,30 @@ fn native_texture_requires_requested_quality_and_device_capacity() {
     assert_eq!(preview.image.size, [2048, 1024]);
 }
 
-#[derive(Clone, Copy, PartialEq)]
-struct FileStamp {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FileStamp {
     modified: std::time::SystemTime,
     len: u64,
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     identity: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    created: u64,
 }
 
 impl FileStamp {
-    fn read(path: &Path) -> Option<Self> {
-        #[cfg(target_os = "macos")]
+    pub(super) fn read(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt;
         let m = std::fs::metadata(path).ok()?;
         Some(Self {
             modified: m.modified().ok()?,
             len: m.len(),
-            #[cfg(target_os = "macos")]
+            #[cfg(unix)]
             identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+            #[cfg(windows)]
+            created: m.creation_time(),
         })
     }
 }
@@ -396,6 +405,8 @@ struct Cache {
     ahead: mac_ahead::Slot,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     metal: Option<nefkon_apple::MetalPreview>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    metal_ready: bool,
     #[cfg(target_os = "macos")]
     raster: Option<(image::DynamicImage, decode::RasterColor)>,
     file: PathBuf,
@@ -410,6 +421,7 @@ struct Cache {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn metal_preview(
     cache: &mut Option<nefkon_apple::MetalPreview>,
+    metal_ready: &mut bool,
     input: render::DisplayInput<'_>,
     limit: u32,
     ready: &mut std::collections::VecDeque<(FrameKey, Frame)>,
@@ -418,8 +430,19 @@ fn metal_preview(
     if w.max(h) > limit.min(2048) || w * h < 256 * 1024 {
         return None;
     }
-    if cache.is_none() {
-        *cache = nefkon_apple::MetalPreview::new(input.linear, input.size);
+    if !*metal_ready {
+        match cache.as_mut() {
+            Some(existing) => {
+                if !existing.update(input.linear, input.size) {
+                    *cache = None;
+                    return None;
+                }
+            }
+            None => {
+                *cache = nefkon_apple::MetalPreview::new(input.linear, input.size);
+            }
+        }
+        *metal_ready = cache.is_some();
     }
     let mut counts = [[0; 256]; 3];
     let rgba =
@@ -463,6 +486,28 @@ impl Cache {
             None
         };
         let fingerprint = FileStamp::read(&r.path);
+        if fingerprint.is_none()
+            && matches!(
+                std::fs::metadata(&r.path),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound
+            )
+        {
+            self.data = None;
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                self.metal_ready = false;
+                self.metal = None;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                self.raster = None;
+            }
+            if active.load(Ordering::Acquire) == r.id {
+                let dir_missing = r.path.parent().is_some_and(|p| !p.exists());
+                publish(ctx, tx, Event::Offline(r.id, r.path.clone(), dir_missing));
+            }
+            return Ok(());
+        }
         let provider = choice.as_ref().map(|c| c.source.provider);
         // Release the previous linear buffer even on fitted frame hits or
         // switching to a raster file, before allocating any new pixels.
@@ -476,7 +521,10 @@ impl Cache {
             self.data = None;
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             {
-                self.metal = None;
+                self.metal_ready = false;
+                if !raw || r.full_pixels || provider != Some("rust") {
+                    self.metal = None;
+                }
             }
         }
         #[cfg(target_os = "macos")]
@@ -545,7 +593,7 @@ impl Cache {
             };
             #[cfg(not(target_os = "macos"))]
             let fast: Option<ColorImage> = None;
-            let rendered = if let Some(image) = fast {
+            let mut rendered = if let Some(image) = fast {
                 let label = info(decoded.width(), decoded.height());
                 #[cfg(target_os = "macos")]
                 retain_source(decoded);
@@ -555,6 +603,7 @@ impl Cache {
                     label,
                     native: false,
                     source_dimensions: None,
+                    stamp: fingerprint,
                 }
             } else {
                 if active.load(Ordering::Acquire) != r.id {
@@ -566,6 +615,7 @@ impl Cache {
                 }
                 frame(&img, info(img.width(), img.height()), r.full_pixels, limit)
             };
+            rendered.stamp = fingerprint;
             if active.load(Ordering::Acquire) == r.id {
                 if let Some(key) = key {
                     self.ready.push_front((key, rendered.clone()));
@@ -593,7 +643,8 @@ impl Cache {
                 let img = decode::preview(&r.path)?;
                 if active.load(Ordering::Acquire) == r.id {
                     let info = format!("NEF 内嵌预览    {} × {}", img.width(), img.height());
-                    let rendered = frame(&img, info, r.full_pixels, texture_limit(ctx));
+                    let mut rendered = frame(&img, info, r.full_pixels, texture_limit(ctx));
+                    rendered.stamp = fingerprint;
                     publish(
                         ctx,
                         tx,
@@ -653,8 +704,15 @@ impl Cache {
                 && !r.full_pixels
                 && std::env::var_os("NEFKON_DISABLE_METAL_PREVIEW").is_none()
             {
-                data.display_input(&r.edit)
-                    .and_then(|input| metal_preview(&mut self.metal, input, limit, &mut self.ready))
+                data.display_input(&r.edit).and_then(|input| {
+                    metal_preview(
+                        &mut self.metal,
+                        &mut self.metal_ready,
+                        input,
+                        limit,
+                        &mut self.ready,
+                    )
+                })
             } else {
                 None
             };
@@ -679,6 +737,7 @@ impl Cache {
                     label: format!("{info} [Metal]"),
                     native: false,
                     source_dimensions: None,
+                    stamp: fingerprint,
                 }
             } else {
                 let rgb = data.render(&r.edit)?;
@@ -693,6 +752,7 @@ impl Cache {
                 )
             };
             rendered.source_dimensions = data.source_dimensions();
+            rendered.stamp = fingerprint;
             if active.load(Ordering::Acquire) == r.id {
                 if let Some(key) = key {
                     self.ready.push_front((key, rendered.clone()));
@@ -793,8 +853,9 @@ impl Jobs {
                 if !needed() {
                     continue;
                 }
-                // Give ready-frame cache hits a chance to cancel the redundant JPEG decode.
-                thread::sleep(std::time::Duration::from_millis(10));
+                // Wait past fast RAW preview prepares (~35-45 ms) so embedded JPEG decode
+                // only fires for large/slow RAWs and never competes with fast RAW switching.
+                thread::sleep(std::time::Duration::from_millis(45));
                 if !needed() {
                     continue;
                 }

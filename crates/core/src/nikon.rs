@@ -1,6 +1,6 @@
 //! Inspect NX Studio sidecars. Exchange copies leave source records untouched.
 mod curves;
-pub use curves::CurveSet;
+pub use curves::{CurveInspection, CurveSet, CurveState};
 mod exchange;
 mod marks;
 pub use marks::{Marks, SelectionSource};
@@ -105,6 +105,126 @@ impl Snapshot {
 }
 pub fn read(path: &Path) -> Result<Fields> {
     parse(&packet(path)?)
+}
+
+/// Structurally compare two `.nksc` sidecars across outer metadata, line endings,
+/// embedded XMP, and every `<filter>` inside `NineEdits`. Used to inspect real
+/// NX Studio before/after transitions (e.g. enabling or resetting LevelsCurves).
+pub fn diff_sidecars(before_path: &Path, after_path: &Path) -> Result<Vec<String>> {
+    let before = packet(before_path)?;
+    let after = packet(after_path)?;
+    let mut notes = Vec::new();
+    if before == after {
+        notes.push("identical: 0 bytes differ".to_owned());
+        return Ok(notes);
+    }
+    notes.push(format!(
+        "bytes: {} -> {} (before_crlf={}, after_crlf={})",
+        before.len(),
+        after.len(),
+        before.contains('\r'),
+        after.contains('\r')
+    ));
+    type SidecarFields = (String, Option<String>, Option<String>, Option<String>);
+    let extract = |xml: &str| -> Result<SidecarFields> {
+        let doc = Document::parse(xml)?;
+        let desc = unique(
+            doc.descendants()
+                .filter(|n| n.has_tag_name((RDF, "Description"))),
+        )?
+        .ok_or("missing rdf:Description")?;
+        let about = desc.attribute((RDF, "about")).unwrap_or("").to_owned();
+        let appver = unique(
+            doc.descendants()
+                .filter(|n| n.has_tag_name(("http://ns.nikon.com/sdc/1.0/", "appversion"))),
+        )?
+        .and_then(|n| n.text())
+        .map(str::to_owned);
+        let xmp = unique(
+            doc.descendants()
+                .filter(|n| n.has_tag_name((AST, "XMLPackets"))),
+        )?
+        .and_then(|p| p.children().find(|n| n.has_tag_name((RDF, "value"))))
+        .and_then(|n| n.text())
+        .map(str::to_owned);
+        let edits = unique(
+            doc.descendants()
+                .filter(|n| n.has_tag_name((NINE, "NineEdits"))),
+        )?
+        .and_then(|n| n.text())
+        .map(str::to_owned);
+        Ok((about, appver, xmp, edits))
+    };
+    let (a_about, a_ver, a_xmp, a_edits) = extract(&before)?;
+    let (b_about, b_ver, b_xmp, b_edits) = extract(&after)?;
+    if a_about != b_about {
+        notes.push(format!("rdf:about: {a_about:?} -> {b_about:?}"));
+    }
+    if a_ver != b_ver {
+        notes.push(format!("sdc:appversion: {a_ver:?} -> {b_ver:?}"));
+    }
+    if a_xmp != b_xmp {
+        notes.push(format!(
+            "ast:XMLPackets: changed (len {} -> {})",
+            a_xmp.as_ref().map_or(0, String::len),
+            b_xmp.as_ref().map_or(0, String::len)
+        ));
+    }
+    if a_edits != b_edits {
+        let parse_filters = |raw: Option<&str>| -> Result<Vec<(String, String)>> {
+            let Some(text) = raw else {
+                return Ok(Vec::new());
+            };
+            let doc = Document::parse(text)?;
+            Ok(doc
+                .root_element()
+                .children()
+                .filter(|n| n.has_tag_name("filter"))
+                .map(|n| {
+                    let id = n.attribute("id").unwrap_or("?").to_owned();
+                    (id, text[n.range()].to_owned())
+                })
+                .collect())
+        };
+        let fa = parse_filters(a_edits.as_deref())?;
+        let fb = parse_filters(b_edits.as_deref())?;
+        if fa.len() != fb.len() {
+            notes.push(format!(
+                "NineEdits filters count: {} -> {}",
+                fa.len(),
+                fb.len()
+            ));
+        }
+        let max_len = fa.len().max(fb.len());
+        for i in 0..max_len {
+            match (fa.get(i), fb.get(i)) {
+                (Some((id_a, body_a)), Some((id_b, body_b))) if id_a == id_b => {
+                    if body_a != body_b {
+                        fn active_of(s: &str) -> &str {
+                            s.split_once("<active>")
+                                .and_then(|(_, t)| t.split_once("</active>"))
+                                .map_or("?", |(v, _)| v)
+                        }
+                        notes.push(format!(
+                            "filter {id_a}: active {} -> {} (len {} -> {})",
+                            active_of(body_a),
+                            active_of(body_b),
+                            body_a.len(),
+                            body_b.len()
+                        ));
+                    }
+                }
+                (a, b) => {
+                    notes.push(format!(
+                        "filter[{i}]: {:?} -> {:?}",
+                        a.map(|x| &x.0),
+                        b.map(|x| &x.0)
+                    ));
+                }
+            }
+        }
+    }
+    Ok(notes)
 }
 fn packet(path: &Path) -> Result<String> {
     let mut xml = String::new();

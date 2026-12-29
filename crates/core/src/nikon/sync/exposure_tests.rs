@@ -44,57 +44,242 @@ fn sync_scope_requires_the_corresponding_camera_evidence() {
 #[test]
 fn subject_transition_requires_exact_prior_bytes_and_a_changed_exposure() {
     let subject = "core-sidear-tags/1.0";
-    let neutral =
-        exchange::tests::sample().replace("<rdf:Description ", "<rdf:Description rdf:about=\"\" ");
-    let prior = neutral.replace("rdf:about=\"\"", &format!("rdf:about=\"{subject}\""));
-    let agreement = |text: &str, hundredths| Agreement {
-        version: 1,
-        scope: Scope::Exposure,
-        marks: None,
-        curves: None,
-        photo: "photo".into(),
-        other_fields: digest(text.as_bytes()),
-        hundredths,
-    };
-    let old = agreement(&prior, 50);
-    let current = agreement(&neutral, 51);
-    assert!(exposure_subject_changed(&old, &current, &neutral));
-    assert!(!exposure_subject_changed(&current, &old, &prior));
-    assert!(!exposure_subject_changed(
-        &old,
-        &agreement(&neutral, 50),
-        &neutral
-    ));
-    for changed in [
-        neutral.replace("123", "456"),
-        neutral.replace("1.11 W", "1.12 W"),
-        neutral.replace("about=\"\"", "about=\"other\""),
-        neutral.replace("about=\"\"", "about=\"\" "),
-        neutral.replace("unknown", "another"),
-        neutral.replace("end=\"w\"", "end=\"r\""),
+    for (sample, bad_ver) in [
+        (exchange::tests::sample(), ("1.11 W", "1.12 W")),
+        (exchange::tests::sample_mac(), ("1.10 M", "1.11 M")),
     ] {
+        let neutral = sample.replace("<rdf:Description ", "<rdf:Description rdf:about=\"\" ");
+        let prior = neutral.replace("rdf:about=\"\"", &format!("rdf:about=\"{subject}\""));
+        let agreement = |text: &str, hundredths| Agreement {
+            version: 1,
+            scope: Scope::Exposure,
+            marks: None,
+            curves: None,
+            photo: "photo".into(),
+            other_fields: digest(text.as_bytes()),
+            hundredths,
+        };
+        let old = agreement(&prior, 50);
+        let current = agreement(&neutral, 51);
+        assert!(exposure_subject_changed(&old, &current, &neutral));
+        assert!(!exposure_subject_changed(&current, &old, &prior));
         assert!(!exposure_subject_changed(
             &old,
-            &agreement(&changed, 51),
-            &changed
+            &agreement(&neutral, 50),
+            &neutral
         ));
+        for changed in [
+            neutral.replace("123", "456"),
+            neutral.replace(bad_ver.0, bad_ver.1),
+            neutral.replace("about=\"\"", "about=\"other\""),
+            neutral.replace("about=\"\"", "about=\"\" "),
+            neutral.replace("unknown", "another"),
+            neutral.replace("end=\"w\"", "end=\"r\""),
+        ] {
+            assert!(!exposure_subject_changed(
+                &old,
+                &agreement(&changed, 51),
+                &changed
+            ));
+        }
+        let mut other = agreement(&neutral, 51);
+        other.scope = Scope::Both;
+        assert!(!exposure_subject_changed(&old, &other, &neutral));
+        let mut combined = old;
+        combined.scope = Scope::Both;
+        combined.marks = Some(Marks {
+            rating: 4,
+            label: 6,
+        });
+        other.marks = combined.marks;
+        assert!(exposure_subject_changed(&combined, &other, &neutral));
+        other.marks = Some(Marks {
+            rating: 4,
+            label: 7,
+        });
+        assert!(!exposure_subject_changed(&combined, &other, &neutral));
     }
-    let mut other = agreement(&neutral, 51);
-    other.scope = Scope::Both;
-    assert!(!exposure_subject_changed(&old, &other, &neutral));
-    let mut combined = old;
-    combined.scope = Scope::Both;
-    combined.marks = Some(Marks {
-        rating: 4,
-        label: 6,
-    });
-    other.marks = combined.marks;
-    assert!(exposure_subject_changed(&combined, &other, &neutral));
-    other.marks = Some(Marks {
-        rating: 4,
-        label: 7,
-    });
-    assert!(!exposure_subject_changed(&combined, &other, &neutral));
+}
+
+#[test]
+#[ignore = "requires local Mac NX Studio 1.10.1 Z30 QA fixtures in NEFKON_MAC_SIDECARS"]
+fn mac_110_observed_z30_sidecars_round_trip_without_forging_version() -> Result<()> {
+    let dir = PathBuf::from(
+        std::env::var_os("NEFKON_MAC_SIDECARS").ok_or("missing NEFKON_MAC_SIDECARS")?,
+    );
+    let source_nef = dir.join("Z30.NEF");
+    let s1 = fs::read_to_string(dir.join("sidecars/01-ev050/NKSC_PARAM/Z30.NEF.nksc"))?;
+    let s2 = fs::read_to_string(dir.join("sidecars/02-ev050-2-red/NKSC_PARAM/Z30.NEF.nksc"))?;
+    let s3 = fs::read_to_string(dir.join("sidecars/03-ev050-4-blue/NKSC_PARAM/Z30.NEF.nksc"))?;
+    let s4 = fs::read_to_string(dir.join("sidecars/04-ev051-4-blue/NKSC_PARAM/Z30.NEF.nksc"))?;
+    let nef_hash = identity(&source_nef)?;
+
+    let work = tempfile::tempdir()?;
+    let photo = work.path().join("Z30.NEF");
+    let sidecar = sidecar_for(&photo).unwrap();
+    fs::create_dir_all(sidecar.parent().unwrap())?;
+    fs::copy(&source_nef, &photo)?;
+
+    // 1. All four real Mac 1.10 M sidecars have nik::LevelsCurves active=false with neutral defaults.
+    // Confirm they are recognized as InactiveStraight, refuse first-time activation without forging
+    // active=true or sdc:appversion, and leave original sidecar and NEF untouched.
+    let mut curved_edit = Edits::default();
+    curved_edit.free_curves[0].active = true;
+    curved_edit.free_curves[0].insert([0.5, 0.625]).unwrap();
+    for (name, raw_xml) in [
+        ("01-ev050", &s1),
+        ("02-ev050-2-red", &s2),
+        ("03-ev050-4-blue", &s3),
+        ("04-ev051-4-blue", &s4),
+    ] {
+        fs::write(&sidecar, raw_xml)?;
+        let snap = Snapshot::open(&sidecar)?;
+        let curve_info = snap.inspect_curves()?;
+        assert_eq!(curve_info.state, CurveState::InactiveStraight, "{name}");
+        assert_eq!(curve_info.app_version, "1.10 M", "{name}");
+        assert!(!curve_info.writable(), "{name}");
+        assert!(curve_info.curves.is_straight(), "{name}");
+        let err = snap
+            .copy_with_curves(
+                &photo,
+                &curved_edit,
+                &work.path().join(format!("curve-refused-{name}")),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("active=false"), "{name}: {err}");
+        assert!(!work.path().join(format!("curve-refused-{name}")).exists());
+        assert_eq!(fs::read_to_string(&sidecar)?, *raw_xml);
+    }
+
+    // 2. Step 02 -> Step 03: changing 2-star red to 4-star blue matches Mac NX Studio output byte-for-byte.
+    fs::write(&sidecar, &s2)?;
+    let snap2 = Snapshot::open(&sidecar)?;
+    assert_eq!(snap2.selection_source(&photo)?, SelectionSource::Studio);
+    assert_eq!(
+        snap2.marks()?,
+        Marks {
+            rating: 2,
+            label: 1
+        }
+    );
+    let copy_marks = snap2.copy_with_marks(
+        &photo,
+        Marks {
+            rating: 4,
+            label: 6,
+        },
+        &work.path().join("copy-marks"),
+    )?;
+    assert_eq!(fs::read_to_string(sidecar_for(&copy_marks).unwrap())?, s3);
+    assert_eq!(identity(&copy_marks)?, nef_hash);
+
+    // 2. Step 03 -> Step 04: changing exposure preserves 1.10 M, LF, 4-star blue, and all 39 filters.
+    fs::write(&sidecar, &s3)?;
+    let snap3 = Snapshot::open(&sidecar)?;
+    let copy_ev = snap3.copy_with_exposure(&photo, 0.75, &work.path().join("copy-ev"))?;
+    let written_ev = fs::read_to_string(sidecar_for(&copy_ev).unwrap())?;
+    assert!(written_ev.contains("<sdc:appversion>1.10 M</sdc:appversion>"));
+    assert!(!written_ev.contains('\r'));
+    assert_eq!(
+        written_ev,
+        s3.replace(
+            "&lt;Gain&gt;0.5&lt;/Gain&gt;",
+            "&lt;Gain&gt;0.75&lt;/Gain&gt;"
+        )
+    );
+    assert_eq!(identity(&copy_ev)?, nef_hash);
+
+    // 3. Step 04 -> selection-only write preserves NX Studio's exact Gain spelling `0.51000005006790161`.
+    let root = work.path().join("settings-sel");
+    set_mode(&root, Mode::Automatic)?;
+    fs::write(&sidecar, &s4)?;
+    let snap4 = Snapshot::open(&sidecar)?;
+    let local_sel = Edits {
+        ev: 2.25,
+        rating: 2,
+        label: 1,
+        saturation: 0.35,
+        ..Default::default()
+    };
+    let rec = recipe::save(&photo, &Default::default(), local_sel)?;
+    let plan = Plan::inspect_scope(&root, &photo, local_sel, &snap4, Some(Scope::Selection))?;
+    assert_eq!(plan.state(), State::Unlinked);
+    let saved = plan.commit(&snap4, &rec, Direction::SendLocal, false)?;
+    assert_eq!(fs::read_to_string(saved.backup.unwrap())?, s4);
+    let written_sel = fs::read_to_string(&sidecar)?;
+    assert!(written_sel.contains("&lt;Gain&gt;0.51000005006790161&lt;/Gain&gt;"));
+    assert!(written_sel.contains("<sdc:appversion>1.10 M</sdc:appversion>"));
+    assert_eq!(
+        Snapshot::open(&sidecar)?.marks()?,
+        Marks {
+            rating: 2,
+            label: 1
+        }
+    );
+
+    // 4. Step 01 -> initial selection creation, followed by real Mac NX Studio 02 & 03 & 04 returns!
+    let root_init = work.path().join("settings-init");
+    set_mode(&root_init, Mode::Automatic)?;
+    fs::write(&sidecar, &s1)?;
+    let snap1 = Snapshot::open(&sidecar)?;
+    assert_eq!(snap1.selection_source(&photo)?, SelectionSource::Initial);
+    let local_init = Edits {
+        ev: 0.50,
+        rating: 2,
+        label: 1,
+        saturation: 0.4,
+        ..Default::default()
+    };
+    let rec = recipe::save(&photo, &saved.recipe, local_init)?;
+    let plan = Plan::inspect_scope(&root_init, &photo, local_init, &snap1, Some(Scope::Both))?;
+    assert!(plan.starts_selection());
+    let created = plan.commit(&snap1, &rec, Direction::SendLocal, false)?;
+    let after_create = Snapshot::open(&sidecar)?;
+    assert_eq!(
+        after_create.selection_source(&photo)?,
+        SelectionSource::WithCameraDefaults
+    );
+    assert!(
+        after_create
+            .xml
+            .contains("<sdc:appversion>1.10 M</sdc:appversion>")
+    );
+    assert!(!after_create.xml.contains('\r'));
+
+    // Real Mac NX Studio step 03 (stripped camera defaults + empty rdf:about + 4-star blue):
+    fs::write(&sidecar, &s3)?;
+    let snap3_return = Snapshot::open(&sidecar)?;
+    let incoming3 = Plan::inspect(&root_init, &photo, local_init, &snap3_return)?;
+    assert_eq!(incoming3.state(), State::Incoming);
+    let applied3 = incoming3.commit(&snap3_return, &created.recipe, Direction::TakeNikon, true)?;
+    assert_eq!(
+        (
+            applied3.edits.ev,
+            applied3.edits.rating,
+            applied3.edits.label,
+            applied3.edits.saturation
+        ),
+        (0.50, 4, 6, 0.4)
+    );
+
+    // Real Mac NX Studio step 04 (exposure +0.51 EV, 4-star blue intact):
+    fs::write(&sidecar, &s4)?;
+    let snap4_return = Snapshot::open(&sidecar)?;
+    let incoming4 = Plan::inspect(&root_init, &photo, applied3.edits, &snap4_return)?;
+    assert_eq!(incoming4.state(), State::Incoming);
+    let applied4 = incoming4.commit(&snap4_return, &applied3.recipe, Direction::TakeNikon, true)?;
+    assert_eq!(
+        (
+            applied4.edits.ev,
+            applied4.edits.rating,
+            applied4.edits.label,
+            applied4.edits.saturation
+        ),
+        (0.51, 4, 6, 0.4)
+    );
+    assert_eq!(identity(&photo)?, nef_hash);
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq)]

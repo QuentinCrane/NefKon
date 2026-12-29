@@ -1779,14 +1779,54 @@ impl Workspace {
         #[cfg(target_os = "macos")]
         self.list_directory(dir, None);
         #[cfg(not(target_os = "macos"))]
-        match Self::scan_folder(dir) {
+        match Self::scan_folder_checked(dir.clone()) {
             Ok((expanded, files, focus)) => {
                 self.browser.visit(&self.current_dir, &expanded);
                 self.reset_folder(expanded);
                 self.open_records(files, focus);
             }
-            Err(e) => self.status = format!("无法打开目录   {e}"),
+            Err((e, missing)) => {
+                if missing && dir == self.current_dir && !self.current_dir.as_os_str().is_empty() {
+                    self.clear_offline_folder(&e);
+                } else {
+                    self.status = format!("无法打开目录   {e}");
+                }
+            }
         }
+    }
+
+    fn scan_folder_checked(
+        dir: PathBuf,
+    ) -> std::result::Result<browser::FolderContents, (String, bool)> {
+        let target = dir.clone();
+        Self::scan_folder(dir).map_err(|e| {
+            let missing = e
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                || !target.exists();
+            (e.to_string(), missing)
+        })
+    }
+
+    fn clear_offline_folder(&mut self, detail: &str) {
+        self.browser.cancel();
+        self.culling = None;
+        self.files.clear();
+        self.visible.clear();
+        self.active_album = None;
+        self.marked.clear();
+        self.edits.clear();
+        self.history.clear();
+        self.snapshots.clear();
+        self.dirty.clear();
+        self.save_error = false;
+        self.thumbs.clear();
+        self.reference = None;
+        self.compare_view = None;
+        self.selected = None;
+        self.canvas = None;
+        self.info.clear();
+        self.status = format!("无法打开目录，存储介质可能已拔出或路径不存在。{detail}");
     }
 
     fn scan_folder(mut dir: PathBuf) -> nefkon_core::Result<browser::FolderContents> {
@@ -2007,7 +2047,13 @@ impl Workspace {
                         label: info,
                         native,
                         source_dimensions,
+                        stamp,
                     } = frame;
+                    if state == PreviewState::Ready
+                        && let (Some(path), Some(current)) = (self.selected.as_deref(), stamp)
+                    {
+                        self.thumbs.sync_stamp(path, current);
+                    }
                     if state == PreviewState::Ready
                         && let Some(meta) = &mut self.meta
                     {
@@ -2066,9 +2112,39 @@ impl Workspace {
                         info
                     };
                 }
+                Event::Offline(id, path, dir_missing) if id == self.id => {
+                    self.zoom_anchor = None;
+                    self.preview_state = PreviewState::Failed;
+                    self.canvas = None;
+                    self.thumbs.evict(&path);
+                    if dir_missing
+                        && !self.current_dir.as_os_str().is_empty()
+                        && path.starts_with(&self.current_dir)
+                    {
+                        self.clear_offline_folder("存储介质已拔出，请重新连接后刷新目录");
+                        self.info = "照片文件不存在或存储介质已拔出，请重新连接后刷新目录".into();
+                    } else {
+                        self.info = "照片文件不存在或已移出目录，请刷新目录".into();
+                    }
+                }
                 Event::Failed(id, err) if id == self.id => {
                     self.zoom_anchor = None;
                     self.preview_state = PreviewState::Failed;
+                    let offline = err.contains("No such file")
+                        || err.contains("not found")
+                        || err.contains("os error 2")
+                        || err.contains("os error 3")
+                        || err.contains("os error 5")
+                        || err.contains("os error 6")
+                        || err.contains("系统找不到指定的");
+                    if offline {
+                        self.canvas = None;
+                        if let Some(path) = self.selected.clone() {
+                            self.thumbs.evict(&path);
+                        }
+                        self.info = "照片文件不存在或存储介质已拔出，请重新连接后刷新目录".into();
+                        continue;
+                    }
                     let reason = if err.contains("HighEfficency") || err.contains("HighEfficiency")
                     {
                         "独立引擎暂不支持此 NEF 的高效率压缩格式"
@@ -7908,6 +7984,7 @@ mod tests {
                     histogram: Box::new([[0; 256]; 3]),
                     native: state == PreviewState::Ready,
                     source_dimensions: Some([4000 + id as u32, 3000]),
+                    stamp: None,
                 },
                 Box::default(),
                 state,

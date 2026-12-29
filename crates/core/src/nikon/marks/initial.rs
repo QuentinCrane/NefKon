@@ -123,14 +123,14 @@ fn camera_fields(model: &str, raw: Option<&str>) -> Result<String> {
     Ok(desc.replacen(RATING, "", 1))
 }
 
-fn block(inner: &str) -> String {
+fn block(inner: &str, newline: &str) -> String {
     format!(
-        "<ast:XMLPackets rdf:parseType=\"Resource\">\r\n            <rdf:value>{}</rdf:value>\r\n            <astype:Type>Binary</astype:Type>\r\n         </ast:XMLPackets>",
+        "<ast:XMLPackets rdf:parseType=\"Resource\">{newline}            <rdf:value>{}</rdf:value>{newline}            <astype:Type>Binary</astype:Type>{newline}         </ast:XMLPackets>",
         encoded_value(inner.as_bytes())
     )
 }
 
-fn selection_block(marks: Marks, extra: &str) -> Result<String> {
+fn selection_block(marks: Marks, extra: &str, newline: &str) -> Result<String> {
     let mut data = format!(
         "{START}\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"XMP Core 5.5.0\">\n   <rdf:RDF xmlns:rdf=\"{RDF}\">\n      {}",
         marks.description()?
@@ -142,12 +142,12 @@ fn selection_block(marks: Marks, extra: &str) -> Result<String> {
     data.push_str("\n   </rdf:RDF>\n</x:xmpmeta>\n");
     data.push_str(&(" ".repeat(100) + "\n").repeat(20));
     data.push_str("                           \n<?xpacket end=\"w\"?>");
-    Ok(block(&data))
+    Ok(block(&data, newline))
 }
 
-fn location(xml: &str) -> Result<Range<usize>> {
+fn location(xml: &str) -> Result<(Range<usize>, super::super::exchange::SidecarVariant)> {
     let doc = Document::parse(xml)?;
-    let container = super::super::exchange::verified_container(&doc, xml)?;
+    let (container, variant) = super::super::exchange::verified_container(&doc, xml)?;
     // These records carry XMP only as opaque bytes in ast:XMLPackets.
     // An outer property or attribute could be a second source of truth.
     if doc.descendants().filter(Node::is_element).any(|node| {
@@ -187,10 +187,10 @@ fn location(xml: &str) -> Result<Range<usize>> {
         if !packet.has_tag_name((AST, "XMLPackets")) || packet.parent_element() != Some(container) {
             return Err(REJECT.into());
         }
-        Ok(packet.range())
+        Ok((packet.range(), variant))
     } else {
         let offset = anchor.range().start;
-        Ok(offset..offset)
+        Ok((offset..offset, variant))
     }
 }
 
@@ -198,6 +198,7 @@ fn location(xml: &str) -> Result<Range<usize>> {
 pub(in crate::nikon) struct CameraSelection {
     range: Range<usize>,
     extra: String,
+    newline: &'static str,
     pub(in crate::nikon) initial: bool,
 }
 
@@ -210,11 +211,16 @@ impl CameraSelection {
         {
             return Err(REJECT.into());
         }
-        let range = location(&s.xml)?;
+        let (range, variant) = location(&s.xml)?;
+        let newline = variant.newline();
         let (model, raw) = crate::photo::nef_camera_xmp(photo)?;
         let extra = camera_fields(&model, raw.as_deref())?;
         let current = &s.xml[range.clone()];
-        let initial = current == raw.as_deref().map(block).unwrap_or_default();
+        let initial = current
+            == raw
+                .as_deref()
+                .map(|r| block(r, newline))
+                .unwrap_or_default();
         let marks = if initial {
             Marks::default()
         } else {
@@ -223,7 +229,7 @@ impl CameraSelection {
                 rating: rating.unwrap_or_default(),
                 label,
             };
-            if extra.is_empty() || current != selection_block(m, &extra)? {
+            if extra.is_empty() || current != selection_block(m, &extra, newline)? {
                 return Err(REJECT.into());
             }
             m
@@ -233,15 +239,17 @@ impl CameraSelection {
             Self {
                 range,
                 extra,
+                newline,
                 initial,
             },
         ))
     }
 
     pub(in crate::nikon) fn write(&self, xml: &str, value: Marks) -> Result<String> {
-        let mut packet = selection_block(value, &self.extra)?;
+        let mut packet = selection_block(value, &self.extra, self.newline)?;
         if self.range.is_empty() {
-            packet.push_str("\r\n         ");
+            packet.push_str(self.newline);
+            packet.push_str("         ");
         }
         let mut out = xml.to_owned();
         out.replace_range(self.range.clone(), &packet);
@@ -257,8 +265,9 @@ impl CameraSelection {
     // Only for verifying a prior digest. Rebuild a candidate from the
     // original NEF and the exact studio-generated selection-only shape.
     pub(in crate::nikon) fn restore_defaults(photo: &Path, neutral: &str) -> Result<String> {
-        let range = location(neutral)?;
-        if neutral[range.clone()] != selection_block(Marks::default(), "")? {
+        let (range, variant) = location(neutral)?;
+        let newline = variant.newline();
+        if neutral[range.clone()] != selection_block(Marks::default(), "", newline)? {
             return Err(REJECT.into());
         }
         let (model, raw) = crate::photo::nef_camera_xmp(photo)?;
@@ -269,6 +278,7 @@ impl CameraSelection {
         Self {
             range,
             extra,
+            newline,
             initial: false,
         }
         .write(neutral, Marks::default())
@@ -278,12 +288,15 @@ impl CameraSelection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nikon::exchange::tests::{sample, snapshot};
+    use crate::nikon::exchange::tests::{sample, sample_mac, snapshot};
 
-    fn packet() -> String {
-        sample().replace("<rdf:Description ", &format!(
+    fn packet_from(base: String) -> String {
+        base.replace("<rdf:Description ", &format!(
             "<rdf:Description xmlns:ast=\"{AST}\" xmlns:astype=\"http://ns.nikon.com/asteroid/Types/1.0/\" "
         )).replace("<e:version>", "<ast:version>11.0.0.3000</ast:version><e:about>nine-tags</e:about><e:Rating>0</e:Rating><e:Label>0</e:Label><e:version>")
+    }
+    fn packet() -> String {
+        packet_from(sample())
     }
 
     // Little-endian root IFD with optional tag 700. No real image is needed.
@@ -313,23 +326,30 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let photo = temp.path().join("pair.NEF");
         std::fs::write(&photo, camera("NIKON D90", None))?;
-        let mut input = snapshot(packet());
-        input.path = sidecar_for(&photo).unwrap();
-        let (_, source) = CameraSelection::inspect(&input, &photo)?;
-        assert!(source.initial);
-        for rating in 0..=5 {
-            for label in 0..=9 {
-                let marks = Marks { rating, label };
-                let xml = source.write(&input.xml, marks)?;
-                assert_eq!(
-                    xml.replace(&(selection_block(marks, "")? + "\r\n         "), ""),
-                    input.xml
-                );
-                let after = snapshot(xml);
-                assert_eq!(after.marks()?, marks);
-                assert_eq!(after.fields.exposure_ev, Some(1.));
+        for (base, newline) in [(packet(), "\r\n"), (packet_from(sample_mac()), "\n")] {
+            let mut input = snapshot(base);
+            input.path = sidecar_for(&photo).unwrap();
+            let (_, source) = CameraSelection::inspect(&input, &photo)?;
+            assert!(source.initial);
+            for rating in 0..=5 {
+                for label in 0..=9 {
+                    let marks = Marks { rating, label };
+                    let xml = source.write(&input.xml, marks)?;
+                    assert_eq!(
+                        xml.replace(
+                            &(selection_block(marks, "", newline)? + newline + "         "),
+                            ""
+                        ),
+                        input.xml
+                    );
+                    let after = snapshot(xml);
+                    assert_eq!(after.marks()?, marks);
+                    assert_eq!(after.fields.exposure_ev, Some(1.));
+                }
             }
         }
+        let mut input = snapshot(packet());
+        input.path = sidecar_for(&photo).unwrap();
         for altered in [
             packet().replace("1.11 W", "1.12 W"),
             packet().replace("11.0.0.3000", "11.1.0.3001"),
@@ -371,9 +391,18 @@ mod tests {
         let mut input = snapshot(packet());
         input.path = sidecar_for(&photo).unwrap();
         assert!(CameraSelection::inspect(&input, &photo).is_err());
-        let with_packet = |x: &str| packet().replace("<e:about>", &(block(x) + "<e:about>"));
+        let with_packet =
+            |x: &str| packet().replace("<e:about>", &(block(x, "\r\n") + "<e:about>"));
         input.xml = with_packet(&raw);
         assert!(CameraSelection::inspect(&input, &photo)?.1.initial);
+        // Mac 1.10 M requires LF wrapper and rejects a CRLF wrapper.
+        let mac_with = |nl: &str| {
+            packet_from(sample_mac()).replace("<e:about>", &(block(&raw, nl) + "<e:about>"))
+        };
+        input.xml = mac_with("\n");
+        assert!(CameraSelection::inspect(&input, &photo)?.1.initial);
+        input.xml = mac_with("\r\n");
+        assert!(CameraSelection::inspect(&input, &photo).is_err());
         input.xml = with_packet(&raw.replace(">0<", ">2<"));
         assert!(CameraSelection::inspect(&input, &photo).is_err());
         input.xml = with_packet(&raw);

@@ -205,6 +205,22 @@ fn main() -> Result<()> {
             println!("exchange={} ev={ev}",copy.display());
         }
         (Some("sidecar"), 2) => println!("{:?}", nikon::read(Path::new(&args[1]))?),
+        (Some("inspect-curves"), 2) => {
+            let snap = nikon::Snapshot::open(Path::new(&args[1]))?;
+            let info = snap.inspect_curves()?;
+            println!(
+                "app_version={} state={:?} writable={} counts={:?}",
+                info.app_version,
+                info.state,
+                info.writable(),
+                info.curves.channels().map(|c| c.count)
+            );
+        }
+        (Some("diff-sidecars"), 3) => {
+            for line in nikon::diff_sidecars(Path::new(&args[1]), Path::new(&args[2]))? {
+                println!("{line}");
+            }
+        }
         (Some("bench"),2|3) => {
             let path=Path::new(&args[1]);
             let n=args.get(2).and_then(|a|a.to_str()).map(str::parse::<usize>).transpose()?.unwrap_or(30);
@@ -236,6 +252,32 @@ fn main() -> Result<()> {
             );
             let preview = decode::preview(path)?;
             println!("embedded={}x{}", preview.width(), preview.height());
+        }
+        (Some("profile"), 2) => {
+            let path = Path::new(&args[1]);
+            // Warm up global rawler camera loader once.
+            let _ = decode::sensor(path)?;
+            let t0 = Instant::now();
+            let raw = decode::sensor(path)?;
+            let t_decode = t0.elapsed();
+            let t1 = Instant::now();
+            let (preview, dims) = render::develop_owned_profiled(raw.clone(), Some(2048))?;
+            let t_prev = t1.elapsed();
+            let t2 = Instant::now();
+            let (full, _) = render::develop_owned_profiled(raw, None)?;
+            let t_full = t2.elapsed();
+            println!(
+                "profile {} {}x{} -> preview={}x{} decode={:.2}ms develop_preview={:.2}ms develop_full={:.2}ms",
+                path.display(),
+                dims[0],
+                dims[1],
+                preview.dimensions().0,
+                preview.dimensions().1,
+                t_decode.as_secs_f64() * 1000.,
+                t_prev.as_secs_f64() * 1000.,
+                t_full.as_secs_f64() * 1000.,
+            );
+            std::hint::black_box((preview, full));
         }
         (Some("estimate-camera"),2 | 3)=>{
             let path=Path::new(&args[1]);
@@ -269,6 +311,193 @@ fn main() -> Result<()> {
             println!("Encoded RGB16 diagnostics, not perceptual/colorimetric error: {:#?}", verify::statistics(&a.pixels,&b.pixels)?);
             println!("Strict gate remains independent: use compare.");
         }
+        (Some("diagnose-color"), 3) => {
+            let a = Reference::open(Path::new(&args[1]))?;
+            let b = Reference::open(Path::new(&args[2]))?;
+            let stats = verify::statistics(&a.pixels, &b.pixels)?;
+            let color = verify::perceptual_statistics(&a.pixels, &b.pixels)?;
+            let mae = stats.channels.iter().map(|c| c.mae).sum::<f64>() / 3.0;
+            println!("expected={}\nactual={}", a.summary(), b.summary());
+            println!(
+                "rgb16: mae={mae:.2} p50={} p95={} p99={}",
+                stats.pixel_max_p50, stats.pixel_max_p95, stats.pixel_max_p99
+            );
+            println!(
+                "cie: mean_de76={:.3} mean_de00={:.3} p50_de00={:.2} p95_de00={:.2} p99_de00={:.2} max_de00={:.2} mean_dL={:+.3} mean_dC={:+.3}",
+                color.mean_de76, color.mean_de00, color.p50_de00, color.p95_de00, color.p99_de00, color.max_de00, color.mean_dl, color.mean_dc
+            );
+            println!(
+                "regions: shadows(n={}, de00={:.3}, dL={:+.3}) midtones(n={}, de00={:.3}, dL={:+.3}) highlights(n={}, de00={:.3}, dL={:+.3}) skin(n={}, de00={:.3}, dL={:+.3})",
+                color.shadows.pixels, color.shadows.mean_de00, color.shadows.mean_dl,
+                color.midtones.pixels, color.midtones.mean_de00, color.midtones.mean_dl,
+                color.highlights.pixels, color.highlights.mean_de00, color.highlights.mean_dl,
+                color.skin.pixels, color.skin.mean_de00, color.skin.mean_dl,
+            );
+        }
+        (Some("compare-preview"), 2) => {
+            let path = Path::new(&args[1]);
+            let preview_rgb8 = decode::preview(path)?.into_rgb8();
+            let (pw, ph) = preview_rgb8.dimensions();
+            let target = nefkon_core::Rgb16::from_fn(pw, ph, |x, y| {
+                image::Rgb(preview_rgb8[(x, y)].0.map(|v| u16::from(v) * 257))
+            });
+            let prepared = engines
+                .select(Mode::Independent, path, &Edits::default())?
+                .prepare(path, Quality::Full)?;
+            let base = prepared.render(&Edits::default())?;
+            if base.dimensions() != (pw, ph) {
+                return Err(format!(
+                    "embedded preview {}x{} differs from RAW {}x{}",
+                    pw, ph, base.width(), base.height()
+                )
+                .into());
+            }
+            let base_stats = verify::statistics(&target, &base)?;
+            let base_color = verify::perceptual_statistics(&target, &base)?;
+            let base_mae = base_stats.channels.iter().map(|c| c.mae).sum::<f64>() / 3.0;
+            let fit = nefkon_core::calibration::estimate(path)?;
+            let fitted = prepared.render(&Edits {
+                camera_fit: Some(fit.fit),
+                ..Default::default()
+            })?;
+            let fit_stats = verify::statistics(&target, &fitted)?;
+            let fit_color = verify::perceptual_statistics(&target, &fitted)?;
+            let fit_mae = fit_stats.channels.iter().map(|c| c.mae).sum::<f64>() / 3.0;
+            println!(
+                "photo={} {}x{} base(mae={base_mae:.1} de00={:.3} p95_de00={:.2}) fit(mae={fit_mae:.1} de00={:.3} p95_de00={:.2} shadows={:.2} mid={:.2} hi={:.2} skin={:.2} skin_n={})",
+                path.display(),
+                pw,
+                ph,
+                base_color.mean_de00,
+                base_color.p95_de00,
+                fit_color.mean_de00,
+                fit_color.p95_de00,
+                fit_color.shadows.mean_de00,
+                fit_color.midtones.mean_de00,
+                fit_color.highlights.mean_de00,
+                fit_color.skin.mean_de00,
+                fit_color.skin.pixels,
+            );
+        }
+        (Some("verify-consistency"), 2) => {
+            let path = Path::new(&args[1]);
+            let choice = engines.select(Mode::Independent, path, &Edits::default())?;
+            let full_prep = choice.prepare(path, Quality::Full)?;
+            let prev_prep = choice.prepare(path, Quality::Preview(2048))?;
+            let mut fit_color = nefkon_core::calibration::estimate(path)?.fit;
+            fit_color.geometry = false;
+            fit_color.chroma = None;
+            let orient = decode::exif_orientation(path)?;
+            let mut smooth_curve = Edits {
+                smooth_curves: true,
+                ..Default::default()
+            };
+            smooth_curve.free_curves[0].active = true;
+            smooth_curve.free_curves[0].insert([0.35, 0.42]);
+            smooth_curve.free_curves[0].insert([0.70, 0.78]);
+            smooth_curve.free_curves[1].active = true;
+            smooth_curve.free_curves[1].insert([0.50, 0.54]);
+            let mut linear_curve = smooth_curve;
+            linear_curve.smooth_curves = false;
+            let cases: [(&str, Edits); 7] = [
+                ("smooth-curves", smooth_curve),
+                ("linear-curves", linear_curve),
+                (
+                    "lab-lch",
+                    Edits {
+                        lch: [0.15, 0.25, -0.08],
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "camera-fit-color-refinement",
+                    Edits {
+                        camera_fit: Some(fit_color),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "wb-kelvin-3800",
+                    Edits {
+                        wb_kelvin: 3800,
+                        warmth: 0.1,
+                        tint: -0.05,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "highlights-shadows",
+                    Edits {
+                        ev: 0.8,
+                        highlights: -0.75,
+                        shadows: 0.55,
+                        dynamic_tone: 0.35,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "skin-tone",
+                    Edits {
+                        skin_tone: 0.45,
+                        ..Default::default()
+                    },
+                ),
+            ];
+            for (label, edit) in cases {
+                let full_img = full_prep.render(&edit)?;
+                let prev_img = prev_prep.render(&edit)?;
+                let (fw, fh) = full_img.dimensions();
+                let (pw, ph) = prev_img.dimensions();
+                let step = fw.max(fh).div_ceil(2048).max(1);
+                // Map each oriented preview coordinate back to the exact unoriented
+                // sensor coordinate sampled by `LinearRgb::preview(2048)`, then forward
+                // through EXIF orientation into `full_img`.
+                let unorient = |ox: u32, oy: u32, ow: u32, oh: u32| -> (u32, u32) {
+                    use image::metadata::Orientation as O;
+                    match orient {
+                        O::NoTransforms => (ox, oy),
+                        O::FlipHorizontal => (ow - 1 - ox, oy),
+                        O::Rotate180 => (ow - 1 - ox, oh - 1 - oy),
+                        O::FlipVertical => (ox, oh - 1 - oy),
+                        O::Rotate90FlipH => (oy, ox),
+                        O::Rotate90 => (oy, ow - 1 - ox),
+                        O::Rotate270FlipH => (oh - 1 - oy, ow - 1 - ox),
+                        O::Rotate270 => (oh - 1 - oy, ox),
+                    }
+                };
+                let reorient = |rx: u32, ry: u32, rw: u32, rh: u32| -> (u32, u32) {
+                    use image::metadata::Orientation as O;
+                    match orient {
+                        O::NoTransforms => (rx, ry),
+                        O::FlipHorizontal => (rw - 1 - rx, ry),
+                        O::Rotate180 => (rw - 1 - rx, rh - 1 - ry),
+                        O::FlipVertical => (rx, rh - 1 - ry),
+                        O::Rotate90FlipH => (ry, rx),
+                        O::Rotate90 => (rh - 1 - ry, rx),
+                        O::Rotate270FlipH => (rh - 1 - ry, rw - 1 - rx),
+                        O::Rotate270 => (ry, rw - 1 - rx),
+                    }
+                };
+                let (rw, rh) = match orient {
+                    image::metadata::Orientation::Rotate90
+                    | image::metadata::Orientation::Rotate270
+                    | image::metadata::Orientation::Rotate90FlipH
+                    | image::metadata::Orientation::Rotate270FlipH => (fh, fw),
+                    _ => (fw, fh),
+                };
+                let sampled = nefkon_core::Rgb16::from_fn(pw, ph, |ox, oy| {
+                    let (prx, pry) = unorient(ox, oy, pw, ph);
+                    let (sx, sy) = reorient((prx * step).min(rw - 1), (pry * step).min(rh - 1), rw, rh);
+                    full_img[(sx, sy)]
+                });
+                let diff = verify::compare(&sampled, &prev_img)?;
+                let color = verify::perceptual_statistics(&sampled, &prev_img)?;
+                println!(
+                    "consistency {label}: preview={pw}x{ph} full={fw}x{fh} changed_px={} max_u16={} mean_de00={:.4} p95_de00={:.2}",
+                    diff.changed_pixels, diff.max_delta, color.mean_de00, color.p95_de00
+                );
+            }
+        }
         (Some("compare"), 3) => {
             let a = Reference::open(Path::new(&args[1]))?;
             let b = Reference::open(Path::new(&args[2]))?;
@@ -285,7 +514,7 @@ fn main() -> Result<()> {
             }
         }
         _ => return Err(concat!(
-            "nefkon-lab embedded-xmp JPEG_OR_TIFF | estimate-camera RAW [NEW_DIR] | probe RAW | exchange-curves PHOTO.NEF NEW_DIR | exchange-marks PHOTO.NEF RATING LABEL NEW_DIR | exchange-copy PHOTO.NEF EV NEW_DIR | sidecar FILE.nksc | render RAW EV OUT.tif|OUT.jpg [sRGB.icm] ",
+            "nefkon-lab embedded-xmp JPEG_OR_TIFF | estimate-camera RAW [NEW_DIR] | probe RAW | profile RAW | compare-preview RAW | verify-consistency RAW | diagnose-color REF.tif TEST.tif | inspect-curves FILE.nksc | diff-sidecars BEFORE.nksc AFTER.nksc | exchange-curves PHOTO.NEF NEW_DIR | exchange-marks PHOTO.NEF RATING LABEL NEW_DIR | exchange-copy PHOTO.NEF EV NEW_DIR | sidecar FILE.nksc | render RAW EV OUT.tif|OUT.jpg [sRGB.icm] ",
             "| bench RAW [ITERATIONS] | engines | render-with rust|auto|alternate RAW EV OUT [sRGB.icm] | focus PHOTO [recipe] | metadata PHOTO | video-info MP4|MOV | recipe PHOTO | render-recipe PHOTO OUT [sRGB.icm [MAX_EDGE]] | inspect REF.tif | compare REF.tif TEST.tif | diagnose REF.tif TEST.tif | measure-reference RAW REF.tif sRGB.icm PT|VI 0|1 | measure-reference-icc RAW REF.tif TARGET.icc PT|VI 0|1 | verify-icc SRGB.tif TARGET.icc RESULT.tif | verify-curves STRAIGHT.tif CURVES.nksc CURVED.tif"
         )
         .into()),

@@ -1,16 +1,13 @@
 use crate::{Result, Rgb16, catalog::Edits};
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod apple_detail;
 mod bayer;
 mod chroma;
+mod denoise;
 mod spline;
 pub use spline::NaturalCurve;
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(windows, target_arch = "x86_64")
-))]
 mod transfer;
-pub(crate) use bayer::develop_owned;
+pub use bayer::develop_owned_profiled;
+pub(crate) use bayer::{StreamingPreview, develop_owned};
 use rawler::{
     RawImage,
     imgop::develop::{Intermediate, ProcessingStep, RawDevelop},
@@ -217,7 +214,36 @@ fn portrait_to_vivid(rgb: [u16; 3]) -> [u16; 3] {
     p.map(|v| ((y + k * (v - t)) * 65535.).round() as u16)
 }
 
-/// Independent display-referred tonal shaping. Not a Nikon curve or recovered sensor highlights.
+/// Smooth C1 linear highlight rolloff before display transfer. Recovers
+/// linear headroom above 1.0 proportionally so negative Highlights or positive
+/// Dynamic Tone reveal bright detail instead of turning clipped white flat gray.
+#[inline]
+fn recover_highlights(rgb: [f32; 3], amount: f32) -> [f32; 3] {
+    if amount <= 0.0 {
+        return rgb;
+    }
+    let peak = rgb[0].max(rgb[1]).max(rgb[2]);
+    let knee = 1.0 - 0.45 * amount;
+    if peak <= knee || !peak.is_finite() {
+        return rgb;
+    }
+    let head = 1.0 - knee;
+    let excess = peak - knee;
+    // Exact C1 rational shoulder: slope == 1 at `knee`, strictly monotonic -> 1.0.
+    let compressed = knee + head * (excess / (head + excess));
+    let scale = compressed / peak;
+    let mut out = rgb.map(|c| c * scale);
+    // Gently desaturate over-1.0 clipped highlights upward toward luminous white
+    // (`compressed`), preserving strict highlight brightness gradation.
+    if peak > 1.0 {
+        let desat = ((peak - 1.0) / (peak + 0.6)).min(0.65) * amount;
+        out = out.map(|c| c + (compressed - c) * desat);
+    }
+    out
+}
+
+/// Independent display-referred tonal shaping with smooth C2 shadow/highlight
+/// curves and luminance-preserving ratio scaling to avoid hue shifts.
 fn neutral_tone(e: &Edits) -> bool {
     e.shadows == 0.
         && e.highlights == 0.
@@ -235,22 +261,25 @@ fn extra_tone(rgb: [u16; 3], e: &Edits) -> [u16; 3] {
     if neutral_tone(e) {
         return rgb;
     }
-    let shape = |c: u16| {
-        let x = c as f32 / 65535.;
-        let x = if e.negative { 1. - x } else { x };
-        let low = if x <= 0.5 { 4. * x * (1. - 2. * x) } else { 0. };
-        let h = 1. - x;
-        let high = if h <= 0.5 { 4. * h * (1. - 2. * h) } else { 0. };
-        let contrast = e.contrast
-            + match e.style {
-                1 => -0.16,
-                2 => 0.20,
-                _ => 0.,
-            };
+    let mut c = rgb.map(|v| {
+        let x = v as f32 / 65535.;
+        if e.negative { 1. - x } else { x }
+    });
+    let contrast = e.contrast
+        + match e.style {
+            1 => -0.16,
+            2 => 0.20,
+            _ => 0.,
+        };
+    // Smooth C2 shadow/highlight weights peaking at ~0.25 and ~0.75, zero at endpoints.
+    let tone_curve = |x: f32| -> f32 {
+        let one_m = 1. - x;
+        let low = (9.481_482 * x * one_m * one_m * one_m).min(1.);
+        let high = (9.481_482 * one_m * x * x * x).min(1.);
         let y = x
-            + 0.18 * (e.shadows * low + e.highlights * high)
-            + e.brightness * 0.20 * 4. * x * (1. - x)
-            + e.dynamic_tone * 0.18 * (low - high);
+            + 0.20 * (e.shadows * low + e.highlights * high)
+            + e.brightness * 0.20 * 4. * x * one_m
+            + e.dynamic_tone * 0.20 * (low - high);
         let y = if e.dehaze == 0. {
             y
         } else {
@@ -258,7 +287,21 @@ fn extra_tone(rgb: [u16; 3], e: &Edits) -> [u16; 3] {
         };
         ((y - 0.5) * (contrast * 0.65).exp2() + 0.5).clamp(0., 1.)
     };
-    let [r, g, b] = rgb.map(shape);
+    let l0 = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let has_local_tone =
+        e.shadows != 0. || e.highlights != 0. || e.dynamic_tone != 0. || e.brightness != 0.;
+    if has_local_tone && l0 > 1e-5 {
+        let l1 = tone_curve(l0);
+        let per_ch = c.map(tone_curve);
+        let ratio = (l1 / l0).clamp(0.25, 4.0);
+        // Preserve hue by scaling proportionally to luminance change, blended
+        // gently with per-channel shaping so deep shadows/highlights stay smooth.
+        let preserve = c.map(|v| (v * ratio).clamp(0., 1.));
+        c = std::array::from_fn(|i| 0.65 * preserve[i] + 0.35 * per_ch[i]);
+    } else {
+        c = c.map(tone_curve);
+    }
+    let [r, g, b] = c;
     let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
     let spread = r.max(g).max(b) - r.min(g).min(b);
     let k = if e.style == 3 {
@@ -418,8 +461,11 @@ fn curve_tables(e: &Edits) -> Option<[Vec<u16>; 3]> {
 }
 
 fn detail(mut img: Rgb16, e: &Edits, report: &Reporter<'_>) -> Rgb16 {
+    if e.denoise > 0. {
+        report(Progress::Denoise);
+        denoise::reduce(&mut img, e.denoise);
+    }
     for (sigma, amount, step) in [
-        (1.25, e.denoise, Progress::Denoise),
         (1.25, e.sharpness, Progress::Sharpen),
         (2.4, e.mid_sharp * 0.55, Progress::Sharpen),
         (0.8, e.quick_sharp * 0.6, Progress::Sharpen),
@@ -429,13 +475,8 @@ fn detail(mut img: Rgb16, e: &Edits, report: &Reporter<'_>) -> Rgb16 {
             continue;
         }
         report(step);
-        let sharpen = step != Progress::Denoise;
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if img.len() >= 3 * 65536 && img.width() >= 32 && img.height() >= 32 {
-            let k = if sharpen { amount } else { -amount.max(0.) };
-            if k != 0. {
-                img = apple_detail::filter(&img, sigma, Some(k));
-            }
+            img = apple_detail::filter(&img, sigma, Some(amount));
             continue;
         }
         let blur = image::imageops::blur(&img, sigma);
@@ -443,11 +484,7 @@ fn detail(mut img: Rgb16, e: &Edits, report: &Reporter<'_>) -> Rgb16 {
             for c in 0..3 {
                 let old = p[c] as f32;
                 let diffuse = b[c] as f32;
-                let v = if sharpen {
-                    old + amount * (old - diffuse)
-                } else {
-                    old + (diffuse - old) * amount.max(0.)
-                };
+                let v = old + amount * (old - diffuse);
                 p[c] = v.clamp(0., 65535.).round() as u16;
             }
         }
@@ -573,19 +610,22 @@ fn clone_patches(img: &mut Rgb16, e: &Edits) {
         }
     }
 }
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
 fn skin_adjust(img: &mut Rgb16, e: &Edits) {
     if e.skin_softness == 0. && e.skin_tone == 0. {
         return;
     }
     let smooth = if e.skin_softness > 0. {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let blur = if img.len() >= 3 * 65536 && img.width() >= 32 && img.height() >= 32 {
             apple_detail::filter(img, 2.5, None)
         } else {
             image::imageops::blur(img, 2.5)
         };
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        let blur = image::imageops::blur(img, 2.5);
         Some(blur)
     } else {
         None
@@ -595,22 +635,39 @@ fn skin_adjust(img: &mut Rgb16, e: &Edits) {
         let yv = 0.299 * r + 0.587 * g + 0.114 * b;
         let cb = 0.5 - 0.168736 * r - 0.331264 * g + 0.5 * b;
         let cr = 0.5 + 0.5 * r - 0.418688 * g - 0.081312 * b;
-        if !(0.28..=0.6).contains(&cb) || !(0.48..=0.7).contains(&cr) || yv < 0.08 || r < g {
+        // C1 smoothstep skin locus (no hard discontinuities at cheek/shadow borders).
+        let w = smoothstep(0.06, 0.16, yv)
+            * smoothstep(0.0, 0.05, r - g)
+            * smoothstep(0.28, 0.38, cb)
+            * (1. - smoothstep(0.50, 0.60, cb))
+            * smoothstep(0.49, 0.55, cr)
+            * (1. - smoothstep(0.64, 0.72, cr));
+        if w <= 1e-4 {
             continue;
         }
-        let w = ((cr - 0.48) / 0.12).clamp(0., 1.)
-            * ((0.68 - cr) / 0.1).clamp(0., 1.)
-            * ((0.6 - cb) / 0.15).clamp(0., 1.);
+        let mut out = p.0.map(f32::from);
         if let Some(s) = &smooth {
-            let q = s[(x, y)];
+            let q = s[(x, y)].0.map(f32::from);
+            // Protect fine high-contrast edges (eyelashes, lips) from blurring.
+            let diff = ((out[0] - q[0]).abs() + (out[1] - q[1]).abs() + (out[2] - q[2]).abs())
+                / (3. * 65535.);
+            let edge_keep = 1. / (1. + (diff * 14.).powi(2));
+            let k = e.skin_softness * w * 0.68 * edge_keep;
             for i in 0..3 {
-                let k = e.skin_softness * w * 0.7;
-                p[i] = (p[i] as f32 * (1. - k) + q[i] as f32 * k).round() as u16;
+                out[i] = out[i] * (1. - k) + q[i] * k;
             }
         }
-        let gain = 1. + e.skin_tone * w * 0.15;
-        p[0] = (p[0] as f32 * gain).clamp(0., 65535.).round() as u16;
-        p[2] = (p[2] as f32 * (2. - gain)).clamp(0., 65535.).round() as u16;
+        if e.skin_tone != 0. {
+            // Luminance-preserving warm/rose shift in opponent space.
+            let shift = e.skin_tone * w * 0.10 * (0.299 * out[0] + 0.587 * out[1] + 0.114 * out[2]);
+            let dr = shift;
+            let db = -shift * 1.15;
+            let dg = -(0.299 * dr + 0.114 * db) / 0.587;
+            out[0] += dr;
+            out[1] += dg;
+            out[2] += db;
+        }
+        p.0 = out.map(|v| v.clamp(0., 65535.).round() as u16);
     }
 }
 fn vignette(img: &mut Rgb16, e: &Edits) {
@@ -725,6 +782,10 @@ pub fn gray_balance(rgb: [u8; 3], warmth: f32, tint: f32) -> Option<(f32, f32)> 
     ))
 }
 impl LinearRgb {
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
     pub fn preview(&self, long_edge: u32) -> Self {
         let step = self
             .width
@@ -757,6 +818,82 @@ impl LinearRgb {
         self.render_with_progress(e, &|_| {})
     }
     pub(crate) fn render_with_progress(&self, e: &Edits, report: &Reporter<'_>) -> Result<Rgb16> {
+        e.validate()?;
+        let effective = e.effective();
+        let simple_only = effective.camera_fit.is_none_or(|c| {
+            !c.tone && c.chroma.is_none_or(|n| !n.enabled) && !(c.geometry && c.has_radial())
+        }) && curve_tables(&effective).is_none()
+            && effective.mid == 0.
+            && effective.lch == [0.; 3]
+            && neutral_tone(&effective)
+            && !effective.patches.iter().any(|p| p.active)
+            && effective.skin_softness == 0.
+            && effective.skin_tone == 0.
+            && effective.vignette == 0.
+            && !effective
+                .local
+                .iter()
+                .any(|p| p.active && (p.ev != 0. || p.saturation != 0.))
+            && effective.denoise == 0.
+            && effective.sharpness == 0.
+            && effective.mid_sharp == 0.
+            && effective.quick_sharp == 0.
+            && effective.clarity == 0.
+            && effective.grain == 0.
+            && effective.straighten == 0.
+            && effective.perspective == [0.; 2]
+            && effective.distortion == 0.
+            && effective.crop == [0.; 4];
+        let len = self.width as usize * self.height as usize;
+        if simple_only && len >= 256 * 1024 {
+            let combined = combine_orientation(self.orientation, effective.turns);
+            let gains = linear_gains(&effective);
+            let table = transfer::table();
+            let (out_w, out_h) = match combined {
+                image::metadata::Orientation::Rotate90
+                | image::metadata::Orientation::Rotate270
+                | image::metadata::Orientation::Rotate90FlipH
+                | image::metadata::Orientation::Rotate270FlipH => (self.height, self.width),
+                _ => (self.width, self.height),
+            };
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if let Some(raw) = nefkon_apple::render_simple_rgb16(
+                &self.pixels,
+                self.width as usize,
+                self.height as usize,
+                gains,
+                table,
+                combined.to_exif(),
+            ) && let Some(img) = Rgb16::from_raw(out_w, out_h, raw)
+            {
+                report(Progress::ColorBlock {
+                    pixels: len,
+                    total: len,
+                });
+                report(Progress::Local);
+                report(Progress::Geometry);
+                return Ok(img);
+            }
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            {
+                if let Some(img) = fused_simple_rgb16(
+                    &self.pixels,
+                    self.width as usize,
+                    self.height as usize,
+                    gains,
+                    table,
+                    combined,
+                )? {
+                    report(Progress::ColorBlock {
+                        pixels: len,
+                        total: len,
+                    });
+                    report(Progress::Local);
+                    report(Progress::Geometry);
+                    return Ok(img);
+                }
+            }
+        }
         render_into(
             Rgb16::new(self.width, self.height),
             self.orientation,
@@ -765,6 +902,111 @@ impl LinearRgb {
             |i, _| self.pixels[i],
         )
     }
+}
+
+fn combine_orientation(
+    base: image::metadata::Orientation,
+    turns: u8,
+) -> image::metadata::Orientation {
+    use image::metadata::Orientation as O;
+    let mut o = base;
+    for _ in 0..(turns % 4) {
+        o = match o {
+            O::NoTransforms => O::Rotate90,
+            O::Rotate90 => O::Rotate180,
+            O::Rotate180 => O::Rotate270,
+            O::Rotate270 => O::NoTransforms,
+            O::FlipHorizontal => O::Rotate270FlipH,
+            O::Rotate270FlipH => O::FlipVertical,
+            O::FlipVertical => O::Rotate90FlipH,
+            O::Rotate90FlipH => O::FlipHorizontal,
+        };
+    }
+    o
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn fused_simple_rgb16(
+    linear: &[[f32; 3]],
+    w: usize,
+    h: usize,
+    gains: [f32; 3],
+    table: &[u32],
+    orientation: image::metadata::Orientation,
+) -> Result<Option<Rgb16>> {
+    use image::metadata::Orientation as O;
+    use rayon::prelude::*;
+    let (out_w, out_h) = match orientation {
+        O::Rotate90 | O::Rotate270 | O::Rotate90FlipH | O::Rotate270FlipH => (h, w),
+        _ => (w, h),
+    };
+    let [g0, g1, g2] = gains;
+    if orientation == O::NoTransforms {
+        let mut flat: Vec<[u16; 3]> = Vec::new();
+        flat.try_reserve_exact(linear.len())
+            .map_err(|_| "insufficient memory for RGB16 output")?;
+        let ok = std::sync::atomic::AtomicBool::new(true);
+        let collected: Vec<[u16; 3]> = linear
+            .par_iter()
+            .with_min_len(16384)
+            .map(|&rgb| {
+                if !rgb[0].is_finite() || !rgb[1].is_finite() || !rgb[2].is_finite() {
+                    ok.store(false, std::sync::atomic::Ordering::Relaxed);
+                    return [0u16; 3];
+                }
+                [
+                    transfer::encode(table, rgb[0] * g0),
+                    transfer::encode(table, rgb[1] * g1),
+                    transfer::encode(table, rgb[2] * g2),
+                ]
+            })
+            .collect();
+        if !ok.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("non-finite linear sample".into());
+        }
+        return Ok(Rgb16::from_raw(
+            out_w as u32,
+            out_h as u32,
+            collected.into_flattened(),
+        ));
+    }
+    let ok = std::sync::atomic::AtomicBool::new(true);
+    let collected: Vec<[u16; 3]> = (0..out_w * out_h)
+        .into_par_iter()
+        .with_min_len(16384)
+        .map(|dst_idx| {
+            let ox = dst_idx % out_w;
+            let oy = dst_idx / out_w;
+            let (sx, sy) = match orientation {
+                O::FlipHorizontal => (w - 1 - ox, oy),
+                O::Rotate180 => (w - 1 - ox, h - 1 - oy),
+                O::FlipVertical => (ox, h - 1 - oy),
+                O::Rotate90FlipH => (oy, ox),
+                O::Rotate90 => (oy, h - 1 - ox),
+                O::Rotate270FlipH => (w - 1 - oy, h - 1 - ox),
+                O::Rotate270 => (w - 1 - oy, ox),
+                O::NoTransforms => (ox, oy),
+            };
+            let rgb = linear[sy * w + sx];
+            if !rgb[0].is_finite() || !rgb[1].is_finite() || !rgb[2].is_finite() {
+                ok.store(false, std::sync::atomic::Ordering::Relaxed);
+                return [0u16; 3];
+            }
+            [
+                transfer::encode(table, rgb[0] * g0),
+                transfer::encode(table, rgb[1] * g1),
+                transfer::encode(table, rgb[2] * g2),
+            ]
+        })
+        .collect();
+    if !ok.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("non-finite linear sample".into());
+    }
+    Ok(Rgb16::from_raw(
+        out_w as u32,
+        out_h as u32,
+        collected.into_flattened(),
+    ))
 }
 
 fn orient_rgb16(pixels: Rgb16, orientation: image::metadata::Orientation) -> Rgb16 {
@@ -786,19 +1028,60 @@ fn orient_rgb16(pixels: Rgb16, orientation: image::metadata::Orientation) -> Rgb
     out.into_rgb16()
 }
 
+/// Planckian locus chromaticity (Kang et al. 2002) converted to linear sRGB.
+fn kelvin_srgb_white(kelvin: f32) -> [f32; 3] {
+    let t = f64::from(kelvin.clamp(2500., 10000.));
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let x = if t <= 4000. {
+        -0.2661239e9 / t3 - 0.2343589e6 / t2 + 0.8776956e3 / t + 0.179910
+    } else {
+        -3.0258469e9 / t3 + 2.1070379e6 / t2 + 0.2226347e3 / t + 0.240390
+    };
+    let x2 = x * x;
+    let x3 = x2 * x;
+    let y = if t <= 2222. {
+        -1.1063814 * x3 - 1.34811020 * x2 + 2.18555832 * x - 0.20219683
+    } else if t <= 4000. {
+        -0.9549476 * x3 - 1.37418593 * x2 + 2.09137015 * x - 0.16748867
+    } else {
+        3.0817580 * x3 - 5.87338670 * x2 + 3.75112997 * x - 0.37001483
+    };
+    let big_x = x / y;
+    let big_z = (1. - x - y) / y;
+    [
+        (3.2404542 * big_x - 1.5371385 - 0.4985314 * big_z).max(0.05) as f32,
+        (-0.9692660 * big_x + 1.8760108 + 0.0415560 * big_z).max(0.05) as f32,
+        (0.0556434 * big_x - 0.2040259 + 1.0572252 * big_z).max(0.05) as f32,
+    ]
+}
+
 fn linear_gains(e: &Edits) -> [f32; 3] {
     let gain = e.ev.exp2();
-    let warmth = e.warmth
-        + if e.wb_kelvin == 0 {
-            0.
-        } else {
-            ((1. / 5500. - 1. / e.wb_kelvin as f32) * 1.0e6 / 180.).clamp(-1., 1.)
-        };
-    [
-        (warmth * 0.65 + e.tint * 0.2).exp2() * gain,
-        (-e.tint * 0.4).exp2() * gain,
-        (-warmth * 0.65 + e.tint * 0.2).exp2() * gain,
-    ]
+    let [kr, kg, kb] = if e.wb_kelvin == 0 {
+        [1., 1., 1.]
+    } else {
+        let ref_w = kelvin_srgb_white(5500.);
+        let cur_w = kelvin_srgb_white(e.wb_kelvin as f32);
+        let raw = [
+            ref_w[0] / cur_w[0],
+            ref_w[1] / cur_w[1],
+            ref_w[2] / cur_w[2],
+        ];
+        let luma = (0.2126 * raw[0] + 0.7152 * raw[1] + 0.0722 * raw[2]).max(1e-4);
+        raw.map(|v| v / luma)
+    };
+    let mut rgb = [
+        kr * (e.warmth * 0.65 + e.tint * 0.2).exp2(),
+        kg * (-e.tint * 0.4).exp2(),
+        kb * (-e.warmth * 0.65 + e.tint * 0.2).exp2(),
+    ];
+    if e.wb_kelvin != 0 || e.warmth != 0. || e.tint != 0. {
+        let luma = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]).max(1e-4);
+        // Keep mid-gray luminance stable across white balance shifts.
+        rgb = rgb.map(|v| v / luma);
+    }
+    rgb.map(|v| v * gain)
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -904,22 +1187,15 @@ fn render_into(
     use rayon::prelude::*;
     let len = width as usize * height as usize;
     let samples = &mut pixels.as_mut()[..len * 3];
+    let highlight_recovery = (-e.highlights).max(0.).max(e.dynamic_tone);
     let simple = calibration.is_none()
         && tables.is_none()
         && e.mid == 0.
         && e.lch == [0.; 3]
         && neutral_tone(e);
     const BLOCK: usize = 16384;
-    #[cfg(any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(windows, target_arch = "x86_64")
-    ))]
     let transfer = (len >= 1024 * 1024).then(transfer::table);
     let encode = |x| {
-        #[cfg(any(
-            all(target_os = "macos", target_arch = "aarch64"),
-            all(windows, target_arch = "x86_64")
-        ))]
         if let Some(table) = transfer {
             return transfer::encode(table, x);
         }
@@ -940,7 +1216,11 @@ fn render_into(
             let radial_gain = radial
                 .as_ref()
                 .map_or(1., |(xs, ys)| xs[index % xs.len()] * ys[index / xs.len()]);
-            let mut out = std::array::from_fn(|i| encode(rgb[i] * gains[i] * radial_gain));
+            let scaled = recover_highlights(
+                std::array::from_fn(|i| rgb[i] * gains[i] * radial_gain),
+                highlight_recovery,
+            );
+            let mut out = scaled.map(encode);
             if let Some((fit, lut)) = &calibration {
                 out = fit.color(out.map(|v| lut[usize::from(v)]));
                 if portrait_vivid {
@@ -1389,6 +1669,72 @@ mod tests {
         assert_eq!(full.dimensions(), (1, 2));
         assert_eq!(full[(0, 0)].0, [0, 65535, 0]);
         assert_eq!(linear.preview(2048).render(0.).unwrap(), full);
+    }
+
+    #[test]
+    fn planckian_wb_conserves_luminance_and_direction() {
+        let neutral = linear_gains(&Edits {
+            wb_kelvin: 5500,
+            ..Default::default()
+        });
+        assert!((neutral[0] - 1.0).abs() < 1e-4);
+        assert!((neutral[1] - 1.0).abs() < 1e-4);
+        assert!((neutral[2] - 1.0).abs() < 1e-4);
+        for k in [2500, 3200, 4200, 5500, 6500, 8000, 10000] {
+            let g = linear_gains(&Edits {
+                wb_kelvin: k,
+                ..Default::default()
+            });
+            let luma = 0.2126 * g[0] + 0.7152 * g[1] + 0.0722 * g[2];
+            assert!((luma - 1.0).abs() < 1e-4, "luma drift at {k}K: {luma}");
+        }
+        let warm = linear_gains(&Edits {
+            wb_kelvin: 7500,
+            ..Default::default()
+        });
+        let cool = linear_gains(&Edits {
+            wb_kelvin: 3200,
+            ..Default::default()
+        });
+        assert!(warm[0] > warm[2], "7500K should warm up: {warm:?}");
+        assert!(cool[2] > cool[0], "3200K should cool down: {cool:?}");
+    }
+
+    #[test]
+    fn linear_highlight_recovery_preserves_headroom_order_and_identity() {
+        let over = [1.4, 1.2, 1.0];
+        assert_eq!(recover_highlights(over, 0.0), over);
+        let a = recover_highlights([1.15, 1.05, 0.95], 0.8);
+        let b = recover_highlights([2.2, 2.0, 1.8], 0.8);
+        assert!(a[0] < 1.0 && b[0] < 1.0, "must stay below display clip");
+        assert!(
+            b[0] > a[0],
+            "must preserve highlight gradation: {a:?} vs {b:?}"
+        );
+        let mid = [0.25, 0.25, 0.25];
+        assert_eq!(recover_highlights(mid, 1.0), mid);
+    }
+
+    #[test]
+    fn skin_tone_preserves_luminance_and_softness_protects_edges() {
+        let base = [45000u16, 30000, 23000];
+        let mut img = Rgb16::from_pixel(5, 5, image::Rgb(base));
+        skin_adjust(
+            &mut img,
+            &Edits {
+                skin_tone: 0.6,
+                ..Default::default()
+            },
+        );
+        let out = img[(2, 2)].0;
+        let l0 =
+            0.299 * f32::from(base[0]) + 0.587 * f32::from(base[1]) + 0.114 * f32::from(base[2]);
+        let l1 = 0.299 * f32::from(out[0]) + 0.587 * f32::from(out[1]) + 0.114 * f32::from(out[2]);
+        assert!(out[0] > base[0] && out[2] < base[2]);
+        assert!(
+            (l1 - l0).abs() < 3.0,
+            "skin luminance drifted: {l0} -> {l1}"
+        );
     }
 }
 

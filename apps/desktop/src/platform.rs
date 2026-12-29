@@ -180,6 +180,7 @@ mod tests {
                 histogram: Box::new([[0; 256]; 3]),
                 native: false,
                 source_dimensions: None,
+                stamp: None,
             };
             tx.send(jobs::Event::Preview(
                 ws.id,

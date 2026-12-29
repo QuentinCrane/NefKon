@@ -334,9 +334,14 @@ fn estimate_warp(a: &Plane, b: &Plane) -> ([f32; 3], usize) {
 
 // Small area means suppress JPEG ringing, noise and residual subpixel shifts.
 type Pair = ([u16; 3], [u16; 3], f32);
-fn patches(a: &Rgb16, b: &RgbImage, fit: &CameraFit) -> (Vec<Pair>, Vec<Pair>) {
+fn patches(
+    a: &Rgb16,
+    b: &RgbImage,
+    fit: &CameraFit,
+) -> (Vec<Pair>, Vec<Pair>, Vec<Pair>, Vec<Pair>) {
     let (w, h) = a.dimensions();
-    let (mut train, mut test) = (Vec::new(), Vec::new());
+    let (mut train, mut tune, mut check, mut test) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let step = (w.max(h) / 340).max(6) as usize;
     for y in (4..h - 4).step_by(step) {
         for x in (4..w - 4).step_by(step) {
@@ -367,14 +372,22 @@ fn patches(a: &Rgb16, b: &RgbImage, fit: &CameraFit) -> (Vec<Pair>, Vec<Pair>) {
                     / (((w - 1) as f32).powi(2) + ((h - 1) as f32).powi(2)),
             );
             // Reserve whole spatial tiles rather than scattered neighbouring pixels.
-            if (x / 117 + 3 * (y / 117)) % 5 == 0 {
-                test.push(pair)
-            } else {
-                train.push(pair)
+            // Split internal validation (`check`) spatially across the whole frame too
+            // instead of chopping off the bottom 20% strip (sky vs foreground bias).
+            match (x / 117 + 3 * (y / 117)) % 5 {
+                0 => test.push(pair),
+                1 => {
+                    check.push(pair);
+                    train.push(pair);
+                }
+                _ => {
+                    tune.push(pair);
+                    train.push(pair);
+                }
             }
         }
     }
-    (train, test)
+    (train, tune, check, test)
 }
 // Compare sensor brightness at equal preview levels. This factors out
 // the unknown global camera tone curve before estimating radial falloff.
@@ -710,34 +723,32 @@ fn measure(a: &Rgb16, b: &RgbImage) -> Result<Measurement> {
         fit.radial = [0.; 3];
         fit.geometry = false;
     }
-    let (train, test) = patches(a, b, &fit);
-    if train.len() < 900 || test.len() < 180 {
+    let (train, tune, check, test) = patches(a, b, &fit);
+    if train.len() < 900 || tune.len() < 450 || check.len() < 150 || test.len() < 180 {
         return Err("样本不足".into());
     }
     let ev = corner_gain(&train);
     let use_ev = if ev != 0. {
-        let (tune, check) = train.split_at(train.len() * 4 / 5);
-        let simple = fit_tone(tune, fit, 0.);
-        let corrected = fit_tone(tune, fit, ev);
-        corrected.valid() && residual(&corrected, check) < 0.96 * residual(&simple, check)
+        let simple = fit_tone(&tune, fit, 0.);
+        let corrected = fit_tone(&tune, fit, ev);
+        corrected.valid() && residual(&corrected, &check) < 0.96 * residual(&simple, &check)
     } else {
         false
     };
     let gain = if use_ev { ev } else { 0. };
     // Model selection uses only the training portion, never the reserved tiles.
-    let (tune, check) = train.split_at(train.len() * 4 / 5);
-    let initial = fit_tone(tune, fit, gain);
-    let candidate = refine_tone(tune, initial);
+    let initial = fit_tone(&tune, fit, gain);
+    let candidate = refine_tone(&tune, initial);
     fit = fit_tone(&train, fit, gain);
     let mut selected = initial;
-    if candidate.valid() && residual(&candidate, check) < 0.995 * residual(&initial, check) {
+    if candidate.valid() && residual(&candidate, &check) < 0.995 * residual(&initial, &check) {
         let refined = refine_tone(&train, fit);
         if refined.valid() {
             selected = candidate;
             fit = refined;
         }
     }
-    if color::worth_using(selected, tune, check) {
+    if color::worth_using(selected, &tune, &check) {
         fit.color_refinement = color::estimate(&fit, &train);
     }
     if !fit.valid() {
@@ -1106,5 +1117,28 @@ mod tests {
             );
         }
         assert_eq!(estimate_warp(&a, &a).0, [0.; 3]);
+    }
+    #[test]
+    fn internal_validation_split_covers_both_vertical_halves() {
+        let fit = CameraFit {
+            geometry: false,
+            ..model()
+        };
+        // Encode y-position in red channel so we can verify top/bottom balance.
+        let a = Rgb16::from_fn(600, 600, |_, y| {
+            image::Rgb([(y * 100) as u16, 30000, 30000])
+        });
+        let b = RgbImage::from_fn(600, 600, |_, y| image::Rgb([(y / 3) as u8, 128, 128]));
+        let (train, tune, check, test) = patches(&a, &b, &fit);
+        assert_eq!(train.len(), tune.len() + check.len());
+        assert!(!test.is_empty());
+        for split in [&tune, &check, &test] {
+            let top = split.iter().filter(|(s, _, _)| s[0] < 30_000).count();
+            let bottom = split.len() - top;
+            assert!(
+                top > 0 && bottom > 0 && top.min(bottom) * 2 >= top.max(bottom),
+                "unbalanced spatial split: top={top} bottom={bottom}"
+            );
+        }
     }
 }

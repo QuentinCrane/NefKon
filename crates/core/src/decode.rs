@@ -1,3 +1,4 @@
+mod nef;
 use crate::Result;
 use image::{DynamicImage, ImageDecoder, ImageReader};
 use rawler::{RawImage, RawImageData, rawsource::RawSource};
@@ -20,15 +21,10 @@ pub(crate) fn file_digest(path: &Path) -> Result<String> {
     Ok(format!("{:x}", h.finalize()))
 }
 
-// The orientation for a NEF can be in IFD0 even when the decoder
-// returns Normal for the sensor IFD. Apply it after the sensor crop.
-fn orientation(path: &Path) -> Result<Option<rawler::Orientation>> {
-    use rawler::{
-        formats::tiff::{GenericTiffReader, reader::TiffReader},
-        tags::TiffCommonTag,
-    };
-    let mut input = std::io::BufReader::new(std::fs::File::open(path)?);
-    let tiff = GenericTiffReader::new(&mut input, 0, 0, None, &[])?;
+fn tiff_orientation(
+    tiff: &rawler::formats::tiff::GenericTiffReader,
+) -> Result<Option<rawler::Orientation>> {
+    use rawler::{formats::tiff::reader::TiffReader, tags::TiffCommonTag};
     let Some(tag) = tiff.root_ifd().get_entry(TiffCommonTag::Orientation) else {
         return Ok(None);
     };
@@ -42,13 +38,8 @@ fn orientation(path: &Path) -> Result<Option<rawler::Orientation>> {
     Ok(Some(rawler::Orientation::from_u16(value as u16)))
 }
 
-pub fn sensor_tags(path: &Path) -> Result<(u32, u32)> {
-    use rawler::{
-        formats::tiff::{GenericTiffReader, reader::TiffReader},
-        tags::TiffCommonTag as Tag,
-    };
-    let mut input = std::io::BufReader::new(std::fs::File::open(path)?);
-    let tiff = GenericTiffReader::new(&mut input, 0, 0, None, &[])?;
+fn tiff_sensor_tags(tiff: &rawler::formats::tiff::GenericTiffReader) -> Result<(u32, u32)> {
+    use rawler::{formats::tiff::reader::TiffReader, tags::TiffCommonTag as Tag};
     let sensor = tiff
         .find_first_ifd_with_tag(Tag::CFAPattern)
         .or_else(|| tiff.find_ifd_with_new_subfile_type(0))
@@ -62,6 +53,28 @@ pub fn sensor_tags(path: &Path) -> Result<(u32, u32)> {
             .ok_or_else(|| "empty RAW tag".into())
     };
     Ok((tag(Tag::BitsPerSample)?, tag(Tag::Compression)?))
+}
+
+// The orientation for a NEF can be in IFD0 even when the decoder
+// returns Normal for the sensor IFD. Apply it after the sensor crop.
+fn orientation(path: &Path) -> Result<Option<rawler::Orientation>> {
+    use rawler::formats::tiff::GenericTiffReader;
+    let mut input = std::io::BufReader::new(std::fs::File::open(path)?);
+    let tiff = GenericTiffReader::new(&mut input, 0, 0, None, &[])?;
+    tiff_orientation(&tiff)
+}
+
+pub fn exif_orientation(path: &Path) -> Result<image::metadata::Orientation> {
+    Ok(orientation(path)?
+        .and_then(|o| image::metadata::Orientation::from_exif(o.to_u16() as u8))
+        .unwrap_or(image::metadata::Orientation::NoTransforms))
+}
+
+pub fn sensor_tags(path: &Path) -> Result<(u32, u32)> {
+    use rawler::formats::tiff::GenericTiffReader;
+    let mut input = std::io::BufReader::new(std::fs::File::open(path)?);
+    let tiff = GenericTiffReader::new(&mut input, 0, 0, None, &[])?;
+    tiff_sensor_tags(&tiff)
 }
 
 pub fn is_raw(path: &Path) -> bool {
@@ -181,6 +194,11 @@ pub fn thumbnail(path: &Path) -> Result<DynamicImage> {
 
 pub fn preview(path: &Path) -> Result<DynamicImage> {
     if is_raw(path) {
+        // Surface NotFound / PermissionDenied / empty files cleanly before rawler wraps I/O errors.
+        let file = std::fs::File::open(path)?;
+        if file.metadata()?.len() == 0 {
+            return Err("empty RAW file".into());
+        }
         let source = RawSource::new(path)?;
         let decoder = rawler::get_decoder(&source)?;
         let mut img = decoder
@@ -253,8 +271,41 @@ pub fn raster(path: &Path, unchanged_target: Option<&[u8]>) -> Result<(DynamicIm
 
 /// The sensor path never falls back to an embedded or neighbouring JPEG.
 pub fn sensor(path: &Path) -> Result<RawImage> {
-    let mut raw = rawler::decode_file(path)?;
-    if let Some(tag) = orientation(path)? {
+    Ok(sensor_with_bits(path)?.0)
+}
+
+/// Decode sensor pixels and return sensor bit depth from a single open file.
+pub(crate) fn sensor_with_bits(path: &Path) -> Result<(RawImage, Option<u32>)> {
+    use rawler::formats::tiff::GenericTiffReader;
+    // Surface OS-level offline/permission/empty errors directly instead of wrapping
+    // them inside rawler's "possibly corrupt image" message or EINVAL mmap failures.
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.len() == 0 {
+        return Err("empty RAW file".into());
+    }
+    let source = RawSource::new(path)?;
+    let tiff = GenericTiffReader::new(&mut source.reader(), 0, 0, None, &[]).ok();
+    let bits = tiff
+        .as_ref()
+        .and_then(|t| tiff_sensor_tags(t).ok())
+        .map(|(b, _)| b);
+    let mut raw = if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("nef"))
+        && let Some(t) = tiff.as_ref()
+        && let Some(decoded) = nef::try_decode(&source, t)?
+    {
+        decoded
+    } else {
+        rawler::decode(&source, &Default::default())?
+    };
+    if let Some(t) = tiff.as_ref()
+        && let Some(tag) = tiff_orientation(t)?
+    {
+        raw.orientation = tag;
+    } else if tiff.is_none()
+        && let Some(tag) = orientation(path)?
+    {
         raw.orientation = tag;
     }
     let expected = raw
@@ -268,7 +319,32 @@ pub fn sensor(path: &Path) -> Result<RawImage> {
     if expected != Some(len) || len == 0 {
         return Err("invalid sensor dimensions".into());
     }
-    Ok(raw)
+    Ok((raw, bits))
+}
+
+/// Pipelined decode + sparse-preview development for compressed NEFs without
+/// allocating a full sensor buffer. Returns `Ok(None)` when fallback is needed.
+pub(crate) fn prepare_preview(
+    path: &Path,
+    edge: u32,
+) -> Result<Option<(crate::render::LinearRgb, String, [u32; 2])>> {
+    use rawler::formats::tiff::GenericTiffReader;
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("nef"))
+    {
+        return Ok(None);
+    }
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.len() == 0 {
+        return Err("empty RAW file".into());
+    }
+    let source = RawSource::new(path)?;
+    let Ok(tiff) = GenericTiffReader::new(&mut source.reader(), 0, 0, None, &[]) else {
+        return Ok(None);
+    };
+    let orient = tiff_orientation(&tiff)?;
+    nef::try_prepare_preview(&source, &tiff, orient, edge)
 }
 
 pub fn describe(raw: &RawImage) -> String {

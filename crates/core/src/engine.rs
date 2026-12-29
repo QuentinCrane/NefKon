@@ -84,10 +84,17 @@ impl Provider for Independent {
 }
 impl RustPrepared {
     fn load(p: &Path, q: Quality) -> Result<Self> {
-        let raw = decode::sensor(p)?;
-        let bits = decode::sensor_tags(p)
-            .map(|(v, _)| format!("{v} bit"))
-            .unwrap_or_default();
+        if let Quality::Preview(edge) = q
+            && let Some((rgb, info, dimensions)) = decode::prepare_preview(p, edge)?
+        {
+            return Ok(Self {
+                rgb: Arc::new(rgb),
+                info,
+                dimensions,
+            });
+        }
+        let (raw, raw_bits) = decode::sensor_with_bits(p)?;
+        let bits = raw_bits.map(|v| format!("{v} bit")).unwrap_or_default();
         let info = format!(
             "{}   {} × {}   {bits}",
             raw.clean_model, raw.width, raw.height
