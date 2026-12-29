@@ -3,6 +3,7 @@ param([string]$WorkRoot=(Join-Path ([System.IO.Path]::GetTempPath()) 'NefKon-Met
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+. (Join-Path $PSScriptRoot 'reference-ui-helpers.ps1')
 $workspace=Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 if(!$ExePath){$ExePath=Join-Path $workspace 'target\release\nefkon.exe'}
 if(!$LabPath){$LabPath=Join-Path $workspace 'target\release\nefkon-lab.exe'}
@@ -15,7 +16,7 @@ $sourceHash=(Get-FileHash $src1).Hash
 $dst=New-Item -ItemType Directory -Path (Join-Path $root 'output')
 $log=Join-Path $root 'metadata.txt'
 function note($s){$s|Tee-Object -FilePath $log -Append}
-function elems{$script:proc.Refresh();$w=[Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle);$w.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)}
+function elems{Get-Controls}
 function find($n){@(elems|Where-Object{$_.Current.Name-eq$n})[-1]}
 function matching($p){@(elems|Where-Object{$_.Current.Name-like$p})}
 function waitfor([scriptblock]$check,[string]$label){$end=(Get-Date).AddSeconds(45);while((Get-Date)-lt$end){try{if(& $check){return}}catch{};Start-Sleep -Milliseconds 250};throw "Timeout: $label"}
@@ -23,7 +24,7 @@ function click($n){Write-Host "Click: $n";$e=find $n;if(!$e){throw "Missing $n"}
 function txt($n,$value){Write-Host "Set: $n";$e=@(elems|Where-Object{$_.Current.Name-eq$n-and$_.Current.ControlType.ProgrammaticName-eq"ControlType.Edit"})[0];if(!$e){throw "Missing text input $n"};$e.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($value);Start-Sleep -Milliseconds 250}
 $settings=Join-Path $root 'settings'
 function startapp{$script:proc=Start-Process -FilePath $exe -ArgumentList ('--settings-dir "'+$settings+'" "'+$src1+'"') -WindowStyle Hidden -PassThru;waitfor {find '导出'} 'workspace'}
-function stopapp{if(!$proc.HasExited){[void]$proc.CloseMainWindow();[void]$proc.WaitForExit(8000)}}
+function stopapp{Close-Trial}
 try {
  $sourceMeta=(& $lab metadata $src1 | Out-String)
  if($LASTEXITCODE-ne0 -or $sourceMeta-notmatch 'NIKON Z 30'){throw "Invalid source metadata"}

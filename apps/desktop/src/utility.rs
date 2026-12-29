@@ -16,6 +16,7 @@ use std::{
     thread,
 };
 
+mod color;
 mod delivery;
 mod export_ui;
 mod print_ui;
@@ -81,6 +82,8 @@ struct ExportForm {
     quality: u8,
     lzw: bool,
     embed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custom_icc: Option<color::ProfileFile>,
     metadata: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     xmp: Option<std::collections::BTreeMap<String, nefkon_core::xmp::delivery::Fields>>,
@@ -89,7 +92,7 @@ struct ExportForm {
 }
 enum Message {
     Progress(String),
-    Pending(ExportQueue),
+    Pending(Box<ExportQueue>),
     Done(String, Option<PathBuf>),
 }
 enum FileJob {
@@ -214,6 +217,7 @@ impl Utility {
             quality: 95,
             lzw: true,
             embed: true,
+            custom_icc: None,
             metadata: false,
             xmp: None,
             resize: 0,
@@ -285,7 +289,7 @@ impl Utility {
             loop {
                 match a.receive.try_recv() {
                     Ok(Message::Progress(s)) => a.latest = s,
-                    Ok(Message::Pending(queue)) => self.pending = Some(queue),
+                    Ok(Message::Pending(queue)) => self.pending = Some(*queue),
                     Ok(Message::Done(s, d)) => {
                         end = Some((s, d));
                         break;
@@ -419,6 +423,10 @@ impl Utility {
                 .count();
             ui.label(format!("剩余 {count} 张含本地 XMP 快照"));
         }
+        if let Some(profile) = &pending.form.custom_icc {
+            ui.label(format!("输出 ICC · {}", profile.path));
+            ui.weak("续传会核对配置文件内容。若已变更，请先还原该文件。");
+        }
         ui.collapsing("高级导出待处理文件", |ui| {
             egui::ScrollArea::vertical()
                 .max_height(144.)
@@ -472,6 +480,20 @@ impl Utility {
         let ctx = ctx.clone();
         let engines = engines.clone();
         thread::spawn(move || {
+            let color = match queue.form.output_color(retry) {
+                Ok(color) => color,
+                Err(error) => {
+                    if retry {
+                        send(&ctx, &tx, Message::Pending(Box::new(queue)));
+                    }
+                    send(
+                        &ctx,
+                        &tx,
+                        Message::Done(format!("无法使用输出配置，未开始导出。{error}"), None),
+                    );
+                    return;
+                }
+            };
             let mut journal = match (|| -> nefkon_core::Result<_> {
                 if !retry {
                     queue.prepare(|i, p| progress.metadata(i, p))?;
@@ -504,11 +526,6 @@ impl Utility {
             let dir = form.base_dir();
             let mut completed = std::collections::HashSet::new();
             let result = (|| -> nefkon_core::Result<(usize, Vec<String>)> {
-                let profile = if form.embed {
-                    crate::platform::srgb_profile()?
-                } else {
-                    None
-                };
                 let inputs = delivery::Inputs::new(snapshot.iter().map(|(_, p, _)| p.as_path()));
                 let mut errors = Vec::new();
                 let mut ok = 0;
@@ -518,12 +535,8 @@ impl Utility {
                     }
                     progress.file(p);
                     let item = (|| -> nefkon_core::Result<()> {
-                        let (img, _) = progress.render(p, e, mode, &engines)?;
-                        let img = progress.resize(
-                            img,
-                            (form.resize != 0).then_some(form.edge),
-                            form.resize == 2,
-                        )?;
+                        let resize = (form.resize != 0).then_some((form.edge, form.resize == 2));
+                        let (img, _) = progress.render(p, e, mode, &engines, resize, &color)?;
                         let dest = form.output_path(p, *number, &inputs)?;
                         let metadata = form
                             .metadata
@@ -532,7 +545,7 @@ impl Utility {
                         nefkon_core::output::export_with_progress(
                             &dest,
                             img,
-                            profile.clone(),
+                            color.icc().map(<[u8]>::to_owned),
                             nefkon_core::output::Options {
                                 jpeg_quality: form.quality,
                                 tiff8: form.format == 2,
@@ -591,7 +604,7 @@ impl Utility {
                 send(
                     &ctx,
                     &tx,
-                    Message::Pending(ExportQueue { form, items, mode }),
+                    Message::Pending(Box::new(ExportQueue { form, items, mode })),
                 );
             }
             drop(journal);
@@ -706,7 +719,7 @@ impl Utility {
                 ui.separator();
                 ui.horizontal(|ui|{ui.selectable_value(&mut form.format,0,"JPEG");ui.selectable_value(&mut form.format,1,"TIFF 16 位");ui.selectable_value(&mut form.format,2,"TIFF 8 位");});
                 if form.format==0{ui.add(egui::Slider::new(&mut form.quality,1..=100).text("JPEG 质量"));}else{ui.checkbox(&mut form.lzw,"LZW 压缩");}
-                ui.checkbox(&mut form.embed,"嵌入系统 sRGB 配置");
+                form.color_ui(ui);
                 ui.checkbox(&mut form.metadata,"保留标准拍摄 EXIF（不含 GPS、序列号和 MakerNote）");
                 let mut embed_xmp=form.xmp.is_some();
                 if ui.checkbox(&mut embed_xmp,"嵌入已保存的本地 XMP（含地点文字）").changed(){
@@ -721,7 +734,7 @@ impl Utility {
                 ui.separator();
                 let valid = form.preview_ui(ui,&mut paths,folder.as_ref());
                 go=ui.add_enabled(!self.busy()&&valid,egui::Button::new("开始高级导出")).clicked();
-                ui.weak("不放大、不覆盖。可选标准拍摄 EXIF，不复制 GPS 坐标和相机私有记录。普通图片按 sRGB 解释，成片不保留透明通道。");
+                ui.weak("不放大、不覆盖。拍摄 EXIF 不含 GPS 和相机私有记录。普通图片按可识别的 RGB 配置读取，其余按 sRGB 解释。成片不保留透明通道。");
             });
             if retry && let Some(work) = self.pending.take() {
                 self.launch_export(ctx, work, engines, true);

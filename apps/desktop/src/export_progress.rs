@@ -17,6 +17,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) enum OutputColor {
+    Srgb(Option<Vec<u8>>),
+    Custom(nefkon_core::color::Target),
+}
+
+impl OutputColor {
+    pub(crate) fn icc(&self) -> Option<&[u8]> {
+        match self {
+            Self::Srgb(bytes) => bytes.as_deref(),
+            Self::Custom(target) => Some(target.icc()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
     Read,
@@ -146,33 +160,44 @@ impl Progress {
         edit: &Edits,
         mode: Mode,
         engines: &Registry,
+        resize: Option<(u32, bool)>,
+        output: &OutputColor,
     ) -> Result<(Rgb16, String)> {
         let report = |step| self.rendering(step);
-        if decode::is_raw(source) {
+        let (pixels, label) = if decode::is_raw(source) {
             self.stage(Step::Read, "正在解析 RAW");
             let selected = engines.select(mode, source, edit)?;
             let prepared = selected.prepare(source, Quality::Full)?;
             self.stage(Step::Edit, "正在调整色彩");
-            Ok((
+            (
                 prepared.render_with_progress(edit, &report)?,
                 selected.source.label(),
-            ))
+            )
         } else {
             self.stage(Step::Read, "正在读取照片");
-            let input = decode::preview(source)?;
+            let unchanged = resize.is_none() && edit.effective().appearance() == Edits::default();
+            let (input, color) =
+                decode::raster(source, if unchanged { output.icc() } else { None })?;
+            if color == decode::RasterColor::Original {
+                // Avoid a lossy wide-gamut -> sRGB -> wide-gamut round trip.
+                return Ok((input.into_rgb16(), "RGB · 保留原配置".to_owned()));
+            }
             self.stage(Step::Edit, "正在调整色彩");
             let image = render::adjust_rgb_with_progress(input, edit, &report)?;
-            Ok((image.into_rgb16(), "RGB · sRGB".to_owned()))
-        }
-    }
-
-    pub fn resize(&self, image: Rgb16, limit: Option<u32>, short: bool) -> Result<Rgb16> {
-        if limit.is_some() {
+            (image.into_rgb16(), "RGB · sRGB".to_owned())
+        };
+        let mut pixels = if let Some((edge, short)) = resize {
             self.stage(Step::Edit, "正在调整尺寸");
+            render::limit_delivery(pixels, Some(edge), short)?
+        } else {
+            pixels
+        };
+        if let OutputColor::Custom(target) = output {
+            self.stage(Step::Edit, "正在转换输出色彩空间");
+            target.convert(&mut pixels)?;
         }
-        let out = render::limit_delivery(image, limit, short)?;
         self.stage(Step::Edit, "正在准备输出文件");
-        Ok(out)
+        Ok((pixels, label))
     }
 
     pub fn encoding(&self) -> impl Fn(output::Progress) + '_ {

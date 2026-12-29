@@ -79,10 +79,17 @@ $icc = "$env:WINDIR\System32\spool\drivers\color\sRGB Color Space Profile.icm"
 & $lab sidecar .\input\NKSC_PARAM\DSC_4301.NEF.nksc
 & $lab embedded-xmp 'D:\测试\成片.tif'
 
-# 机内观感估算与曝光/选片交换副本
+# 机内观感估算与曝光、选片、曲线交换副本
 & $lab estimate-camera .\samples\DSC_4301.NEF
 & $lab exchange-copy "D:\实验\DSC_4301.NEF" 0.5 "D:\实验\对照半档"
 & $lab exchange-marks "D:\实验\DSC_4345.NEF" 5 9 "D:\实验\选片副本"
+& $lab exchange-curves "D:\实验\DSC_4333.NEF" "D:\实验\曲线副本"
+
+# 两个工坊输出除曲线外的设置须完全相同
+& $lab verify-curves "D:\实验\直线.tif" "D:\实验\曲线.nksc" "D:\实验\曲线.tif"
+
+# 同一画面和配方的 RGB16 TIFF，检查从 sRGB 到指定配置的转换及嵌入
+& $lab verify-icc "D:\实验\sRGB.tif" "D:\实验\目标.icc" "D:\实验\转换后.tif"
 
 # 16 位 RGB TIFF 严格像素比对与误差诊断
 & $lab inspect .\reference.tif
@@ -104,8 +111,14 @@ $icc = "$env:WINDIR\System32\spool\drivers\color\sRGB Color Space Profile.icm"
 .\scripts\windows\check-engines.ps1
 .\scripts\windows\check-camera-fit.ps1 -AllSamples
 .\scripts\windows\check-camera-reference.ps1 -ReferenceRoot 'D:\测试\工坊参考'
+.\scripts\windows\check-camera-matrix.ps1 -ReferenceRoot 'D:\测试\工坊矩阵'
+.\scripts\windows\check-camera-matrix.ps1 -ReferenceRoot 'D:\测试\工坊矩阵' -OutputProfile 'D:\实验\目标.icc' -Formal
+.\scripts\windows\check-export-profile.ps1 -OutputProfile 'D:\实验\目标.icc'
 .\scripts\windows\check-camera-samples.ps1 -Source 'D:\测试\公开样片' -EstimateCamera
+.\scripts\windows\check-camera-info.ps1 -Source 'D:\测试\公开样片'
 ```
+
+信息面板回归按 SHA-256 识别[机型清单](CAMERAS.md)中除 6616 以外的 12 份可解码样片。将 11 份 NEF 与 1 份 NRW 放在同一目录。脚本在临时副本中切换照片，检查有效尺寸、画幅、拍摄优化校准和对焦区域，退出后复核原件与副本。
 
 ### 工作区、视图、菜单与界面缩放
 ```powershell
@@ -183,8 +196,18 @@ cargo test -p nefkon-desktop --locked --release virtual_output -- --ignored
 # 旁文件差异核对
 .\scripts\windows\check-sidecar-review.ps1 -SidecarDirectory 'D:\验收副本\NKSC_PARAM'
 
+# 曲线导入和写回。可选的回传文件须符合 EXPOSURE_SYNC.md 中两点样本的约定
+.\scripts\windows\check-curve-sync.ps1 -SidecarDirectory 'D:\验收副本\NKSC_PARAM' -ReturnedSidecar 'D:\工坊回传\NKSC_PARAM\DSC_4333.NEF.nksc'
+
 # 曝光往返同步（DSC_4301.NEF + 工坊回传 +0.75 EV 旁文件）
 .\scripts\windows\check-exposure-sync.ps1 -Source 'D:\验收副本' -ReturnedSidecar 'D:\工坊回传\NKSC_PARAM\DSC_4301.NEF.nksc'
+
+# 9 款机身的曝光、选片和联合往返。样片编号、曝光值和目录结构见 EXPOSURE_SYNC.md
+$env:NEFKON_EXPOSURE_CASES='D:\验收\多机型曝光'
+cargo test --release --locked -p nefkon-core --lib round_trip_across_verified_cameras -- --ignored --test-threads=1
+foreach ($scope in 'Exposure', 'Selection', 'Both', 'InitialSelection', 'InitialBoth', 'InitialGainOnly') {
+    .\scripts\windows\check-camera-exposure.ps1 -Cases $env:NEFKON_EXPOSURE_CASES -Scope $scope
+}
 
 # 星级与九色标签同步（参照文件命名约定：DSC_4345 的 initial / label-0..9 / only5 / only8 及工坊回传 two.nksc；可选联合目录 DSC_4301 的 red / pink / one）
 .\scripts\windows\check-selection-sync.ps1 -Source 'D:\测试\Z30' -ReferenceDirectory 'D:\测试\选片' -CombinedDirectory 'D:\测试\联合' -ReturnedSidecar 'D:\测试\回传\two.nksc'
@@ -194,6 +217,9 @@ cargo test -p nefkon-desktop --locked --release virtual_output -- --ignored
 ```
 
 ### 性能基准测试
+
+Windows x64 的缓存显影、曝光滑杆延迟和 sRGB 编码一致性测试见[显影耗时与复测命令](windows/RENDER_BENCH.md)。
+
 ```powershell
 .\scripts\windows\check-large-gallery.ps1
 .\scripts\windows\benchmark-viewer.ps1 -Candidate .\target\release\nefkon.exe -Iterations 30 -FullJpeg

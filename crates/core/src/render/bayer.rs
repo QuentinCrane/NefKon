@@ -41,13 +41,16 @@ fn contains(outer: Rect, inner: Rect) -> bool {
         && fits(outer.p.y, outer.d.h, inner.p.y, inner.d.h)
 }
 
-pub(crate) fn develop_owned(mut raw: RawImage, edge: Option<u32>) -> Result<LinearRgb> {
+/// Also return the effective raster before preview downsampling and EXIF orientation.
+pub(crate) fn develop_owned(mut raw: RawImage, edge: Option<u32>) -> Result<(LinearRgb, [u32; 2])> {
     let Some(matrix) = camera_matrix(&raw) else {
         let rgb = develop(&raw)?;
-        return Ok(match edge {
+        let dimensions = [rgb.width, rgb.height];
+        let output = match edge {
             Some(n) => rgb.preview(n),
             None => rgb,
-        });
+        };
+        return Ok((output, dimensions));
     };
     let sensor = Rect::new(Point::new(0, 0), raw.dim());
     let active = raw.active_area.unwrap_or(sensor);
@@ -109,13 +112,14 @@ pub(crate) fn develop_owned(mut raw: RawImage, edge: Option<u32>) -> Result<Line
             });
         pixels = small;
     }
-    Ok(LinearRgb {
+    let output = LinearRgb {
         orientation: image::metadata::Orientation::from_exif(raw.orientation.to_u16() as u8)
             .unwrap_or(image::metadata::Orientation::NoTransforms),
         width: width.try_into()?,
         height: height.try_into()?,
         pixels,
-    })
+    };
+    Ok((output, [w.try_into()?, h.try_into()?]))
 }
 
 #[cfg(test)]
@@ -150,7 +154,8 @@ mod tests {
             count += 1;
             let original = develop(&raw).unwrap();
             for edge in [Some(2048), None] {
-                let got = develop_owned(raw.clone(), edge).unwrap();
+                let (got, dimensions) = develop_owned(raw.clone(), edge).unwrap();
+                assert_eq!(dimensions, [original.width, original.height]);
                 let small = edge.map(|n| original.preview(n));
                 let want = small.as_ref().unwrap_or(&original);
                 assert_eq!(

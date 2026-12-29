@@ -31,6 +31,7 @@ pub(super) fn preview(source: &DynamicImage, edits: &Edits, edge: u32) -> Option
         tone_ends: e.tone_ends,
         curves: e.curves,
         free_curves: e.free_curves,
+        smooth_curves: e.smooth_curves,
         ..Edits::default()
     };
     if independent != e {
@@ -275,6 +276,7 @@ pub(super) fn interim(path: &Path, limit: u32) -> Option<Frame> {
         image: Arc::new(image),
         label: format!("NEF 内嵌预览    {} × {}", size[0], size[1]),
         native: false,
+        source_dimensions: None,
     })
 }
 

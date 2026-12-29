@@ -4,6 +4,7 @@
 pub mod albums;
 pub mod calibration;
 pub mod catalog;
+pub mod color;
 pub mod decode;
 pub mod engine;
 pub mod file_ops;

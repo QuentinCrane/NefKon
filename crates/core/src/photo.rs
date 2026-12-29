@@ -1,5 +1,5 @@
-//! Read standard TIFF/Exif and selected documented Nikon shooting and AFInfo2-v03 fields.
-//! ExifTool Nikon AFInfo2V0300: image dimensions, AF centre and area size.
+//! Read standard TIFF/Exif and selected documented Nikon shooting and AFInfo2 fields.
+//! ExifTool Nikon AFInfo2V0300/V0400: image dimensions, AF centre and area size.
 //! GPS is read separately only on explicit local inspection; no private lens data, Nikon SDK or external executable.
 use crate::Result;
 use std::{fs::File, io::Read, path::Path};
@@ -22,7 +22,7 @@ pub struct Photo {
     pub focus: Option<Focus>,
     pub orientation: u16,
 }
-/// Optional, read-only capture metadata. These values are never applied as edits.
+/// Optional, read-only capture metadata. No changes to the source file.
 #[derive(Debug, Default, Clone)]
 pub struct NikonShooting {
     pub raw_size: Option<u16>,
@@ -31,6 +31,30 @@ pub struct NikonShooting {
     pub white_balance: String,
     pub fine_tune: Option<[f64; 2]>,
     pub auto_kelvin: Option<u16>,
+    pub picture_control: Option<PictureControl>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PictureControl {
+    pub name: String,
+    pub base: String,
+    pub contrast: Option<f32>,
+    pub brightness: Option<f32>,
+    pub saturation: Option<f32>,
+    pub hue: Option<f32>,
+}
+
+impl PictureControl {
+    // Only this capture configuration has paired full-resolution references.
+    // Never infer the source look from the camera model or from a custom name.
+    pub(crate) fn low_contrast_portrait(&self) -> bool {
+        self.name == "PORTRAIT"
+            && self.base == "PORTRAIT"
+            && self.contrast == Some(-3.)
+            && self.brightness == Some(0.)
+            && self.saturation == Some(-1.)
+            && self.hue == Some(0.)
+    }
 }
 impl Photo {
     pub fn image_dimensions(&self) -> Option<[u32; 2]> {
@@ -343,19 +367,65 @@ fn nikon_ifd(b: &[u8]) -> Option<Tif<'_>> {
     Tif::new(b.get(10..)?)
 }
 
+// ExifTool Nikon PictureControl and PictureControl3, MakerNote 0x0023.
+// V1 uses whole steps, V3 uses quarter steps. No custom curve or profile payload.
+fn picture_control(data: &[u8]) -> Option<PictureControl> {
+    let (text_start, controls, divisor) = match data.len() {
+        58 if data.starts_with(b"0100") => (4, [51, 52, 53, 54], 1.),
+        108 if matches!(&data[..8], b"03000300" | b"03020302" | b"03100310") => {
+            (8, [63, 65, 67, 69], 4.)
+        }
+        _ => return None,
+    };
+    let name = |field: &[u8]| -> Option<String> {
+        let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
+        let text = field[..end].trim_ascii();
+        if text.is_empty()
+            || !text.iter().all(|b| (32..=126).contains(b))
+            || field[end..].iter().any(|b| *b != 0)
+        {
+            return None;
+        }
+        Some(std::str::from_utf8(text).ok()?.to_owned())
+    };
+    let setting = |i: usize, max: f32| {
+        let value = (f32::from(data[i]) - 128.) / divisor;
+        (value.abs() <= max).then_some(value)
+    };
+    Some(PictureControl {
+        name: name(&data[text_start..text_start + 20])?,
+        base: name(&data[text_start + 20..text_start + 40])?,
+        contrast: setting(controls[0], 3.),
+        brightness: setting(controls[1], 1.5),
+        saturation: setting(controls[2], 3.),
+        hue: setting(controls[3], 3.),
+    })
+}
+
 // ExifTool Nikon tags 0x0005/0x000b, 0x001b, 0x0034, 0x003e/3f, 0x0045 and 0x004f.
 // MakerNote offsets and byte order are relative to its own TIFF header.
 fn shooting(p: &mut Photo, s: Tif<'_>, d: usize) {
     let mut n = NikonShooting {
         white_balance: s.asc(d, 5),
+        picture_control: s.tag(d, 0x23, 7).and_then(picture_control),
         raw_size: s.scalar(d, 0x3e),
         shutter_mode: s.scalar(d, 0x34),
         auto_kelvin: s.scalar(d, 0x4f).filter(|v| (1000..=50000).contains(v)),
         ..Default::default()
     };
-    if let Some(area) = s.tag(d, 0x1b, 3).filter(|v| v.len() == 14) {
-        n.image_area = s.short(area);
-    }
+    let area = s.tag(d, 0x1b, 3).filter(|v| v.len() == 14).map(|bytes| {
+        // CropHiSpeed: mode, full sensor, recorded area, and its origin.
+        let mut fields = [0; 7];
+        for (field, &pair) in fields.iter_mut().zip(bytes.as_chunks::<2>().0) {
+            *field = if s.le {
+                u16::from_le_bytes(pair)
+            } else {
+                u16::from_be_bytes(pair)
+            };
+        }
+        fields
+    });
+    n.image_area = area.map(|a| a[0]);
     if let Some(crop) = s.tag(d, 0x45, 3).filter(|v| v.len() == 8)
         && let (Some(w), Some(h)) = (s.short(&crop[4..]), s.short(&crop[6..]))
         && w > 0
@@ -374,19 +444,56 @@ fn shooting(p: &mut Photo, s: Tif<'_>, d: usize) {
                 f64::from(s.short(&b[2..])? as i16),
             ])
         });
+    p.focus = s.tag(d, 0xb7, 7).and_then(|a| af(s, a, p.dimensions, area));
     p.nikon = n;
 }
-fn af(s: Tif<'_>) -> Option<Focus> {
-    let a = s.tag(s.root()?, 0xb7, 7)?;
-    if !matches!(a.get(..4)?, b"0300" | b"0301") || a.get(7) != Some(&1) {
+fn af(s: Tif<'_>, a: &[u8], dimensions: Option<[u32; 2]>, area: Option<[u16; 7]>) -> Option<Focus> {
+    if a.get(7) != Some(&1) {
         return None;
     }
-    let v = |i: usize| s.short(a.get(i..)?);
-    let f = Focus {
-        frame: [v(42)?, v(44)?],
-        center: [v(46)?, v(48)?],
-        size: [v(50)?, v(52)?],
+    let offset = match a.get(..4)? {
+        b"0300" | b"0301" => 42,
+        b"0400" | b"0401" | b"0402" => 62,
+        _ => return None,
     };
+    let v = |i: usize| s.short(a.get(i..)?);
+    let mut f = Focus {
+        frame: [v(offset)?, v(offset + 2)?],
+        center: [v(offset + 4)?, v(offset + 6)?],
+        size: [v(offset + 8)?, v(offset + 10)?],
+    };
+    if f.center == [0, 0] {
+        return None;
+    }
+    if let Some([w, h]) = dimensions
+        && [w, h] != f.frame.map(u32::from)
+    {
+        // On some cameras AF coordinates refer to the full image even when the NEF
+        // contains a centred crop. Sensor borders can differ between those images.
+        // Only translate when both sensor and output dimensions confirm the crop.
+        let [mode, fw, fh, cw, ch, x, y] = area?;
+        let output = [u16::try_from(w).ok()?, u16::try_from(h).ok()?];
+        match mode {
+            17 | 18 if w == h && output[1] == f.frame[1] && cw == ch && ch == fh => {}
+            6 | 9 if output[0] == f.frame[0] && cw == fw && output[1] < f.frame[1] => {}
+            _ => return None,
+        }
+        for (i, (full, cropped, origin)) in [(fw, cw, x), (fh, ch, y)].into_iter().enumerate() {
+            let delta = f.frame[i].checked_sub(output[i])?;
+            if full.checked_sub(cropped)? != origin.checked_mul(2)?
+                || full.checked_sub(f.frame[i])? > 64
+                || cropped.checked_sub(output[i])? > 64
+                || delta % 2 != 0
+            {
+                return None;
+            }
+            f.center[i] = f.center[i].checked_sub(delta / 2)?;
+            if f.center[i] >= output[i] {
+                return None;
+            }
+        }
+        f.frame = output;
+    }
     f.rect(1, [0.; 4])?;
     Some(f)
 }
@@ -430,7 +537,6 @@ fn parse(b: &[u8]) -> Option<Photo> {
         if let Some(note) = s.tag(ex, 0x927c, 7).and_then(nikon_ifd)
             && let Some(root) = note.root()
         {
-            p.focus = af(note);
             shooting(&mut p, note, root);
         }
     }
@@ -452,6 +558,37 @@ pub fn read(path: &Path) -> Result<Photo> {
     p.file_bytes = file_bytes;
     Ok(p)
 }
+/// Read TIFF tag 700 from a small, complete root IFD. Only a well-formed
+/// directory with no such entry counts as proof that XMP was absent.
+pub(crate) fn nef_camera_xmp(path: &Path) -> Result<(String, Option<String>)> {
+    let mut head = Vec::new();
+    File::open(path)?.take(128 * 1024).read_to_end(&mut head)?;
+    let tif = Tif::new(&head).ok_or("无法核对 NEF 目录")?;
+    let dir = tif.root().ok_or("缺少 NEF 目录")?;
+    let count = usize::from(tif.u16(dir).ok_or("NEF 目录不完整")?);
+    if !(1..=4096).contains(&count) || tif.asc(dir, 271).trim() != "NIKON CORPORATION" {
+        return Err("无法确认尼康原片".into());
+    }
+    let entries = head
+        .get(dir + 2..dir + 2 + 12 * count + 4)
+        .ok_or("NEF 目录越界")?;
+    let mut tags = entries[..12 * count]
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .filter(|entry| tif.short(*entry) == Some(700));
+    let xmp = if tags.next().is_some() {
+        if tags.next().is_some() {
+            return Err("NEF 包含多个 XMP 记录".into());
+        }
+        let bytes = tif.tag(dir, 700, 1).ok_or("无法核对 NEF 内嵌 XMP")?;
+        Some(std::str::from_utf8(bytes)?.to_owned())
+    } else {
+        None
+    };
+    Ok((tif.asc(dir, 272).trim().to_owned(), xmp))
+}
+
 /// Public TIFF directory reader can seek to trailing IFDs without loading pixel bytes.
 fn read_tiff(file: File) -> Result<Photo> {
     use tiff::{
@@ -624,6 +761,83 @@ pub fn read_gps(path: &Path) -> Result<Option<Gps>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn af_record(version: &[u8; 4], start: usize, center: [u16; 2], le: bool) -> [u8; 80] {
+        let mut bytes = [0; 80];
+        bytes[..4].copy_from_slice(version);
+        bytes[7] = 1;
+        for (pair, v) in bytes[start..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip([5568, 3712, center[0], center[1], 278, 276])
+        {
+            pair.copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+        }
+        bytes
+    }
+
+    #[test]
+    fn af_uses_the_recorded_frame_before_exif_orientation() {
+        let s = Tif { b: &[], le: true };
+        let square = [18, 5600, 3728, 3728, 3728, 936, 0];
+        let a = af_record(b"0402", 62, [2792, 1868], true);
+        let f = af(s, &a, Some([3712; 2]), Some(square)).unwrap();
+        assert_eq!(f.frame, [3712; 2]);
+        assert_eq!(f.center, [1864, 1868]);
+        assert_eq!(f.size, [278, 276]);
+        let wide = [9, 5600, 3728, 5600, 3144, 0, 292];
+        let a = af_record(b"0402", 62, [2789, 1865], true);
+        let f = af(s, &a, Some([5568, 3128]), Some(wide)).unwrap();
+        assert_eq!(f.center, [2789, 1573]);
+        let point = f.geometry(6, &Default::default()).unwrap().point.unwrap();
+        assert!((point[0] - (1. - 1573. / 3128.)).abs() < 1e-6);
+        assert!((point[1] - 2789. / 5568.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn af_rejects_bad_records_and_unconfirmed_or_clipped_crops() {
+        let s = Tif { b: &[], le: true };
+        let dims = Some([3712; 2]);
+        let area = [18, 5600, 3728, 3728, 3728, 936, 0];
+        for x in [927, 4640, 65535] {
+            let a = af_record(b"0402", 62, [x, 1868], true);
+            assert!(af(s, &a, dims, Some(area)).is_none());
+        }
+        let mut a = af_record(b"0402", 62, [2792, 1868], true);
+        assert!(af(s, &a, dims, None).is_none());
+        for i in 0..7 {
+            let mut bad = area;
+            bad[i] += 1;
+            assert!(af(s, &a, dims, Some(bad)).is_none());
+        }
+        for n in 0..74 {
+            assert!(af(s, &a[..n], None, None).is_none());
+        }
+        a[7] = 0;
+        assert!(af(s, &a, None, None).is_none());
+        assert!(af(s, &af_record(b"0400", 62, [0, 0], true), None, None).is_none());
+        assert!(af(s, &af_record(b"0499", 62, [123, 123], true), None, None).is_none());
+    }
+
+    #[test]
+    fn af_dimensions_and_offsets_respect_the_makernote_byte_order() {
+        for (version, start) in [
+            (b"0300", 42),
+            (b"0301", 42),
+            (b"0400", 62),
+            (b"0401", 62),
+            (b"0402", 62),
+        ] {
+            for le in [false, true] {
+                let s = Tif { b: &[], le };
+                let a = af_record(version, start, [1107, 1277], le);
+                let f = af(s, &a, Some([5568, 3712]), None).unwrap();
+                assert_eq!(f.center, [1107, 1277]);
+                assert_eq!(f.size, [278, 276]);
+            }
+        }
+    }
+
     #[test]
     fn focus_manual_rotation_and_clipping() {
         let f = Focus {
@@ -755,6 +969,64 @@ mod tests {
         assert!(parse(&bytes[..51]).unwrap().exposure_bias.is_none());
     }
     #[test]
+    fn picture_control_versions_use_distinct_text_offsets_and_steps() {
+        let mut legacy = [0; 58];
+        legacy[..12].copy_from_slice(b"0100STANDARD");
+        legacy[24..32].copy_from_slice(b"STANDARD");
+        legacy[51..55].copy_from_slice(&[126, 129, 128, 255]);
+        let pc = picture_control(&legacy).unwrap();
+        assert_eq!(pc.name, "STANDARD");
+        assert_eq!(pc.base, "STANDARD");
+        assert_eq!(pc.contrast, Some(-2.));
+        assert_eq!(pc.brightness, Some(1.));
+        assert_eq!(pc.saturation, Some(0.));
+        assert_eq!(pc.hue, None);
+        legacy[1] = b'2';
+        assert!(picture_control(&legacy).is_none());
+        for version in [b"03020302", b"03100310"] {
+            let mut current = [0; 108];
+            current[..8].copy_from_slice(version);
+            current[8..12].copy_from_slice(b"AUTO");
+            current[28..32].copy_from_slice(b"AUTO");
+            current[63] = 126;
+            let pc = picture_control(&current).unwrap();
+            assert_eq!(pc.name, "AUTO");
+            assert_eq!(pc.contrast, Some(-0.5));
+            assert!(pc.brightness.is_none());
+        }
+    }
+    #[test]
+    fn portrait_requires_known_tag_version_and_explicit_settings() {
+        let mut b = [0u8; 108];
+        b[..8].copy_from_slice(b"03000300");
+        b[8..16].copy_from_slice(b"PORTRAIT");
+        b[28..36].copy_from_slice(b"PORTRAIT");
+        b[63] = 116;
+        b[65] = 128;
+        b[67] = 124;
+        b[69] = 128;
+        let pc = picture_control(&b).unwrap();
+        assert!(pc.low_contrast_portrait());
+        for (i, x) in [
+            (8, b'X'),
+            (28, b'X'),
+            (63, 128),
+            (65, 129),
+            (67, 255),
+            (69, 0),
+        ] {
+            let mut alt = b;
+            alt[i] = x;
+            assert!(!picture_control(&alt).unwrap().low_contrast_portrait());
+        }
+        assert!(picture_control(&b[..69]).is_none());
+        for (i, x) in [(1, b'4'), (8, 255), (20, b'X')] {
+            let mut alt = b;
+            alt[i] = x;
+            assert!(picture_control(&alt).is_none());
+        }
+    }
+    #[test]
     fn nikon_maker_note_uses_its_own_endianness_without_autofocus() {
         let mut bytes = *b"Nikon\0\x02\x11\0\0MM\0\x2a\0\0\0\x08\0\x02\0\x4f\0\x03\0\0\0\x01\x10\x90\0\0\0\x0b\0\x08\0\0\0\x02\xff\xff\0\x02\0\0\0\0";
         let mut p = Photo::default();
@@ -762,7 +1034,7 @@ mod tests {
         shooting(&mut p, note, note.root().unwrap());
         assert_eq!(p.nikon.auto_kelvin, Some(4240));
         assert_eq!(p.nikon.fine_tune, Some([-1., 2.]));
-        assert!(af(note).is_none());
+        assert!(p.focus.is_none());
         bytes[28] = 0;
         bytes[29] = 0;
         let note = nikon_ifd(&bytes).unwrap();

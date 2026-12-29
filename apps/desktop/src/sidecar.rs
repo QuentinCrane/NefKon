@@ -1,4 +1,4 @@
-//! Read selected fields or opt into per-photo exposure exchange.
+//! Review and exchange explicitly selected groups for one photo at a time.
 use super::*;
 use nefkon_core::{nikon, recipe};
 use nikon::sync::{self, Direction, Scope, State};
@@ -7,7 +7,9 @@ pub(super) struct Review {
     photo: PathBuf,
     local: Edits,
     packet: Result<nikon::Snapshot, String>,
-    take: [bool; 3],
+    take: [bool; 4],
+    selection: Option<nikon::SelectionSource>,
+    curves: Option<nikon::CurveSet>,
     plan: Result<sync::Plan, String>,
     confirmed: bool,
     scope: Scope,
@@ -26,6 +28,11 @@ impl Review {
             let root = root.ok_or_else(|| "没有可用设置目录".to_owned())?;
             sync::Plan::inspect(root, &photo, local, p).map_err(|e| e.to_string())
         });
+        let selection = packet
+            .as_ref()
+            .ok()
+            .and_then(|p| p.selection_source(&photo).ok());
+        let curves = packet.as_ref().ok().and_then(|p| p.curves().ok());
         let scope = plan.as_ref().map(|p| p.scope()).unwrap_or_default();
         Self {
             scope,
@@ -35,7 +42,9 @@ impl Review {
             photo,
             local,
             packet,
-            take: [false; 3],
+            take: [false; 4],
+            selection,
+            curves,
             error: None,
         }
     }
@@ -59,7 +68,7 @@ impl Review {
         let packet = self.packet.as_ref().map_err(Clone::clone)?;
         if let Some(direction) = direction {
             if !self.confirmed || self.take.contains(&true) {
-                return Err("请单独确认曝光同步".into());
+                return Err("请单独确认同步范围".into());
             }
             let plan = self.plan.as_ref().map_err(Clone::clone)?;
             let old = workspace
@@ -75,10 +84,18 @@ impl Review {
             ctx.request_repaint();
             return Ok(());
         }
-        let desired = packet
+        let [exposure, rating, label, curves] = self.take;
+        let mut desired = packet
             .fields()
-            .apply_selected(self.local, self.take)
+            .apply_selected(self.local, [exposure, rating, label])
             .map_err(|e| e.to_string())?;
+        if curves {
+            desired = self
+                .curves
+                .ok_or("没有可用的曲线")?
+                .apply(desired)
+                .map_err(|e| e.to_string())?;
+        }
         if desired == self.local {
             return Err("没有可应用的差异。".into());
         }
@@ -104,6 +121,38 @@ impl Review {
         workspace.status = "已更新独立配方。尼康记录保持原样。".into();
         ctx.request_repaint();
         Ok(())
+    }
+}
+
+fn curve_summary(set: &nikon::CurveSet) -> String {
+    let [rgb, r, g, b] = set.channels().map(|c| c.count);
+    if [rgb, r, g, b] == [0; 4] {
+        "四通道直线".to_owned()
+    } else {
+        format!("RGB {rgb} · 红 {r} · 绿 {g} · 蓝 {b}")
+    }
+}
+
+fn show_curve_points(ui: &mut egui::Ui, local: &nikon::CurveSet, remote: &nikon::CurveSet) {
+    for (i, name) in ["RGB", "红色", "绿色", "蓝色"].into_iter().enumerate() {
+        let a = local.channels()[i];
+        let b = remote.channels()[i];
+        if a == b {
+            continue;
+        }
+        ui.strong(name);
+        for (label, c) in [("本地", a), ("尼康", b)] {
+            let points: Vec<_> = c.nodes[..usize::from(c.count)]
+                .iter()
+                .map(|[x, y]| format!("{x:.4} → {y:.4}"))
+                .collect();
+            let text = if points.is_empty() {
+                "直线".to_string()
+            } else {
+                points.join("  /  ")
+            };
+            ui.label(format!("{label}   {text}"));
+        }
     }
 }
 
@@ -145,6 +194,7 @@ impl Workspace {
                             n => format!("{n} 星"),
                         };
                         let color = |v: u8| review::LABELS[usize::from(v)].to_owned();
+                        let local_curves = nikon::CurveSet::from_edits(&local);
                         let rows = [
                             (
                                 "采用曝光",
@@ -186,7 +236,27 @@ impl Workspace {
                                     ui.label(value.unwrap_or_else(|| "无可用值".into()));
                                     ui.end_row();
                                 }
+                                if let Some(set) = review.curves {
+                                    let available = local_curves.as_ref().is_ok_and(|v| *v != set);
+                                    ui.add_enabled(available, egui::Checkbox::new(&mut review.take[3], "采用曲线"));
+                                    ui.label(local_curves.as_ref().map(curve_summary).unwrap_or_else(|_| "暂不可用".to_string()));
+                                    ui.label(curve_summary(&set));
+                                    ui.end_row();
+                                }
                             });
+                        if let Some(set) = &review.curves {
+                            match &local_curves {
+                                Ok(v) if v != set => {
+                                    ui.collapsing("查看曲线节点差异", |ui| show_curve_points(ui, v, set));
+                                }
+                                Err(e) => { ui.weak(e.to_string()); }
+                                _ => {}
+                            }
+                            ui.weak("四通道一起替换，直线会清空对应节点。采用工坊节点会启用平滑曲线。");
+                            if !local.smooth_curves && local.free_curves.iter().any(|c| c.active && c.count > 0) {
+                                ui.weak("本地使用线性插值。写回相同节点后，工坊会按平滑曲线处理。");
+                            }
+                        }
                         if local.protected && rating == Some(-1) {
                             ui.weak("受保护的照片不能采用待删除标记。");
                         }
@@ -203,11 +273,29 @@ impl Workspace {
                 ui.strong("同步范围 · 实验功能");
                 if !review.linked && let Ok(packet)=&review.packet && let Some(root)=&self.sync.root{
                     let old=review.scope;
-                    ui.horizontal_wrapped(|ui|{
-                        for scope in [Scope::Exposure,Scope::Selection,Scope::Both]{
-                            ui.selectable_value(&mut review.scope,scope,scope.title());
+                    if let Some(meta) = self.meta.as_ref().filter(|m| Scope::Exposure.supported_on(m)) {
+                        let exposure = packet.fields().exposure_ev.is_some();
+                        let available = |scope: Scope| {
+                            scope.supported_on(meta)
+                                && (!scope.exposure() || exposure)
+                                && (!scope.selection() || review.selection.is_some())
+                                && (!scope.selection() || !scope.curves() || review.selection == Some(nikon::SelectionSource::Studio))
+                                && (!scope.curves() || review.curves.is_some())
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            for scope in [Scope::Exposure, Scope::Selection, Scope::Both,
+                                Scope::Curves, Scope::ExposureCurves, Scope::SelectionCurves, Scope::All] {
+                                if available(scope) {
+                                    ui.selectable_value(&mut review.scope,scope,scope.title());
+                                }
+                            }
+                        });
+                        if review.selection.is_none() {
+                            ui.weak("此旁文件没有可同步的选片 XMP。可识别的评级和标签仍可单向导入。");
+                        } else if review.selection == Some(nikon::SelectionSource::Initial) && !review.scope.selection() {
+                            ui.weak("可从本地星级和颜色标签创建选片记录。仅同步曝光会保留现有 XMP。");
                         }
-                    });
+                    }
                     if old!=review.scope{
                         review.confirmed=false;
                         review.error=None;
@@ -219,7 +307,10 @@ impl Workspace {
                     if let Some(ev)=plan.previous_ev(){ui.label(format!("上次一致 {ev:+.2} EV"));}
                     let selection=|m:nikon::Marks|format!("{} 星 · {}",m.rating,review::LABELS[usize::from(m.label)]);
                     if let Some(m)=plan.previous_marks(){ui.label(format!("上次选片记录 · {}",selection(m)));}
-                    if let Some(m)=plan.current_marks(){
+                    if plan.starts_selection() {
+                        ui.label(format!("首次建立选片记录 · 将写入 {}",selection(nikon::Marks::from_edits(&review.local))));
+                        ui.weak("将先备份旁文件。原片保持不变。工坊再次保存选片时，可能移除旁文件中的机内参数副本。");
+                    } else if let Some(m)=plan.current_marks(){
                         ui.label(format!("尼康选片记录 · {}",selection(m)));
                         ui.weak("同步范围包含清空星级和标签。选择一端后，以该端的全部已选字段为准。");
                     }
@@ -237,7 +328,9 @@ impl Workspace {
                     ui.add_enabled(!review.take.contains(&true),egui::Checkbox::new(&mut review.confirmed,format!("确认关联当前照片 · {}",plan.scope().title())));
                     ui.add_enabled_ui(review.confirmed&&!review.take.contains(&true)&&review.error.is_none(),|ui|{
                         ui.horizontal_wrapped(|ui|{
-                            if plan.same(){
+                            if plan.starts_selection(){
+                                if ui.button("备份并创建选片记录").clicked(){direction=Some(Direction::SendLocal)}
+                            }else if plan.same(){
                                 if ui.button("确认相同记录并关联").clicked(){direction=Some(Direction::TakeNikon)}
                             }else{
                                 if ui.button("以尼康记录更新本地并关联").clicked(){direction=Some(Direction::TakeNikon)}
@@ -367,11 +460,17 @@ impl Workspace {
         }
         if self.sync.mode.is_none()
             && !self.sync.asked
-            && self
-                .meta
-                .as_ref()
-                .is_some_and(|m| m.model.trim() == "NIKON Z 30")
-            && nikon::sidecar_for(&path).is_some_and(|p| p.is_file())
+            && self.meta.as_ref().is_some_and(|m| {
+                Scope::Exposure.supported_on(m)
+                    && nikon::sidecar_for(&path)
+                        .filter(|p| p.is_file())
+                        .and_then(|p| nikon::Snapshot::open(&p).ok())
+                        .is_some_and(|packet| {
+                            packet.fields().exposure_ev.is_some()
+                                || packet.selection_source(&path).is_ok()
+                                || (Scope::Curves.supported_on(m) && packet.curves().is_ok())
+                        })
+            })
         {
             self.choose_sync_mode();
         }
@@ -461,7 +560,7 @@ impl Workspace {
                 if ui.button("独立保存，手动同步").clicked(){choice=Some(sync::Mode::Independent);}
                 ui.label("仅在「编辑 → 核对尼康旁文件」中明确确认后才写入旁文件。");
                 if ui.button("自动同步已关联的 NEF").clicked(){choice=Some(sync::Mode::Automatic);}
-                ui.label("仅对逐张确认关联的 Z30 NEF 生效。打开时读入尼康的更改，保存时回写本地更改。仅处理关联时选择的字段。其他调整仍独立保存。冲突时暂停。");
+                ui.label("仅对逐张确认关联的 NEF 生效。打开时读入尼康的更改，保存时回写本地更改。可同步的字段因机型而异，冲突时暂停。");
                 ui.weak("此处只保存模式，不批量关联已有照片。原旁文件备份保存在当前账户设置目录的 ExposureSync/backups。");
                 cancel=ui.button("暂不选择").clicked();
             });

@@ -22,6 +22,10 @@ pub enum Quality {
     Full,
 }
 pub trait Prepared: Send {
+    /// Full effective RAW raster before orientation, user edits or preview resizing.
+    fn source_dimensions(&self) -> Option<[u32; 2]> {
+        None
+    }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn display_input(&self, _: &Edits) -> Option<render::DisplayInput<'_>> {
         None
@@ -47,8 +51,12 @@ pub struct Independent;
 struct RustPrepared {
     rgb: Arc<render::LinearRgb>,
     info: String,
+    dimensions: [u32; 2],
 }
 impl Prepared for RustPrepared {
+    fn source_dimensions(&self) -> Option<[u32; 2]> {
+        Some(self.dimensions)
+    }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn display_input(&self, e: &Edits) -> Option<render::DisplayInput<'_>> {
         self.rgb.display_input(e)
@@ -84,7 +92,7 @@ impl RustPrepared {
             "{}   {} × {}   {bits}",
             raw.clean_model, raw.width, raw.height
         );
-        let rgb = render::develop_owned(
+        let (rgb, dimensions) = render::develop_owned(
             raw,
             match q {
                 Quality::Preview(n) => Some(n),
@@ -94,6 +102,7 @@ impl RustPrepared {
         Ok(Self {
             rgb: Arc::new(rgb),
             info,
+            dimensions,
         })
     }
 }
@@ -106,6 +115,7 @@ struct NativeSource {
     hash: String,
     rgb: Weak<render::LinearRgb>,
     info: String,
+    dimensions: [u32; 2],
 }
 type NativeSlot = Mutex<Option<NativeSource>>;
 impl NativeSource {
@@ -122,6 +132,7 @@ impl NativeSource {
         Some(RustPrepared {
             rgb,
             info: entry.info,
+            dimensions: entry.dimensions,
         })
     }
 }
@@ -175,6 +186,7 @@ impl Selection<'_> {
                 hash,
                 rgb: Arc::downgrade(&data.rgb),
                 info: data.info.clone(),
+                dimensions: data.dimensions,
             });
         }
         Ok(Box::new(data))
@@ -267,10 +279,13 @@ mod tests {
         let preview = selected
             .prepare_for_view(&path, Quality::Preview(2048))
             .unwrap();
+        assert_eq!(preview.source_dimensions(), Some([5568, 3712]));
         assert!(NativeSource::reuse(&engines.native, &path).is_none());
         drop(preview);
         let viewer = selected.prepare_for_view(&path, Quality::Full).unwrap();
         let export = selected.prepare(&path, Quality::Full).unwrap();
+        assert_eq!(viewer.source_dimensions(), Some([5568, 3712]));
+        assert_eq!(export.source_dimensions(), viewer.source_dimensions());
         let weak = engines.native.lock().unwrap().as_ref().unwrap().rgb.clone();
         assert_eq!(weak.strong_count(), 2);
         assert!(NativeSource::reuse(&engines.native, &tmp.path().join("other.NEF")).is_none());

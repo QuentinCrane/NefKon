@@ -295,7 +295,7 @@ impl Workspace {
                         ui.label("配置文件");
                         ui.add_space(10.);
                         let names = ["标准", "柔和", "鲜艳", "单色"];
-                        egui::ComboBox::from_id_salt("develop-profile")
+                        let styles = egui::ComboBox::from_id_salt("develop-profile")
                             .width(ui.available_width())
                             .selected_text(names[e.style.min(3) as usize])
                             .show_ui(ui, |ui| {
@@ -303,6 +303,13 @@ impl Workspace {
                                     ui.selectable_value(&mut e.style, i as u8, name);
                                 }
                             });
+                        styles.response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                ui.is_enabled(),
+                                "选择照片风格",
+                            )
+                        });
                     });
                 });
                 divider(ui, "");

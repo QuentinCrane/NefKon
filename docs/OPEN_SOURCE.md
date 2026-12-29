@@ -13,7 +13,8 @@
 | 组件 | 作用 | 许可与工程注意事项 |
 | --- | --- | --- |
 | [dnglab / rawler](https://github.com/dnglab/dnglab) (`0.8`) | NEF/NRW 传感器解码、内嵌预览读取、TIFF 标签、去马赛克与相机矩阵 | 声明为 **LGPL-2.1**；已在架构上与显影接口隔离，公开发行二进制前需核对静态/动态重新链接及源码提供要求 |
-| [image](https://github.com/image-rs/image) (`0.25`) | JPEG、TIFF、PNG 编解码与 ICC 读写 | 编码器嵌入 ICC 与色彩空间转换分离，当前导出管线按 sRGB 输出 |
+| [image](https://github.com/image-rs/image) (`0.25`) | JPEG、TIFF、PNG 编解码与 ICC 读写 | 默认按 sRGB 输出。编码时嵌入所选配置 |
+| [moxcms](https://github.com/awxkee/moxcms) (`0.8.2`) | 普通图片内嵌 ICC 的 RGB16 输入转换与高级导出可选的输出转换 | BSD-3-Clause 或 Apache-2.0。自选输出配置由用户明确指定，仓库和安装包不附带工坊的配置文件 |
 | [roxmltree](https://github.com/RazrFalcon/roxmltree) (`0.21`) | 基于 XML 命名空间解析 XMP 与内层 `NineEdits` | 支持按精确字节范围定位并替换已验证字段，保持其余原文不变 |
 | [RustCrypto / sha2](https://github.com/RustCrypto/hashes) (`0.10`) | 校验原片、旁文件未修改区与备份完整性 | 仅用于文件防误改与一致性校验 |
 | [egui / eframe](https://github.com/emilk/egui) (`0.33`) | 桌面窗口、界面控件与 `wgpu` 硬件绘制画布 | 桌面使用 GPU 绘制，Apple 芯片还可通过 Metal 加速部分显影步骤 |
@@ -44,3 +45,4 @@
 
 - **拍摄参数**（使用 MakerNote 内部 TIFF 字节序）：白平衡模式（`0x0005`）、白平衡微调（`0x003F` / 旧字段 `0x000B`）、自动色温（`0x004F`）、画幅（`0x001B`）、RAW 尺寸档位（`0x003E`）、有效区域（`0x0045`）、快门类型（`0x0034`），以及标准 EXIF 曝光补偿（`0x9204`）。
 - **对焦区域**：依据 [AFInfo2V0300 公开字段表](https://exiftool.org/TagNames/Nikon.html#AFInfo2V0300) 读取参考画幅、对焦中心坐标与区域宽高，已在本地 10 张 Z30 NEF 及方向映射测试中验证。
+- **优化校准**依据 [ExifTool 的 Nikon PictureControl3 字段定义](https://github.com/exiftool/exiftool/blob/master/lib/Image/ExifTool/Nikon.pm#L3720-L3814) 读取 `0x0023` 中的名称、基础配置以及可识别的四分之一步进对比度、亮度、饱和度和色相。仅处理本次实测的 108 字节、`03000300` 开头的记录。程序不读取自定义曲线载荷，也不调用厂商显影库。

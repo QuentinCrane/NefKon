@@ -48,6 +48,39 @@ function Wait-ForFit([bool]$expected){
  }while((Get-Date) -lt $until)
  throw "Timed out waiting for calibrated recipe $expected"
 }
+function Wait-ForChroma([bool]$enabled){
+ $value=$enabled.ToString().ToLowerInvariant()
+ $until=(Get-Date).AddSeconds(15)
+ do{
+    if($proc.HasExited){throw 'Application exited'}
+    $text=[IO.File]::ReadAllText($recipe)
+    if($text -match "(?m)^\[edits\.camera_fit\.chroma\]\r?\nenabled = $value\r?\nsigma = [1-9]\d*\r?\nedge = 5568\r?$"){return}
+    Start-Sleep -Milliseconds 200
+ }while((Get-Date) -lt $until)
+ throw "Could not confirm saved colour noise control $value"
+}
+function Wait-ForColorRefinement([bool]$enabled){
+ $value=$enabled.ToString().ToLowerInvariant()
+ $until=(Get-Date).AddSeconds(15)
+ do{
+    if($proc.HasExited){throw 'Application exited'}
+    $text=[IO.File]::ReadAllText($recipe)
+    if($text -match "(?m)^\[edits\.camera_fit\.color_refinement\]\r?\nenabled = $value\r?\ncoefficients = \["){return}
+    Start-Sleep -Milliseconds 200
+ }while((Get-Date) -lt $until)
+ throw "Could not confirm colour refinement $value"
+}
+function Wait-ForVivid([bool]$enabled, [int]$style){
+ $value=$enabled.ToString().ToLowerInvariant()
+ $until=(Get-Date).AddSeconds(15)
+ do{
+    if($proc.HasExited){throw 'Application exited'}
+    $text=[IO.File]::ReadAllText($recipe)
+    if($text -match "(?m)^vivid_from_portrait = $value\r?$" -and $text -match "(?m)^style = $style\r?$"){return}
+    Start-Sleep -Milliseconds 200
+ }while((Get-Date) -lt $until)
+ throw "Could not confirm saved vivid control $value with style $style"
+}
 try{
  Open-Measurement
  Invoke-Control '调整(A)'
@@ -63,6 +96,36 @@ try{
  Close-Trial
  if((Get-FileHash $recipe).Hash -ne $saved){throw 'Redo changed the measurement'}
  Open-Measurement
+ Wait-ForChroma $true
+ if(!(Find-Control '抑制彩色噪点')){Invoke-Control '相机校正 / 镜头校正'}
+ Wait-ForControl '抑制彩色噪点'
+ Wait-ForColorRefinement $true
+ Invoke-Control '精细颜色校正'
+ Wait-ForColorRefinement $false
+ Wait-ForChroma $true
+ Invoke-Control '精细颜色校正'
+ Wait-ForColorRefinement $true
+ if((Get-FileHash -LiteralPath $recipe).Hash -ne $saved){throw 'Colour refinement toggle changed the recipe'}
+ Write-Result 'PASS colour refinement restored exactly and did not disable noise reduction.'
+ Invoke-Control '抑制彩色噪点'
+ Wait-ForChroma $false
+ Invoke-Control '抑制彩色噪点'
+ Wait-ForChroma $true
+ if((Get-FileHash $recipe).Hash -ne $saved){throw 'Toggling colour noise changed the estimate'}
+ Write-Result 'PASS colour noise setting survives restart and can be toggled independently.'
+ Wait-ForVivid $true 0
+ Invoke-Control '鲜艳风格补偿低对比人像'
+ Wait-ForVivid $false 0
+ Invoke-Control '鲜艳风格补偿低对比人像'
+ Wait-ForVivid $true 0
+ if((Get-FileHash $recipe).Hash -ne $saved){throw 'Toggling vivid compensation changed the estimate'}
+ Invoke-Control '选择照片风格'
+ Invoke-Control '鲜艳'
+ Wait-ForVivid $true 2
+ Close-Trial
+ Open-Measurement
+ Wait-ForVivid $true 2
+ Write-Result 'PASS low-contrast portrait compensation, vivid selection and restart.'
  Invoke-Control 'TIFF 16 位'
  Wait-ForControl '已导出 *.tif*'
  $out=Get-Item "$folder\NefKon Exports\*.tif"

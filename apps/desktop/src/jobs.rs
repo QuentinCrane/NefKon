@@ -40,6 +40,7 @@ pub struct Frame {
     pub histogram: Box<[[u32; 256]; 3]>,
     pub label: String,
     pub native: bool,
+    pub source_dimensions: Option<[u32; 2]>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -314,6 +315,7 @@ fn frame(img: &image::DynamicImage, mut label: String, full: bool, limit: u32) -
         image: Arc::new(image),
         label,
         native,
+        source_dimensions: None,
     }
 }
 
@@ -395,7 +397,7 @@ struct Cache {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     metal: Option<nefkon_apple::MetalPreview>,
     #[cfg(target_os = "macos")]
-    raster: Option<image::DynamicImage>,
+    raster: Option<(image::DynamicImage, decode::RasterColor)>,
     file: PathBuf,
     data: Option<Box<dyn engine::Prepared>>,
     provider: Option<&'static str>,
@@ -506,9 +508,9 @@ impl Cache {
             let cached = self.raster.take();
             #[cfg(not(target_os = "macos"))]
             let cached = None;
-            let decoded = match cached {
-                Some(img) => img,
-                None => decode::preview(&r.path)?,
+            let (decoded, color) = match cached {
+                Some(cached) => cached,
+                None => decode::raster(&r.path, None)?,
             };
             let limit = texture_limit(ctx);
             #[cfg(target_os = "macos")]
@@ -516,7 +518,7 @@ impl Cache {
                 if fingerprint.is_some() && img.as_bytes().len() <= mac_raster::CACHE_BYTES {
                     self.file.clone_from(&r.path);
                     self.source_info = fingerprint;
-                    self.raster = Some(img);
+                    self.raster = Some((img, color));
                 }
             };
             if active.load(Ordering::Acquire) != r.id {
@@ -525,8 +527,13 @@ impl Cache {
                 return Ok(());
             }
             let info = |w, h| {
+                let space = match color {
+                    decode::RasterColor::Converted => "ICC → sRGB",
+                    decode::RasterColor::Unsupported => "ICC 未识别，按 sRGB 处理",
+                    _ => "独立 sRGB",
+                };
                 format!(
-                    "图像    {w} × {h}    独立 sRGB  {:+.2} EV",
+                    "图像    {w} × {h}    {space}  {:+.2} EV",
                     r.edit.effective().ev
                 )
             };
@@ -547,6 +554,7 @@ impl Cache {
                     image: Arc::new(image),
                     label,
                     native: false,
+                    source_dimensions: None,
                 }
             } else {
                 if active.load(Ordering::Acquire) != r.id {
@@ -661,7 +669,7 @@ impl Cache {
                 self.info,
                 r.edit.effective().ev,
             );
-            let rendered = if let Some(mut frame) = predicted {
+            let mut rendered = if let Some(mut frame) = predicted {
                 frame.label = info;
                 frame
             } else if let Some((image, histogram)) = gpu {
@@ -670,6 +678,7 @@ impl Cache {
                     image: Arc::new(image),
                     label: format!("{info} [Metal]"),
                     native: false,
+                    source_dimensions: None,
                 }
             } else {
                 let rgb = data.render(&r.edit)?;
@@ -683,6 +692,7 @@ impl Cache {
                     limit,
                 )
             };
+            rendered.source_dimensions = data.source_dimensions();
             if active.load(Ordering::Acquire) == r.id {
                 if let Some(key) = key {
                     self.ready.push_front((key, rendered.clone()));
@@ -732,13 +742,19 @@ fn save(
 ) -> Result<(String, PathBuf)> {
     progress.file(source);
     let dest = output_path(source, edit, ext)?;
-    let (pixels, label) = progress.render(source, &edit, mode, engines)?;
-    let pixels = progress.resize(pixels, edge, false)?;
-    let profile = crate::platform::srgb_profile()?;
+    let color = crate::export_progress::OutputColor::Srgb(crate::platform::srgb_profile()?);
+    let (pixels, label) = progress.render(
+        source,
+        &edit,
+        mode,
+        engines,
+        edge.map(|n| (n, false)),
+        &color,
+    )?;
     output::export_with_progress(
         &dest,
         pixels,
-        profile,
+        color.icc().map(<[u8]>::to_owned),
         output::Options::default(),
         None,
         None,
@@ -873,16 +889,19 @@ impl Jobs {
                         return Err("已取消".into());
                     }
                     let rendered = prepared.render(&r.edit)?;
+                    let dimensions = prepared.source_dimensions();
                     drop(prepared);
                     if ticket.strong_count() == 0 {
                         return Err("已取消".into());
                     }
-                    Ok(frame(
+                    let mut result = frame(
                         &image::DynamicImage::ImageRgb16(rendered),
                         choice.source.label(),
                         r.full_pixels,
                         limit,
-                    ))
+                    );
+                    result.source_dimensions = dimensions;
+                    Ok(result)
                 });
                 let value = match result {
                     Ok(Ok(v)) => Ok(v),

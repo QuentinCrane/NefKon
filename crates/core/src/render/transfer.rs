@@ -1,4 +1,4 @@
-//! Exact sRGB transfer for large Apple Silicon renders.
+//! Exact sRGB transfer for large Windows x64 and Apple Silicon renders.
 use super::srgb;
 use rayon::prelude::*;
 use std::sync::OnceLock;

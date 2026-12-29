@@ -179,6 +179,7 @@ mod tests {
                 label: String::new(),
                 histogram: Box::new([[0; 256]; 3]),
                 native: false,
+                source_dimensions: None,
             };
             tx.send(jobs::Event::Preview(
                 ws.id,

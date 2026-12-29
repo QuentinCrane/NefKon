@@ -1,7 +1,9 @@
 //! Inspect NX Studio sidecars. Exchange copies leave source records untouched.
+mod curves;
+pub use curves::CurveSet;
 mod exchange;
 mod marks;
-pub use marks::Marks;
+pub use marks::{Marks, SelectionSource};
 pub mod sync;
 use crate::{Result, catalog::Edits};
 use base64::{Engine as _, engine::general_purpose::STANDARD};

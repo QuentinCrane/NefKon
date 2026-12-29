@@ -8,10 +8,137 @@ use nefkon_core::{
 };
 use std::{env, fs, path::Path, time::Instant};
 
+/// Isolate a single tool. Use two NX exports of the same image with exactly
+/// the same remaining settings. This tests neither camera development nor
+/// our TIFF encoder; the input is already display-referred RGB16.
+fn verify_curves(straight: &Path, record: &Path, curved: &Path) -> Result<()> {
+    let packet = nikon::Snapshot::open(record)?;
+    let edit = packet.curves()?.apply(Edits::default())?;
+    if !edit.smooth_curves {
+        return Err("expected at least one curve node".into());
+    }
+    let input = Reference::open(straight)?;
+    let output =
+        render::adjust_rgb(image::DynamicImage::ImageRgb16(input.pixels), &edit)?.into_rgb16();
+    let target = Reference::open(curved)?;
+    if input.orientation != target.orientation
+        || input.icc.as_ref().is_none_or(Vec::is_empty)
+        || input.icc != target.icc
+    {
+        return Err("curve references require the same orientation and embedded ICC".into());
+    }
+    let diff = verify::compare(&target.pixels, &output)?;
+    println!(
+        "curves only: {}x{} RGB16, nodes {:?}, {diff:?}",
+        output.width(),
+        output.height(),
+        edit.free_curves.map(|c| c.count)
+    );
+    if diff.changed_pixels != 0 {
+        return Err("curve output differs".into());
+    }
+    Ok(())
+}
+
+/// Render only from the selected RAW and its independent fit. Open the
+/// external reference after encoding, so it cannot affect image formation.
+fn measure_reference(
+    photo: &Path,
+    reference: &Path,
+    profile: &Path,
+    control: &str,
+    ev: &str,
+    convert: bool,
+) -> Result<()> {
+    let style = match control {
+        "PT" => 0, // As-shot portrait, estimated from the RAW preview
+        "VI" => 2, // NefKon's independent vivid-style adjustment
+        _ => return Err("expected PT or VI".into()),
+    };
+    let ev = match ev {
+        "0" => 0.,
+        "1" => 1.,
+        _ => return Err("expected EV 0 or 1".into()),
+    };
+    let (snapshot, recipe) = nefkon_core::recipe::load(photo)?;
+    let fit = recipe
+        .and_then(|e| e.camera_fit)
+        .ok_or("missing camera estimate")?;
+    if !fit.tone {
+        return Err("no reliable tone estimate".into());
+    }
+    let edits = Edits {
+        camera_fit: Some(fit),
+        ev,
+        style,
+        ..Default::default()
+    };
+    let temp = tempfile::tempdir()?;
+    let out = temp.path().join("render.tif");
+    let start = Instant::now();
+    let raw = Registry::default()
+        .select(Mode::Independent, photo, &edits)?
+        .prepare(photo, Quality::Full)?;
+    let mut pixels = raw.render(&edits)?;
+    drop(raw);
+    let ms = start.elapsed().as_millis();
+    snapshot.verify(photo)?;
+    let icc = if convert {
+        let target = nefkon_core::color::Target::open(profile)?;
+        target.convert(&mut pixels)?;
+        target.icc().to_owned()
+    } else {
+        fs::read(profile)?
+    };
+    output::export(&out, pixels, Some(icc))?;
+    let actual = Reference::open(&out)?;
+    let expected = Reference::open(reference)?;
+    let diff = verify::compare(&expected.pixels, &actual.pixels)?;
+    let stats = verify::statistics(&expected.pixels, &actual.pixels)?;
+    let mean = stats.channels.iter().map(|s| s.mae).sum::<f64>() / 3.;
+    let icc = expected.icc.as_ref().is_some_and(|v| !v.is_empty()) && expected.icc == actual.icc;
+    println!(
+        "Width,Height,MeanAbsoluteError,P95,P99,ChangedPixels,MaxDelta,ICC,Orientation,Compression,RenderMs"
+    );
+    println!(
+        "{},{},{mean:.6},{},{},{},{},{icc},{},{},{ms}",
+        actual.pixels.width(),
+        actual.pixels.height(),
+        stats.pixel_max_p95,
+        stats.pixel_max_p99,
+        diff.changed_pixels,
+        diff.max_delta,
+        expected.orientation == actual.orientation,
+        expected.compression == actual.compression,
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let engines = Registry::default();
     match (args.first().and_then(|a| a.to_str()), args.len()) {
+        (Some("verify-curves"), 4) => verify_curves(
+            Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]),
+        )?,
+        (Some(command @ ("measure-reference" | "measure-reference-icc")), 6) => measure_reference(
+            Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]),
+            args[4].to_str().ok_or("invalid control")?, args[5].to_str().ok_or("invalid EV")?,
+            command == "measure-reference-icc",
+        )?,
+        (Some("verify-icc"), 4) => {
+            let mut source = Reference::open(Path::new(&args[1]))?;
+            let target = nefkon_core::color::Target::open(Path::new(&args[2]))?;
+            let result = Reference::open(Path::new(&args[3]))?;
+            if result.icc.as_deref() != Some(target.icc()) || source.orientation != result.orientation {
+                return Err("output ICC or orientation differs".into());
+            }
+            let before = verify::compare(&source.pixels, &result.pixels)?;
+            target.convert(&mut source.pixels)?;
+            let after = verify::compare(&source.pixels, &result.pixels)?;
+            println!("ICC bytes match. Before conversion {before:?}, after conversion {after:?}");
+            if after.changed_pixels != 0 { return Err("transformed pixels differ".into()); }
+        }
         (Some("engines"),1)=>println!("rust=available alternate={:?}",engines.alternate_id()),
         (Some("render-with"),5|6)=>{
             let mode=match args[1].to_str(){Some("rust")=>Mode::Independent,Some("auto")=>Mode::Auto,Some("alternate")=>Mode::AlternateRequired,_=>return Err("choose rust, auto or alternate".into())};
@@ -49,6 +176,16 @@ fn main() -> Result<()> {
             let pixels=render::limit_edge(pixels,edge)?;
             println!("{}x{} {e:?}", pixels.width(), pixels.height());
             output::export(Path::new(&args[2]),pixels,args.get(3).map(fs::read).transpose()?)?;
+        }
+        (Some("exchange-curves"), 3) => {
+            let photo = Path::new(&args[1]);
+            let record = nikon::sidecar_for(photo).ok_or("missing record path")?;
+            let snapshot = nikon::Snapshot::open(&record)?;
+            let (recipe, local) = nefkon_core::recipe::load(photo)?;
+            let edit = local.ok_or("no saved local recipe")?;
+            recipe.verify(photo)?;
+            let copy = snapshot.copy_with_curves(photo, &edit, Path::new(&args[2]))?;
+            println!("exchange={} curves={:?}", copy.display(), nikon::CurveSet::from_edits(&edit)?);
         }
         (Some("exchange-marks"), 5) => {
             let photo=Path::new(&args[1]);
@@ -148,8 +285,8 @@ fn main() -> Result<()> {
             }
         }
         _ => return Err(concat!(
-            "nefkon-lab embedded-xmp JPEG_OR_TIFF | estimate-camera RAW [NEW_DIR] | probe RAW | exchange-marks PHOTO.NEF RATING LABEL NEW_DIR | exchange-copy PHOTO.NEF EV NEW_DIR | sidecar FILE.nksc | render RAW EV OUT.tif|OUT.jpg [sRGB.icm] ",
-            "| bench RAW [ITERATIONS] | engines | render-with rust|auto|alternate RAW EV OUT [sRGB.icm] | focus PHOTO [recipe] | metadata PHOTO | video-info MP4|MOV | recipe PHOTO | render-recipe PHOTO OUT [sRGB.icm [MAX_EDGE]] | inspect REF.tif | compare REF.tif TEST.tif | diagnose REF.tif TEST.tif"
+            "nefkon-lab embedded-xmp JPEG_OR_TIFF | estimate-camera RAW [NEW_DIR] | probe RAW | exchange-curves PHOTO.NEF NEW_DIR | exchange-marks PHOTO.NEF RATING LABEL NEW_DIR | exchange-copy PHOTO.NEF EV NEW_DIR | sidecar FILE.nksc | render RAW EV OUT.tif|OUT.jpg [sRGB.icm] ",
+            "| bench RAW [ITERATIONS] | engines | render-with rust|auto|alternate RAW EV OUT [sRGB.icm] | focus PHOTO [recipe] | metadata PHOTO | video-info MP4|MOV | recipe PHOTO | render-recipe PHOTO OUT [sRGB.icm [MAX_EDGE]] | inspect REF.tif | compare REF.tif TEST.tif | diagnose REF.tif TEST.tif | measure-reference RAW REF.tif sRGB.icm PT|VI 0|1 | measure-reference-icc RAW REF.tif TARGET.icc PT|VI 0|1 | verify-icc SRGB.tif TARGET.icc RESULT.tif | verify-curves STRAIGHT.tif CURVES.nksc CURVED.tif"
         )
         .into()),
     }

@@ -29,13 +29,15 @@ $expected=@('2026/12/17 16:41:43.34','Nikon Z 30','L(5568x3712), DX - 23.0 MB','
 function Assert-Card {
     Wait-ForControl $expected[-1]
     $elements=Get-Controls
-    $bounds=[Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle).Current.BoundingRectangle
+    $window=[NefKonTrialWindow]::Find($proc)
+    if($window -eq [IntPtr]::Zero){throw 'Missing workspace window'}
+    $bounds=[Windows.Automation.AutomationElement]::FromHandle($window).Current.BoundingRectangle
     $bottom=0
     foreach($line in $expected){
         $item=@($elements | Where-Object {$_.Current.Name -ceq $line})
         if($item.Count -ne 1){throw "Expected one card row '$line', got $($item.Count)"}
         $r=$item[0].Current.BoundingRectangle
-        if(!$bounds.Contains($r) -or $r.IsEmpty -or $r.Top -lt $bottom){throw "Clipped or overlapping '$line' at $r"}
+        if(!$bounds.Contains($r) -or $r.IsEmpty -or $r.Top -lt $bottom){throw "Clipped or overlapping '$line' at $r within $bounds after $bottom"}
         $bottom=$r.Bottom
     }
     if((Get-FileHash -LiteralPath $recipe).Hash -ne $recipeHash){throw 'Photo edit modified on read'}
@@ -44,6 +46,10 @@ try {
     foreach($style in 'reference','classic','studio'){
         $proc=Start-Process -FilePath $exe -ArgumentList ('--ui='+$style+' --settings-dir "'+$settings+'" "'+$raw+'"') -WindowStyle Hidden -PassThru
         Wait-ForControl 'RAW 显影*+1.75 EV*'
+        if($style -eq 'studio'){
+            if(Find-Control $expected[-1]){throw 'Studio should start with the shooting overlay hidden'}
+            Invoke-Control '拍摄信息'
+        }
         Assert-Card
         Write-Result "PASS $style 6 shooting rows in order. Source EV 0 and Auto1 4240K despite +1.75 and WB 3000K."
         if($style -eq 'reference'){

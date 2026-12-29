@@ -103,7 +103,23 @@ impl Snapshot {
         value: super::Marks,
         destination: &Path,
     ) -> Result<PathBuf> {
-        self.copy_pair(photo, self.with_marks(value)?, destination)
+        let xml = match self.selection_packet(photo)? {
+            (_, Some(camera)) => camera.write(&self.xml, value)?,
+            (_, None) => self.with_marks(value)?,
+        };
+        self.copy_pair(photo, xml, destination)
+    }
+    pub fn copy_with_curves(
+        &self,
+        photo: &Path,
+        local: &Edits,
+        destination: &Path,
+    ) -> Result<PathBuf> {
+        if crate::photo::read(photo)?.model.trim() != "NIKON Z 30" {
+            return Err("仅支持已验证的 Z30 NEF 及对应旁文件".into());
+        }
+        let xml = self.with_curves(CurveSet::from_edits(local)?)?;
+        self.copy_pair(photo, xml, destination)
     }
     fn copy_pair(&self, photo: &Path, xml: String, destination: &Path) -> Result<PathBuf> {
         if !photo

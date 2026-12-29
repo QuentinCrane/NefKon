@@ -193,13 +193,62 @@ pub fn preview(path: &Path) -> Result<DynamicImage> {
         }
         return Ok(img);
     }
-    let mut decoder = ImageReader::open(path)?
+    Ok(raster(path, None)?.0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RasterColor {
+    Untagged,
+    Converted,
+    Unsupported,
+    Original,
+}
+
+/// Read the ICC and pixels from the same open file. Only pass a destination
+/// here for an unedited, unscaled export. Preview and editing use sRGB.
+pub fn raster(path: &Path, unchanged_target: Option<&[u8]>) -> Result<(DynamicImage, RasterColor)> {
+    use std::io::{BufReader, Seek};
+    let mut file = BufReader::new(std::fs::File::open(path)?);
+    let format = ImageReader::new(&mut file)
         .with_guessed_format()?
-        .into_decoder()?;
+        .format()
+        .ok_or("未知图片格式")?;
+    // The image decoder may omit ICC on a tiny TIFF. Read that tag with a
+    // separate size limit, without reopening the path.
+    let tiff = if format == image::ImageFormat::Tiff {
+        let mut tags = tiff::decoder::Decoder::new(&mut file)?;
+        let icc = crate::verify::tiff_bytes(
+            tags.image_ifd(),
+            tiff::tags::Tag::IccProfile,
+            crate::color::LIMIT,
+        );
+        file.rewind()?;
+        Some(icc)
+    } else {
+        None
+    };
+    let mut decoder = ImageReader::with_format(file, format).into_decoder()?;
     let orientation = decoder.orientation()?;
+    let embedded = tiff.unwrap_or_else(|| decoder.icc_profile().map_err(Into::into));
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
-    Ok(image)
+    let profile = match embedded {
+        Ok(Some(icc)) => icc,
+        Ok(None) => return Ok((image, RasterColor::Untagged)),
+        Err(_) => return Ok((image, RasterColor::Unsupported)),
+    };
+    if !profile.is_empty() && unchanged_target == Some(profile.as_slice()) {
+        return Ok((image, RasterColor::Original));
+    }
+    let (image, converted) = crate::color::working_image(image, &profile)?;
+    Ok((
+        image,
+        if converted {
+            RasterColor::Converted
+        } else {
+            RasterColor::Unsupported
+        },
+    ))
 }
 
 /// The sensor path never falls back to an embedded or neighbouring JPEG.

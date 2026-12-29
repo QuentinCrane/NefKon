@@ -4,6 +4,9 @@ use crate::{Result, Rgb16, decode, render};
 use image::RgbImage;
 use std::path::Path;
 
+mod color;
+pub use color::ColorRefinement;
+
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CameraFit {
@@ -16,6 +19,21 @@ pub struct CameraFit {
     radial: [f32; 3],
     horizontal: f32,
     pub corner_ev: f32,
+    // Present only on newly estimated photos with a supported source look.
+    // Older fits retain their original handling of the independent vivid style.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vivid_from_portrait: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_refinement: Option<ColorRefinement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroma: Option<ChromaNoise>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChromaNoise {
+    pub enabled: bool,
+    pub(crate) sigma: u16,
+    pub(crate) edge: u32,
 }
 #[derive(Debug)]
 pub struct Measurement {
@@ -29,6 +47,9 @@ pub struct Measurement {
 impl CameraFit {
     pub fn valid(&self) -> bool {
         (-1.5..=1.5).contains(&self.corner_ev)
+            && self.chroma.is_none_or(|c| {
+                (256..=8192).contains(&c.sigma) && (256..=100_000).contains(&c.edge)
+            })
             && (0.01..=0.99).contains(&self.horizontal)
             && self.curve[0] == 0
             && self.curve.windows(2).all(|p| p[0] < p[1])
@@ -99,39 +120,56 @@ impl CameraFit {
         (0..=u16::MAX).map(|x| self.scalar(x)).collect()
     }
     pub(crate) fn color(&self, v: [f32; 3]) -> [u16; 3] {
-        self.matrix
-            .map(|row| dot(row, v).round().clamp(0., 65535.) as u16)
+        let mut rgb = self.matrix.map(|row| dot(row, v));
+        if let Some(refinement) = &self.color_refinement
+            && refinement.enabled
+        {
+            refinement.apply(v, &mut rgb);
+        }
+        rgb.map(|value| value.round().clamp(0., 65535.) as u16)
     }
 }
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-// Weighted least squares with three unknowns. Pivoting and double precision
-// keep narrow fields of view and near-neutral training samples stable.
-#[derive(Default)]
-struct System([[f64; 4]; 3]);
-impl System {
-    fn add(&mut self, x: [f32; 3], y: f32, weight: f32) {
-        for (i, row) in self.0.iter_mut().enumerate() {
-            let w = f64::from(x[i]) * f64::from(weight);
-            for j in 0..3 {
-                row[j] += w * f64::from(x[j]);
-            }
-            row[3] += w * f64::from(y);
+// Small weighted least-squares systems for geometry and colour. Pivoting and
+// double precision help on narrow fields of view and near-neutral samples.
+struct System<const N: usize = 3> {
+    matrix: [[f64; N]; N],
+    rhs: [f64; N],
+}
+impl<const N: usize> Default for System<N> {
+    fn default() -> Self {
+        Self {
+            matrix: [[0.; N]; N],
+            rhs: [0.; N],
         }
     }
-    fn solve(mut self) -> Option<[f32; 3]> {
-        for i in 0..3 {
-            let pivot =
-                (i..3).max_by(|&a, &b| self.0[a][i].abs().total_cmp(&self.0[b][i].abs()))?;
-            self.0.swap(i, pivot);
-            let d = self.0[i][i];
-            if d.abs() < 1e-9 {
+}
+impl<const N: usize> System<N> {
+    fn add(&mut self, x: [f32; N], y: f32, weight: f32) {
+        for (i, row) in self.matrix.iter_mut().enumerate() {
+            let w = f64::from(x[i]) * f64::from(weight);
+            for j in 0..N {
+                row[j] += w * f64::from(x[j]);
+            }
+            self.rhs[i] += w * f64::from(y);
+        }
+    }
+    fn solve(mut self) -> Option<[f32; N]> {
+        for i in 0..N {
+            let pivot = (i..N)
+                .max_by(|&a, &b| self.matrix[a][i].abs().total_cmp(&self.matrix[b][i].abs()))?;
+            self.matrix.swap(i, pivot);
+            self.rhs.swap(i, pivot);
+            let d = self.matrix[i][i];
+            if !d.is_finite() || d.abs() < 1e-9 {
                 return None;
             }
-            let row = self.0[i].map(|v| v / d);
-            for (j, other) in self.0.iter_mut().enumerate() {
+            let row = self.matrix[i].map(|v| v / d);
+            self.rhs[i] /= d;
+            for (j, other) in self.matrix.iter_mut().enumerate() {
                 if j == i {
                     continue;
                 }
@@ -139,10 +177,11 @@ impl System {
                 for (v, a) in other.iter_mut().zip(row) {
                     *v -= factor * a;
                 }
+                self.rhs[j] -= factor * self.rhs[i];
             }
-            self.0[i] = row;
+            self.matrix[i] = row;
         }
-        Some(self.0.map(|r| r[3] as f32))
+        Some(self.rhs.map(|v| v as f32))
     }
 }
 
@@ -395,6 +434,96 @@ fn fit_tone(pairs: &[Pair], mut model: CameraFit, ev: f32) -> CameraFit {
     model.matrix = fit_color(&samples, &model);
     model
 }
+
+// A channel median treats a colour shift as a change in brightness. Refine the
+// curve against all three *output* channels after matrix mixing. Keep the old
+// model as a prior in underexposed / clipped regions without measurements.
+fn refine_tone(pairs: &[Pair], mut model: CameraFit) -> CameraFit {
+    let samples: Vec<_> = pairs
+        .iter()
+        .map(|&(x, y, t)| (adjusted(x, t, model.corner_ev), y, t))
+        .collect();
+    let prior = model.curve;
+    for clip in [1800., 900., 600., 450.] {
+        let mut equations = [[0f64; 32]; 31];
+        // The black and white endpoints are fixed. Each input contributes
+        // to at most two neighbouring knots, even after colour mixing.
+        for &(p, q, _) in &samples {
+            let x = p.map(|v| model.scalar(v));
+            let basis = p.map(|v| {
+                let u = f32::from(v) * (32. / 65535.);
+                let i = u as usize;
+                let frac = u - i as f32;
+                [(i, 1. - frac), (i + 1, frac)]
+            });
+            for (row, target) in model.matrix.iter().zip(q) {
+                let error = f32::from(target) - dot(*row, x);
+                let weight = f64::from(clip / error.abs().max(clip));
+                let mut terms = [(0usize, 0f64); 6];
+                let mut n = 0;
+                for (channel, gain) in basis.iter().zip(row) {
+                    for &(k, b) in channel {
+                        if (1..32).contains(&k) {
+                            terms[n] = (k - 1, f64::from(b * gain));
+                            n += 1;
+                        }
+                    }
+                }
+                for &(i, a) in &terms[..n] {
+                    for &(j, b) in &terms[..n] {
+                        equations[i][j] += weight * a * b;
+                    }
+                    equations[i][31] += weight * a * f64::from(error);
+                }
+            }
+        }
+        let strength = samples.len() as f64 * 0.0002;
+        for i in 0..31 {
+            equations[i][i] += strength;
+            equations[i][31] +=
+                strength * (f64::from(prior[i + 1]) - f64::from(model.curve[i + 1]));
+            let bend = model.knot(i) - 2. * model.knot(i + 1) + model.knot(i + 2);
+            let stencil = [(i, 1.), (i + 1, -2.), (i + 2, 1.)];
+            for (k, a) in stencil {
+                if !(1..32).contains(&k) {
+                    continue;
+                }
+                let w = 4. * strength * a;
+                equations[k - 1][31] -= w * f64::from(bend);
+                for (j, b) in stencil {
+                    if (1..32).contains(&j) {
+                        equations[k - 1][j - 1] += w * b;
+                    }
+                }
+            }
+        }
+        // The ridge term above makes this system positive definite.
+        for i in 0..31 {
+            let pivot = equations[i];
+            for row in &mut equations[i + 1..] {
+                let gain = row[i] / pivot[i];
+                for j in i..32 {
+                    row[j] -= gain * pivot[j];
+                }
+            }
+        }
+        let mut delta = [0f64; 31];
+        for i in (0..31).rev() {
+            let mut d = equations[i][31];
+            for j in i + 1..31 {
+                d -= equations[i][j] * delta[j];
+            }
+            delta[i] = d / equations[i][i];
+        }
+        for i in 1..32 {
+            let y = f64::from(model.curve[i]) + delta[i - 1];
+            model.curve[i] =
+                (y.round() as u16).clamp(model.curve[i - 1] + 64, 65535 - 64 * (32 - i) as u16);
+        }
+        model.matrix = fit_color(&samples, &model);
+    }
+    model
+}
 fn residual(fit: &CameraFit, samples: &[Pair]) -> f64 {
     let mut error = 0.;
     for &(x, y, t) in samples {
@@ -404,6 +533,80 @@ fn residual(fit: &CameraFit, samples: &[Pair]) -> f64 {
         }
     }
     error
+}
+
+// Compare high-frequency colour variation in flat, aligned patches. The
+// preview measures the noise floor only. Neither pixels nor masks are stored.
+fn chroma_noise(a: &Rgb16, b: &RgbImage, fit: &CameraFit) -> Option<ChromaNoise> {
+    let (w, h) = a.dimensions();
+    let mut raw = Vec::new();
+    let mut preview = Vec::new();
+    let lut = fit.lut();
+    let step = (w.max(h) / 180).max(7) as usize;
+    let measure = |u: u32, v: u32, read: &dyn Fn(u32, u32) -> [u16; 3]| {
+        let mut peak = 0.;
+        let mut low = f32::MAX;
+        let mut sum = [0.; 2];
+        for (x, y, weight) in [
+            (u, v, 1.),
+            (u - 2, v, -0.25),
+            (u + 2, v, -0.25),
+            (u, v - 2, -0.25),
+            (u, v + 2, -0.25),
+        ] {
+            let [r, g, b] = read(x, y).map(f32::from);
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            low = low.min(luma);
+            peak = f32::max(peak, luma);
+            sum[0] += (r - g) * weight;
+            sum[1] += (b - g) * weight;
+        }
+        (peak - low < 4096. && low > 2048. && peak < 61500.).then_some(f32::hypot(sum[0], sum[1]))
+    };
+    for y in (4..h - 4).step_by(step) {
+        for x in (4..w - 4).step_by(step) {
+            if (x / 117 + 3 * (y / 117)) % 5 == 0 {
+                continue;
+            }
+            let Some(target) = measure(x, y, &|i, j| b[(i, j)].0.map(|v| u16::from(v) * 257))
+            else {
+                continue;
+            };
+            let [x, y] = fit.map(
+                [x as f32 / (w - 1) as f32, y as f32 / (h - 1) as f32],
+                false,
+                true,
+            );
+            let u = (x * (w - 1) as f32).round() as u32;
+            let v = (y * (h - 1) as f32).round() as u32;
+            if u < 2 || v < 2 || u >= w - 2 || v >= h - 2 {
+                continue;
+            }
+            let t = (2. * x - 1.).powi(2) * fit.horizontal
+                + (2. * y - 1.).powi(2) * (1. - fit.horizontal);
+            if let Some(value) = measure(u, v, &|i, j| {
+                let rgb = adjusted(a[(i, j)].0, t, fit.corner_ev);
+                fit.color(rgb.map(|n| lut[usize::from(n)]))
+            }) {
+                raw.push(value);
+                preview.push(target);
+            }
+        }
+    }
+    let mid = raw.len() / 2;
+    if mid < 256 {
+        return None;
+    }
+    let source = *raw.select_nth_unstable_by(mid, f32::total_cmp).1;
+    let target = *preview.select_nth_unstable_by(mid, f32::total_cmp).1;
+    // For two equally noisy components the median magnitude of the
+    // centre-minus-neighbour-mean residual is ~sqrt(2 ln 2 * 1.25) sigma.
+    let sigma = (source * source - target * target).max(0.).sqrt() / 1.32;
+    (target < 0.75 * source && (256.0..=8192.).contains(&sigma)).then_some(ChromaNoise {
+        sigma: sigma.round() as u16,
+        edge: w.max(h),
+        enabled: true,
+    })
 }
 
 fn fit_curve(pairs: &[Pair]) -> [u16; 32] {
@@ -493,6 +696,9 @@ fn measure(a: &Rgb16, b: &RgbImage) -> Result<Measurement> {
     }
     let mut fit = CameraFit {
         corner_ev: 0.,
+        vivid_from_portrait: None,
+        color_refinement: None,
+        chroma: None,
         tone: true,
         geometry: radial != [0.; 3],
         curve: std::array::from_fn(|i| (i * 2048) as u16),
@@ -517,7 +723,23 @@ fn measure(a: &Rgb16, b: &RgbImage) -> Result<Measurement> {
     } else {
         false
     };
-    fit = fit_tone(&train, fit, if use_ev { ev } else { 0. });
+    let gain = if use_ev { ev } else { 0. };
+    // Model selection uses only the training portion, never the reserved tiles.
+    let (tune, check) = train.split_at(train.len() * 4 / 5);
+    let initial = fit_tone(tune, fit, gain);
+    let candidate = refine_tone(tune, initial);
+    fit = fit_tone(&train, fit, gain);
+    let mut selected = initial;
+    if candidate.valid() && residual(&candidate, check) < 0.995 * residual(&initial, check) {
+        let refined = refine_tone(&train, fit);
+        if refined.valid() {
+            selected = candidate;
+            fit = refined;
+        }
+    }
+    if color::worth_using(selected, tune, check) {
+        fit.color_refinement = color::estimate(&fit, &train);
+    }
     if !fit.valid() {
         return Err("颜色或几何估计超出范围".into());
     }
@@ -537,6 +759,9 @@ fn measure(a: &Rgb16, b: &RgbImage) -> Result<Measurement> {
         fit.corner_ev = 0.;
         fit.curve = std::array::from_fn(|i| (i * 2048) as u16);
         fit.matrix = IDENTITY;
+        fit.color_refinement = None;
+    } else {
+        fit.chroma = chroma_noise(a, b, &fit);
     }
     Ok(Measurement {
         fit,
@@ -552,11 +777,22 @@ pub fn estimate(path: &Path) -> Result<Measurement> {
         return Err("需要 NEF 或 NRW".into());
     }
     let raw = decode::sensor(path)?;
-    let linear = render::develop_owned(raw, None)?;
+    let (linear, _) = render::develop_owned(raw, None)?;
     let a = linear.render(0.)?;
     drop(linear);
     let b = decode::preview(path)?.into_rgb8();
-    measure(&a, &b)
+    let mut measurement = measure(&a, &b)?;
+    if measurement.fit.tone
+        && let Ok(source) = crate::photo::read(path)
+        && source.model == "NIKON Z 30"
+        && source
+            .nikon
+            .picture_control
+            .is_some_and(|pc| pc.low_contrast_portrait())
+    {
+        measurement.fit.vivid_from_portrait = Some(true);
+    }
+    Ok(measurement)
 }
 
 #[cfg(test)]
@@ -564,7 +800,7 @@ mod tests {
     use super::*;
     use crate::catalog::Edits;
 
-    fn model() -> CameraFit {
+    pub(super) fn model() -> CameraFit {
         CameraFit {
             tone: true,
             geometry: true,
@@ -573,7 +809,68 @@ mod tests {
             radial: [-0.001, 0.026, -0.017],
             horizontal: 0.7,
             corner_ev: 0.8,
+            vivid_from_portrait: None,
+            color_refinement: None,
+            chroma: None,
         }
+    }
+    #[test]
+    fn vivid_compensation_is_opt_in_by_fit_and_scoped_to_its_style() {
+        let input = Rgb16::from_fn(32, 16, |x, y| {
+            image::Rgb([(2000 * x) as u16, (4000 * y) as u16, 24500])
+        });
+        let render = |edits: Edits, setting| {
+            let mut edits = edits;
+            edits.camera_fit.as_mut().unwrap().vivid_from_portrait = setting;
+            let source = image::DynamicImage::ImageRgb16(input.clone());
+            render::adjust_rgb(source, &edits).unwrap().into_rgb16()
+        };
+        let fit = CameraFit {
+            geometry: false,
+            corner_ev: 0.,
+            ..model()
+        };
+        let base = Edits {
+            camera_fit: Some(fit),
+            style: 2,
+            ..Default::default()
+        };
+        let legacy = render(base, None);
+        let vivid = render(base, Some(true));
+        assert_eq!(legacy, render(base, Some(false)));
+        assert_ne!(legacy, vivid);
+        for other in [
+            Edits { style: 0, ..base },
+            Edits { style: 1, ..base },
+            Edits { style: 3, ..base },
+            Edits {
+                disabled_groups: 1,
+                ..base
+            },
+            Edits {
+                bypass: true,
+                ..base
+            },
+            Edits {
+                camera_fit: Some(CameraFit { tone: false, ..fit }),
+                ..base
+            },
+        ] {
+            assert_eq!(render(other, Some(true)), render(other, None));
+        }
+        assert_ne!(
+            render(
+                Edits {
+                    contrast: 0.5,
+                    ..base
+                },
+                Some(true)
+            ),
+            vivid
+        );
+        let legacy_text = toml::to_string(&fit).unwrap();
+        assert!(!legacy_text.contains("vivid_from_portrait"));
+        assert_eq!(toml::from_str::<CameraFit>(&legacy_text).unwrap(), fit);
     }
     #[test]
     fn radial_inverse_survives_turns_and_manual_geometry() {
@@ -674,6 +971,70 @@ mod tests {
         let a = Rgb16::new(512, 384);
         assert!(measure(&a, &RgbImage::new(512, 384)).is_err());
         assert!(measure(&a, &RgbImage::new(384, 512)).is_err());
+    }
+    #[test]
+    fn chroma_measurement_requires_excess_sensor_noise_and_round_trips() {
+        let fit = CameraFit {
+            corner_ev: 0.,
+            geometry: false,
+            ..model()
+        };
+        let preview = RgbImage::from_pixel(512, 384, image::Rgb([128; 3]));
+        let mut raw = Rgb16::from_pixel(512, 384, image::Rgb([128 * 257; 3]));
+        assert!(chroma_noise(&raw, &preview, &fit).is_none());
+        for (x, y, p) in raw.enumerate_pixels_mut() {
+            let v = if (x / 2 + y / 2) % 2 == 0 { 700 } else { -700 };
+            p.0 = [(32896i32 + v) as u16, 32896, (32896i32 - v) as u16];
+        }
+        let old = toml::to_string(&fit).unwrap();
+        assert!(!old.contains("chroma"));
+        assert_eq!(toml::from_str::<CameraFit>(&old).unwrap(), fit);
+        let noise = chroma_noise(&raw, &preview, &fit).unwrap();
+        let new = CameraFit {
+            chroma: Some(noise),
+            ..fit
+        };
+        assert!(new.valid() && noise.enabled);
+        assert_eq!(
+            toml::from_str::<CameraFit>(&toml::to_string(&new).unwrap()).unwrap(),
+            new
+        );
+        assert!(
+            !CameraFit {
+                chroma: Some(ChromaNoise { sigma: 0, ..noise }),
+                ..fit
+            }
+            .valid()
+        );
+    }
+    #[test]
+    fn mixed_channel_refinement_preserves_monotonicity_and_reduces_error() {
+        let base = CameraFit {
+            corner_ev: 0.,
+            geometry: false,
+            ..model()
+        };
+        let target = CameraFit {
+            matrix: [[1.05, -0.02, -0.03], [0.04, 0.9, 0.06], [-0.05, 0.02, 1.03]],
+            curve: std::array::from_fn(|i| {
+                let x = i as f32 / 32.;
+                (65535. * (x + 0.1 * (6. * x).sin() * x * (1. - x))) as u16
+            }),
+            ..base
+        };
+        let pairs: Vec<Pair> = (0..8000u32)
+            .map(|i| {
+                let x = [119, 719, 1013].map(|k| ((i * k) % 65536) as u16);
+                let y = target.color(x.map(|v| target.scalar(v)));
+                (x, y, 0.)
+            })
+            .collect();
+        let (train, test) = pairs.split_at(6000);
+        let simple = fit_tone(train, base, 0.);
+        let refined = refine_tone(train, simple);
+        assert!(refined.valid());
+        assert!(residual(&refined, test) < residual(&simple, test));
+        assert_eq!(refine_tone(train, simple), refined);
     }
     #[test]
     fn recover_light_falloff_without_learning_scene_brightness() {

@@ -1,0 +1,113 @@
+#Requires -Version 7.2
+# Replays original, outbound and NX-saved packets using disposable copies.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Cases,
+    [string]$ExePath=(Join-Path $PSScriptRoot '..\..\target\release\nefkon.exe'),
+    [ValidateSet('Exposure','Selection','Both','InitialSelection','InitialBoth','InitialGainOnly')][string]$Scope='Exposure'
+)
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+. (Join-Path $PSScriptRoot 'reference-ui-helpers.ps1')
+$exe=(Resolve-Path -LiteralPath $ExePath).Path
+$run=New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('NefKon-camera-exposure-'+[guid]::NewGuid().ToString('N')))
+$settings=Join-Path $run 'settings'
+$log=Join-Path $run 'results.txt'
+$selection=$Scope -ne 'Exposure'
+$exposure=$Scope -notin 'Selection','InitialSelection'
+$initial=$Scope -like 'Initial*'
+$title=if(!$selection){'仅曝光'}elseif(!$exposure){'仅评级和标签'}else{'曝光、评级和标签'}
+$inputDir=if($selection -and !$initial){'Selection\Photos'}else{'Photos'}
+$responseDir=switch($Scope){
+    'InitialSelection' {'OriginSelection'}
+    'InitialBoth' {'OriginCombined'}
+    'InitialGainOnly' {'OriginEvOnly'}
+    'Exposure' {'InteropReturn'}
+    default {'SelectionReturn'}
+}
+$outboundDir=if($Scope -eq 'Selection'){'MarksOnly'}else{'Forward'}
+$sendDir=if($Scope -eq 'InitialGainOnly'){'OriginCombined'}else{$responseDir}
+$localLabel=if($selection){6}else{9}
+$targets=[ordered]@{
+    '1017'='0.50'; '1325'='-0.50'; '2249'='0.75'; '2251'='-0.75'; '3582'='0.25'
+    '3648'='-0.25'; '4136'='1.00'; '5812'='0.35'; '6617'='-1.00'; '7765'='1.25'; '7768'='-1.25'
+}
+function Start-ExposureTrial {
+    $script:proc=Start-Process -FilePath $exe -ArgumentList ('--ui=classic --settings-dir "'+$settings+'" "'+$raw+'"') -WindowStyle Hidden -PassThru
+    Wait-ForControl 'RAW 显影*'
+}
+function Assert-LocalRecipe([decimal]$value,[int]$stars,[int]$label){
+    # Compare the stored f32, not the decimal spelling emitted by the TOML serializer.
+    $text=([IO.File]::ReadAllText($recipe) -split '(?m)^\[edits\]',2)[1] -split '(?m)^\[',2
+    $text=$text[0]
+    if($text -notmatch '(?m)^ev = (-?[\d.]+)\s*$' -or [single]$Matches[1] -ne [single]$value -or
+        $text -notmatch "(?m)^rating = $stars\s*$" -or $text -notmatch "(?m)^label = $label\s*$" -or
+        $text -notmatch '(?m)^saturation = 0\.5\s*$'){throw "Unexpected local settings for $id, expected $value EV, rating $stars, label $label"}
+}
+Write-Host "Evidence: $run"
+foreach($id in $targets.Keys){
+    $name="DSC_$id.NEF"
+    $original=Join-Path $Cases "$inputDir\$name"
+    $inputSidecar=Join-Path $Cases "$inputDir\NKSC_PARAM\$name.nksc"
+    $sent=Join-Path $Cases "$sendDir\$outboundDir\$name.nksc"
+    $received=Join-Path $Cases "$responseDir\Photos\NKSC_PARAM\$name.nksc"
+    $localEv=if($exposure){$targets[$id]}else{'2.50'}
+    $incomingEv=if($exposure){[decimal]::Parse($localEv,[cultureinfo]::InvariantCulture)+0.01d}else{2.50d}
+    $photoHash=(Get-FileHash -LiteralPath $original).Hash
+    $before=(Get-FileHash -LiteralPath $inputSidecar).Hash
+    $after=(Get-FileHash -LiteralPath $received).Hash
+    $expected=(Get-FileHash -LiteralPath $sent).Hash
+    if($before -eq $expected -or $expected -eq $after){throw "Missing distinct packets for $id"}
+    $folder=New-Item -ItemType Directory -Path (Join-Path $run $id)
+    $raw=Join-Path $folder $name
+    $packet=Join-Path (New-Item -ItemType Directory (Join-Path $folder 'NKSC_PARAM')) "$name.nksc"
+    $recipe=Join-Path (New-Item -ItemType Directory (Join-Path $folder 'NefKon Edits')) "$name.toml"
+    Copy-Item -LiteralPath $original -Destination $raw
+    Copy-Item -LiteralPath $inputSidecar -Destination $packet
+    @('version = 2','[edits]','rating = 4',"label = $localLabel",('ev = '+$localEv),'saturation = 0.5') |
+        Set-Content -LiteralPath $recipe -Encoding ascii
+    try {
+        Start-ExposureTrial
+        if($id -eq '1017'){
+            Wait-ForControl '自动同步已关联的 NEF'
+            Invoke-Control '自动同步已关联的 NEF'
+        }
+        if((Get-FileHash -LiteralPath $packet).Hash -ne $before){throw "Unlinked write for $id"}
+        Invoke-Control '编辑(E)'
+        Invoke-Control '核对尼康旁文件…'
+        Wait-ForControl '确认关联当前照片 · 仅曝光'
+        $choices=@(Get-Controls | ForEach-Object {$_.Current.Name})
+        if($id -ne '5812' -and $choices -contains '仅曲线'){throw "Unsupported curve scope for $id"}
+        if($choices -notcontains '仅评级和标签' -or $choices -notcontains '曝光、评级和标签'){throw "Missing selection scope for $id"}
+        if(($initial -or !$selection) -and !($choices -like '可从本地星级和颜色标签*')){
+            throw "Missing first-write notice for $id"
+        }
+        if($selection){Invoke-Control $title}
+        if($initial){
+            Wait-ForControl '首次建立选片记录*'
+            if(Find-Control '以尼康记录更新本地并关联'){throw "Cannot import absent marks for $id"}
+        }
+        Invoke-Control "确认关联当前照片 · $title"
+        if($initial){Invoke-Control '备份并创建选片记录'}else{Invoke-Control '备份并写入尼康旁文件'}
+        Wait-ForControl '已写入尼康旁文件*'
+        if((Get-FileHash -LiteralPath $packet).Hash -ne $expected){throw "Wrong outgoing packet for $id"}
+        $backup=Join-Path $settings "ExposureSync\backups\$photoHash\$before.nksc"
+        if((Get-FileHash -LiteralPath $backup).Hash -ne $before){throw "Invalid backup for $id"}
+        Assert-LocalRecipe ([decimal]$localEv) 4 $localLabel
+    }finally{ Close-Trial }
+    Copy-Item -LiteralPath $received -Destination $packet -Force
+    try {
+        Start-ExposureTrial
+        if($selection -and $Scope -ne 'InitialGainOnly'){
+            Assert-LocalRecipe $incomingEv 3 7
+        }else{
+            Assert-LocalRecipe $incomingEv 4 $localLabel
+        }
+        if((Get-FileHash -LiteralPath $packet).Hash -ne $after){throw "Changed return for $id"}
+    }finally{ Close-Trial }
+    if((Get-FileHash -LiteralPath $raw).Hash -ne $photoHash -or
+       (Get-FileHash -LiteralPath $original).Hash -ne $photoHash -or
+       (Get-FileHash -LiteralPath $inputSidecar).Hash -ne $before){throw "Changed input for $id"}
+    Write-Result "PASS $id $Scope, exact outbound and backup, automatic return, unrelated edits preserved."
+}

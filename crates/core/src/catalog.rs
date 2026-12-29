@@ -136,6 +136,9 @@ pub struct Edits {
     pub tone_ends: [f32; 2],
     pub curves: [[f32; 3]; 4],
     pub free_curves: [FreeCurve; 4],
+    /// Natural splines with RGB master last. Missing in existing linear recipes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub smooth_curves: bool,
     /// Fractional left/top/right/bottom insets in display orientation.
     pub crop: [f32; 4],
 }
@@ -172,7 +175,7 @@ impl PasteFields {
         }
         transfer!(self.exposure, 4, ev);
         transfer!(self.white_balance, 2, wb_preset, wb_kelvin, warmth, tint);
-        transfer!(self.curves, 8, levels, curves, free_curves);
+        transfer!(self.curves, 8, levels, curves, free_curves, smooth_curves);
         transfer!(
             self.geometry,
             16,
@@ -367,6 +370,7 @@ impl Edits {
             if e.disabled_groups & 8 != 0 {
                 e.curves = [[0.; 3]; 4];
                 e.free_curves = [FreeCurve::default(); 4];
+                e.smooth_curves = false;
             }
             if e.disabled_groups & 16 != 0 {
                 e.crop = [0.; 4];

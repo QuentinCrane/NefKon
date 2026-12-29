@@ -65,14 +65,19 @@ $records=foreach($file in $inputs){
   if($Render){Test-CameraRendering $file.FullName $row}
   if($EstimateCamera){
     $fit=(& $lab estimate-camera $file.FullName 2>&1|Out-String)
-    if($LASTEXITCODE -ne 0 -or $fit -notmatch 'tone: (true|false), geometry: (true|false).*corner_ev: ([-0-9.]+) \}, matched: (\d+), held_out: (\d+), before: ([0-9.]+), after: ([0-9.]+)'){throw 'Camera estimate unavailable'}
+    # CameraFit may include optional settings after corner_ev. Parse the
+    # measurement separately so additions do not invalidate older samples.
+    if($LASTEXITCODE -ne 0 -or $fit -notmatch 'tone: (true|false), geometry: (true|false)'){throw 'Camera estimate unavailable'}
     $row.estimatedTone=$Matches[1]
     $row.estimatedGeometry=$Matches[2]
-    $row.cornerEV=$Matches[3]
-    $row.matched=$Matches[4]
-    $row.heldOut=$Matches[5]
-    $row.before=$Matches[6]
-    $row.after=$Matches[7]
+    if($fit -notmatch '\bcorner_ev: (-?\d+(?:\.\d+)?)(?=,| \})'){throw 'Missing corner correction'}
+    $row.cornerEV=$Matches[1]
+    if($fit -notmatch '\bmatched: (\d+), held_out: (\d+), before: (\d+(?:\.\d+)?), after: (\d+(?:\.\d+)?) \}\s*$'){throw 'Incomplete measurement'}
+    $row.matched=$Matches[1]
+    $row.heldOut=$Matches[2]
+    $row.before=$Matches[3]
+    $row.after=$Matches[4]
+    if([int]$row.heldOut -le 0){throw 'Missing validation samples'}
     if($row.estimatedTone -eq 'true' -and [double]$row.after -ge [double]$row.before){throw 'No improvement for tone estimate'}
   }
  }catch{

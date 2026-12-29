@@ -34,6 +34,8 @@ pub(super) fn image_size(p: &Photo) -> String {
     }
     let area = match p.nikon.image_area {
         Some(2 | 12) => "DX",
+        Some(6) => "16:9",
+        Some(9) => "DX 16:9",
         Some(11) => "FX",
         Some(17) => "FX 1:1",
         Some(18) => "DX 1:1",
@@ -73,6 +75,33 @@ pub(super) fn white_balance(p: &Photo) -> String {
         value.push_str(&format!(" ({k}K)"));
     }
     value
+}
+
+pub(super) fn picture_control(p: &Photo) -> String {
+    let Some(pc) = &p.nikon.picture_control else {
+        return String::new();
+    };
+    let name = match pc.name.as_str() {
+        "AUTO" => "[A] 自动",
+        "FLAT" => "[FL] 平面",
+        "PORTRAIT" => "[PT] 人像",
+        "VIVID" => "[VI] 鲜艳",
+        "STANDARD" => "[SD] 标准",
+        "NEUTRAL" => "[NL] 自然",
+        other => other,
+    };
+    let mut lines = vec![name.to_owned()];
+    for (label, value) in [
+        ("对比度", pc.contrast),
+        ("亮度", pc.brightness),
+        ("饱和度", pc.saturation),
+        ("色相", pc.hue),
+    ] {
+        if let Some(v) = value {
+            lines.push(format!("{label} {}", number(f64::from(v))));
+        }
+    }
+    lines.join("\n")
 }
 
 pub(super) fn bias(p: &Photo) -> String {
@@ -210,6 +239,41 @@ mod tests {
     }
 
     #[test]
+    fn cropped_capture_info_uses_recorded_dimensions_and_style() {
+        let mut p = Photo {
+            dimensions: Some([5568, 3128]),
+            ..Default::default()
+        };
+        p.nikon.image_area = Some(9);
+        assert_eq!(image_size(&p), "5568x3128, DX 16:9");
+        p.nikon.picture_control = Some(nefkon_core::photo::PictureControl {
+            name: "AUTO".into(),
+            base: "AUTO".into(),
+            contrast: None,
+            brightness: None,
+            saturation: None,
+            hue: None,
+        });
+        assert_eq!(picture_control(&p), "[A] 自动");
+    }
+    #[test]
+    fn capture_style_omits_unknown_controls() {
+        let mut p = Photo::default();
+        assert!(picture_control(&p).is_empty());
+        p.nikon.picture_control = Some(nefkon_core::photo::PictureControl {
+            name: "PORTRAIT".into(),
+            base: "PORTRAIT".into(),
+            contrast: Some(-3.),
+            brightness: Some(0.),
+            saturation: Some(-1.),
+            hue: None,
+        });
+        assert_eq!(
+            picture_control(&p),
+            "[PT] 人像\n对比度 -3\n亮度 0\n饱和度 -1"
+        );
+    }
+    #[test]
     fn source_card_has_no_dependency_on_focus_or_recipe() {
         let p = Photo {
             time: "2026:12:17 16:41:43".into(),
@@ -229,6 +293,7 @@ mod tests {
                 white_balance: "AUTO1".into(),
                 fine_tune: Some([0., 0.]),
                 auto_kelvin: Some(4240),
+                picture_control: None,
             },
             ..Default::default()
         };

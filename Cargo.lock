@@ -2281,6 +2281,7 @@ dependencies = [
  "ab_glyph",
  "base64",
  "image",
+ "moxcms",
  "nefkon-apple",
  "pdf-writer",
  "rawler",

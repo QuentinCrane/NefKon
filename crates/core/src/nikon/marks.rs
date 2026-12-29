@@ -1,6 +1,8 @@
-//! Selection exchange for the small, rating-only XMP shape emitted by NX
-//! Studio 1.11.0 on Windows. Mixed metadata remains available for reading.
+//! Selection exchange for NX Studio 1.11.0 on Windows. Initial camera
+//! packets require the original NEF. Arbitrary mixed XMP stays read-only.
+mod initial;
 use super::*;
+pub(super) use initial::CameraSelection;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
@@ -16,6 +18,13 @@ const LABELS: [&str; 10] = [
 pub struct Marks {
     pub rating: i8,
     pub label: u8,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum SelectionSource {
+    Studio,
+    Initial,
+    WithCameraDefaults,
 }
 
 impl Marks {
@@ -169,6 +178,22 @@ impl Snapshot {
     pub fn marks(&self) -> Result<Marks> {
         Ok(Payload::parse(&self.xml)?.current)
     }
+    pub(super) fn selection_packet(
+        &self,
+        photo: &Path,
+    ) -> Result<(Marks, Option<CameraSelection>)> {
+        if let Ok(m) = self.marks() {
+            return Ok((m, None));
+        }
+        CameraSelection::inspect(self, photo).map(|(m, c)| (m, Some(c)))
+    }
+    pub fn selection_source(&self, photo: &Path) -> Result<SelectionSource> {
+        Ok(match self.selection_packet(photo)?.1 {
+            Some(c) if c.initial => SelectionSource::Initial,
+            Some(_) => SelectionSource::WithCameraDefaults,
+            None => SelectionSource::Studio,
+        })
+    }
     pub(super) fn with_marks(&self, value: Marks) -> Result<String> {
         let mut data = Payload::parse(&self.xml)?;
         data.inner
@@ -241,14 +266,16 @@ mod tests {
             let prior = Values {
                 hundredths: units,
                 marks: Some(old),
+                curves: None,
             };
             for (hundredths, expected) in [(units, raw_gain), (-25, "-0.25")] {
                 let desired = Values {
                     hundredths,
                     marks: Some(new),
+                    curves: None,
                 };
                 assert_eq!(
-                    replacement(&original, Scope::Both, prior, desired).unwrap(),
+                    replacement(&original, Scope::Both, prior, desired, None).unwrap(),
                     xml(new, expected)
                 );
             }

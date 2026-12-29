@@ -2006,7 +2006,13 @@ impl Workspace {
                         histogram,
                         label: info,
                         native,
+                        source_dimensions,
                     } = frame;
+                    if state == PreviewState::Ready
+                        && let Some(meta) = &mut self.meta
+                    {
+                        meta.dimensions = meta.dimensions.or(source_dimensions);
+                    }
                     self.canvas_native = native;
                     if !failed {
                         self.preview_state = state;
@@ -2099,6 +2105,9 @@ impl Workspace {
                     {
                         match result {
                             Ok(frame) => {
+                                if let Some(meta) = &mut pane.meta {
+                                    meta.dimensions = meta.dimensions.or(frame.source_dimensions);
+                                }
                                 pane.native_ready = frame.native;
                                 pane.histogram = Some(frame.histogram);
                                 let options = if frame.native {
@@ -2614,22 +2623,31 @@ impl Workspace {
             if ui.small_button("重设当前曲线").clicked() {
                 e.curves[self.curve_channel] = [0.; 3];
                 e.free_curves[self.curve_channel] = catalog::FreeCurve::default();
+                if e.free_curves.iter().all(|c| !c.active && c.count == 0) {
+                    e.smooth_curves = false;
+                }
             }
         });
         let ch = self.curve_channel;
-        let active = e.free_curves[ch].active;
+        let fresh = e.free_curves == [catalog::FreeCurve::default(); 4] && e.curves == [[0.; 3]; 4];
         if ui
             .checkbox(&mut e.free_curves[ch].active, "自由节点曲线")
             .changed()
             && e.free_curves[ch].active
-            && !active
             && e.free_curves[ch].count == 0
-            && e.curves[ch] != [0.; 3]
         {
-            for (i, v) in e.curves[ch].into_iter().enumerate() {
-                let x = (i + 1) as f32 / 4.;
-                e.free_curves[ch].insert([x, x + v]);
+            if fresh {
+                e.smooth_curves = true;
+            } else if e.curves[ch] != [0.; 3] {
+                for (i, v) in e.curves[ch].into_iter().enumerate() {
+                    let x = (i + 1) as f32 / 4.;
+                    e.free_curves[ch].insert([x, x + v]);
+                }
             }
+        }
+        if e.free_curves.iter().any(|c| c.active) {
+            ui.checkbox(&mut e.smooth_curves, "平滑曲线")
+                .on_hover_text("为四通道启用自然三次样条，先应用分通道曲线，再应用 RGB 总曲线。关闭可恢复旧版线性插值和处理顺序。");
         }
         let sz = ui.available_width().clamp(80., 220.);
         let (r, response) = ui.allocate_exact_size(vec2(sz, sz), egui::Sense::click_and_drag());
@@ -2655,12 +2673,23 @@ impl Workspace {
                     r.bottom() - r.height() * node[1],
                 )
             };
-            let pts: Vec<_> = [[0., 0.]]
-                .into_iter()
-                .chain(c.nodes[..c.count as usize].iter().copied())
-                .chain([[1., 1.]])
-                .map(graph)
-                .collect();
+            let pts: Vec<_> = if e.smooth_curves
+                && let Some(curve) = nefkon_core::render::NaturalCurve::new(c)
+            {
+                (0..=256)
+                    .map(|i| {
+                        let x = f64::from(i) / 256.;
+                        graph([x as f32, curve.value(x) as f32])
+                    })
+                    .collect()
+            } else {
+                [[0., 0.]]
+                    .into_iter()
+                    .chain(c.nodes[..c.count as usize].iter().copied())
+                    .chain([[1., 1.]])
+                    .map(graph)
+                    .collect()
+            };
             p.add(egui::Shape::line(pts, (1.8, color)));
             for (i, node) in c.nodes[..c.count as usize].iter().copied().enumerate() {
                 p.circle_filled(
@@ -5365,6 +5394,7 @@ impl Workspace {
                         ("快门", shooting::shutter(m)),
                         ("拍摄曝光补偿", shooting::bias(m)),
                         ("拍摄白平衡", shooting::white_balance(m)),
+                        ("拍摄优化校准", shooting::picture_control(m)),
                     ] {
                         if v.is_empty() {
                             continue;
@@ -5699,7 +5729,7 @@ impl Workspace {
                                     );
                                 });
                             });
-                        }else{ui.weak("按 sRGB 处理已有像素，导出为 RGB。");}
+                        }else{ui.weak("可识别的 RGB 配置会转入 sRGB 工作空间。高级导出可自选输出配置。");}
                         if old != self.mode {
                             self.canvas = None;
                             self.request();
@@ -5710,7 +5740,7 @@ impl Workspace {
                             "鲜艳",
                             "单色",
                         ];
-                        egui::ComboBox::from_id_salt("independent_style")
+                        let styles = egui::ComboBox::from_id_salt("independent_style")
                             .width(ui.available_width())
                             .selected_text(if empty { "" } else { labels[edit.style.min(3) as usize] })
                             .show_ui(ui, |ui| {
@@ -5718,6 +5748,9 @@ impl Workspace {
                                     ui.selectable_value(&mut edit.style, i as u8, label);
                                 }
                             });
+                        styles.response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "选择照片风格")
+                        });
                         egui::CollapsingHeader::new("高级设定")
                             .default_open(!empty && !components::studio(ui.ctx()))
                             .open(components::filtering(ui.ctx()).then_some(true))
@@ -7874,26 +7907,33 @@ mod tests {
                     label: label.into(),
                     histogram: Box::new([[0; 256]; 3]),
                     native: state == PreviewState::Ready,
+                    source_dimensions: Some([4000 + id as u32, 3000]),
                 },
                 Box::default(),
                 state,
             )
         };
         ws.id = 2;
+        ws.meta = Some(Default::default());
+        send.send(preview(1, PreviewState::Ready, "old source"))
+            .unwrap();
         send.send(preview(2, PreviewState::Ready, "RAW")).unwrap();
         send.send(preview(2, PreviewState::Loading, "late"))
             .unwrap();
         send.send(preview(1, PreviewState::Ready, "stale")).unwrap();
         ws.receive(&ctx);
         assert_eq!(ws.info, "RAW");
+        assert_eq!(ws.meta.as_ref().unwrap().dimensions, Some([4002, 3000]));
         assert!(ws.canvas_native && ws.preview_state == PreviewState::Ready);
         ws.canvas = None;
+        ws.meta = Some(Default::default());
         ws.id = 3;
         ws.preview_state = PreviewState::Loading;
         send.send(Event::Failed(3, "unsupported".into())).unwrap();
         send.send(preview(3, PreviewState::Loading, "camera"))
             .unwrap();
         ws.receive(&ctx);
+        assert!(ws.meta.as_ref().unwrap().dimensions.is_none());
         assert!(ws.canvas.is_some() && !ws.canvas_native);
         assert!(ws.preview_state == PreviewState::Failed);
         assert!(ws.info.contains("unsupported") && ws.info.contains("camera"));

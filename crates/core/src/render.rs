@@ -2,7 +2,13 @@ use crate::{Result, Rgb16, catalog::Edits};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod apple_detail;
 mod bayer;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod chroma;
+mod spline;
+pub use spline::NaturalCurve;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(windows, target_arch = "x86_64")
+))]
 mod transfer;
 pub(crate) use bayer::develop_owned;
 use rawler::{
@@ -178,6 +184,39 @@ pub fn limit_delivery(img: Rgb16, limit: Option<u32>, short: bool) -> Result<Rgb
         image::imageops::FilterType::Lanczos3,
     ))
 }
+/// Independent vivid rendering from a low-contrast portrait estimate. Give
+/// saturated colours more weight in the tone anchor than neutral ones.
+/// These smooth, hand-tuned controls are global, not a per-photo colour LUT.
+fn portrait_to_vivid(rgb: [u16; 3]) -> [u16; 3] {
+    // Uniform x spacing of 1/8. Each pair is output level and slope at a
+    // Hermite knot. Keep black and white fixed and ease off in the highlights.
+    const TONE: [(f32, f32); 9] = [
+        (0., 0.20),
+        (0.039, 0.31),
+        (0.103, 0.84),
+        (0.250, 1.75),
+        (0.477, 1.60),
+        (0.656, 1.17),
+        (0.792, 1.00),
+        (0.910, 0.85),
+        (1., 0.64),
+    ];
+    let p = rgb.map(|v| f32::from(v) / 65535.);
+    let [r, g, b] = p;
+    let gray = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let t = gray + 0.30 * (r.max(g).max(b) - gray);
+    let i = ((t * 8.) as usize).min(7);
+    let f = t * 8. - i as f32;
+    let (a, ma) = TONE[i];
+    let (b, mb) = TONE[i + 1];
+    let delta = b - a;
+    let y = a + f
+        * (ma / 8. + f * (3. * delta - (2. * ma + mb) / 8. + f * ((ma + mb) / 8. - 2. * delta)));
+    // Reduce chroma gain in the toe and shoulder to limit clipping.
+    let k = 1.24 - 0.55 * (1. - t * 3.).max(0.) - 0.24 * ((t - 0.55) * 2.22).max(0.);
+    p.map(|v| ((y + k * (v - t)) * 65535.).round() as u16)
+}
+
 /// Independent display-referred tonal shaping. Not a Nikon curve or recovered sensor highlights.
 fn neutral_tone(e: &Edits) -> bool {
     e.shadows == 0.
@@ -320,7 +359,7 @@ fn free_curve_value(x: f32, c: &crate::catalog::FreeCurve) -> f32 {
     }
     1.
 }
-fn curve_tables(e: &Edits) -> Option<[Vec<u16>; 4]> {
+fn curve_tables(e: &Edits) -> Option<[Vec<u16>; 3]> {
     if e.levels == [0.; 2]
         && e.tone_ends == [0.; 2]
         && e.curves == [[0.; 3]; 4]
@@ -328,28 +367,56 @@ fn curve_tables(e: &Edits) -> Option<[Vec<u16>; 4]> {
     {
         return None;
     }
+    let levels = |x: f32| {
+        signed_endpoints(
+            ((x - e.levels[0]) / (1. - e.levels[0] - e.levels[1])).clamp(0., 1.),
+            e.tone_ends,
+        )
+    };
+    if e.smooth_curves && e.free_curves.iter().any(|c| c.active && c.count != 0) {
+        let splines = e.free_curves.each_ref().map(NaturalCurve::new);
+        let apply = |i: usize, x: f64| match &splines[i] {
+            Some(s) => s.value(x),
+            None if e.curves[i] == [0.; 3] => x,
+            None => f64::from(curve_value(x as f32, e.curves[i])),
+        };
+        // Apply the channel first and the RGB master last, without rounding
+        // between them. A 16-bit intermediate is visible on steep slopes.
+        return Some(std::array::from_fn(|channel| {
+            (0..=u16::MAX)
+                .map(|code| {
+                    let mut x = f64::from(code) / 65535.;
+                    if e.levels != [0.; 2] || e.tone_ends != [0.; 2] {
+                        x = f64::from(levels(x as f32));
+                    }
+                    let y = apply(0, apply(channel + 1, x));
+                    (y * 65535.).round() as u16
+                })
+                .collect()
+        }));
+    }
+
+    // Preserve the original master-first order, f32 arithmetic and both
+    // quantization steps for existing recipes. Compose tables once per render.
+    let linear = |i: usize, x: f32| {
+        let y = if e.free_curves[i].active {
+            free_curve_value(x, &e.free_curves[i])
+        } else {
+            curve_value(x, e.curves[i])
+        };
+        (y * 65535.).round() as u16
+    };
+    let master: Vec<_> = (0..=u16::MAX)
+        .map(|j| linear(0, levels(f32::from(j) / 65535.)))
+        .collect();
     Some(std::array::from_fn(|i| {
-        (0..=65535u32)
-            .map(|j| {
-                let x = j as f32 / 65535.;
-                let y = if i == 0 {
-                    signed_endpoints(
-                        ((x - e.levels[0]) / (1. - e.levels[0] - e.levels[1])).clamp(0., 1.),
-                        e.tone_ends,
-                    )
-                } else {
-                    x
-                };
-                (if e.free_curves[i].active {
-                    free_curve_value(y, &e.free_curves[i])
-                } else {
-                    curve_value(y, e.curves[i])
-                } * 65535.)
-                    .round() as u16
-            })
+        master
+            .iter()
+            .map(|&j| linear(i + 1, f32::from(j) / 65535.))
             .collect()
     }))
 }
+
 fn detail(mut img: Rgb16, e: &Edits, report: &Reporter<'_>) -> Rgb16 {
     for (sigma, amount, step) in [
         (1.25, e.denoise, Progress::Denoise),
@@ -802,7 +869,16 @@ fn render_into(
 ) -> Result<Rgb16> {
     e.validate()?;
     let (width, height) = pixels.dimensions();
-    let effective = e.effective();
+    let mut effective = e.effective();
+    let portrait_vivid = effective.style == 2
+        && effective
+            .camera_fit
+            .is_some_and(|c| c.tone && c.vivid_from_portrait == Some(true));
+    if portrait_vivid {
+        // Replace just the generic vivid preset. Manual contrast, saturation,
+        // levels, and curves still run once, in the usual order.
+        effective.style = 0;
+    }
     let e = &effective;
     let tables = curve_tables(e);
     let gains = linear_gains(e);
@@ -834,10 +910,16 @@ fn render_into(
         && e.lch == [0.; 3]
         && neutral_tone(e);
     const BLOCK: usize = 16384;
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(windows, target_arch = "x86_64")
+    ))]
     let transfer = (len >= 1024 * 1024).then(transfer::table);
     let encode = |x| {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(windows, target_arch = "x86_64")
+        ))]
         if let Some(table) = transfer {
             return transfer::encode(table, x);
         }
@@ -861,6 +943,9 @@ fn render_into(
             let mut out = std::array::from_fn(|i| encode(rgb[i] * gains[i] * radial_gain));
             if let Some((fit, lut)) = &calibration {
                 out = fit.color(out.map(|v| lut[usize::from(v)]));
+                if portrait_vivid {
+                    out = portrait_to_vivid(out);
+                }
             }
             if e.mid != 0. {
                 for v in &mut out {
@@ -876,7 +961,7 @@ fn render_into(
             out = lch_adjust(extra_tone(out, e), e.lch);
             if let Some(t) = &tables {
                 for i in 0..3 {
-                    out[i] = t[i + 1][t[0][out[i] as usize] as usize];
+                    out[i] = t[i][out[i] as usize];
                 }
             }
             target.copy_from_slice(&out);
@@ -894,6 +979,14 @@ fn render_into(
             .par_chunks_mut(BLOCK * 3)
             .enumerate()
             .try_for_each(|(block, dest)| convert(block, dest))?;
+    }
+    if let Some(noise) = e
+        .camera_fit
+        .and_then(|fit| fit.chroma)
+        .filter(|c| c.enabled)
+    {
+        report(Progress::Denoise);
+        chroma::reduce(&mut pixels, noise);
     }
     report(Progress::Local);
     let mut oriented = orient_rgb16(pixels, orientation);
@@ -942,6 +1035,22 @@ fn render_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vivid_portrait_keeps_neutrals_ordered_and_preserves_endpoints() {
+        let mut last = 0;
+        for code in 0..=u16::MAX {
+            let [r, g, b] = portrait_to_vivid([code; 3]);
+            assert_eq!([g, b], [r, r]);
+            assert!(r >= last);
+            if code == 0 || code == u16::MAX {
+                assert_eq!(r, code);
+            }
+            last = r;
+        }
+        let [r, g, b] = portrait_to_vivid([46000, 31000, 22800]);
+        assert!(r > g && g > b && r - b > 46000 - 22800);
+    }
     #[test]
     fn in_place_raster_matches_linear_pipeline_across_block_boundaries() {
         let src = Rgb16::from_fn(389, 249, |x, y| {
@@ -1106,14 +1215,55 @@ mod tests {
         assert_eq!(e.tone_ends, [0.5, -0.5]);
     }
     #[test]
+    fn legacy_curve_order_and_rounding_survive_partial_transfer() {
+        use crate::catalog::PasteFields;
+        let mut e = Edits::default();
+        for (i, c) in e.free_curves[..2].iter_mut().enumerate() {
+            c.active = true;
+            c.insert([0.5, [0.625, 0.25][i]]).unwrap();
+        }
+        let legacy = toml::to_string(&e).unwrap();
+        assert!(!legacy.contains("smooth_curves"));
+        let old: Edits = toml::from_str(&legacy).unwrap();
+        let linear = curve_tables(&old).unwrap();
+        for code in 0..=u16::MAX {
+            let first = (free_curve_value(f32::from(code) / 65535., &old.free_curves[0]) * 65535.)
+                .round() as u16;
+            let red = (free_curve_value(f32::from(first) / 65535., &old.free_curves[1]) * 65535.)
+                .round() as u16;
+            assert_eq!(linear[0][usize::from(code)], red);
+        }
+        e.smooth_curves = true;
+        let saved: Edits = toml::from_str(&toml::to_string(&e).unwrap()).unwrap();
+        let pasted = PasteFields {
+            curves: true,
+            ..Default::default()
+        }
+        .apply(Edits::default(), saved);
+        assert_eq!(e, pasted);
+        let smooth = curve_tables(&pasted).unwrap();
+        assert_ne!(smooth[0][32768], linear[0][32768]);
+        // Red maps 1/2 to 1/4; the master then maps 1/4 to 43/128.
+        assert!((i32::from(smooth[0][32768]) - 22016).abs() <= 1);
+        assert_eq!(
+            Edits {
+                disabled_groups: 8,
+                ..e
+            }
+            .effective(),
+            Edits::default()
+        );
+    }
+
+    #[test]
     fn color_curve_gray_and_geometry() {
         let lut = curve_tables(&Edits {
             curves: [[0., 0., 0.], [0., -0.2, 0.], [0.; 3], [0.; 3]],
             ..Default::default()
         })
         .unwrap();
-        assert!(lut[1][32768] < 24000);
-        assert_eq!(lut[2][32768], 32768);
+        assert!(lut[0][32768] < 24000);
+        assert_eq!(lut[1][32768], 32768);
         let g = gray_balance([100, 128, 140], 0., 0.).unwrap();
         assert!(g.0 > 0.);
         assert!(gray_balance([0, 99, 128], 0., 0.).is_none());

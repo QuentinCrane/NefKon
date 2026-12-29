@@ -3,6 +3,7 @@ param([string]$Source=(Join-Path $PSScriptRoot '..\..\samples\DSC_4345.NEF'),[st
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+. (Join-Path $PSScriptRoot 'reference-ui-helpers.ps1')
 $repo=Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $exe=(Resolve-Path (Join-Path $repo 'target\release\nefkon.exe')).Path
 $lab=(Resolve-Path (Join-Path $repo 'target\release\nefkon-lab.exe')).Path
@@ -10,7 +11,7 @@ $d=New-Item -ItemType Directory -Path (Join-Path $WorkRoot ([guid]::NewGuid().To
 $raw=Join-Path $d 'DSC_4345.NEF'; Copy-Item -LiteralPath $Source -Destination $raw
 $recipe=Join-Path $d 'NefKon Edits\DSC_4345.NEF.toml';$log=Join-Path $d 'editor-focus.txt'
 function note($t){$t|Tee-Object -FilePath $log -Append}
-function elements{$script:proc.Refresh();$r=[Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle);$r.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)}
+function elements{Get-Controls}
 function find($n){@(elements|Where-Object{$_.Current.Name-eq$n})[0]}
 function matching($p){@(elements|Where-Object{$_.Current.Name-like$p})}
 function until([scriptblock]$check,$label){
@@ -19,7 +20,8 @@ function until([scriptblock]$check,$label){
 function click($n){$el=find $n;if(!$el){throw "Missing: $n"};$a=$null;if($el.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$a)){$a.Invoke()}
  elseif($el.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern,[ref]$a)){$a.Toggle()}else{throw "Cannot click $n"};Start-Sleep -Milliseconds 400}
 function slider($n,$v){$el=@(elements|Where-Object{$_.Current.Name-eq$n-and$_.Current.ControlType.ProgrammaticName-eq'ControlType.Slider'})[0];if(!$el){throw "Missing slider $n"};$el.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern).SetValue($v);Start-Sleep -Milliseconds 750}
-$script:proc=Start-Process -FilePath $exe -ArgumentList ('--engine=auto "'+$raw+'"') -WindowStyle Hidden -PassThru
+$settingsDir=Join-Path $d 'settings'
+$script:proc=Start-Process -FilePath $exe -ArgumentList ('--ui=reference --engine=auto --settings-dir "'+$settingsDir+'" "'+$raw+'"') -WindowStyle Hidden -PassThru
 try{
  until {matching 'RAW 显影*'} 'real sensor preview'
  until {find '高级设定'} 'advanced section'
@@ -29,6 +31,7 @@ try{
  Start-Sleep -Milliseconds 700
  if(Test-Path $recipe){throw 'opening a photo must not silently create edits'}
  note 'PASS: zero-default controls do not create a sidecar on open.'
+ click '焦点显示';until {matching '*已显示相机记录的焦点*'} 'focus starts hidden and the icon shows it'
  click '焦点显示';until {matching '*已隐藏焦点显示*'} 'focus icon hides overlay'
  click '⚙';until {find '显示相机记录的对焦区域'} 'focus option in menu'
  if((find '显示相机记录的对焦区域').GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Current.ToggleState.ToString()-ne'Off'){throw 'focus toggle not shared'}
@@ -51,7 +54,7 @@ try{
  click '锚点数值编辑';slider '曲线点50%' 15
  until {(Get-Content $recipe -Raw)-match '0.15000000'} 'curve anchor persisted'
  note 'PASS: advanced slider/90-degree rotation and curve anchor persist.'
-}finally{if(!$proc.HasExited){[void]$proc.CloseMainWindow();[void]$proc.WaitForExit(8000)}}
+}finally{Close-Trial}
 $geometry=& $lab focus $raw recipe;note ($geometry -join [Environment]::NewLine)
 if($LASTEXITCODE-ne0-or($geometry-join' ')-notmatch 'orientation=8 edit_turns=1'){throw 'wrong rotation geometry'}
 $out=Join-Path $d 'rotated.tif';$icc=Join-Path $env:WINDIR 'System32\spool\drivers\color\sRGB Color Space Profile.icm'

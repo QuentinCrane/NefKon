@@ -150,6 +150,12 @@ impl ExportForm {
         paths: &mut Vec<PathBuf>,
         folder: Option<&FolderView<'_>>,
     ) -> bool {
+        if let Some(profile) = &self.custom_icc
+            && !Path::new(profile.path.trim()).is_absolute()
+        {
+            ui.label("请选择输出配置文件，或填写 ICC / ICM 文件的完整路径。");
+            return false;
+        }
         if let Some(dir) = folder.and_then(|f| self.exclude_target(f.root)) {
             let count = paths.len();
             paths.retain(|p| !Self::in_target(p, &dir));

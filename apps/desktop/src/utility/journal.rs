@@ -45,6 +45,7 @@ impl Queue for ExportQueue {
             return Err("invalid export options".into());
         }
         f.validate_options()?;
+        f.validate_profile()?;
         if let Some(data) = &f.xmp {
             for (key, record) in data {
                 let number = key.parse::<usize>()?;
@@ -207,6 +208,38 @@ mod tests {
             ],
         }
     }
+    #[test]
+    #[cfg(windows)]
+    fn profile_must_match_the_original_batch_after_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = tmp.path().join("pending.toml");
+        let file = tmp.path().join("输出颜色.icm");
+        let original = crate::platform::srgb_profile().unwrap().unwrap();
+        fs::write(&file, &original).unwrap();
+        let mut q = queue();
+        q.form.custom_icc.get_or_insert_default().path = file.display().to_string();
+        assert!(q.validate().is_err());
+        q.form.output_color(false).unwrap();
+        let mut j = Journal::begin(&journal, &q, false).unwrap();
+        j.complete(1).unwrap();
+        drop(j);
+        fs::remove_file(&file).unwrap();
+        let mut restored = Journal::restore::<ExportQueue>(&journal).unwrap().unwrap();
+        assert_eq!(restored.items, q.items[1..]);
+        assert!(restored.form.output_color(true).is_err());
+        // Another valid ICC with a different creator signature at the same path.
+        let mut replacement = original.clone();
+        replacement[80..84].copy_from_slice(b"TEST");
+        fs::write(&file, replacement).unwrap();
+        let error = restored.form.output_color(true).err().unwrap();
+        assert!(error.to_string().contains("已更改"), "{error}");
+        fs::write(&file, original).unwrap();
+        restored.form.output_color(true).unwrap();
+        let mut j = Journal::begin(&journal, &restored, true).unwrap();
+        j.complete(12).unwrap();
+        j.clear().unwrap();
+    }
+
     #[test]
     fn restart_retries_only_confirmed_remainder_and_rejects_stale_windows() {
         let tmp = tempfile::tempdir().unwrap();

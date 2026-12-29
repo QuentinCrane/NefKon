@@ -84,11 +84,33 @@ impl CameraTool {
         }
         if let Some(fit) = &mut e.camera_fit {
             ui.checkbox(&mut fit.tone, "应用机内色调估算");
+            if let Some(refinement) = &mut fit.color_refinement {
+                ui.add_enabled(
+                    fit.tone,
+                    egui::Checkbox::new(&mut refinement.enabled, "精细颜色校正"),
+                )
+                .on_hover_text(
+                    "按本张照片的亮度和色相微调颜色。关闭后仍保留基础色调曲线和颜色矩阵。",
+                );
+            }
+            if let Some(enabled) = &mut fit.vivid_from_portrait {
+                ui.add_enabled(
+                    fit.tone,
+                    egui::Checkbox::new(enabled, "鲜艳风格补偿低对比人像"),
+                )
+                .on_hover_text(
+                    "仅在选择「鲜艳」并启用机内色调估算时生效。关闭可恢复原来的鲜艳风格。",
+                );
+            }
             if fit.tone && fit.corner_ev != 0. {
                 ui.weak(format!("边角亮度补偿 {:+.2} EV", fit.corner_ev));
             }
             if fit.has_radial() {
                 ui.checkbox(&mut fit.geometry, "应用径向校正估算");
+            }
+            if let Some(noise) = &mut fit.chroma {
+                ui.checkbox(&mut noise.enabled, "抑制彩色噪点")
+                    .on_hover_text("根据这张照片的平坦区域估算强度，保留亮度细节。");
             }
             if ui.button("移除机内观感估算").clicked() {
                 self.message = None;
