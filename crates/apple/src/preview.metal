@@ -17,16 +17,16 @@ kernel void raw_preview(device const packed_float3 *linear [[buffer(0)]],
                         device atomic_uint *histogram [[buffer(5)]],
                         uint tid [[thread_index_in_threadgroup]],
                         uint2 group [[threadgroup_position_in_grid]]) {
-    // Each group covers 64 x 32 pixels. Accumulate into local memory
+    // Each group covers 16 x 128 pixels. Accumulate into local memory
     // before merging occupied bins. Idle edge threads still hit both barriers.
     threadgroup atomic_uint localBins[768];
     for (uint i=tid; i<768; i+=256)
         atomic_store_explicit(&localBins[i], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint w = params[0], h = params[1];
-    uint x = group.x * 64 + tid % 64;
-    for (uint row=0; row<32; row+=4) {
-        uint y = group.y * 32 + row + tid / 64;
+    uint x = group.x * 16 + tid % 16;
+    for (uint row=0; row<128; row+=16) {
+        uint y = group.y * 128 + row + tid / 16;
         if (x >= w || y >= h) continue;
         uint idx = y * w + x;
         uint dst = idx;

@@ -1,4 +1,4 @@
-![NefKon · RAW photo editor and color grading](docs/media/cover.png)
+![NefKon · Nikon RAW culling and editing](docs/media/cover.png)
 
 # NefKon
 
@@ -15,6 +15,8 @@ All three platforms share a Rust image processing engine. Edits are stored separ
 | Windows x64 | 0.1.0-preview.17 | [Installer](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/windows/NefKon-0.1.0-preview.17-windows-x64-setup.exe) · [Portable ZIP](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/windows/NefKon-0.1.0-preview.17-windows-x64-portable.zip) · [SHA-256](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/windows/NefKon-0.1.0-preview.17-windows-x64-SHA256SUMS.txt) | [Setup](docs/windows/README.md) |
 | macOS · Apple silicon | 0.1.0-preview.17 | [Installer PKG](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/macos/NefKon-0.1.0-preview.17-arm64.pkg) · [App ZIP](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/macos/NefKon-0.1.0-preview.17-arm64.app.zip) | [Setup and shortcuts](docs/macos/README.md) |
 | Android 11+ · ARM64 / x86_64 | 1.0.2 | [Universal APK](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/android/NefKon-1.0.2-android.apk) · [SHA-256](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/android/NefKon-1.0.2-android.apk.sha256) | [Phones and tablets](apps/android/README.md) |
+
+The downloads above predate the new three-layer icon shown in the current source build.
 
 The Windows preview is unsigned. To use the portable build, unzip the folder and run `nefkon.exe`. The macOS developer preview uses an ad hoc app signature and an unsigned installer. Neither has been notarized by Apple. The same signed Android APK runs on phones and tablets.
 
@@ -39,13 +41,13 @@ Connect an SD card reader or an external drive. Once it appears in the system fi
 
 Drag a folder into the window, select a sequence and open **编辑 → 连拍审片工作台**. Pin your favorite in the first pane and page through three more shots at a time. Link the views, zoom to 100% and drag in any pane to inspect the same detail in all four photos.
 
-![Four treatments of a mountain scene in the Windows comparison view](docs/media/compare.png)
+![Four edits of the same demo image in the macOS comparison view](docs/media/compare.png)
 
 Try an exposure change across the group, then rate individual frames. **撤销整组微调** undoes the group adjustment while keeping the ratings, color labels and crops you added afterward. [Burst selection guide](docs/GUIDE.md#连拍审片工作台)
 
 ## Edit and deliver a set
 
-![Single-photo editing and color controls in NefKon for Windows](docs/media/workspace.png)
+![The histogram, exposure controls and filmstrip in NefKon for macOS](docs/media/workspace.png)
 
 - **Develop.** Use the [embedded JPEG preview](docs/CAMERA_FIT.md) to estimate a starting look for a RAW file. Refine it with curves, Lab / LCh controls, local adjustments and cloning. JPEG and TIFF edits also use separate recipes.
 - **Export.** Copy selected adjustments across the set. Keep the folder structure when exporting JPEG or 16-bit TIFF files, optionally embed [XMP / IPTC metadata](docs/XMP.md), or make a [PDF contact sheet](docs/PRINTING.md) with filenames and shooting details.

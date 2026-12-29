@@ -29,7 +29,7 @@ open artifacts/macos/local/NefKon.app
 
 本机构建写入 `artifacts/macos/local/`，包含应用、`NefKon-<版本>-<架构>.pkg` 和 `NefKon-<版本>-<架构>.app.zip`。目录由 Git 忽略。重新打包会更新本机副本，保留上一级目录里的预览包。脚本从可执行文件读取处理器架构和最低系统版本。
 
-Dock 和访达使用 [NefKon.icns](../../packaging/macos/NefKon.icns)，包含 16 到 1024 像素的图标。维护者更改[三端共享的矢量原稿](../../assets/icons/nefkon.svg)后，可在装有 Node.js 和 librsvg 的 Mac 上运行 `node scripts/common/make-icons.mjs` 更新桌面图标。日常构建直接使用仓库里的图标文件。
+Dock 和访达使用 [NefKon.icns](../../packaging/macos/NefKon.icns)，包含 16 到 1024 像素的图标。维护者更改[三端共享的矢量原稿](../../assets/icons/nefkon.svg)后，可在装有 Node.js 和 librsvg 的 Mac 上运行 `node scripts/common/make-icons.mjs` 更新三端图标和宣传横幅。日常构建直接使用仓库里的图标文件。
 
 正式分发时，先在钥匙串中配置两张 Developer ID 证书和公证凭据。将下面三个值替换为本机证书名称与已有的 notarytool 配置名。两张证书分别用于签署应用和安装包。配置公证凭据后，脚本会提交 PKG 给 Apple，等待结果并装订、验证 PKG 的公证票据。
 
@@ -71,7 +71,7 @@ open -n artifacts/macos/local/NefKon.app --args --engine=core-image "/path/to/ph
 
 使用原生 arm64 Rust 工具链构建时，以下优化默认启用。
 
-- **Metal 预览**。独立显影在首次解码 RAW 时并行准备计算管线。单图适窗预览只涉及曝光、白平衡或原始画面时，GPU 一次完成线性增益、显示转换、EXIF 转向和 RGB 直方图统计。每组线程先统计 64 × 32 像素区域，再将非空色阶合并到整张图。点开底部“状态”，看到 `[Metal]` 就表示这张预览使用了 GPU 计算。调参时复用统一内存中的输入和输出缓冲区，切换照片、显影引擎或进入 1:1 时释放。
+- **Metal 预览**。独立显影在首次解码 RAW 时并行准备计算管线。预览线程跨照片复用命令队列，使用 NEON 将线性 RGB 复制到统一内存，同时检查非有限值。单图适窗预览只涉及曝光、白平衡或原始画面时，GPU 一次完成线性增益、显示转换、EXIF 转向和 RGB 直方图统计。每组线程先统计 16 × 128 像素区域，再将非空色阶合并到整张图。点开底部“状态”，看到 `[Metal]` 就表示这张预览使用了 GPU 计算。调参时复用当前照片的输入和输出缓冲区，切换照片、显影引擎或进入 1:1 时释放。
 - **ARM NEON**。16 位 RGB 竖片分块旋转，直接处理三个通道。原尺寸检焦和导出保留 16 位渲染流程。
 - **Accelerate 和 ImageIO**。内嵌 JPEG 缩小后由 vImage 将竖片直接转入界面像素缓冲区。Core Image 显影后的 RGBA16 在原缓冲区内压缩成 RGB16。
 - **16 位色彩转换**。像素数达到 1,048,576 的照片复用约 2.63 MiB 的 sRGB 表。每 256 个相邻的正浮点值记录一次输出和进位边界，保留原算法的取整结果。
@@ -87,6 +87,8 @@ NEFKON_DISABLE_METAL_PREVIEW=1 artifacts/macos/local/NefKon.app/Contents/MacOS/N
 ```
 
 ## 性能与验证
+
+最新源码与上方预构建包的差异见 [M4 性能对照](M4-2026-12-29.md)。Mac 版工坊的版本、星级、色标和曝光字段见 [NX Studio 旁文件实测](NX-STUDIO-2026-12-29.md)。
 
 文件夹扫描和配方读取在后台执行。等待系统访问权限期间可以取消打开或切换目录。图库中的 JPEG 用 ImageIO 按 EXIF 方向缩小解码。RAW 载入期间会先显示内嵌 JPEG，竖片和大于 2500 万像素的内嵌图优先缩小解码后再转向。独立显影、原尺寸检焦和导出始终使用所选引擎的输出。显式开启“查看内嵌预览”时，查看器显示相机预览。
 
@@ -117,6 +119,8 @@ NEFKON_DISABLE_METAL_PREVIEW=1 artifacts/macos/local/NefKon.app/Contents/MacOS/N
 
 ## 复测
 
+回归脚本在临时目录内打包，结束时自动清理。运行 `./scripts/package-macos.sh` 可在 `artifacts/macos/local/` 保留一份本地构建。
+
 在有图形会话的 Mac 上运行 `./scripts/check-macos.sh`。脚本会执行格式和 Clippy 检查、工作区测试、合成 JPEG 基准、打包、安装选项与升级路径检查，并解开 PKG 和 ZIP，核对两者包含的应用、签名、安装包本地化资源和十份多分辨率图标。图标回归通过 AppKit 比较访达与渲染首帧后的运行图标。截图测试直接启动解包后的应用并验证签名，不实际写入“应用程序”。arm64 上还会穷举测试 sRGB 表覆盖的 176,160,768 个浮点输入，对照高斯滤波结果，并在真实 GPU 上核对八种 EXIF 方向、显示取整边界和直方图。可选环境变量使用绝对路径，按需提供其中任意几项。
 
 ```sh
@@ -126,4 +130,4 @@ NEFKON_GALLERY_DIR="/path/to/at-least-1000-raw-files" \
 ./scripts/check-macos.sh
 ```
 
-第一项需独立引擎可解码、带内嵌 JPEG 的 NEF。顺序切图默认复制此样片到临时目录，也可另设 `NEFKON_READ_AHEAD_DIR` 指向包含多张可独立显影 NEF 或 NRW 的目录。第二项需 macOS 可显影的 RAW。调整和导出测试使用临时副本。静音播放测试另行运行 `cargo test -p nefkon-desktop --release --locked silent_pcm_play_pause_close -- --ignored`。
+第一项需独立引擎可解码、带内嵌 JPEG 的 NEF。顺序切图默认复制此样片到临时目录，也可另设 `NEFKON_READ_AHEAD_DIR` 指向包含多张可独立显影 NEF 或 NRW 的目录。第二项需 macOS 可显影的 RAW。调整和导出测试使用临时副本。提供相应的 RAW 路径时，脚本还会用解包后的应用打开隔离副本，检查截图生成并逐字节核对原片。静音播放测试另行运行 `cargo test -p nefkon-desktop --release --locked silent_pcm_play_pause_close -- --ignored`。

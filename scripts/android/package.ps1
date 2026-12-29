@@ -5,9 +5,13 @@ $ErrorActionPreference='Stop'
 $project=Join-Path $PSScriptRoot '../../apps/android'
 Push-Location $project
 try {
-    $embedded='app/src/main/res/drawable-nodpi/nefkon.png'
-    if ((Get-FileHash $embedded).Hash -ne (Get-FileHash '../../assets/icons/nefkon.png').Hash) {
-        throw 'Android artwork is out of sync. See docs/PRESS.md.'
+    $artwork = @{ 'nefkon.png' = 'nefkon.png'; 'nefkon_mark.png' = 'nefkon-menu.png' }
+    foreach ($name in $artwork.Keys) {
+        $embedded = Join-Path 'app/src/main/res/drawable-nodpi' $name
+        $source = Join-Path '../../assets/icons' $artwork[$name]
+        if ((Get-FileHash $embedded).Hash -ne (Get-FileHash $source).Hash) {
+            throw "Android artwork $name is out of sync. See docs/PRESS.md."
+        }
     }
     $bt=Join-Path $env:ANDROID_HOME 'build-tools/36.0.0'
     $reader=Join-Path $env:ANDROID_HOME 'ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-readelf.exe'

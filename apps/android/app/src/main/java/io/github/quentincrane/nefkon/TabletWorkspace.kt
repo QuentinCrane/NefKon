@@ -435,7 +435,7 @@ internal fun StudioWorkspace(tablet:Boolean,a:Album,lib:Library,sequence:List<Ph
             } else if(!hidden) {
                 if(!tiny || portrait) Row(Modifier.fillMaxWidth().heightIn(min=32.dp).background(deskDark)
                     .padding(horizontal=10.dp),verticalAlignment=Alignment.CenterVertically) {
-                    Image(painterResource(R.drawable.nefkon),null,Modifier.size(22.dp))
+                    Image(painterResource(R.drawable.nefkon_mark),null,Modifier.size(22.dp))
                     Text("  NefKon",Modifier.weight(1f),fontSize=16.sp,fontWeight=FontWeight.Medium)
                     Text(focus?.name ?: "图库",fontSize=13.sp,maxLines=1,color=muted,
                         modifier=Modifier.widthIn(max=this@BoxWithConstraints.maxWidth*.45f),overflow=TextOverflow.Ellipsis)

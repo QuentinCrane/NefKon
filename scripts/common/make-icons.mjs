@@ -1,9 +1,10 @@
-// Maintainer tool only. Desktop builds use the checked-in exports.
+// Maintainer tool only. Builds use the checked-in exports.
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import renderBrand from './render-brand.cjs';
 
 process.chdir(fileURLToPath(new URL('../../', import.meta.url)));
 
@@ -21,6 +22,7 @@ function render(px, mac = false) {
 // ICO directory followed by native PNG entries. The size byte 0 represents 256.
 const sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256];
 const images = sizes.map(px => render(px));
+const menu = execFileSync('rsvg-convert', ['--export-id', 'menu', '-w', '64', '-h', '64', 'assets/icons/nefkon.svg']);
 const header = Buffer.alloc(6 + sizes.length * 16);
 header.writeUInt16LE(1, 2);
 header.writeUInt16LE(sizes.length, 4);
@@ -57,7 +59,9 @@ if (process.platform === 'darwin') {
     console.log('Run on macOS to update the ICNS export as well.');
 }
 
+const icon = images[sizes.indexOf(256)];
+renderBrand(input => execFileSync('rsvg-convert', [], { input, maxBuffer: 16 * 1024 * 1024 }), icon, menu);
 writeFileSync('packaging/windows/nefkon.ico', Buffer.concat([header, ...images]));
-writeFileSync('assets/icons/nefkon.png', images[sizes.indexOf(256)]);
-writeFileSync('assets/icons/nefkon-menu.png', images[sizes.indexOf(64)]);
+writeFileSync('assets/icons/nefkon.png', icon);
+writeFileSync('assets/icons/nefkon-menu.png', menu);
 if (icns) writeFileSync('packaging/macos/NefKon.icns', icns);

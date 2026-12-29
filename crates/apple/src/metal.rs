@@ -34,16 +34,12 @@ impl MetalPreview {
 
     pub fn new(linear: &[[f32; 3]], size: [u32; 2]) -> Option<Self> {
         let [w, h] = size;
-        if w == 0
-            || h == 0
-            || w.max(h) > 2048
-            || linear.len() != (w * h) as usize
-            || !linear.as_flattened().iter().all(|v| v.is_finite())
-        {
+        if w == 0 || h == 0 || w.max(h) > 2048 || linear.len() != (w * h) as usize {
             return None;
         }
         // SAFETY: the shader is a static NUL-terminated string. The native
-        // side copies exactly w*h RGB triples before the call returns.
+        // side validates and copies the RGB triples during this call, and
+        // returns null on non-finite input or an unavailable Metal device.
         let raw =
             unsafe { nk_preview_new(SOURCE.as_ptr().cast(), linear.as_ptr().cast(), linear.len()) };
         Some(Self {
@@ -114,6 +110,68 @@ impl Drop for MetalPreview {
         unsafe {
             nk_preview_drop(self.handle.as_ptr());
         }
+    }
+}
+
+#[test]
+#[ignore = "requires a Metal device"]
+fn metal_validates_vector_lanes_and_tail_before_dispatch() {
+    // Two 16-sample blocks and a 13-sample scalar tail.
+    let mut linear = [[-0.25, -0.0, 1.5]; 15];
+    let size = [15, 1];
+    let mut first = MetalPreview::new(&linear, size).unwrap();
+    for i in 0..linear.len() * 3 {
+        let sample = &mut linear.as_flattened_mut()[i];
+        let original = *sample;
+        *sample = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY][i % 3];
+        assert!(MetalPreview::new(&linear, size).is_none(), "sample {i}");
+        linear.as_flattened_mut()[i] = original;
+    }
+    // The two previews share a queue but must own independent source buffers.
+    linear.fill([1.0, 0.0, 0.0]);
+    let mut second = MetalPreview::new(&linear, size).unwrap();
+    let cuts = std::array::from_fn(|v| v as f32 / 256.);
+    for (preview, pixel) in [
+        (&mut first, [0, 0, 255, 255]),
+        (&mut second, [255, 0, 0, 255]),
+    ] {
+        let out = preview.render(&cuts, [1.; 3], 1).unwrap();
+        assert_eq!(out, pixel.repeat(linear.len()));
+    }
+}
+
+#[test]
+#[ignore = "requires a Metal device and release-mode timing"]
+fn metal_source_setup_latency() {
+    use std::time::Instant;
+
+    // Fit dimensions for the Z 30 fixture. Isolate a change of source from
+    // RAW decoding, shader compilation and edits of an already loaded photo.
+    let size = [1856, 1238];
+    let linear = (0..size[0] * size[1])
+        .map(|i| [(i % 256) as f32 / 256., 0.5, 0.25])
+        .collect::<Vec<_>>();
+    let cuts = std::array::from_fn(|v| v as f32 / 256.);
+    let mut setup = Vec::new();
+    let mut first_frame = Vec::new();
+    for trial in 0..32 {
+        let start = Instant::now();
+        let mut preview = MetalPreview::new(&linear, size).unwrap();
+        let ready = start.elapsed();
+        let bytes = preview.render(&cuts, [1.; 3], 8).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(bytes.len(), linear.len() * 4);
+        if trial >= 2 {
+            setup.push(ready);
+            first_frame.push(elapsed);
+        }
+    }
+    for (name, mut samples) in [("source", setup), ("source + first render", first_frame)] {
+        samples.sort_unstable();
+        println!(
+            "Metal {name} n=30 p50={:?} p95={:?}",
+            samples[14], samples[28]
+        );
     }
 }
 

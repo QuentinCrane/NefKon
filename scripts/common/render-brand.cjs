@@ -1,37 +1,61 @@
-// Optional artwork export. Builds use the checked-in assets. See docs/PRESS.md.
-const { Resvg } = require('@resvg/resvg-js')
+// Compose Android and press artwork from the desktop SVG. See docs/PRESS.md.
 const { readFileSync, writeFileSync } = require('node:fs')
 const { resolve } = require('node:path')
-process.chdir(resolve(__dirname, '../..'))
 
-const svg = readFileSync('assets/icons/nefkon.svg', 'utf8')
-const defs = svg.match(/<defs>([\s\S]*?)<\/defs>/)[1]
-const letter = svg.match(/id="letter"[^>]+d="([^"]+)"/)[1]
-const resources = 'apps/android/app/src/main/res/drawable-nodpi/'
+function renderBrand(render, icon, menu) {
+    const svg = readFileSync('assets/icons/nefkon.svg', 'utf8')
+    const defs = svg.match(/<defs>([\s\S]*?)<\/defs>/)[1]
+    const resources = 'apps/android/app/src/main/res/drawable-nodpi/'
+    function compose(w, h, content) {
+        return render(`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+            width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><defs>${defs}</defs>${content}</svg>`)
+    }
 
-function render(file, w, h, content, resources = defs) {
-    const source = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
-        width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><defs>${resources}</defs>${content}</svg>`
-    writeFileSync(file, new Resvg(source, { font: { loadSystemFonts: false } }).render().asPng())
+    // 108 dp at 4x. Both layers fit inside the central 66 dp safe circle.
+    const layer = id => compose(432, 432, `<use xlink:href="#${id}" transform="translate(88 88)"/>`)
+    // Match the 720 x 246 Windows installer header at 3x.
+    const lettering = readFileSync('assets/press/wordmark.svg', 'utf8').match(/<g id="wordmark"[\s\S]*?<\/g>/)[0]
+    const cover = compose(2160, 738, `
+        <defs>
+          ${lettering}
+          <linearGradient id="paper" x1=".15" y1="0" x2=".8" y2="1">
+            <stop stop-color="#242529"/><stop offset="1" stop-color="#111215"/>
+          </linearGradient>
+          <linearGradient id="fold" x1="0" y1="0" x2=".8" y2="1">
+            <stop stop-color="#fff" stop-opacity=".08"/><stop offset="1" stop-color="#fff" stop-opacity="0"/>
+          </linearGradient>
+          <path id="plane" d="M0 0H235L-134 738H-369Z"/>
+        </defs>
+        <rect width="2160" height="738" fill="url(#paper)"/>
+        <g fill="url(#fold)">
+          <use xlink:href="#plane" x="64"/>
+          <use xlink:href="#plane" x="314" opacity=".56"/>
+          <use xlink:href="#plane" x="564" opacity=".24"/>
+          <g transform="rotate(180 1080 369)">
+            <use xlink:href="#plane" x="64"/>
+            <use xlink:href="#plane" x="314" opacity=".56"/>
+            <use xlink:href="#plane" x="564" opacity=".24"/>
+          </g>
+        </g>
+        <g transform="translate(512 281) scale(1.74)">
+          <use xlink:href="#sheets" transform="translate(-22 -52) scale(.8)"/>
+          <use xlink:href="#wordmark" x="194" color="#f8f8f6"/>
+        </g>`)
+    const foreground = layer('sheets')
+    const monochrome = layer('monochrome')
+    writeFileSync(resources + 'launcher_foreground.png', foreground)
+    writeFileSync(resources + 'monochrome.png', monochrome)
+    writeFileSync(resources + 'nefkon.png', icon)
+    writeFileSync(resources + 'nefkon_mark.png', menu)
+    writeFileSync('docs/media/cover.png', cover)
 }
 
-// Android supplies the outer mask. Leave the index dot inside the 66 dp safe circle.
-const optics = defs.replace(/<g id="case">[\s\S]*?<\/g>/, '<g id="case"/>')
-render(resources + 'optics.png', 432, 432,
-    '<use xlink:href="#master" transform="translate(88 88)"/>', optics)
-render(resources + 'monochrome.png', 432, 432, `
-    <g transform="translate(216 216)" fill="white">
-      <circle r="96" fill="none" stroke="white" stroke-width="10"/>
-      <path fill-rule="evenodd" d="M-79 0a79 79 0 1 0 158 0a79 79 0 1 0 -158 0Z ${letter}"/>
-      <circle cx="79" cy="-79" r="9"/>
-    </g>`)
-writeFileSync(resources + 'nefkon.png', readFileSync('assets/icons/nefkon.png'))
+module.exports = renderBrand
 
-// The lettering and before/after scene are the original ImageGen artwork.
-// Composite the master mark from the same SVG used by the desktop apps.
-const art = readFileSync('assets/press/grading.png')
-const width = art.readUInt32BE(16)
-const height = art.readUInt32BE(20)
-render('docs/media/cover.png', width, height, `
-    <image width="${width}" height="${height}" xlink:href="data:image/png;base64,${art.toString('base64')}"/>
-    <use xlink:href="#master" transform="translate(406 168) scale(.59)"/>`)
+// Windows maintainers can still export only these assets without librsvg.
+if (require.main === module) {
+    const { Resvg } = require('@resvg/resvg-js')
+    process.chdir(resolve(__dirname, '../..'))
+    renderBrand(source => new Resvg(source, { font: { loadSystemFonts: false } }).render().asPng(),
+        readFileSync('assets/icons/nefkon.png'), readFileSync('assets/icons/nefkon-menu.png'))
+}

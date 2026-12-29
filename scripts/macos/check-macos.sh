@@ -10,7 +10,7 @@ cargo fmt --all -- --check
 cargo clippy --release --locked --workspace --all-targets -- -D warnings
 cargo test --release --locked --workspace
 if [[ "$(uname -m)" == arm64 ]]; then
-    cargo test --release --locked -p nefkon-apple metal_orientations_and_timing -- --ignored --nocapture
+    cargo test --release --locked -p nefkon-apple metal_ -- --ignored --nocapture --test-threads=1
     cargo test --release --locked -p nefkon-core detail_latency -- --ignored --nocapture
     cargo test --release --locked -p nefkon-core compare_all_transfer_codes -- --ignored
     cargo test --release --locked -p nefkon-core metal_matches_oriented_rgb16_at_rounding_edges -- --ignored
@@ -33,14 +33,14 @@ if [[ -n "${NEFKON_GALLERY_DIR:-}" ]]; then
     run_test raw_gallery_sweep
 fi
 
-./scripts/macos/package-macos.sh
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+out="$work/artifacts"
+NEFKON_MACOS_ARTIFACTS="$out" ./scripts/macos/package-macos.sh
 version=$(cargo pkgid --locked -p nefkon)
-out="$PWD/artifacts/macos/local"
 arch=$(lipo -archs "$out/NefKon.app/Contents/MacOS/NefKon")
 base="$out/NefKon-${version##*@}-$arch"
 pkg="$base.pkg"
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
 # Query Installer without writing to /Applications, then launch the packaged copy.
 installer -pkg "$pkg" -target / -showChoicesXML > "$work/choices.plist"
 [[ $(plutil -extract 0.childItems.0.choiceIsSelected raw "$work/choices.plist") == 1 ]]
@@ -80,6 +80,23 @@ capture grid --view=grid "$work/测试照片"
 capture viewer --view=single "$work/测试照片/1.png"
 capture compare --view=four "$work/测试照片"
 capture broken --view=single "$work/测试照片/broken.NEF"
+# Exercise the installed payload with the same optional RAW fixtures. Keep
+# user sidecars and other photos in their directories out of the GUI test.
+capture_raw() {
+    local name=$1 source=$2
+    shift 2
+    mkdir "$work/$name"
+    local copy="$work/$name/sample.${source##*.}"
+    cp "$source" "$copy"
+    capture "$name" --view=single "$@" "$copy"
+    cmp "$source" "$copy"
+}
+if [[ -n "${NEFKON_BENCH_NEF:-}" ]]; then
+    capture_raw independent "$NEFKON_BENCH_NEF"
+fi
+if [[ -n "${NEFKON_CORE_IMAGE_RAW:-}" ]]; then
+    capture_raw core-image "$NEFKON_CORE_IMAGE_RAW" --engine=core-image
+fi
 mkdir "$work/icon-probe"
 swiftc scripts/macos/check-app-icon.swift -o "$work/check-app-icon"
 "$work/check-app-icon" "$app" "$work/测试照片/1.png" "$work/icon-probe"

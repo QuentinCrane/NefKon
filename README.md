@@ -1,4 +1,4 @@
-![NefKon · RAW 照片调色前后对比](docs/media/cover.png)
+![NefKon · 尼康 RAW 选片与无损修图](docs/media/cover.png)
 
 # NefKon
 
@@ -15,6 +15,8 @@
 | Windows x64 | 0.1.0-preview.17 | [安装版 EXE](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/windows/NefKon-0.1.0-preview.17-windows-x64-setup.exe) · [便携版 ZIP](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/windows/NefKon-0.1.0-preview.17-windows-x64-portable.zip) · [SHA-256](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/windows/NefKon-0.1.0-preview.17-windows-x64-SHA256SUMS.txt) | [安装与升级](docs/windows/README.md) |
 | macOS · Apple 芯片 | 0.1.0-preview.17 | [安装包 PKG](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/macos/NefKon-0.1.0-preview.17-arm64.pkg) · [应用 ZIP](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/macos/NefKon-0.1.0-preview.17-arm64.app.zip) | [安装与快捷键](docs/macos/README.md) |
 | Android 11+ · ARM64 / x86_64 | 1.0.2 | [通用 APK](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/android/NefKon-1.0.2-android.apk) · [SHA-256](https://github.com/QuentinCrane/NefKon/raw/refs/heads/main/artifacts/android/NefKon-1.0.2-android.apk.sha256) | [手机与平板](apps/android/README.md) |
+
+当前源码已采用新版三色标志。上表中的安装包发布较早，仍使用旧图标。
 
 Windows 预览版未签名，便携版解压后运行 `nefkon.exe`。macOS 开发预览版的应用使用本地临时签名，安装包未签名，均未经 Apple 公证。Android 的手机和平板共用一个签名安装包。
 
@@ -37,13 +39,13 @@ Windows 预览版未签名，便携版解压后运行 `nefkon.exe`。macOS 开�
 
 将照片文件夹拖入窗口，选中一组照片，打开「编辑 → 连拍审片工作台」。把当前最满意的一张固定在第一格，翻页时只换另外三张。开启联动，放大到 100%，拖动任意一格就能对比四张照片的同一位置。
 
-![Windows 版四图比较，同一场景的四种处理效果与右侧调整面板](docs/media/compare.png)
+![macOS 版四图比较，同一张演示图的四种调色效果](docs/media/compare.png)
 
 整组试调后可以逐张打星。点「撤销整组微调」会撤回那次调色，之后加的星级、色标和裁切都会保留。[连拍工作台操作](docs/GUIDE.md#连拍审片工作台)
 
 ## 从一张照片到整组交付
 
-![Windows 版单图编辑，画布与调色工具](docs/media/workspace.png)
+![macOS 版单图编辑，显示直方图、曝光补偿和胶片栏](docs/media/workspace.png)
 
 - **调色**　用 RAW 的[内嵌预览估算机内观感](docs/CAMERA_FIT.md)，再用曲线、Lab / LCh、局部控制点和克隆修复精修。JPEG 与 TIFF 也可以保存独立配方。
 - **批量导出**　把选定参数粘贴到同组照片，按原目录层级导出 JPEG 或 16 位 TIFF，按需嵌入 [XMP / IPTC](docs/XMP.md)。需要确认选片时，可制作带文件名和拍摄参数的 [PDF 选片样张](docs/PRINTING.md)。

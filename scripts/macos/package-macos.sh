@@ -11,8 +11,12 @@ version=${version##*@}
 cargo build --release --locked -p nefkon --target-dir target
 
 # Never overwrite the two published files in artifacts/macos.
-out="$PWD/artifacts/macos/local"
+out=${NEFKON_MACOS_ARTIFACTS:-"$PWD/artifacts/macos/local"}
 mkdir -p "$out"
+if [[ "$out" -ef "$PWD/artifacts/macos" ]]; then
+    echo "Choose a build directory outside the published package directory." >&2
+    exit 1
+fi
 stage=$(mktemp -d "$out/.macos.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 app="$stage/root/NefKon.app"

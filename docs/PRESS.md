@@ -2,7 +2,7 @@
 
 [项目首页](../README.md) · [英文介绍](../README.en.md) · [三端使用说明](README.md)
 
-![NefKon RAW 调色前后对比](media/cover.png)
+![NefKon 品牌横幅](media/cover.png)
 
 ## 产品简介
 
@@ -14,19 +14,20 @@ NefKon is a local RAW photo editor and culling tool for Nikon NEF and NRW files.
 
 | 下载 | 画面 |
 | --- | --- |
-| [宣传图](media/cover.png) | 同一场景的调色前后对比。用于中英文首页和 Windows 安装向导 |
-| [桌面单图](media/workspace.png) · [四图对比](media/compare.png) | Windows Studio 工作区，显示直方图、胶片栏和四种处理效果 |
+| [品牌横幅](media/cover.png) · [矢量字标](../assets/press/wordmark.svg) | 中英文首页和 Windows 安装向导共用 2160 × 738 横幅 |
+| [桌面单图](media/workspace.png) · [四图对比](media/compare.png) | macOS 工作区的直方图、胶片栏和同一张图的四种调色效果 |
 | [手机检焦](media/phone.png) · [平板调色](media/android.png) | Android 1.0.2 竖屏 200% 检焦与横屏曝光调整 |
-| [矢量标志](../assets/icons/nefkon.svg) · [透明 PNG](../assets/icons/nefkon.png) | 银白底、黑色光圈、白色 N 和橙色定位点 |
-| [Windows ICO](../packaging/windows/nefkon.ico) · [macOS ICNS](../packaging/macos/NefKon.icns) | 各尺寸的应用图标 |
+| [矢量原稿](../assets/icons/nefkon.svg) · [应用图标](../assets/icons/nefkon.png) · [透明小标志](../assets/icons/nefkon-menu.png) | 石墨底上的钛灰、银白和黄色三片。菜单栏与移动端导航栏使用透明底简化版 |
+| [Windows ICO](../packaging/windows/nefkon.ico) · [macOS ICNS](../packaging/macos/NefKon.icns) | Windows 含 9 种尺寸，macOS 含 10 份标准及双倍分辨率图像 |
+| [Android 前景](../apps/android/app/src/main/res/drawable-nodpi/launcher_foreground.png) · [主题图标](../apps/android/app/src/main/res/drawable-nodpi/monochrome.png) | 启动器提供外轮廓，单色版用透明间隙分隔三片 |
 
-首页主图由 ImageGen 以[项目演示图](../assets/demo/alpine.png)为参考设计，再叠加原版矢量标志。图中的滑动分界和曲线是宣传插画。功能截图来自 Windows 应用和 API 36 Android 模拟器，画布内使用演示 JPEG。真实相机文件的解码结果见[机型记录](CAMERAS.md)。
+横幅只使用矢量图形。桌面截图由 macOS 应用打开[演示图](../assets/demo/alpine.png)的四份副本后通过 `--capture-ui` 输出，窗口为 2880 × 1380，界面缩放为 110%。Android 截图来自 API 36 模拟器。相机文件的解码结果见[机型记录](CAMERAS.md)。
 
 ## 更新素材
 
-维护者先修改 `assets/icons/nefkon.svg`。运行 `node scripts/common/make-icons.mjs` 生成 Windows ICO、应用标志和小尺寸菜单标志，此步骤需要 librsvg。macOS 上还会通过 iconutil 生成 ICNS。
+维护者在仓库根目录运行 `node scripts/common/make-icons.mjs`。脚本需要 Node.js 和 librsvg，一次导出 Windows ICO、桌面和 Android 应用内标志、Android 启动器图层及横幅。在 macOS 上还会调用 iconutil 更新 ICNS。日常编译直接使用仓库内的成品。
 
-[宣传图源稿](../assets/press/grading.png)与标志分开保存。在仓库根目录执行以下命令可重新合成封面、同步 Android 应用内标志并导出启动器前景和单色图层。日常编译使用仓库内的成品。
+标志几何形状来自 `assets/icons/nefkon.svg`，字标轮廓来自 `assets/press/wordmark.svg`。横幅与 Android 图层由 `scripts/common/render-brand.cjs` 排版。Windows 维护者如果只需从现有图标更新 Android 和横幅，也可使用以下命令。
 
 ```powershell
 $tools = Join-Path $env:TEMP 'NefKonArtwork'

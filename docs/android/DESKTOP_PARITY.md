@@ -1,6 +1,6 @@
 # NefKon 桌面与安卓工作区差异及修缮记录
 
-基线为主分支 7ee4880 的 Windows、macOS preview.17 和 Android 1.0.2。平板在 Android 1.1.0（5）改用多栏工作区。Android 1.2.0（6）将同一工作区扩展到手机，并统一两种设备的 Studio 控件。桌面端按已有 Studio 截图和源码核对，未在本次重新运行 Windows 或 macOS。
+基线为主分支 7ee4880 的 Windows、macOS preview.17 和 Android 1.0.2。平板在 Android 1.1.0（5）改用多栏工作区。Android 1.2.0（6）将同一工作区扩展到手机，并统一两种设备的 Studio 控件。当时按已有 Studio 截图和源码核对，未重新运行 Windows 或 macOS。下方桌面示意图随后更新为采用新版标志的 macOS 工作区。
 
 | 桌面单图 | 安卓平板单图 |
 | --- | --- |

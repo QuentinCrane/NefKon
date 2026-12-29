@@ -95,7 +95,7 @@ internal fun PhoneHeader(p:Photo?,index:Int,count:Int,selected:Int,wide:Boolean,
         Row(Modifier.fillMaxWidth().background(deskDark),verticalAlignment=Alignment.CenterVertically) {
             Row(Modifier.weight(1f).heightIn(min=48.dp).clickable(onClickLabel="更多操作"){expanded=true}
                 .padding(start=10.dp),verticalAlignment=Alignment.CenterVertically) {
-                Image(painterResource(R.drawable.nefkon),null,Modifier.size(24.dp))
+                Image(painterResource(R.drawable.nefkon_mark),null,Modifier.size(24.dp))
                 Spacer(Modifier.width(8.dp))
                 Column {
                     Text(p?.name ?: "NefKon",fontSize=if(p==null) 18.sp else 14.sp,
