@@ -204,7 +204,7 @@ fn replacement_with_same_size_and_timestamp_evicts_source_and_frame() {
         cache
             .display(&r, &tx, &ctx, &AtomicU64::new(r.id), &engines)
             .unwrap();
-        let Event::Preview(_, frame, _, PreviewState::Ready) = rx.try_recv().unwrap() else {
+        let Event::Preview(_, _, frame, _, PreviewState::Ready) = rx.try_recv().unwrap() else {
             panic!()
         };
         assert_eq!(frame.image.pixels[0].r(), red);

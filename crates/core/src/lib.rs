@@ -11,6 +11,7 @@ pub mod file_ops;
 pub mod ingest;
 pub mod looks;
 pub mod native_raw;
+pub mod native_capabilities;
 pub mod native_detail;
 #[cfg(windows)]
 pub mod local_provider;

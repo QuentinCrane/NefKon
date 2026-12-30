@@ -343,6 +343,7 @@ fn main() -> eframe::Result {
             let mut full = false;
             let mut capture = None;
             let mut capture_size = None;
+            let mut window_size = None;
             let mut capture_menu = false;
             let mut workshop_menus = false;
             let mut capture_exit = false;
@@ -405,6 +406,8 @@ fn main() -> eframe::Result {
                         .parse::<f32>()
                         .ok()
                         .filter(|x| x.is_finite() && (5.0..=100.).contains(x));
+                } else if let Some(size)=arg.to_str().and_then(|s|s.strip_prefix("--window-size=")){
+                    window_size=size.split_once('x').and_then(|(w,h)|Some((w.parse::<f32>().ok()?,h.parse::<f32>().ok()?)));
                 } else if let Some(size) =
                     arg.to_str().and_then(|s| s.strip_prefix("--capture-size="))
                 {
@@ -431,12 +434,7 @@ fn main() -> eframe::Result {
             let dir = first
                 .map(PathBuf::from)
                 .unwrap_or_else(platform::start_folder);
-            if let Some((w, h)) =
-                capture_size.filter(|(w, h)| *w >= 920. && *h >= 620. && *w <= 3840. && *h <= 2160.)
-            {
-                let dpi = ctx.pixels_per_point() * f32::from(startup_scale.unwrap_or(100)) / 100.;
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(w / dpi, h / dpi)));
-            }
+            let requested_window_size=window_size.or(capture_size).filter(|(w,h)|*w>=920.&&*h>=620.&&*w<=3840.&&*h<=2160.);
             if workshop_menus {
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new("workshop-menus"), true));
             }
@@ -475,6 +473,7 @@ fn main() -> eframe::Result {
             {workspace.local_provider_ui=provider_ui::ProviderUi::with_state(provider_state);}
             startup_trace("after workspace");
             workspace.reference_layout = capture_size.is_some();
+            workspace.requested_window_size=requested_window_size;
             workspace.capture_menu = capture_menu && workspace.capture.is_some();
             workspace.capture_exit = capture_exit && workspace.capture.is_some();
             workspace.preference_path = preference_path;
@@ -860,6 +859,7 @@ struct PendingAi {
     target: Edits,
     id: u64,
     native_requested: bool,
+    previous_ready: bool,
 }
 impl PendingAi {
     fn matches_completed(
@@ -984,6 +984,7 @@ struct Workspace {
     capture: Option<PathBuf>,
     capture_sent: bool,
     capture_menu: bool,
+    requested_window_size:Option<(f32,f32)>,
 
     capture_exit: bool,
     reference_layout: bool,
@@ -1051,6 +1052,7 @@ struct Workspace {
     preference_dialog: bool,
     #[cfg(windows)]
     local_provider_ui: provider_ui::ProviderUi,
+    native_capability_reader: native_controls::Reader,
     review_selection: Option<Filter>,
     culling: Option<cull::Session>,
     monitors: monitors::Desktop,
@@ -2046,8 +2048,14 @@ fn actual_raw_caption(state: PreviewState, source: Option<&nefkon_core::engine::
     if state==PreviewState::Loading {return "正在显影";}
     if state==PreviewState::Failed {return "载入失败";}
     match source {
+        Some(s) if s.provider.ends_with(" AI")=>{
+            if s.fallback.is_some_and(|reason|reason.contains("approximated")){
+                match s.provider{"Greycard AI"=>"Greycard AI · 原厂近似","RawNIND AI"=>"RawNIND AI · 原厂近似",_=>"Nonlocal AI · 原厂近似"}
+            }else{s.provider}
+        }
         Some(s) if s.fallback.is_some_and(|reason|reason.contains("approximated"))=>"Rust 近似",
         Some(s) if s.fallback.is_some()=>"Rust 回退",
+        Some(s) if s.provider=="local RGB16 + Rust raster"=>"本地显影 · 独立后处理",
         Some(s) if s.provider=="local RGB16 worker"=>"本地外部显影",
         Some(s) if s.provider!="rust"=>s.provider,
         _=>"独立 sRGB",
@@ -2059,6 +2067,8 @@ fn source_caption_uses_completed_result_not_requested_mode(){
     use nefkon_core::engine::Source;
     let local=Source{provider:"local RGB16 worker",fallback:None};
     let fallback=Source{provider:"rust",fallback:Some("external worker failed")};
+    let hybrid=Source{provider:"local RGB16 + Rust raster",fallback:None};
+    assert_eq!(actual_raw_caption(PreviewState::Ready,Some(&hybrid)),"本地显影 · 独立后处理");
     assert_eq!(actual_raw_caption(PreviewState::Ready,Some(&local)),"本地外部显影");
     assert_eq!(actual_raw_caption(PreviewState::Ready,Some(&fallback)),"Rust 回退");
     assert_eq!(actual_raw_caption(PreviewState::Loading,Some(&local)),"正在显影");
@@ -2112,6 +2122,7 @@ impl Workspace {
             capture,
             capture_sent: false,
             capture_menu: false,
+            requested_window_size:None,
 
             capture_exit: false,
             reference_layout: false,
@@ -2182,6 +2193,7 @@ impl Workspace {
             preference_dialog: false,
             #[cfg(windows)]
             local_provider_ui: Default::default(),
+            native_capability_reader: Default::default(),
             review_selection: None,
             culling: None,
             monitors: monitors::Desktop::default(),
@@ -2528,7 +2540,7 @@ impl Workspace {
         self.id += 1;
         self.canvas_native &= self.canvas.is_some() && self.native_zoom;
         self.preview_state = PreviewState::Loading;
-        self.shown_source = None;
+        if self.canvas.is_none(){self.shown_source=None;}
         self.ai_progress = None;
         self.jobs.generation.store(self.id, Ordering::Release);
         if let Some(path) = self.selected.clone() {
@@ -2543,6 +2555,9 @@ impl Workspace {
             }
             if self.canvas.is_none() && !self.embedded && decode::is_raw(&path) {
                 let _ = self.jobs.interim.send((self.id, path.clone()));
+            }
+            if std::env::var_os("NEFKON_PREVIEW_TRACE").is_some(){
+                jobs::preview_trace("request",self.id,&path,&format!("ev={:+.2}",edit.ev));
             }
             let _ = self.jobs.preview.send(Request {
                 id: self.id,
@@ -2568,6 +2583,7 @@ impl Workspace {
             target,
             id: self.id + 1,
             native_requested: self.native_zoom,
+            previous_ready:self.preview_state==PreviewState::Ready&&self.canvas.is_some(),
         });
         self.canvas_tool = CanvasTool::None;
         self.status = "正在去杂色".into();
@@ -2592,12 +2608,12 @@ impl Workspace {
     }
     fn cancel_ai(&mut self, ctx: &Context) {
         self.ai_error = None;
-        if self.ai_pending.take().is_some() {
+        if let Some(pending)=self.ai_pending.take() {
             ai_trace(self.id, "cancel pending");
             self.id += 1;
             self.jobs.generation.store(self.id, Ordering::Release);
             self.ai_progress = None;
-            if self.canvas.is_some() {
+            if pending.previous_ready&&self.canvas.is_some() {
                 self.preview_state = PreviewState::Ready;
             } else {
                 self.request();
@@ -2638,14 +2654,23 @@ impl Workspace {
                     self.ai_progress = Some((id, progress));
                     ctx.request_repaint();
                 }
-                Event::Preview(id, frame, shown, state) if id == self.id => {
+                Event::Preview(id, path, frame, shown, state) if id == self.id && self.selected.as_ref()==Some(&path) => {
                     // A camera preview can finish after the actual RAW or an error.
                     // Never downgrade a completed image or hide a development error.
                     let interim = state == PreviewState::Loading;
+                    if (interim&&!path.is_file()) || frame.stamp.is_some_and(|stamp|jobs::FileStamp::read(&path)!=Some(stamp)){
+                        jobs::preview_trace("reject-source-change",id,&path,"file disappeared or changed");
+                        if !interim&&path.is_file(){self.ai_pending=None;self.request_render(None);}
+                        continue;
+                    }
                     if interim
                         && (self.canvas.is_some() || self.preview_state == PreviewState::Ready)
                     {
+                        jobs::preview_trace("reject-interim",id,&path,"after completed/retained frame");
                         continue;
+                    }
+                    if std::env::var_os("NEFKON_PREVIEW_TRACE").is_some(){
+                        jobs::preview_trace("accept",id,&path,&format!("{state:?} ev={:+.2} {}x{} hist={}",shown.ev,frame.image.size[0],frame.image.size[1],frame.histogram[0].iter().map(|x|u64::from(*x)).sum::<u64>()));
                     }
                     let mut refresh_ai_quality = false;
                     if !interim {
@@ -2713,7 +2738,7 @@ impl Workspace {
                         meta.dimensions = meta.dimensions.or(source_dimensions);
                     }
                     self.canvas_native = native;
-                    if state==PreviewState::Ready {self.shown_source=source;}
+                    if state==PreviewState::Ready {self.shown_source=source;startup_trace("first preview ready");}
                     if !failed {
                         self.preview_state = state;
                     }
@@ -2786,6 +2811,9 @@ impl Workspace {
                         self.request();
                     }
                 }
+                Event::Preview(id,path,_,_,state)=> {
+                    if std::env::var_os("NEFKON_PREVIEW_TRACE").is_some(){jobs::preview_trace("reject",id,&path,&format!("{state:?} current={}",self.id));}
+                }
                 Event::Offline(id, path, dir_missing) if id == self.id => {
                     self.ai_pending = None;
                     self.ai_progress = None;
@@ -2810,8 +2838,11 @@ impl Workspace {
                     if let Some(p) = self.ai_pending.take() {
                         self.ai_error = Some((p.path, p.target, err.clone()));
                         self.status = "去杂色失败".into();
-                        if self.canvas.is_some() {
+                        if p.previous_ready&&self.canvas.is_some() {
                             self.preview_state = PreviewState::Ready;
+                            continue;
+                        }else{
+                            self.request_render(None);
                             continue;
                         }
                     } else if let Some(path) = self.selected.clone()
@@ -5784,14 +5815,20 @@ impl Workspace {
 
     fn histogram_ui(&self, ui: &mut Ui) {
         let desk = components::studio(ui.ctx());
-        let h = if desk && self.adjustment_layout == AdjustmentLayout::Lightroom {
+        let normal_h = if desk && self.adjustment_layout == AdjustmentLayout::Lightroom {
             76.
         } else if desk {
             (ui.ctx().content_rect().height() * 0.14).clamp(58., 112.)
         } else {
             115.
         };
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), egui::Sense::hover());
+        let short=ui.ctx().content_rect().height()<620.;
+        let search_small=short&&self.tool_search_open;
+        let blend=motion::progress(ui.ctx(),ui.make_persistent_id("compact-search-histogram"),search_small,motion::Token::Disclosure);
+        let compact_h=if short{normal_h.min(58.)}else{normal_h};
+        let h=egui::lerp(compact_h..=38.,blend);
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), h), egui::Sense::hover());
+        response.on_hover_text("当前已完成预览的 RGB 统计；调整前局部对比不替换直方图。");
         let p = ui.painter();
         p.rect_filled(
             rect,
@@ -5844,7 +5881,9 @@ impl Workspace {
             p.add(egui::Shape::line(line, (1., color)));
         }
         if !desk {
-            ui.weak("当前预览 · RGB");
+            ui.weak(if self.preview_state==PreviewState::Loading {"预览更新中"}else{"当前预览 · RGB"});
+        } else if self.loupe.active()||loupe::held_before_key(ui.ctx())||self.preview_state==PreviewState::Loading{
+            p.text(rect.right_top()-vec2(2.,-2.),egui::Align2::RIGHT_TOP,if self.preview_state==PreviewState::Loading {"预览更新中"}else{"当前预览"},egui::FontId::proportional(10.),Color32::from_gray(183));
         }
     }
     fn locate_tool(&mut self, ctx: &Context, query: &str) {
@@ -6104,7 +6143,7 @@ impl Workspace {
                     self.tool_search.clear();
                 }
             });
-            ui.horizontal_wrapped(|ui| {
+            if self.tool_search.trim().is_empty()||ui.ctx().content_rect().height()>=620. {ui.horizontal_wrapped(|ui| {
                 for (label, filter) in [
                     ("全部", ""),
                     ("曝光", "曝光"),
@@ -6120,7 +6159,7 @@ impl Workspace {
                         self.tool_search = filter.into();
                     }
                 }
-            });
+            });}
             components::set_filter(ui.ctx(), &self.tool_search);
             if !self.tool_search.trim().is_empty() {
                 let n = Module::ALL
@@ -6130,7 +6169,7 @@ impl Workspace {
                 ui.weak(if n == 0 {
                     "无匹配工具，试试色温、曝光、裁剪。".into()
                 } else {
-                    format!("找到 {n} 组调整；清除搜索显示全部。")
+                    if ui.ctx().content_rect().height()<620.{format!("{n} 组匹配")}else{format!("找到 {n} 组调整；清除搜索显示全部。")}
                 });
             }
             ui.separator();
@@ -6512,7 +6551,8 @@ impl Workspace {
             return;
         }
         let eligible =
-            !empty && !self.embedded && !edit.bypass && self.mode != Mode::AlternateRequired;
+            !empty && !self.embedded && !edit.bypass && self.mode != Mode::AlternateRequired
+                && self.preview_state==PreviewState::Ready && self.canvas.is_some();
         let busy = self.ai_initial_busy();
         let ready = edit.ai_denoise > 0
             && self.shown_edits.ai_denoise > 0
@@ -6694,10 +6734,30 @@ impl Workspace {
                 });
             });
         }
-        if raw && !empty && !searching && (self.engines.alternate_id()==Some("local RGB16 worker")
-            || nefkon_core::native_raw::active(&edit)) {
-            native_controls::controls(ui,&mut edit,self.engines.alternate_id()==Some("local RGB16 worker")
-                && matches!(self.mode,Mode::Auto|Mode::AlternateRequired));
+        let native_available=raw&&!empty&&self.engines.alternate_id()==Some("local RGB16 worker")
+            && matches!(self.mode,Mode::Auto|Mode::AlternateRequired);
+        let native_present=raw&&!empty&&(native_available||nefkon_core::native_raw::active(&edit));
+        let native_view=self.native_capability_reader.refresh(ui.ctx(),&self.engines,selection.as_deref(),&edit,native_available);
+        let native_quick=native_present&&!searching;
+        if native_present {
+            ui.horizontal_wrapped(|ui|{
+                ui.strong(actual_raw_caption(self.preview_state,self.shown_source.as_ref()));
+                if edit.effective().ai_denoise>0||edit.effective().raw_denoise>0||edit.effective().camera_fit.is_some(){ui.weak("独立传感器处理");}
+                if let Some(message)=native_view.message(){
+                    ui.weak(message);
+                    if native_available&&message=="当前参数能力不可用"&&ui.small_button("重试").clicked(){self.native_capability_reader.retry();}
+                }
+            });
+        }
+        if native_quick {
+            let before=edit;
+            ui.add_enabled_ui(!self.embedded&&!self.ai_initial_busy()&&!edit.bypass,|ui|{
+                section(ui,Module::Exposure,|ui|exposure_slider(ui,"曝光补偿 (EV)",&mut edit));
+                section(ui,Module::WhiteBalance,|ui|native_controls::wb(ui,&mut edit,&native_view));
+            });
+            if let Err(e)=self.tool_habits.record(tool_order::Block::Basic,&before,&edit,self.preference_path.as_deref()){
+                self.status=format!("工具推荐保存失败：{e}");
+            }
         }
         if raw && (!searching || components::visible(ui, Module::Detail) || self.ai_initial_busy())
         {
@@ -6712,6 +6772,15 @@ impl Workspace {
                 ) {
                     self.status = format!("工具推荐保存失败：{e}");
                 }
+            }
+        }
+        if native_quick {
+            let before=edit;
+            ui.add_enabled_ui(!self.embedded&&!self.ai_initial_busy()&&!edit.bypass,|ui|{
+                section(ui,Module::Picture,|ui|native_controls::picture(ui,&mut edit,&native_view,false,true));
+            });
+            if let Err(e)=self.tool_habits.record(tool_order::Block::Picture,&before,&edit,self.preference_path.as_deref()){
+                self.status=format!("工具推荐保存失败：{e}");
             }
         }
         if self.advanced_tools && !searching {
@@ -6742,7 +6811,7 @@ impl Workspace {
                     }
                 });
         }
-        if searching {
+        if searching && ui.ctx().content_rect().height()>=620. {
             ui.weak("匹配的调整工具");
         }
         ui.scope(|ui| {
@@ -6759,14 +6828,18 @@ tool_order::Block::Basic=>{
                 } else if !searching {
                     chrome::heading(ui,"基本编辑板块",&mut self.basic_open,21.);
                 }
-                if compact {lightroom::animated_body(ui,ui.make_persistent_id("basic-body"),self.lr_basic_open,|ui|self.basic_sliders(ui,&mut edit));}
+                if compact {lightroom::animated_body(ui,ui.make_persistent_id("basic-body"),self.lr_basic_open,|ui|self.basic_sliders(ui,&mut edit,native_quick));}
                 if !compact { lightroom::animated_body(ui,ui.make_persistent_id("workshop-basic-body"),self.basic_open||searching,|ui|{
+                if native_present && !native_quick {
+                    section(ui,Module::WhiteBalance,|ui|native_controls::wb(ui,&mut edit,&native_view));
+                }
+                if !native_quick || self.advanced_tools || edit.warmth!=0. || edit.tint!=0. || edit.wb_preset!=0 || edit.wb_kelvin!=0 {
                 section(ui, Module::WhiteBalance, |ui| {
                     let mut clicked = false;
                     let mut state=egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(),ui.make_persistent_id("nx_wb"),empty);
                     if components::filtering(ui.ctx()){state.set_open(true);}
                     let mut header=state.show_header(ui, |ui| {
-                            clicked = ui.add(egui::Button::new("白平衡").frame(false)).clicked();
+                            clicked = ui.add(egui::Button::new(if native_present {"独立 RGB 白平衡"}else{"白平衡"}).frame(false)).clicked();
                             if components::reference(ui.ctx()) {
                                 let (tag,_) = ui.allocate_exact_size(vec2(32.,14.),egui::Sense::hover());
                                 chrome::format_badge(ui.painter(), tag.min, if raw {"RAW"} else {"RGB"});
@@ -6813,7 +6886,8 @@ tool_order::Block::Basic=>{
                         }
                     });
                 });
-                section(ui, Module::Exposure, |ui| {
+                }
+                if !native_quick { section(ui, Module::Exposure, |ui| {
                     if components::reference(ui.ctx()) {
                         let id=ui.make_persistent_id("reference-exposure");
                         let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(),id,true);
@@ -6856,19 +6930,22 @@ tool_order::Block::Basic=>{
                         }
                     });
                     exposure_slider(ui, "曝光补偿 (EV)", &mut edit);
-                });
+                }); }
                 }); }
 },
 tool_order::Block::Picture=>{
-                section(ui, Module::Picture, |ui| {
+                if native_present {
+                    section(ui,Module::Picture,|ui|native_controls::picture(ui,&mut edit,&native_view,true,!native_quick));
+                }
+                if !(native_present&&native_controls::flex_specific(ui.ctx()).is_some()) { section(ui, Module::Picture, |ui| {
                     let mut clicked = false;
-                    let mut state=egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(),ui.make_persistent_id(("nx_optimization",compact)),!compact);
+                    let mut state=egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(),ui.make_persistent_id(("nx_optimization",compact)),!compact&&!native_present);
                     if components::filtering(ui.ctx()){state.set_open(true);}
                     let mut header=state.show_header(ui, |ui| {
                             clicked = ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("色彩风格").strong(),
+                                        RichText::new(if native_present {"独立色彩风格"}else{"色彩风格"}).strong(),
                                     )
                                     .frame(false),
                                 )
@@ -6891,7 +6968,7 @@ tool_order::Block::Picture=>{
                             .selected_text(if empty { "" } else { match self.mode {
                                 Mode::Independent => "NefKon 独立显影",
                                 Mode::CameraMatched => "机内色调基准 · Rust",
-                                Mode::Auto => "自动选择（当前 Rust）",
+                                Mode::Auto => "自动选择（原厂优先）",
                                 Mode::AlternateRequired => self.engines.alternate_id().unwrap_or("外部引擎"),
                             }})
                             .show_ui(ui, |ui| {
@@ -7063,9 +7140,10 @@ tool_order::Block::Picture=>{
                                 }
                             });
                     });
-                });
+                }); }
 },
 tool_order::Block::Dynamic=>{
+                if native_present {section(ui,Module::Dynamic,|ui|native_controls::dynamic(ui,&mut edit,&native_view));}
                 lightroom::group(ui,compact,Module::Dynamic,if compact {"亮度与动态范围"} else {"动态 D-Lighting"},|ui| {
                         if compact {nx_slider(ui,"亮度","亮度",&mut edit.brightness,-100.,100.,100.,1.);}
                         egui::ComboBox::from_id_salt("independent_dynamic_level")
@@ -7217,6 +7295,9 @@ tool_order::Block::Portrait=>{
                 });
 },
 tool_order::Block::Detail=>{
+                if native_present&&[Module::Detail,Module::Dehaze,Module::Portrait,Module::PortraitNotice].iter().any(|m|components::visible(ui,*m)){
+                    native_controls::details(ui,&mut edit,&native_view);
+                }
                 if !compact { components::heading(ui,"调整细节",&[Module::Detail]); }
                 lightroom::group(ui,compact,Module::Detail,"降噪 / 锐化",|ui| {
                         if raw {
@@ -7673,6 +7754,12 @@ impl eframe::App for Workspace {
     }
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         startup_trace("update entered");
+        // Only the first update has a real monitor scale. The creator's
+        // placeholder 1.0 would otherwise make 720p become 900p at 125%.
+        if let Some((w,h))=self.requested_window_size.take(){
+            let dpi=ctx.pixels_per_point().max(0.5);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(w/dpi,h/dpi)));
+        }
         #[cfg(windows)]
         updates::poll(ctx);
         self.thumbs.begin_frame();
@@ -9341,6 +9428,7 @@ mod tests {
             assert!(newer > earlier);
             send.send(Event::Preview(
                 newer,
+                selected.clone(),
                 frame(Color32::RED, "newer"),
                 Box::new(latest),
                 PreviewState::Ready,
@@ -9363,6 +9451,7 @@ mod tests {
             .unwrap();
             send.send(Event::Preview(
                 earlier,
+                a.clone(),
                 frame(Color32::BLUE, "stale"),
                 Box::new(target),
                 PreviewState::Ready,
@@ -9407,6 +9496,7 @@ mod tests {
             target,
             id: 17,
             native_requested: false,
+            previous_ready:false,
         };
         assert!(pending.matches_completed(17, Some(&path), before, &target));
         assert!(!pending.matches_completed(16, Some(&path), before, &target));
@@ -9706,14 +9796,35 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), hash);
     }
     #[test]
+    fn ai_cancel_retains_completed_native_source_not_an_approximation_label(){
+        let ctx=Context::default();let temp=tempfile::tempdir().unwrap();let path=temp.path().join("sample.NEF");
+        std::fs::write(&path,b"fixture").unwrap();
+        let mut ws=Workspace::new(&ctx,temp.path().to_owned(),Mode::Auto,None);
+        ws.selected=Some(path);
+        ws.canvas=Some(ctx.load_texture("before",egui::ColorImage::filled([2,2],Color32::RED),egui::TextureOptions::LINEAR));
+        ws.preview_state=PreviewState::Ready;
+        let native=nefkon_core::engine::Source{provider:"local RGB16 worker",fallback:None};
+        ws.shown_source=Some(native.clone());
+        ws.begin_ai(&ctx,Edits::default(),Edits{ai_denoise:50,..Default::default()});
+        assert_eq!(ws.shown_source,Some(native.clone()));
+        ws.cancel_ai(&ctx);
+        assert_eq!(ws.preview_state,PreviewState::Ready);
+        assert_eq!(ws.shown_source,Some(native));
+    }
+    #[test]
     fn delayed_embedded_preview_never_replaces_adjusted_pixels_or_masks_failure() {
         let ctx = Context::default();
         let mut ws = Workspace::new(&ctx, "missing-test-folder".into(), Mode::Independent, None);
         let (send, events) = std::sync::mpsc::channel();
         ws.jobs.events = events;
+        let fixture=tempfile::tempdir().unwrap();
+        let selected=fixture.path().join("selected-test.NEF");
+        std::fs::write(&selected,b"fixture").unwrap();
+        ws.selected=Some(selected.clone());
         let preview = |id, state, label: &str| {
             Event::Preview(
                 id,
+                if label=="same-id-wrong-file"{PathBuf::from("other-source.NEF")}else{selected.clone()},
                 jobs::Frame {
                     image: Arc::new(egui::ColorImage::filled([3, 2], Color32::WHITE)),
                     label: label.into(),
@@ -9733,6 +9844,7 @@ mod tests {
         send.send(preview(1, PreviewState::Ready, "old source"))
             .unwrap();
         send.send(preview(2, PreviewState::Ready, "RAW")).unwrap();
+        send.send(preview(2, PreviewState::Ready,"same-id-wrong-file")).unwrap();
         send.send(preview(2, PreviewState::Loading, "late"))
             .unwrap();
         send.send(preview(1, PreviewState::Ready, "stale")).unwrap();

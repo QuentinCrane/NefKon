@@ -385,3 +385,39 @@ The public candidate is not a license-cleared release: rawler 0.8.0 is LGPL-2.1;
 the application license and corresponding-source/relinking obligations require
 review before distribution. Evidence:
 target/Open-Denoise-Benchmark/LocalProvider-20261231-r24.
+
+
+## r25: hybrid rendering, capabilities, and interaction QA
+
+Auto mode retains the verified local native RGB16 base when compatible
+independent post-processing (curves, tone, crop/rotation and RGB adjustments)
+is added; explicit strict native mode still rejects mixed unsupported
+processing. Bayer/AI requests remain independent; renderer labels expose the
+actual path. Native base preview cache is bounded per prepared photo and
+invalidated on changed native parameters/source/worker. Full delivery is not
+cached. On a DSC_4405 sample, cold native 2250.564 ms, warm hybrid 85.420 ms,
+warm native 38.756 ms, changed EV 2193.908 ms, cancellation 174.816 ms.
+Full hybrid 3156x4734 RGB16 exactly matches the independent post-process
+of the same verified native base and target profile.
+
+Native controls now use a separate, optional semantic capability probe;
+activation uses read-back values (not arbitrary numeric zero), missing
+ranges stay disabled, and original values can be restored explicitly. Five
+real NEF/NRW files, three controls each, yielded 15/15 pixel-identical
+activation comparisons. The latest-only capability cache and preview event
+source identity prevent stale generations from overwriting another photo.
+Common controls are regrouped; English/Chinese search includes native tools.
+Rapid three-photo transitions and 17 accepted actual frame events all
+matched generation and source; Ready histogram population matched image size.
+Physical 1280x720 at 125% DPI: native Flexible Color controls, eight-color
+mixer, and three-way grading reachable; Escape dismisses focused Save As.
+Before/after shortcut is available after slider focus, not while entering text.
+
+Actual Greycard AI system test (both photos and model unchanged): explicit
+cancellation, switching during actual inference, missing-model preservation,
+same-session Retry after a verified local copy, cached strength change and
+AI off returning to native base all passed. Retry completed in 9685 ms
+from request; no obsolete recipe commit. Latest workspace suite 400 passed,
+zero failed, 45 ignored before cross-platform-only code changes. Evidence:
+target/Open-Denoise-Benchmark/Hybrid-20261231-r25 (hybrid-final.log,
+workspace-final3.log, ui-trace, ui-compact-final, ui-ai6).

@@ -29,12 +29,20 @@ if($Android){
 [void]$out.AppendLine("This inventory includes build dependencies. NefKon's own license is undecided.")
 [void]$out.AppendLine("Sources: https://crates.io/crates/<name>/<version> and Cargo.lock in the matching source tree.")
 [void]$out.AppendLine("The RAW decoder rawler is licensed under LGPL-2.1. See its full license below.")
-if(!$Android){[void]$out.AppendLine("This local preview has not been cleared for redistribution. Check source and relinking requirements before distribution.")}
+if(!$Android){
+ [void]$out.AppendLine("This local preview has not been cleared for redistribution. Check source and relinking requirements before distribution.")
+ [void]$out.AppendLine("Embedded epaint_default_fonts assets have separate notices: Hack, Noto Emoji (OFL), Ubuntu Light (UFL), and emoji-icon-font (MIT). Full bundled license texts below.")
+}
 foreach($p in $packages){
  $dir=Split-Path $p.manifest_path
  [void]$out.AppendLine("$($p.name) $($p.version) | $($p.license) | $($p.repository)")
  $files=@(Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.Name -match '^(LICEN[SC]E|COPYING|NOTICE|UNLICENSE|COPYRIGHT)' })
- if($p.name -eq 'epaint_default_fonts'){$files+=@(Get-ChildItem -Path "$dir\fonts\*.txt")}
+ if($p.name -eq 'epaint_default_fonts'){
+  $fontFiles=@(Get-ChildItem -Path "$dir\fonts\*.txt")
+  $required=@('Hack-Regular.txt','OFL.txt','UFL.txt','emoji-icon-font-mit-license.txt')
+  foreach($name in $required){if($name-notin$fontFiles.Name){throw "Missing embedded font notice $name"}}
+  $files+=$fontFiles
+ }
  foreach($f in $files){
   $hash=(Get-FileHash -LiteralPath $f.FullName).Hash
   if(!$licenses.Contains($hash)){$licenses[$hash]=@{names=@();text=[IO.File]::ReadAllText($f.FullName)}}

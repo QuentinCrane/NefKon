@@ -42,7 +42,7 @@ Greycard v20 的 PSNR 每张均比 RawNIND 高0.29–1.43dB；每张边缘幅值
 ### 新模型和现场现象
 - Nonlocal MatchFilter（MIT 上游权重/转换包）原论文 https://arxiv.org/html/2604.17453v1 ，项目 https://github.com/MIA-UIB/nonlocal-matchfilter ，已测试转换版 https://huggingface.co/sheldonxxxx/RapidRAW-Nonlocal-Denoise/resolve/af6bf36/onnx/model.onnx ，86,325,002 bytes，SHA256 ba788a97f247058ea03d14bbf2f289adc8f4666039f27d0d530e6f67d23dd73c。RGBG（R,G_R,B,G_B）四通道 RAW + 四通道信号相关噪声标准差图，packed 320，40 halo/core240，输出 RGBG 四通道 RAW，再经 NefKon PPG 原生去马赛克。实际 Windows CUDA ORT 1.22.0，禁图优化/TF32。外部参考噪声拟合文件来源 https://github.com/sheldonxxxx/RapidRAW/blob/main/denoise/rapidraw_denoise/noise.py ，本机单独文件改用二变量非负最小二乘解决 SciPy 不完整依赖，SHA256 ac5faab5f82c49dda9bd71a390e007a32e78fa8b92a0941a109816991b03ae12；不在 Git 内复制该外部代码，不随安装包分发。模型/代码路径分别为 runtime.toml `nonlocal_model` / `nonlocal_noise`。
 - Okeinla 1.2 linear 官方 https://huggingface.co/AyedaOk/okeinla/resolve/main/onnx/model_linear.onnx ，117,167,539 bytes，SHA256 7c995403fe1791d70d8ddf7b13c345fa260fa4425e6e263abbafbe62de53e598，GPL3-only。按线性 Rec.2020 3×512×512 输入、浮点输出及全幅 signed gain，三张 Z30 合成样本 PSNR 25.69/25.36/22.32 dB，需约24–25秒/张；当前解码/模型合同组合未能胜过其它方案，不接入生产。未声称其网络本身必然差。
-- 本机私有对照目录 `C:/Users/CyanCrane/NefKon-open-model-lab` 保存完整局部实验脚本、来源校验、公开配对数据和输出，模型及照片没有上传。
+- 本机私有对照目录 `C:/path/to/NefKon-open-model-lab` 保存完整局部实验脚本、来源校验、公开配对数据和输出，模型及照片没有上传。
 
 ### 8张同源合成 Z30、相同控制/相同种子（PSNR/边缘/色噪不是人工盲评）
 | 模型 | PSNR dB 中位 | 强边缘幅值比（1为参照） | 强边缘RMSE | 平坦色噪RMSE |

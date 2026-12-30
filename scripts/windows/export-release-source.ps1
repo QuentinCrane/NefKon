@@ -11,7 +11,7 @@ $root=(New-Item -Type Directory (Join-Path $stage 'NefKon-source')).FullName
 Push-Location $repo
 try{
     $files=@(git ls-files -- crates apps/desktop assets/icons Cargo.toml Cargo.lock)
-    $files+=@('packaging/windows/VERSION','packaging/windows/nefkon.ico','packaging/windows/setup-editions.nsi','scripts/z30_denoise.py','scripts/ai_ort_backend.py','scripts/windows/package-sdk-editions.ps1','scripts/windows/build-edition-binaries.ps1','scripts/windows/export-release-source.ps1','scripts/windows/Build-Local-Provider.ps1','scripts/windows/check-sdk-editions.ps1','scripts/windows/check-provider-ui.ps1','scripts/common/collect-notices.ps1','docs/CONNECT_LOCAL_PROVIDER.md')
+    $files+=@('packaging/windows/VERSION','packaging/windows/nefkon.ico','packaging/windows/setup-editions.nsi','scripts/z30_denoise.py','scripts/ai_ort_backend.py','scripts/windows/package-sdk-editions.ps1','scripts/windows/build-edition-binaries.ps1','scripts/windows/export-release-source.ps1','scripts/windows/Build-Local-Provider.ps1','scripts/windows/check-sdk-editions.ps1','scripts/windows/check-provider-ui.ps1','scripts/windows/check-native-phase-ui.ps1','scripts/windows/check-native-compact.ps1','scripts/windows/check-native-ai-cancel.ps1','scripts/windows/check-native-detail.py','scripts/windows/reference-ui-helpers.ps1','scripts/windows/trial-window.ps1','scripts/common/collect-notices.ps1','docs/CONNECT_LOCAL_PROVIDER.md')
     $files=@($files|Sort-Object -Unique)
     foreach($name in $files){
         if($name -match '(^research/|^artifacts/|(^|/)target/|\.NEF$|\.NRW$|\.onnx$|\.pth$|\.dll$|\.lib$|\.exe$|\.nlf$|prm\.bin$)'){throw "Forbidden source candidate path $name"}
@@ -28,6 +28,16 @@ try{
     $deps|Export-Csv -NoTypeInformation (Join-Path $out 'dependency-licenses.csv') -Encoding utf8
     $review=@($deps|Where-Object {$_.license -match '(LGPL|AGPL|(^|[ (])GPL|MPL|EPL|CDDL)' -or !$_.license})
     $review|Export-Csv -NoTypeInformation (Join-Path $out 'license-review.csv') -Encoding utf8
+    # Cargo's package license field does not enumerate embedded font licenses.
+    $font=$m.packages|Where-Object {$_.name-eq'epaint_default_fonts'}
+    if(@($font).Count-ne1){throw 'Expected bundled epaint font package'}
+    $fontRoot=Join-Path (Split-Path $font.manifest_path -Parent) 'fonts'
+    $fontOut=(New-Item -Type Directory (Join-Path $out 'embedded-font-notices')).FullName
+    @('Hack-Regular.txt','OFL.txt','UFL.txt','emoji-icon-font-mit-license.txt')|ForEach-Object{
+        $file=Join-Path $fontRoot $_;if(!(Test-Path -LiteralPath $file)){throw "Missing font notice $_"}
+        Copy-Item -LiteralPath $file -Destination $fontOut
+        [pscustomobject]@{crate='epaint_default_fonts';version=$font.version;file=$_;sha256=(Get-FileHash -LiteralPath $file).Hash}
+    }|Export-Csv -NoTypeInformation -Encoding utf8 (Join-Path $out 'embedded-asset-licenses.csv')
     $dep=$m.packages|Where-Object {$_.name-eq'rawler'}
     if(@($dep).Count-ne1){throw 'Unexpected rawler source version'}
     $registryIndex=Split-Path (Split-Path $dep.manifest_path -Parent) -Parent

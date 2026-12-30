@@ -317,7 +317,7 @@ fn divider(ui: &mut Ui, title: &str) {
 }
 
 impl Workspace {
-    pub(super) fn basic_sliders(&mut self, ui: &mut Ui, e: &mut Edits) {
+    pub(super) fn basic_sliders(&mut self, ui: &mut Ui, e: &mut Edits, native_quick:bool) {
         panel().inner_margin(6).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             studio::flat_controls(ui);
@@ -332,9 +332,10 @@ impl Workspace {
                 }
             }
             ui.add_enabled_ui(!e.bypass, |ui| {
+                if !native_quick || self.advanced_tools || e.style!=0 {
                 ui.add_enabled_ui(e.disabled_groups & 1 == 0, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("色彩风格").on_hover_text("NefKon 自有色彩渲染风格。尼康原厂优化校准保留在拍摄信息，不等同于 Adobe 相机配对配置文件。");
+                        ui.label(if native_quick {"独立色彩风格"}else{"色彩风格"}).on_hover_text("NefKon 自有色彩渲染风格。尼康原厂优化校准保留在拍摄信息，不等同于 Adobe 相机配对配置文件。");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                         let matched = self.shown_edits.camera_fit.is_some_and(|fit| fit.tone);
                         let name = |look: &nefkon_core::looks::Look| {
@@ -359,6 +360,8 @@ impl Workspace {
                     });
                 });
                 divider(ui, "");
+                }
+                if !native_quick || self.advanced_tools || e.wb_preset!=0 || e.wb_kelvin!=0 || e.warmth!=0. || e.tint!=0. {
                 ui.add_enabled_ui(e.disabled_groups & 2 == 0, |ui| {
                     ui.horizontal(|ui| {
                         if super::edit_icon(
@@ -371,18 +374,19 @@ impl Workspace {
                             self.set_view(super::ViewMode::Single);
                             self.canvas_tool = super::CanvasTool::Gray;
                         }
-                        ui.label("白平衡");
+                        ui.label(if native_quick {"独立 RGB 白平衡"}else{"白平衡"});
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|self.white_balance_preset(ui,e,false));
                     });
                     Self::kelvin(ui, e);
                     row(ui, "色温", &mut e.warmth, Rail::Temperature);
                     row(ui, "色调", &mut e.tint, Rail::Tint);
                 });
-                divider(ui, "色调");
-                let before = e.ev;
-                row(ui, "曝光度", &mut e.ev, Rail::Exposure);
-                if e.ev != before {
-                    e.disabled_groups &= !4;
+                }
+                divider(ui, if native_quick {"独立后处理"}else{"色调"});
+                if !native_quick {
+                    let before = e.ev;
+                    row(ui, "曝光度", &mut e.ev, Rail::Exposure);
+                    if e.ev != before {e.disabled_groups &= !4;}
                 }
                 ui.add_enabled_ui(e.disabled_groups & 1 == 0, |ui| {
                     row(ui, "对比度", &mut e.contrast, Rail::Neutral);

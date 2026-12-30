@@ -44,7 +44,7 @@ pub struct Frame {
     pub stamp: Option<FileStamp>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreviewState {
     Loading,
     Ready,
@@ -52,7 +52,7 @@ pub enum PreviewState {
 }
 
 pub enum Event {
-    Preview(u64, Frame, Box<Edits>, PreviewState),
+    Preview(u64, PathBuf, Frame, Box<Edits>, PreviewState),
     AiProgress(u64, engine::AiProgress),
     Failed(u64, String),
     Offline(u64, PathBuf, bool),
@@ -245,7 +245,26 @@ impl Drop for Jobs {
         let _ = self.ahead.send(None);
     }
 }
+// Diagnostic only; no file or per-frame work in normal usage. Include
+// process and request generations so isolated system tests can prove identity.
+pub(super) fn preview_trace(action:&str,id:u64,path:&Path,detail:&str){
+    use std::io::Write;
+    use std::sync::{OnceLock,Mutex};
+    static TRACE:OnceLock<Option<Mutex<std::fs::File>>>=OnceLock::new();
+    if let Some(file)=TRACE.get_or_init(||std::env::var_os("NEFKON_PREVIEW_TRACE")
+        .and_then(|p|std::fs::OpenOptions::new().create(true).append(true).open(p).ok()).map(Mutex::new)){
+        if let Ok(mut file)=file.lock(){
+            let name=path.file_name().unwrap_or_default().to_string_lossy().replace(['\t','\r','\n'],"_");
+            let _=writeln!(file,"{}\t{id}\t{action}\t{name}\t{detail}",std::process::id());
+        }
+    }
+}
 fn publish(ctx: &Context, tx: &Sender<Event>, event: Event) {
+    if let Event::Preview(id,path,frame,shown,state)=&event{
+        if std::env::var_os("NEFKON_PREVIEW_TRACE").is_some(){
+            preview_trace("deliver",*id,path,&format!("{state:?} ev={:+.2} {}x{}",shown.ev,frame.image.size[0],frame.image.size[1]));
+        }
+    }
     if tx.send(event).is_ok() {
         ctx.request_repaint();
     }
@@ -631,6 +650,7 @@ impl Cache {
                     tx,
                     Event::Preview(
                         r.id,
+                        r.path.clone(),
                         frame.clone(),
                         Box::new(r.edit.effective()),
                         PreviewState::Ready,
@@ -717,6 +737,7 @@ impl Cache {
                     tx,
                     Event::Preview(
                         r.id,
+                        r.path.clone(),
                         rendered,
                         Box::new(r.edit.effective()),
                         PreviewState::Ready,
@@ -737,7 +758,7 @@ impl Cache {
                     publish(
                         ctx,
                         tx,
-                        Event::Preview(r.id, rendered, Box::default(), PreviewState::Ready),
+                        Event::Preview(r.id, r.path.clone(), rendered, Box::default(), PreviewState::Ready),
                     );
                 }
                 return Ok(());
@@ -876,7 +897,7 @@ impl Cache {
                     stamp: fingerprint,
                 }
             } else {
-                let rgb = data.render(&r.edit)?;
+                let rgb = data.render_controlled(&r.edit, &|| active.load(Ordering::Acquire) != r.id)?;
                 if active.load(Ordering::Acquire) != r.id {
                     return Ok(());
                 }
@@ -908,6 +929,7 @@ impl Cache {
                     tx,
                     Event::Preview(
                         r.id,
+                        r.path.clone(),
                         rendered,
                         Box::new(r.edit.effective()),
                         PreviewState::Ready,
@@ -1017,14 +1039,15 @@ impl Jobs {
                     let info = format!("NEF 内嵌预览    {} × {}", img.width(), img.height());
                     Some(frame(&img, info, false, texture_limit(&ctx)))
                 }));
-                if let Ok(Some(img)) = result
+                if let Ok(Some(mut img)) = result
                     && needed()
                     && verify_source_stamp(&path, stamp).is_ok()
                 {
+                    img.stamp=stamp;
                     publish(
                         &ctx,
                         &tx,
-                        Event::Preview(id, img, Box::default(), PreviewState::Loading),
+                        Event::Preview(id, path.clone(), img, Box::default(), PreviewState::Loading),
                     );
                 }
             }
@@ -1311,7 +1334,7 @@ fn macos_raster_edit_latency() {
         cache
             .display(&r, &tx, &ctx, &AtomicU64::new(id), &engines)
             .unwrap();
-        let Event::Preview(got, frame, _, PreviewState::Ready) = rx.try_recv().unwrap() else {
+        let Event::Preview(got, _, frame, _, PreviewState::Ready) = rx.try_recv().unwrap() else {
             panic!()
         };
         let elapsed = start.elapsed();
@@ -1432,7 +1455,7 @@ fn replaced_raster_during_render_is_retried_before_publication() {
     cache
         .display(&req, &tx, &ctx, &active, &Registry::default())
         .unwrap();
-    let Event::Preview(_, frame, _, PreviewState::Ready) = rx.try_recv().unwrap() else {
+    let Event::Preview(_, _, frame, _, PreviewState::Ready) = rx.try_recv().unwrap() else {
         panic!("expected one current preview")
     };
     assert_eq!(frame.image.pixels[0].r(), 200);

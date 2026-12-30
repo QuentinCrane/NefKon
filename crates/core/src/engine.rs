@@ -79,6 +79,13 @@ pub trait Prepared: Send {
     /// Actual source after an explicitly allowed automatic runtime fallback.
     fn actual_source(&self) -> Option<Source> { None }
     fn render(&self, edits: &Edits) -> Result<Rgb16>;
+    // Interactive work may cancel a superseded process before its full render.
+    fn render_controlled(&self, edits: &Edits, cancelled: &dyn Fn() -> bool) -> Result<Rgb16> {
+        if cancelled() { return Err("render cancelled".into()); }
+        let result = self.render(edits)?;
+        if cancelled() { return Err("render cancelled".into()); }
+        Ok(result)
+    }
     /// Optional direct, validated target-profile render for full-resolution
     /// output only. None preserves the normal sRGB working-space contract.
     /// The caller must not apply the target transform a second time.
@@ -98,6 +105,12 @@ pub trait Provider: Send + Sync + std::panic::RefUnwindSafe {
     /// A provider must return false for an unsupported format or adjustment;
     /// a failure preparing/rendering supported data is an error, not a fallback.
     fn supports(&self, path: &Path, edits: &Edits) -> bool;
+    fn supports_automatic(&self, path: &Path, edits: &Edits) -> bool {
+        self.supports(path, edits)
+    }
+    fn capabilities(&self, _: &Path, _: crate::native_capabilities::Selection, _: &dyn Fn()->bool) -> Result<crate::native_capabilities::Capabilities> {
+        Err("provider does not implement the optional capability protocol".into())
+    }
     fn prepare(&self, path: &Path, quality: Quality) -> Result<Box<dyn Prepared>>;
     fn prepare_automatic(&self, path: &Path, quality: Quality) -> Result<Box<dyn Prepared>> { self.prepare(path,quality) }
 }
@@ -579,16 +592,23 @@ impl Registry {
     pub fn alternate_id(&self) -> Option<&'static str> {
         self.alternate.as_ref().map(|p| p.id())
     }
+    pub fn native_capabilities(&self, path: &Path, selected: crate::native_capabilities::Selection, cancelled: &dyn Fn()->bool) -> Result<crate::native_capabilities::Capabilities> {
+        self.alternate.as_ref().ok_or("no alternate provider")?.capabilities(path,selected,cancelled)
+    }
     pub fn select(&self, mode: Mode, p: &Path, e: &Edits) -> Result<Selection<'_>> {
         e.validate()?;
         let mut fallback = None;
-        if matches!(mode, Mode::Auto | Mode::AlternateRequired) {
+        let effective=e.effective();
+        let sensor_domain=effective.raw_denoise>0||effective.ai_denoise>0||effective.camera_fit.is_some();
+        // This is an explicit independent operation, not an external worker
+        // failure. Native recipe approximations still retain their own notice.
+        if matches!(mode,Mode::Auto|Mode::AlternateRequired)&&!(mode==Mode::Auto&&sensor_domain) {
             match &self.alternate {
                 Some(alt)
                     if (mode == Mode::AlternateRequired || alt.automatic())
                         && e.effective().raw_denoise == 0
                         && e.effective().ai_denoise == 0
-                        && alt.supports(p, e) =>
+                        && (if mode == Mode::Auto { alt.supports_automatic(p, e) } else { alt.supports(p, e) }) =>
                 {
                     return Ok(Selection {
                         source: Source {
@@ -894,6 +914,18 @@ mod tests {
             r.select(Mode::Independent, Path::new("test.jpg"), &e)
                 .is_err()
         );
+    }
+    #[test]
+    fn explicit_sensor_operation_in_auto_is_not_an_engine_failure(){
+        let registry=Registry::with_alternate(Arc::new(TestAlternate{supported:true,broken:false})).unwrap();
+        let path=Path::new("test.NEF");
+        let ai=Edits{ai_denoise:50,ai_model:1,..Default::default()};
+        let source=registry.select(Mode::Auto,path,&ai).unwrap().source;
+        assert_eq!(source.provider,"Greycard AI");
+        assert!(source.fallback.is_none());
+        assert!(registry.select(Mode::AlternateRequired,path,&ai).is_err());
+        let native=Edits{native_picture:3,..ai};
+        assert!(registry.select(Mode::Auto,path,&native).unwrap().source.fallback.unwrap().contains("approximated"));
     }
     #[test]
     fn alternate_is_selected_but_failure_is_not_hidden() {

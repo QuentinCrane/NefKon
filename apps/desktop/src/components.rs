@@ -291,13 +291,13 @@ impl Module {
     pub fn terms(self) -> &'static str {
         match self {
             Self::Picture => {
-                "色彩风格 优化校准 picture control profile raw 风格 快速锐化 中等锐化 纹理 清晰度 对比度 高光 阴影 白电平 黑电平 白色色阶 黑色色阶 曲线"
+                "色彩风格 原厂优化校准 原厂处理系统 原厂 优化校准 处理系统 相机兼容 灵活颜色 灵活色调 颜色混合器 颜色分级 八色混合 三向分级 picture control profile raw flexible color mixer grading 风格 快速锐化 中等锐化 纹理 清晰度 对比度 高光 阴影 白电平 黑电平 白色色阶 黑色色阶 曲线"
             }
-            Self::WhiteBalance => "白平衡 wb white balance 色温 冷暖 色调 绿 品红 灰点 kelvin",
+            Self::WhiteBalance => "原厂白平衡 原厂色温 原厂色调 原厂 白平衡 wb white balance 色温 冷暖 色调 绿 品红 灰点 kelvin",
             Self::Exposure => "曝光 曝光度 曝光补偿 ev exposure",
-            Self::Dynamic => "动态 d-lighting 动态范围 高光 阴影",
+            Self::Dynamic => "原厂动态 原厂 动态 d-lighting adl 动态范围 高光 阴影",
             Self::Color => "亮度 色彩 高光 阴影 对比度 饱和度 color",
-            Self::Dehaze => "去雾 去朦胧 dehaze",
+            Self::Dehaze => "原厂去雾 原厂 去雾 去朦胧 dehaze",
             Self::Curve => "曲线 rgb 分通道 色阶 调色 tone curve",
             Self::Lch => "色相 色度 色明度 颜色增强 鲜艳度 lch",
             Self::PortraitNotice => "皮肤 人像 柔化 印象",

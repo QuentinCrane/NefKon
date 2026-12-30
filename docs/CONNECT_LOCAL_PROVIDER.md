@@ -55,3 +55,43 @@ configuration or private local installer manifest exists. Fingerprints are
 rechecked on startup; when the adapter or runtime changes, revalidate it.
 Automatic mode can fall back visibly to Rust if a selected photo/setting is
 unsupported; strict mode rejects rather than silently changing engines.
+
+### Optional native readback (capability protocol v1)
+
+An adapter may also implement:
+```
+--nefkon-probe-v1 RAW OUTPUT OPTIONS
+```
+RAW is an isolated copy. OPTIONS contains only the selected process, white
+balance and Picture Control mode (not individual slider overrides). OUTPUT
+is a newly created UTF-8 TOML file (max 16 KiB, schema=1) describing only
+actually available controls and current readbacks. The public
+`native_capabilities::Capabilities` struct defines the format:
+`color_process`, `wb_kelvin`, `wb_ranges` ([mode ID, min/max/default K]),
+`picture_modes` (stable host IDs), `tint` and `pc_*` ([current, min, max, step]),
+optional Flexible Color baseline arrays, `adl_available`, `nr_available`,
+`dehaze`, `portrait` and `grain`. Omit unsupported or unknown readbacks.
+Absence disables fresh optional activation; do not insert fabricated zeros.
+The host performs a separate cancellable probe and keys its bounded cache
+by file identity and selected processing mode. The older render-only
+protocol still works; it cannot provide new readback-dependent controls.
+
+Automatic mode supports native RGB16 base development followed by explicitly
+independent sRGB raster adjustments (curves, tonal effects, crops and other
+post-process tools). A native-only full export can render directly to the
+target ICC; hybrid output uses a single target conversion after raster
+adjustments. Sensor-domain independent RAW/AI denoise or explicit independent
+camera calibration still uses Rust. The effective provider is shown; strict
+alternate mode rejects independent raster or sensor edits rather than
+silently mixing engines.
+
+### Public package readiness
+
+Both edition executables are SDK-free; the private local edition additionally
+references an already authorized local adapter/runtime via a local manifest.
+Never share that private manifest or package. The public package is a release
+candidate pending the application's own license choice and final review of
+third-party code and model licenses. LGPL-2.1 rawler notices and corresponding
+source/relinking instructions are separate from Nikon SDK terms. The embedded
+epaint font assets carry their own license texts (Hack, Noto Emoji, Ubuntu
+Light, and emoji-icon-font); the installer notice file includes all four.

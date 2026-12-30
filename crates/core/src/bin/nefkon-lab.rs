@@ -370,6 +370,86 @@ fn main() -> Result<()> {
             }
         }
         #[cfg(windows)]
+        (Some("provider-capability-test"),4)=>{
+            use nefkon_core::{local_provider as lp,native_capabilities::Selection};
+            let lp::State::Ready(p)=lp::load(None,Some(Path::new(&args[1])))else{return Err("provider is not valid".into());};
+            let engines=Registry::with_external_path(&p.adapter)?;
+            let raw=Path::new(&args[2]);
+            let output=Path::new(&args[3]);
+            let base=Edits::default();
+            let started=std::time::Instant::now();
+            let caps=engines.native_capabilities(raw,Selection::from_edits(&base),&||false)?;
+            println!("capability-ms={:.3}",started.elapsed().as_secs_f64()*1000.);
+            std::fs::write(output,toml::to_string_pretty(&caps)?)?;
+            let sel=engines.select(Mode::AlternateRequired,raw,&base)?;
+            let prep=sel.prepare(raw,Quality::Preview(1024))?;
+            let reference=prep.render(&base)?;
+            if let Some([v,_,_,_])=caps.pc_contrast{
+                let selected=Edits{native_pc_contrast:Some(v),..base};
+                assert_eq!(reference,prep.render(&selected)?);
+                println!("contrast-current={v} activation=pixel-identical");
+            }
+            if let Some([v,_,_,_])=caps.pc_saturation{
+                let selected=Edits{native_pc_saturation:Some(v),..base};
+                assert_eq!(reference,prep.render(&selected)?);
+                println!("saturation-current={v} activation=pixel-identical");
+            }
+            if let Some([v,_,_,_])=caps.pc_sharpness{
+                let selected=Edits{native_pc_sharpness:Some(v),..base};
+                assert_eq!(reference,prep.render(&selected)?);
+                println!("sharpness-current={v} activation=pixel-identical");
+            }
+            println!("NATIVE_CAPABILITY_TEST_PASS");
+        }
+        #[cfg(windows)]
+        (Some("provider-hybrid-test"),5)=>{
+            use nefkon_core::local_provider as lp;
+            use std::time::{Instant,Duration};
+            let lp::State::Ready(p)=lp::load(None,Some(Path::new(&args[1])))else{return Err("provider is not valid".into());};
+            let engines=Registry::with_external_path(&p.adapter)?;
+            let raw=Path::new(&args[2]);
+            let target=nefkon_core::color::Target::open(Path::new(&args[3]))?;
+            let output=Path::new(&args[4]);
+            let base=Edits{ev:0.5,native_picture:1,..Default::default()};
+            let mixed=Edits{contrast:0.12, saturation:0.15, turns:1, crop:[0.1,0.1,0.05,0.05],..base};
+            let post=Edits{contrast:mixed.contrast,saturation:mixed.saturation,turns:mixed.turns,crop:mixed.crop,..Default::default()};
+            assert!(engines.select(Mode::AlternateRequired,raw,&mixed).is_err());
+            let sel=engines.select(Mode::Auto,raw,&base)?;
+            let prepared=sel.prepare(raw,Quality::Preview(2048))?;
+            let started=Instant::now();
+            let native=prepared.render(&base)?;
+            println!("cold-native-preview-ms={:.3}",started.elapsed().as_secs_f64()*1000.);
+            let started=Instant::now();
+            let hybrid=prepared.render(&mixed)?;
+            println!("warm-hybrid-preview-ms={:.3}",started.elapsed().as_secs_f64()*1000.);
+            assert_eq!(prepared.actual_source().unwrap().provider,"local RGB16 + Rust raster");
+            let expected=nefkon_core::render::adjust_rgb(image::DynamicImage::ImageRgb16(native.clone()),&post)?.into_rgb16();
+            assert_eq!(hybrid,expected);
+            let started=Instant::now();
+            let warm=prepared.render(&base)?;
+            println!("warm-native-preview-ms={:.3}",started.elapsed().as_secs_f64()*1000.);
+            assert_eq!(warm,native);
+            let different=Edits{ev:1.2,..base};
+            let now=Instant::now();
+            assert!(prepared.render_controlled(&different,&||now.elapsed()>Duration::from_millis(150)).is_err());
+            println!("cancelled-preview-ms={:.3}",now.elapsed().as_secs_f64()*1000.);
+            assert!(prepared.actual_source().is_none());
+            let started=Instant::now();
+            let actual=prepared.render(&different)?;
+            println!("changed-native-preview-ms={:.3}",started.elapsed().as_secs_f64()*1000.);
+            assert_ne!(actual,native);
+            let full=sel.prepare(raw,Quality::Full)?;
+            let native_full=full.render(&base)?;
+            let mut expected=nefkon_core::render::adjust_rgb(image::DynamicImage::ImageRgb16(native_full),&post)?.into_rgb16();
+            target.convert(&mut expected)?;
+            let hybrid_full=full.render_target(&mixed,&target)?.ok_or("missing hybrid target")?;
+            assert_eq!(hybrid_full,expected);
+            println!("full-hybrid-pixel-exact={}x{}",hybrid_full.width(),hybrid_full.height());
+            nefkon_core::output::export(output,hybrid_full,Some(target.icc().to_vec()))?;
+            assert_eq!(engines.select(Mode::Auto,raw,&Edits{raw_denoise:20,..base})?.source.provider,"rust");
+            println!("HYBRID_TEST_PASS");
+        }
+        #[cfg(windows)]
         (Some("provider-render"),5)=>{
             use nefkon_core::local_provider as lp;
             let lp::State::Ready(p)=lp::load(None,Some(Path::new(&args[1])))else{return Err("provider is not valid".into());};
