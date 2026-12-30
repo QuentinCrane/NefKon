@@ -197,6 +197,7 @@ impl Workspace {
             .collapsible(false)
             .default_width(515.).vscroll(true)
             .show(ctx, |ui| {
+                crate::motion::popup_entry(ui);
                 ui.strong(name(&review.photo));
                 ui.label("表格勾选项只导入独立配方。双向同步需单独确认。");
                 match &review.packet {
@@ -568,11 +569,18 @@ impl Workspace {
         }
     }
     fn sync_dialogs(&mut self, ctx: &Context) {
-        if self.sync.choosing {
-            let mut open = true;
+        if crate::motion::window_retained(
+            ctx,
+            egui::Id::new("sync-mode-dialog"),
+            self.sync.choosing,
+        ) {
+            let mut open = self.sync.choosing;
+            let interactive = open;
             let mut choice = None;
             let mut cancel = false;
             egui::Window::new("选择保存方式").open(&mut open).collapsible(false).default_width(460.).show(ctx,|ui|{
+                if !interactive {ui.disable();}
+                crate::motion::popup_entry(ui);
                 ui.label("手动保存与自动保存都会更新独立配方。两种方式均不写原片。");
                 if let Some(preview)=&self.sync.preview{ui.label(preview);}
                 ui.separator();
@@ -607,6 +615,7 @@ impl Workspace {
                 .collapsible(false)
                 .default_width(415.)
                 .show(ctx, |ui| {
+                    crate::motion::popup_entry(ui);
                     ui.label(&message);
                     ui.weak("核对前请保留两边的记录。可通过「编辑 → 核对尼康旁文件」手动处理。");
                     close = ui.button("知道了").clicked();

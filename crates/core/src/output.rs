@@ -119,6 +119,7 @@ fn publish(path: &Path, write: impl FnOnce(&mut std::fs::File) -> Result<()>) ->
 struct Meter<'a, W> {
     inner: W,
     bytes: u64,
+    reported: u64,
     report: &'a dyn Fn(Progress),
 }
 
@@ -128,7 +129,7 @@ impl<W: Write> Write for Meter<'_, W> {
         let old = self.bytes;
         self.bytes += n as u64;
         if self.bytes / 65536 != old / 65536 {
-            (self.report)(Progress::Encoded(self.bytes));
+            self.report_progress();
         }
         Ok(n)
     }
@@ -137,10 +138,68 @@ impl<W: Write> Write for Meter<'_, W> {
     }
 }
 
+impl<W> Meter<'_, W> {
+    fn report_progress(&mut self) {
+        if self.bytes > self.reported {
+            self.reported = self.bytes;
+            (self.report)(Progress::Encoded(self.bytes));
+        }
+    }
+}
+
 impl<W: Seek> Seek for Meter<'_, W> {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
         self.inner.seek(pos)
     }
+}
+
+pub fn encode_to(
+    sink: impl Write + Seek,
+    ext: &str,
+    rgb: Rgb16,
+    profile: Option<Vec<u8>>,
+    opts: Options,
+    metadata: Option<&Photo>,
+    xmp_values: Option<&[String]>,
+) -> Result<()> {
+    let ext = ext.to_ascii_lowercase();
+    if !matches!(ext.as_str(), "tiff" | "tif" | "jpg" | "jpeg") {
+        return Err("use .tif or .jpg".into());
+    }
+    if !(1..=100).contains(&opts.jpeg_quality) {
+        return Err("JPEG quality must be 1..100".into());
+    }
+    let packet = if let Some(values) = xmp_values {
+        // Some means the caller supplied metadata; a mismatched field schema
+        // must fail before writing, never silently produce a metadata-less file.
+        if values.len() != crate::xmp::FIELDS.len() {
+            return Err("XMP field count mismatch".into());
+        }
+        if values.iter().any(|v| !v.is_empty()) {
+            let body = crate::xmp::Packet::empty().render(values)?;
+            let raw = format!(
+                "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n{body}\n<?xpacket end=\"w\"?>"
+            )
+            .into_bytes();
+            if matches!(ext.as_str(), "jpg" | "jpeg") && raw.len() + 31 > u16::MAX as usize {
+                return Err("XMP 超过单个 JPEG APP1 容量，请精简文字或改用 TIFF".into());
+            }
+            Some(raw)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    encode(
+        sink,
+        &ext,
+        rgb,
+        profile,
+        opts,
+        (metadata, packet.as_deref()),
+        &|_| {},
+    )
 }
 
 fn encode(
@@ -158,6 +217,7 @@ fn encode(
             let mut file = BufWriter::new(Meter {
                 inner: target,
                 bytes: 0,
+                reported: 0,
                 report,
             });
             let mut enc = JpegEncoder::new_with_quality(&mut file, opts.jpeg_quality);
@@ -169,6 +229,7 @@ fn encode(
             }
             enc.encode_image(&img)?;
             file.flush()?;
+            file.get_mut().report_progress();
             Ok(())
         };
         let mut file = sink;
@@ -185,13 +246,22 @@ fn encode(
         let mut file = BufWriter::new(Meter {
             inner: sink,
             bytes: 0,
+            reported: 0,
             report,
         });
-        let mut enc = TiffEncoder::new(&mut file)?.with_compression(if opts.lzw {
-            Compression::Lzw
-        } else {
-            Compression::Uncompressed
-        });
+        let mut enc = TiffEncoder::new(&mut file)?
+            .with_compression(if opts.lzw {
+                Compression::Lzw
+            } else {
+                Compression::Uncompressed
+            })
+            .with_predictor(if opts.lzw {
+                // Integer horizontal prediction is lossless and makes photographic
+                // gradients much more compressible with LZW (TIFF tag 317 == 2).
+                tiff::encoder::Predictor::Horizontal
+            } else {
+                tiff::encoder::Predictor::None
+            });
         let exif = metadata
             .map(|meta| exif_directory(&mut enc, meta, rgb.width(), rgb.height()))
             .transpose()?;
@@ -225,6 +295,7 @@ fn encode(
             page.write_data(rgb.as_raw())?;
         }
         file.flush()?;
+        file.get_mut().report_progress();
         report(Progress::Saving);
     }
     Ok(())
@@ -715,5 +786,100 @@ mod tests {
         // Temp file must already be cleaned up even while the error value is still held.
         assert_eq!(std::fs::read_dir(out_dir.path()).unwrap().count(), 0);
         drop(err);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn audit_tiff_predictor_is_lossless_for_eight_and_sixteen_bits() {
+    let rgb = Rgb16::from_fn(513, 257, |x, y| {
+        image::Rgb([
+            (x * 67 + y * 31) as u16,
+            (x * 79 + y * 47) as u16,
+            (x * 17 + y * 173) as u16,
+        ])
+    });
+    for tiff8 in [false, true] {
+        let mut encoded = Cursor::new(Vec::new());
+        encode(
+            &mut encoded,
+            "tif",
+            rgb.clone(),
+            None,
+            Options {
+                tiff8,
+                lzw: true,
+                ..Default::default()
+            },
+            (None, None),
+            &|_| {},
+        )
+        .unwrap();
+        let mut tag = tiff::decoder::Decoder::new(Cursor::new(encoded.get_ref())).unwrap();
+        assert_eq!(tag.get_tag_unsigned::<u16>(Tag::Predictor).unwrap(), 2);
+        let decoded =
+            image::load_from_memory_with_format(encoded.get_ref(), image::ImageFormat::Tiff)
+                .unwrap();
+        let mut legacy = Cursor::new(Vec::new());
+        let mut enc = TiffEncoder::new(&mut legacy)
+            .unwrap()
+            .with_compression(Compression::Lzw);
+        if tiff8 {
+            let expected = DynamicImage::ImageRgb16(rgb.clone()).into_rgb8();
+            assert_eq!(decoded.into_rgb8(), expected);
+            enc.write_image::<tiff::encoder::colortype::RGB8>(513, 257, expected.as_raw())
+                .unwrap();
+        } else {
+            assert_eq!(decoded.into_rgb16(), rgb);
+            enc.write_image::<RGB16>(513, 257, rgb.as_raw()).unwrap();
+        }
+        assert!(encoded.get_ref().len() < legacy.get_ref().len());
+        println!(
+            "TIFF {}-bit gradient: old={} bytes predictor={} bytes",
+            if tiff8 { 8 } else { 16 },
+            legacy.get_ref().len(),
+            encoded.get_ref().len()
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn malformed_explicit_xmp_field_list_fails_before_stream_write() {
+    let rgb = Rgb16::from_pixel(2, 2, image::Rgb([1234, 2345, 3456]));
+    for ext in ["jpg", "tif"] {
+        for fields in [
+            Vec::new(),
+            vec![String::from("metadata")],
+            vec![String::new(); crate::xmp::FIELDS.len() + 1],
+        ] {
+            let mut sink = Cursor::new(Vec::new());
+            assert!(
+                encode_to(
+                    &mut sink,
+                    ext,
+                    rgb.clone(),
+                    None,
+                    Options::default(),
+                    None,
+                    Some(&fields)
+                )
+                .is_err()
+            );
+            assert!(sink.get_ref().is_empty());
+        }
+        let mut sink = Cursor::new(Vec::new());
+        let blank = vec![String::new(); crate::xmp::FIELDS.len()];
+        encode_to(
+            &mut sink,
+            ext,
+            rgb.clone(),
+            None,
+            Options::default(),
+            None,
+            Some(&blank),
+        )
+        .unwrap();
+        assert!(!sink.get_ref().is_empty());
     }
 }

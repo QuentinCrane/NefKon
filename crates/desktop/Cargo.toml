@@ -6,6 +6,11 @@ edition.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_Storage_Xps", "Win32_Media_Multimedia", "Win32_UI_Controls_Dialogs"] }
 
+windows = { version = "0.61.3", features = ["Win32_Graphics_Imaging", "Win32_System_Com"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+image.workspace = true
+
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"
 

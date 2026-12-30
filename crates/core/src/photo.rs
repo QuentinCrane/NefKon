@@ -576,13 +576,9 @@ fn parse_head_complete(b: &[u8]) -> bool {
     true
 }
 
-pub fn read(path: &Path) -> Result<Photo> {
-    let file = File::open(path)?;
+pub fn read_file(file: File, is_tiff: bool) -> Result<Photo> {
     let file_bytes = file.metadata().ok().map(|meta| meta.len());
-    let mut p = if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("tiff") || e.eq_ignore_ascii_case("tif"))
-    {
+    let mut p = if is_tiff {
         read_tiff(file)?
     } else {
         // EXIF + Nikon MakerNote sit inside the first 128 KiB on almost every NEF/JPEG.
@@ -598,6 +594,14 @@ pub fn read(path: &Path) -> Result<Photo> {
     };
     p.file_bytes = file_bytes;
     Ok(p)
+}
+
+pub fn read(path: &Path) -> Result<Photo> {
+    let file = File::open(path)?;
+    let is_tiff = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("tiff") || e.eq_ignore_ascii_case("tif"));
+    read_file(file, is_tiff)
 }
 /// Read TIFF tag 700 from a small, complete root IFD. Only a well-formed
 /// directory with no such entry counts as proof that XMP was absent.

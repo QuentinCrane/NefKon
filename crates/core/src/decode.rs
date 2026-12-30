@@ -129,6 +129,22 @@ pub fn small_raw_thumbnail_from(input: impl std::io::Read + std::io::Seek) -> Re
     Ok(img)
 }
 
+// EXIF is a 1..=8 enum. A malformed Long tag such as 258 must not wrap
+// to valid orientation 2 just because the image API accepts a u8.
+fn embedded_orientation(value: u32) -> Option<image::metadata::Orientation> {
+    image::metadata::Orientation::from_exif(u8::try_from(value).ok()?)
+}
+
+#[test]
+fn embedded_orientation_never_truncates_invalid_long_tags() {
+    for value in 1..=8 {
+        assert!(embedded_orientation(value).is_some());
+    }
+    for value in [0, 9, 255, 256, 257, 258, 264, u32::MAX] {
+        assert!(embedded_orientation(value).is_none());
+    }
+}
+
 /// Select the small or large embedded JPEG without reading the sensor strip.
 pub fn embedded_preview(
     mut input: impl std::io::Read + std::io::Seek,
@@ -143,7 +159,7 @@ pub fn embedded_preview(
         .root_ifd()
         .get_entry(TiffCommonTag::Orientation)
         .and_then(|v| v.get_u32(0).ok().flatten())
-        .and_then(|v| image::metadata::Orientation::from_exif(v as u8));
+        .and_then(embedded_orientation);
     let mut streams = tiff
         .find_ifds_with_filter(|i| i.get_new_sub_file_type() == Some(1))
         .into_iter()
@@ -246,6 +262,12 @@ pub fn raster(path: &Path, unchanged_target: Option<&[u8]>) -> Result<(DynamicIm
         None
     };
     let mut decoder = ImageReader::with_format(file, format).into_decoder()?;
+    // Unlike ImageReader::decode, DynamicImage::from_decoder does not reserve
+    // its output allocation against image's default memory budget. Do the
+    // same reservation explicitly before reading any full-frame pixel buffer.
+    let mut limits = image::Limits::default();
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
     let orientation = decoder.orientation()?;
     let embedded = tiff.unwrap_or_else(|| decoder.icc_profile().map_err(Into::into));
     let mut image = DynamicImage::from_decoder(decoder)?;
@@ -425,4 +447,56 @@ pub fn embedded_jpeg(path: &Path) -> Option<(Vec<u8>, image::metadata::Orientati
     let mut bytes = vec![0; len as usize];
     input.read_exact(&mut bytes).ok()?;
     Some((bytes, orientation))
+}
+
+#[cfg(test)]
+#[test]
+fn raster_rejects_oversized_header_before_allocating_output() -> Result<()> {
+    use image::ImageEncoder;
+    let dir = tempfile::tempdir()?;
+    let normal = dir.path().join("normal.png");
+    let malformed = dir.path().join("oversized.png");
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut bytes).write_image(
+        &[13, 42, 199],
+        1,
+        1,
+        image::ExtendedColorType::Rgb8,
+    )?;
+    std::fs::write(&normal, &bytes)?;
+    let (ordinary, _) = raster(&normal, None)?;
+    assert_eq!(ordinary.to_rgb8().as_raw(), &[13, 42, 199]);
+    assert_eq!(&bytes[12..16], b"IHDR");
+    bytes[16..20].copy_from_slice(&20000u32.to_be_bytes());
+    bytes[20..24].copy_from_slice(&20000u32.to_be_bytes());
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = u32::MAX;
+        for b in bytes {
+            crc ^= u32::from(*b);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ if crc & 1 != 0 { 0xedb88320 } else { 0 };
+            }
+        }
+        !crc
+    }
+    let crc = crc32(&bytes[12..29]);
+    bytes[29..33].copy_from_slice(&crc.to_be_bytes());
+    std::fs::write(&malformed, &bytes)?;
+    // 20,000x20,000 RGB8 would allocate 1.2 GB; default reader budget is 512 MiB.
+    // Read metadata-only here as an extra assurance the encoded header is valid.
+    let decoder = ImageReader::open(&malformed)?
+        .with_guessed_format()?
+        .into_decoder()?;
+    assert_eq!(decoder.dimensions(), (20000, 20000));
+    assert_eq!(decoder.total_bytes(), 1_200_000_000);
+    let error =
+        raster(&malformed, None).expect_err("oversized raster must be rejected before allocation");
+    assert!(
+        matches!(
+            error.downcast_ref::<image::ImageError>(),
+            Some(image::ImageError::Limits(_))
+        ),
+        "{error}"
+    );
+    Ok(())
 }

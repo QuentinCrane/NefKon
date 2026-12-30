@@ -9,6 +9,7 @@ struct Panel {
     open: bool,
     placement: Option<[i32; 4]>,
     rendered: bool,
+    waiting_since: Option<std::time::Instant>,
     check: Option<([i32; 4], std::time::Instant, u8)>,
 }
 impl Panel {
@@ -37,9 +38,17 @@ impl Panel {
             return true;
         };
         let Some(actual) = native::rect(title(role)).filter(|_| self.rendered) else {
+            let start = *self.waiting_since.get_or_insert(now);
+            if now.duration_since(start) >= Duration::from_secs(5) {
+                self.waiting_since = None;
+                self.placement = None;
+                self.check = None;
+                return false;
+            }
             ctx.request_repaint_after(Duration::from_millis(80));
             return true;
         };
+        self.waiting_since = None;
         self.placement = None;
         self.check = None;
         if actual.iter().zip(target).all(|(a, b)| a.abs_diff(b) <= 4) {
@@ -238,15 +247,57 @@ fn arrange(screens: &[Screen], root: [i32; 4], roles: &[Role]) -> Vec<(Role, [i3
 }
 
 fn target_rect(role: Role, screen: Screen) -> [i32; 4] {
+    #[cfg(target_os = "windows")]
+    let scale = native::screen_dpi_scale(screen.work);
+    // AppKit work area is already in points.
+    #[cfg(not(target_os = "windows"))]
+    let scale = 1.;
+    target_rect_scaled(role, screen, scale)
+}
+fn target_rect_scaled(role: Role, screen: Screen, scale: f32) -> [i32; 4] {
     let [x, y, w, h] = screen.work;
-    // Leave room around the window instead of automatically taking over a monitor.
-    let rw = if role == Role::Inspector {
-        w.min(650)
+    let scale = if scale.is_finite() {
+        scale.clamp(0.5, 8.)
     } else {
-        (w - 48).clamp(350, 1100)
+        1.
     };
-    let rh = (h - 64).clamp(250, 850);
+    let px = |points: f32| (points * scale).round() as i32;
+    // Keep the same readable point-size on mixed-DPI monitors, bounded by
+    // the target monitor work area in native pixels. Never double scale the
+    // physical coordinates we persist or pass to SetWindowPos.
+    let rw = if role == Role::Inspector {
+        w.min(px(650.))
+    } else {
+        (w - px(48.)).clamp(px(350.), px(1100.))
+    };
+    let rh = (h - px(64.)).clamp(px(250.), px(850.));
     clamp_to([x + (w - rw) / 2, y + (h - rh) / 2, rw, rh], screen)
+}
+#[cfg(test)]
+#[test]
+fn mixed_dpi_satellites_keep_equivalent_logical_width_and_fit() {
+    let normal = Screen {
+        work: [0, 0, 1920, 1040],
+        primary: true,
+    };
+    let high = Screen {
+        work: [-2560, -1440, 2560, 1440],
+        primary: false,
+    };
+    let a = target_rect_scaled(Role::Inspector, normal, 1.);
+    let b = target_rect_scaled(Role::Inspector, high, 1.5);
+    assert_eq!(a[2], 650);
+    assert_eq!(b[2], 975);
+    assert!(b[0] >= high.work[0] && b[1] >= high.work[1]);
+    assert!(
+        b[0] + b[2] <= high.work[0] + high.work[2] && b[1] + b[3] <= high.work[1] + high.work[3]
+    );
+    let small = Screen {
+        work: [0, 0, 800, 600],
+        primary: false,
+    };
+    let c = target_rect_scaled(Role::Browser, small, 2.);
+    assert!(c[2] <= 800 && c[3] <= 600);
 }
 impl Workspace {
     pub(super) fn desktop_menu(&mut self, ui: &mut Ui) {
@@ -446,7 +497,9 @@ impl Workspace {
                     panel.placement = safe_position(rect, &self.monitors.screens);
                 }
             }
-            if let Some(root) = native::rect("NefKon   /   影像工作区")
+            if !self.full_frame
+                && native::window_can_recover("NefKon   /   影像工作区")
+                && let Some(root) = native::rect("NefKon   /   影像工作区")
                 && needs_recovery(root, &self.monitors.screens)
                 && let Some(target) = safe_position(root, &self.monitors.screens)
             {
@@ -534,10 +587,11 @@ impl Workspace {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
         }
+        // Detect display changes even when no satellite panel is open.
+        self.refresh_screens();
         if !ROLES.into_iter().any(|r| self.monitors.open(r)) {
             return;
         }
-        self.refresh_screens();
         ctx.request_repaint_after(std::time::Duration::from_secs(2));
         for role in ROLES {
             if !self.monitors.open(role) {

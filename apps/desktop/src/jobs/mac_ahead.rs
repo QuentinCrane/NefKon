@@ -37,6 +37,8 @@ impl Slot {
             || r.embedded
             || pending.plan.path != r.path
             || Some(pending.stamp) != stamp
+            || pending.plan.edit.effective().raw_denoise != r.edit.effective().raw_denoise
+            || r.edit.effective().ai_denoise > 0
         {
             return None;
         }
@@ -64,11 +66,36 @@ impl Slot {
     }
 }
 
+fn eligible_local_source(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        if metadata.st_flags() & 0x4000_0000 != 0 {
+            return false;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Reparse, offline, recall-on-open/recall-on-data-access cloud placeholders.
+        if metadata.file_attributes() & (0x400 | 0x1000 | 0x4_0000 | 0x40_0000) != 0 {
+            return false;
+        }
+    }
+    true
+}
 pub(super) fn start(engines: Registry) -> (Sender<Option<Plan>>, Slot) {
     let (send, rx) = mpsc::channel::<Option<Plan>>();
     let slot = Slot::default();
     let worker = slot.clone();
     thread::spawn(move || {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         nefkon_apple::utility_worker();
         while let Ok(first) = rx.recv() {
             let next = rx.try_iter().last().unwrap_or(first);
@@ -77,11 +104,7 @@ pub(super) fn start(engines: Registry) -> (Sender<Option<Plan>>, Slot) {
             let path = plan.path.clone();
             // Skip symlinks, devices, pipes and offline placeholders. Only a
             // deliberate selection should cause an iCloud download.
-            use std::os::macos::fs::MetadataExt;
-            const SF_DATALESS: u32 = 0x40000000;
-            if !std::fs::symlink_metadata(&path)
-                .is_ok_and(|m| m.is_file() && m.st_flags() & SF_DATALESS == 0)
-            {
+            if plan.edit.effective().ai_denoise > 0 || !eligible_local_source(&path) {
                 continue;
             }
             let Some(stamp) = FileStamp::read(&path) else {

@@ -222,7 +222,10 @@ impl Batch {
             }
         }
         let cancel = egui::Modal::new(egui::Id::new("batch-move"))
-            .show(ctx, |ui| self.controls(ctx, ui))
+            .show(ctx, |ui| {
+                crate::motion::popup_entry(ui);
+                self.controls(ctx, ui)
+            })
             .inner;
         cancel.then(|| (String::new(), vec![]))
     }

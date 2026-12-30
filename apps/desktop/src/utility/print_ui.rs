@@ -363,6 +363,7 @@ impl Utility {
         let width = (rect.width() - 48.).clamp(320., 772.);
         let height = (rect.height() - 220.).clamp(180., 420.);
         egui::Window::new("页面设置与打印预览").open(&mut open).collapsible(false).resizable(false).default_width(width).show(ctx,|ui|{
+                crate::motion::popup_entry(ui);
             ui.set_width(width);
             ui.horizontal_wrapped(|ui|{
                 ui.selectable_value(&mut f.scope,Scope::Current,"当前照片");

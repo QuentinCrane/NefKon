@@ -326,11 +326,11 @@ mod tests {
         let after_flat = noisy[(10, 16)][0].abs_diff(noisy[(11, 16)][0]);
         // Flat-area jitter drops sharply while the high-contrast edge stays crisp.
         assert!(
-            after_flat * 3 < before_flat,
+            u32::from(after_flat) * 3 < u32::from(before_flat),
             "flat noise not reduced: {before_flat} -> {after_flat}"
         );
         assert!(
-            after_step > before_step * 9 / 10,
+            u32::from(after_step) > u32::from(before_step) * 9 / 10,
             "edge blurred excessively: {before_step} -> {after_step}"
         );
     }
@@ -397,7 +397,7 @@ mod tests {
             "shadow adaptation should suppress deep-shadow chroma more strongly than midtones: shadow={after_shadow:.1} mid={after_mid:.1}"
         );
         assert!(
-            after_edge > before_edge * 85 / 100,
+            u32::from(after_edge) > u32::from(before_edge) * 85 / 100,
             "shadow edge contrast blurred: {before_edge} -> {after_edge}"
         );
     }
@@ -425,11 +425,11 @@ mod tests {
         let after_zipper = img[(32, 16)][0].abs_diff(img[(32, 16)][2]);
         let after_step = img[(33, 16)][1].abs_diff(img[(31, 16)][1]);
         assert!(
-            after_zipper * 3 < before_zipper,
+            u32::from(after_zipper) * 3 < u32::from(before_zipper),
             "false-color edge zipper not suppressed: {before_zipper} -> {after_zipper}"
         );
         assert!(
-            after_step > before_step * 95 / 100,
+            u32::from(after_step) > u32::from(before_step) * 95 / 100,
             "high-contrast edge blurred: {before_step} -> {after_step}"
         );
     }

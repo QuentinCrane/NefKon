@@ -1,6 +1,8 @@
 //! Reversible photo/independent-record file operations with no-overwrite semantics.
 use crate::{Result, recipe};
 #[cfg(windows)]
+mod case_rename;
+#[cfg(windows)]
 mod cross_volume;
 use std::{
     fs::{self, File, OpenOptions},
@@ -188,7 +190,7 @@ fn copy_to(
         if !parent.canonicalize()?.starts_with(root) {
             return Err("target records redirect outside selected folder".into());
         }
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        let mut file = copy_stage(parent)?;
         if let Some((path, bytes)) = &snapshot
             && *path == t
         {
@@ -200,15 +202,82 @@ fn copy_to(
         file.as_file().sync_all()?;
         staged.push((file, t));
     }
-    for (count, (file, path)) in staged.into_iter().rev().enumerate() {
-        file.persist_noclobber(&path).map_err(|e| {
-            format!(
-                "copy failed at {} after {count} new files (existing copies retained): {e}",
-                path.display()
+    if let Err(error) = publish_copy(staged, |_| Ok(())) {
+        // A version directory is not itself an owned file handle. Do not
+        // remove it by path, because a concurrent writer may have replaced
+        // or populated it. Explicitly report it if recovery may be needed.
+        let version_dir = root
+            .join("NefKon Versions")
+            .join(target.file_name().ok_or("missing name")?);
+        if version_dir.exists() {
+            return Err(format!(
+                "{error}; verify retained version directory {}",
+                version_dir.display()
             )
-        })?;
+            .into());
+        }
+        return Err(error);
     }
     Ok(target)
+}
+
+fn copy_stage(parent: &Path) -> Result<tempfile::NamedTempFile> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Open the exact new staging object with DELETE access; do not share
+        // write access. The same handle follows its atomic publication and
+        // can safely retire only that output on a later failure.
+        Ok(tempfile::Builder::new().make_in(parent, |p| {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .access_mode(0x8000_0000 | 0x4000_0000 | 0x0001_0000)
+                .share_mode(1 | 4)
+                .create_new(true)
+                .open(p)
+        })?)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(tempfile::NamedTempFile::new_in(parent)?)
+    }
+}
+
+fn publish_copy(
+    staged: Vec<(tempfile::NamedTempFile, PathBuf)>,
+    mut before_publish: impl FnMut(&Path) -> Result<()>,
+) -> Result<()> {
+    let mut published: Vec<(File, PathBuf)> = Vec::new();
+    for (file, path) in staged.into_iter().rev() {
+        let result = before_publish(&path)
+            .and_then(|()| file.persist_noclobber(&path).map_err(|e| e.error.into()));
+        match result {
+            Ok(handle) => published.push((handle, path)),
+            Err(error) => {
+                let mut recovery = Vec::new();
+                for (handle, created) in published.into_iter().rev() {
+                    #[cfg(windows)]
+                    let removed = nefkon_windows_file_ops::discard_created_file(&handle).is_ok();
+                    #[cfg(not(windows))]
+                    let removed = false;
+                    drop(handle);
+                    // An unknown/unverifiable path is never force-deleted. The
+                    // recovery report identifies all outputs that might remain.
+                    if !removed {
+                        recovery.push(created.display().to_string());
+                    }
+                }
+                return Err(format!(
+                    "copy failed at {}: {error}; retained/recovery paths: {}",
+                    path.display(),
+                    recovery.join("; ")
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
 }
 pub fn rename_photo(source: &Path, new_name: &str) -> Result<PathBuf> {
     validate_leaf(new_name)?;
@@ -235,6 +304,8 @@ pub(crate) fn relocate_checked(
     {
         return Err("rename must retain original extension".into());
     }
+    #[cfg(windows)]
+    let case_only = case_rename::is_case_only(source, &target)?;
     let original = crate::nikon::sidecar_for(source).ok_or("missing sidecar path")?;
     if sidecar.is_none() && original.try_exists()? {
         return Err("需单独确认同步重命名尼康旁文件".into());
@@ -242,6 +313,7 @@ pub(crate) fn relocate_checked(
     // Respect active recipe and XMP writers at both names. Keep their lock
     // files at their original paths, just as the save routines do.
     let mut locks = Vec::new();
+    let mut locked_paths = std::collections::HashSet::new();
     for photo in [source, &target] {
         for record in [recipe::path_for(photo)?, metadata(photo)?] {
             let path = record.with_extension("lock");
@@ -254,6 +326,9 @@ pub(crate) fn relocate_checked(
             if !fs::symlink_metadata(path.parent().ok_or("missing lock folder")?)?.is_dir() {
                 return Err("记录锁目录已重定向".into());
             }
+            if !locked_paths.insert(path.canonicalize()?) {
+                continue;
+            }
             let file = OpenOptions::new().read(true).write(true).open(&path)?;
             file.try_lock()
                 .map_err(|_| "另一窗口正在保存配方或元数据，请稍后重试")?;
@@ -263,19 +338,22 @@ pub(crate) fn relocate_checked(
     if recipe::load(source)?.1.is_some_and(|e| e.protected) {
         return Err("photo has independent protection enabled".into());
     }
+    #[cfg(windows)]
+    let mut pairs = if case_only {
+        case_rename::pairs(source, &target)?
+    } else {
+        files(source, &target)?
+    };
+    #[cfg(not(windows))]
     let mut pairs = files(source, &target)?;
     if let Some(record) = sidecar {
+        let record_dir = original.parent().ok_or("missing NKSC_PARAM")?;
+        let source_root = source.parent().ok_or("missing parent")?.canonicalize()?;
+        let canonical_dir = record_dir.canonicalize()?;
         if !fs::symlink_metadata(&original)?.is_file()
-            || !fs::symlink_metadata(original.parent().ok_or("missing NKSC_PARAM")?)?.is_dir()
-            || original.canonicalize()?.parent()
-                != Some(
-                    source
-                        .parent()
-                        .ok_or("missing parent")?
-                        .canonicalize()?
-                        .join("NKSC_PARAM")
-                        .as_path(),
-                )
+            || !fs::symlink_metadata(record_dir)?.is_dir()
+            || canonical_dir.parent() != Some(source_root.as_path())
+            || original.canonicalize()?.parent() != Some(canonical_dir.as_path())
         {
             return Err("旁文件路径已改变，拒绝重命名".into());
         }
@@ -294,6 +372,11 @@ pub(crate) fn relocate_checked(
     if let Some((old, new, saved)) = transfer {
         saved.verify(source)?;
         pairs.insert(0, (old, new));
+    }
+    #[cfg(windows)]
+    if case_only {
+        case_rename::transfer(&pairs)?;
+        return Ok(target);
     }
     let photo_pairs = &pairs[profile_count..];
     #[cfg(windows)]
@@ -333,12 +416,9 @@ pub(crate) fn relocate_checked(
     }
     if created_versions {
         prepare_record_folder(&root, &versions)?;
-        if source_versions.canonicalize()?
-            != source
-                .parent()
-                .ok_or("missing source")?
-                .canonicalize()?
-                .join("NefKon Versions")
+        let source_root = source.parent().ok_or("missing source")?.canonicalize()?;
+        if !fs::symlink_metadata(&source_versions)?.is_dir()
+            || source_versions.canonicalize()?.parent() != Some(source_root.as_path())
             || !fs::symlink_metadata(&old_versions)?.is_dir()
         {
             return Err("version directory redirected".into());
@@ -350,8 +430,25 @@ pub(crate) fn relocate_checked(
     for (s, t) in pairs.iter().rev() {
         if let Err(e) = fs::hard_link(s, t) {
             #[cfg(windows)]
-            if made.is_empty() && e.kind() == std::io::ErrorKind::CrossesDevices {
-                let result = cross_volume::transfer(&pairs);
+            if link_unavailable(&e) {
+                // Some record/profile paths may have already been linked before
+                // encountering a FAT/exFAT filesystem or volume boundary.
+                for path in made.iter().rev() {
+                    fs::remove_file(path)?;
+                }
+                // Native no-replace moves need no second full-photo copy on
+                // FAT/exFAT, even on a nearly full card. A different mount
+                // root or unknown volume uses verified copy/retire instead.
+                let same_volume = pairs.iter().all(|(s, t)| {
+                    s.parent().zip(t.parent()).is_some_and(|(a, b)| {
+                        nefkon_windows_file_ops::same_volume(a, b).unwrap_or(false)
+                    })
+                });
+                let result = if same_volume {
+                    case_rename::transfer(&pairs)
+                } else {
+                    cross_volume::transfer(&pairs)
+                };
                 if created_versions {
                     let _ = fs::remove_dir(if result.is_ok() {
                         &old_versions
@@ -401,15 +498,22 @@ pub(crate) fn relocate_checked(
     Ok(target)
 }
 
+#[cfg(windows)]
+fn link_unavailable(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::CrossesDevices | std::io::ErrorKind::Unsupported
+    ) || matches!(error.raw_os_error(), Some(1 | 17 | 50))
+}
+
 fn prepare_record_folder(root: &Path, dir: &Path) -> Result<()> {
-    let expected = root.join(dir.file_name().ok_or("missing record folder")?);
     if dir.parent().ok_or("missing parent")?.canonicalize()? != root {
         return Err("record folder outside destination".into());
     }
     if !dir.try_exists()? {
         fs::create_dir(dir)?;
     }
-    if !fs::symlink_metadata(dir)?.is_dir() || dir.canonicalize()? != expected {
+    if !fs::symlink_metadata(dir)?.is_dir() || dir.canonicalize()?.parent() != Some(root) {
         return Err("目标记录目录已重定向，拒绝操作".into());
     }
     Ok(())
@@ -417,6 +521,74 @@ fn prepare_record_folder(root: &Path, dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copy_publish_late_collision_preserves_foreign_photo_and_reports_or_rolls_back() -> Result<()>
+    {
+        let d = tempfile::tempdir()?;
+        let photo = d.path().join("photo.NEF");
+        let edit = d.path().join("edit.toml");
+        let mut staged_photo = copy_stage(d.path())?;
+        staged_photo.write_all(b"raw")?;
+        let mut staged_edit = copy_stage(d.path())?;
+        staged_edit.write_all(b"edit")?;
+        let result = publish_copy(
+            vec![(staged_photo, photo.clone()), (staged_edit, edit.clone())],
+            |path| {
+                if path == photo {
+                    fs::write(&photo, b"foreign")?;
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&photo)?, b"foreign");
+        #[cfg(windows)]
+        assert!(
+            !edit.exists(),
+            "the exact published edit should be rolled back"
+        );
+        #[cfg(not(windows))]
+        {
+            assert_eq!(fs::read(&edit)?, b"edit");
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains(edit.to_str().unwrap())
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copy_rollback_never_deletes_concurrent_replacement_by_path() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let photo = d.path().join("photo.NEF");
+        let edit = d.path().join("edit.toml");
+        let moved = d.path().join("our-edit.toml");
+        let mut staged_photo = copy_stage(d.path())?;
+        staged_photo.write_all(b"raw")?;
+        let mut staged_edit = copy_stage(d.path())?;
+        staged_edit.write_all(b"edit")?;
+        let result = publish_copy(
+            vec![(staged_photo, photo.clone()), (staged_edit, edit.clone())],
+            |path| {
+                if path == photo {
+                    nefkon_windows_file_ops::move_path_no_replace(&edit, &moved)?;
+                    fs::write(&edit, b"foreign edit")?;
+                    fs::write(&photo, b"foreign raw")?;
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&photo)?, b"foreign raw");
+        assert_eq!(fs::read(&edit)?, b"foreign edit");
+        assert!(!moved.exists());
+        Ok(())
+    }
+
     #[test]
     fn relocation_waits_for_active_source_and_target_editors() -> Result<()> {
         let d = tempfile::tempdir()?;
@@ -490,6 +662,34 @@ mod tests {
         assert_eq!(rename_photo(&src, "after.NEF")?, dst);
         assert_eq!(rename_photo(&dst, "before.NEF")?, src);
         assert_eq!(recipe::versions(&src)?, ["first"]);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn record_folder_case_aliases_do_not_block_move() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let src = d.path().join("before.NEF");
+        let out = d.path().join("destination");
+        fs::write(&src, b"photo")?;
+        fs::create_dir(&out)?;
+        fs::create_dir(d.path().join("NEFKON VERSIONS"))?;
+        fs::create_dir(out.join("NEFKON VERSIONS"))?;
+        fs::create_dir(out.join("NEFKON EDITS"))?;
+        recipe::save(
+            &src,
+            &Default::default(),
+            crate::catalog::Edits {
+                rating: 4,
+                ..Default::default()
+            },
+        )?;
+        recipe::save_version(&src, "version", Default::default())?;
+        let dst = out.join("before.NEF");
+        assert_eq!(relocate_checked(&src, dst.clone(), None, None)?, dst);
+        assert!(!src.exists());
+        assert_eq!(recipe::load(&dst)?.1.unwrap().rating, 4);
+        assert_eq!(recipe::versions(&dst)?, ["version"]);
         Ok(())
     }
 

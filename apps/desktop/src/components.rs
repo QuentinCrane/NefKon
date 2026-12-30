@@ -145,37 +145,102 @@ pub fn set_mode(ctx: &Context, value: Appearance) {
         v.selection.stroke = Stroke::new(1_f32, accent);
         v.widgets.active.fg_stroke.color = Color32::WHITE;
     }
+    // Appearance changes must not restore a stale animation duration from the base style.
+    s.animation_time = ctx.style().animation_time;
     ctx.set_style_of(egui::Theme::Dark, s);
+    crate::motion::set_reduced_motion(ctx, crate::motion::user_reduced_motion(ctx));
     ctx.data_mut(|d| d.insert_temp(Id::new("nefkon.appearance"), value));
     ctx.request_repaint();
 }
 pub fn tab(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
     crate::studio::text_tab(ui, label, label, active, ui.available_width())
 }
-pub fn icon_surface(ui: &Ui, r: &egui::Response, active: bool) {
-    let p = ui.painter();
-    if reference(ui.ctx()) {
-        if active || r.hovered() || r.has_focus() {
-            let fill = if r.is_pointer_button_down_on() {
-                28
-            } else if r.hovered() {
-                78
-            } else {
-                62
-            };
-            p.rect_filled(r.rect, 2., Color32::from_gray(fill));
-            if r.has_focus() {
-                p.rect_stroke(r.rect, 2., (1., ACCENT), egui::StrokeKind::Inside);
-            }
+/// Visual-only interaction state. Input responses are never delayed by the
+/// animation; disabled controls cannot report hover/press. Stable IDs allow
+/// interruption, and all tweens settle without scheduling idle frames.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ControlMotion {
+    pub hover: f32,
+    pub press: f32,
+    pub focus: f32,
+    pub selected: f32,
+}
+pub(super) fn control_motion(ui: &Ui, r: &egui::Response, active: bool) -> ControlMotion {
+    let enabled = ui.is_enabled() && r.enabled();
+    let ctx = ui.ctx();
+    let token = crate::motion::Token::Hover;
+    let ns = control_motion_namespace(ctx);
+    let sample = |key, active, token| {
+        crate::motion::bounded_progress(ctx, ns, r.id.with(key), active, token)
+    };
+    ControlMotion {
+        hover: sample("control-hover", enabled && r.hovered(), token),
+        press: sample(
+            "control-press",
+            enabled && r.is_pointer_button_down_on(),
+            token,
+        ),
+        focus: sample("control-focus", enabled && r.has_focus(), token)
+            .max(if enabled && r.has_focus() { 0.6 } else { 0. }),
+        selected: sample("control-selection", active, crate::motion::Token::Selection),
+    }
+}
+fn control_motion_namespace(ctx: &Context) -> Id {
+    Id::new(("control-motion", ctx.viewport_id()))
+}
+pub(super) fn control_selection(ui: &Ui, r: &egui::Response, active: bool) -> f32 {
+    crate::motion::bounded_progress(
+        ui.ctx(),
+        control_motion_namespace(ui.ctx()),
+        r.id.with("control-selection"),
+        active,
+        crate::motion::Token::Selection,
+    )
+}
+impl ControlMotion {
+    pub(super) fn emphasis(self) -> f32 {
+        self.hover.max(self.press).max(self.focus)
+    }
+    pub(super) fn background(self, base: Color32, hover: Color32, press: Color32) -> Color32 {
+        crate::motion::color(
+            crate::motion::color(base, hover, self.emphasis()),
+            press,
+            self.press,
+        )
+    }
+    pub(super) fn focus_ring(self, ui: &Ui, rect: egui::Rect, radius: f32, color: Color32) {
+        if self.focus > 0.001 {
+            ui.painter().rect_stroke(
+                rect,
+                radius,
+                (1., color.gamma_multiply(self.focus)),
+                egui::StrokeKind::Inside,
+            );
         }
-        return;
     }
-    if r.hovered() || r.has_focus() {
-        p.rect_filled(r.rect, 4., Color32::from_gray(60));
+}
+/// Keep egui tooltip timing, clipping, positioning and interaction unchanged;
+/// only fade its visual content when shown. Reduced motion snaps immediately.
+pub(super) fn animated_tip(r: egui::Response, text: impl Into<egui::WidgetText>) -> egui::Response {
+    r.on_hover_ui(|ui| {
+        crate::motion::popup_entry(ui);
+        ui.label(text);
+    })
+}
+pub fn icon_surface(ui: &Ui, r: &egui::Response, active: bool) {
+    let state = control_motion(ui, r, active);
+    let lift = state.emphasis().max(state.selected);
+    let shade = if reference(ui.ctx()) { 62 } else { 60 };
+    let color = state.background(
+        Color32::from_gray(shade),
+        Color32::from_gray(shade),
+        Color32::from_gray(28),
+    );
+    if lift > 0.001 {
+        ui.painter()
+            .rect_filled(r.rect, 4., color.gamma_multiply(lift));
     }
-    if r.has_focus() {
-        p.rect_stroke(r.rect, 4., (1., ACCENT), egui::StrokeKind::Inside);
-    }
+    state.focus_ring(ui, r.rect, 4., ACCENT);
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Module {
@@ -226,7 +291,7 @@ impl Module {
     pub fn terms(self) -> &'static str {
         match self {
             Self::Picture => {
-                "优化校准 picture control raw 风格 快速锐化 中等锐化 纹理 清晰度 对比度 高光 阴影 白电平 黑电平 白色色阶 黑色色阶 曲线"
+                "色彩风格 优化校准 picture control profile raw 风格 快速锐化 中等锐化 纹理 清晰度 对比度 高光 阴影 白电平 黑电平 白色色阶 黑色色阶 曲线"
             }
             Self::WhiteBalance => "白平衡 wb white balance 色温 冷暖 色调 绿 品红 灰点 kelvin",
             Self::Exposure => "曝光 曝光度 曝光补偿 ev exposure",
@@ -346,7 +411,7 @@ pub fn studio_slider(
             if label_r.double_clicked() {
                 reset_requested = true;
             }
-            label_r.on_hover_text("双击名称恢复独立默认值");
+            animated_tip(label_r, "双击名称恢复独立默认值");
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 let reset = ui.add_enabled(
                     modified,
@@ -359,7 +424,7 @@ pub fn studio_slider(
                         format!("复位 {key}"),
                     )
                 });
-                if reset.on_hover_text("恢复默认").clicked() {
+                if animated_tip(reset, "恢复默认").clicked() {
                     reset_requested = true;
                 }
                 let inc = ui.add_sized([19., 20.], egui::Button::new(RichText::new("+").size(12.)));
@@ -393,9 +458,7 @@ pub fn studio_slider(
                         format!("数值 {key}"),
                     )
                 });
-                changed |= value
-                    .on_hover_text("单击键入准确数值，拖动细调；Enter 确认")
-                    .changed();
+                changed |= animated_tip(value, "单击键入准确数值，拖动细调；Enter 确认").changed();
                 let dec = ui.add_sized([19., 20.], egui::Button::new(RichText::new("−").size(12.)));
                 dec.widget_info(|| {
                     egui::WidgetInfo::labeled(
@@ -453,6 +516,7 @@ pub fn studio_slider(
         let zero = pos(reset_value);
         let x = pos(display);
         let touched = (display - reset_value).abs() > 0.00001;
+        let state = control_motion(ui, &r, touched);
         p.rect_filled(rect.expand(1.), 0., CARD);
         p.line_segment(
             [egui::pos2(left, cy), egui::pos2(right, cy)],
@@ -468,7 +532,7 @@ pub fn studio_slider(
                 (
                     3.,
                     if ui.is_enabled() {
-                        ACCENT
+                        crate::motion::color(Color32::from_gray(132), ACCENT, state.selected)
                     } else {
                         Color32::GRAY
                     },
@@ -479,17 +543,26 @@ pub fn studio_slider(
             egui::pos2(x, cy),
             5.,
             if ui.is_enabled() {
-                if touched { ACCENT } else { TEXT }
+                crate::motion::color(
+                    crate::motion::color(TEXT, Color32::WHITE, state.hover),
+                    ACCENT,
+                    state.selected.max(state.press),
+                )
             } else {
                 MUTED
             },
         );
-        if r.has_focus() || r.dragged() {
-            p.circle_stroke(egui::pos2(x, cy), 7., (1., ACCENT));
+        let ring = state
+            .focus
+            .max(state.press)
+            .max(if r.dragged() { 1. } else { 0. });
+        if ring > 0.001 {
+            p.circle_stroke(egui::pos2(x, cy), 7., (1., ACCENT.gamma_multiply(ring)));
         }
-        r.on_hover_text(format!(
-            "范围 {lo} – {hi}，步长 {step} · 方向键微调，双击复位"
-        ));
+        animated_tip(
+            r,
+            format!("范围 {lo} – {hi}，步长 {step} · 方向键微调，双击复位"),
+        );
     });
     if key == "EV" && changed {
         display = (display * 100.).round() / 100.;
@@ -502,6 +575,65 @@ pub fn studio_slider(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn actual_pointer_control_motion_is_finite_and_reduced_motion_survives_mode_switch() {
+        let ctx = Context::default();
+        crate::motion::set_reduced_motion(&ctx, false);
+        let mut position = egui::Pos2::ZERO;
+        let mut sample = ControlMotion {
+            hover: 0.,
+            press: 0.,
+            focus: 0.,
+            selected: 0.,
+        };
+        let mut frame = |time: f64, events: Vec<egui::Event>, selected: bool| {
+            let out = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(360., 180.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let (r, response) =
+                            ui.allocate_exact_size(vec2(64., 32.), egui::Sense::click());
+                        position = r.center();
+                        sample = control_motion(ui, &response, selected);
+                    });
+                },
+            );
+            (
+                sample,
+                position,
+                out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            )
+        };
+        let (_, p, _) = frame(0., vec![], false);
+        frame(1., vec![egui::Event::PointerMoved(p)], false);
+        let (middle, _, _) = frame(1.045, vec![], false);
+        let (settled, _, _) = frame(1.25, vec![], false);
+        if !crate::motion::system_reduced_motion(&ctx) {
+            assert!(middle.hover > 0. && middle.hover < 1., "{middle:?}");
+        }
+        assert_eq!(settled.hover, 1.);
+        let away = egui::pos2(330., 150.);
+        frame(2., vec![egui::Event::PointerMoved(away)], true);
+        let (end, _, _) = frame(2.3, vec![], true);
+        assert_eq!(end.hover, 0.);
+        assert_eq!(end.selected, 1.);
+        let (_, _, idle) = frame(2.5, vec![], true);
+        assert!(idle >= std::time::Duration::from_millis(100));
+        crate::motion::set_reduced_motion(&ctx, true);
+        set_mode(&ctx, Appearance::Studio);
+        assert_eq!(ctx.style().animation_time, 0.);
+        let (instant, _, _) = frame(3., vec![egui::Event::PointerMoved(p)], false);
+        assert_eq!(instant.hover, 1.);
+        assert_eq!(instant.selected, 0.);
+    }
     #[test]
     fn relative_actions_are_once_per_control_and_frame() {
         let ctx = Context::default();

@@ -104,9 +104,19 @@ impl FileRows {
             )
         });
         let p = ui.painter();
-        if enabled && (response.hovered() || response.has_focus()) {
-            p.rect_filled(rect, 0., Color32::from_gray(89));
+        let state = components::control_motion(ui, &response, false);
+        if enabled && state.emphasis() > 0.001 {
+            p.rect_filled(
+                rect,
+                2.,
+                state.background(
+                    Color32::TRANSPARENT,
+                    Color32::from_gray(89),
+                    Color32::from_gray(74),
+                ),
+            );
         }
+        state.focus_ring(ui, rect, 2., ui.visuals().selection.stroke.color);
         let color = Color32::from_gray(if enabled { 248 } else { 116 });
         let font = egui::FontId::proportional(17.8 * self.scale);
         p.text(
@@ -179,7 +189,12 @@ impl Workspace {
         icons: bool,
         modern: bool,
     ) {
-        if self.hidden_commands.contains(&command) {
+        if self.hidden_commands.contains(&command)
+            || matches!(
+                command,
+                CommandIcon::PictureControl | CommandIcon::PixelShift
+            )
+        {
             return;
         }
         let enabled = match command {
@@ -243,11 +258,15 @@ impl Workspace {
             self.save_toolbar_state();
         }
         ui.menu_button("自定义工具栏", |ui| {
+            motion::popup_entry(ui);
             if ui.checkbox(&mut self.icons_only, "仅图标").changed() {
                 self.save_toolbar_state();
             }
             ui.separator();
             for (kind, label) in COMMANDS {
+                if matches!(kind, CommandIcon::PictureControl | CommandIcon::PixelShift) {
+                    continue;
+                }
                 let mut shown = !self.hidden_commands.contains(&kind);
                 let cb = ui.checkbox(&mut shown, label);
                 cb.widget_info(|| {
@@ -273,6 +292,7 @@ impl Workspace {
         });
         ui.separator();
         ui.menu_button("调整面板样式", |ui| {
+            motion::popup_entry(ui);
             for (style, label) in [
                 (crate::AdjustmentLayout::Workshop, "尼康工坊"),
                 (crate::AdjustmentLayout::Lightroom, "Lightroom"),
@@ -298,11 +318,7 @@ impl Workspace {
                 .selectable_label(components::mode(ctx) == style, label)
                 .clicked()
             {
-                if style == Appearance::Classic {
-                    self.tool_search.clear();
-                    components::set_filter(ctx, "");
-                }
-                components::set_mode(ctx, style);
+                self.set_workspace_appearance(ctx, style);
                 ui.close();
             }
         }
@@ -340,6 +356,7 @@ impl Workspace {
         }
         ui.add_enabled_ui(any, |ui| {
             ui.menu_button("按文件类型选择", |ui| {
+                motion::popup_entry(ui);
                 for format in [
                     catalog::FileFormat::Raw,
                     catalog::FileFormat::Jpeg,
@@ -361,6 +378,7 @@ impl Workspace {
                 self.review_selection = Some(Filter::default());
             }
             ui.menu_button("按评级选择", |ui| {
+                motion::popup_entry(ui);
                 if action(ui, true, "待删除") {
                     self.mark_matching(|_, e| e.rating == -1);
                 }
@@ -376,6 +394,7 @@ impl Workspace {
                 }
             });
             ui.menu_button("按标签选择", |ui| {
+                motion::popup_entry(ui);
                 for (id, label) in review::LABELS.into_iter().enumerate() {
                     if action(ui, true, label) {
                         self.mark_matching(|_, edits| edits.label == id as u8);
@@ -422,7 +441,10 @@ impl Workspace {
     }
 
     fn view_menu(&mut self, ctx: &Context, ui: &mut Ui) {
-        ui.menu_button("界面缩放", |ui| self.scale_choices(ui));
+        ui.menu_button("界面缩放", |ui| {
+            motion::popup_entry(ui);
+            self.scale_choices(ui);
+        });
         ui.separator();
         let index = self
             .visible
@@ -440,6 +462,7 @@ impl Workspace {
         }
         ui.separator();
         ui.menu_button("快速定位", |ui| {
+            motion::popup_entry(ui);
             for (label, key) in [
                 ("第一项    Home", Key::Home),
                 ("上一页    Page Up", Key::PageUp),
@@ -459,6 +482,7 @@ impl Workspace {
             }
         });
         ui.menu_button("查看器", |ui| {
+            motion::popup_entry(ui);
             for mode in [
                 ViewMode::Grid,
                 ViewMode::List,
@@ -480,6 +504,7 @@ impl Workspace {
             }
         });
         ui.menu_button("胶片显示窗格", |ui| {
+            motion::popup_entry(ui);
             ui.checkbox(&mut self.show_strip, "显示胶片");
             ui.selectable_value(&mut self.strip_vertical, true, "左侧胶片");
             ui.selectable_value(&mut self.strip_vertical, false, "底部胶片");
@@ -489,11 +514,13 @@ impl Workspace {
         }
         ui.separator();
         ui.menu_button("缩略图尺寸", |ui| {
+            motion::popup_entry(ui);
             for (label, size) in [("小", 100.), ("中", 170.), ("大", 240.)] {
                 ui.selectable_value(&mut self.thumb_size, size, label);
             }
         });
         ui.menu_button("排序", |ui| {
+            motion::popup_entry(ui);
             for order in catalog::Sort::ALL {
                 if ui
                     .selectable_value(&mut self.filter.sort, order, order.label())
@@ -513,6 +540,7 @@ impl Workspace {
         ui.separator();
         ui.add_enabled_ui(index.is_some() && !self.grid, |ui| {
             ui.menu_button("缩放比率", |ui| {
+                motion::popup_entry(ui);
                 if action(ui, true, "适合窗口") {
                     self.fit_view();
                 }
@@ -530,6 +558,7 @@ impl Workspace {
             ui.checkbox(&mut self.viewer_histogram, "直方图");
         });
         ui.menu_button("筛选", |ui| {
+            motion::popup_entry(ui);
             if review::menu_filters(ui, &mut self.filter) {
                 self.filter_open = true;
                 self.refresh();
@@ -539,6 +568,7 @@ impl Workspace {
             }
         });
         ui.menu_button("图像查看器选项", |ui| {
+            motion::popup_entry(ui);
             ui.checkbox(&mut self.show_focus, "对焦区域");
             ui.checkbox(&mut self.show_grid, "参考网格");
         });
@@ -621,6 +651,7 @@ impl Workspace {
             RichText::new("打开方式")
         };
         let open_menu = ui.menu_button(label, |ui| {
+            motion::popup_entry(ui);
             ui.spacing_mut().button_padding = original;
             if action(ui, selected, "其他应用…")
                 && let Some(path) = self.selected.as_deref()
@@ -640,16 +671,15 @@ impl Workspace {
         ui.spacing_mut().button_padding = original;
         if rows.reference {
             let r = open_menu.response.rect;
-            let bg = if open_menu.response.hovered() || open_menu.inner.is_some() {
-                89
-            } else {
-                62
-            };
+            let state =
+                components::control_motion(ui, &open_menu.response, open_menu.inner.is_some());
+            let hot = state.emphasis().max(state.selected);
+            let bg = motion::color(Color32::from_gray(62), Color32::from_gray(89), hot);
             let p = ui.painter();
             p.rect_filled(
                 egui::Rect::from_min_max(r.right_top() - vec2(42., 0.), r.right_bottom()),
                 0.,
-                Color32::from_gray(bg),
+                bg,
             );
             let c = r.right_center() - vec2(2., 0.);
             p.add(egui::Shape::convex_polygon(
@@ -718,6 +748,7 @@ impl Workspace {
         }
         if rows.modern {
             ui.menu_button("更多工具", |ui| {
+                motion::popup_entry(ui);
                 for (caption, reason) in [
                     ("像素变化合并", "尚未支持像素变化合并"),
                     ("导入自定义优化校准", "尚未支持原厂优化校准文件"),
@@ -778,6 +809,8 @@ impl Workspace {
 
     pub(super) fn menu_bar(&mut self, ctx: &egui::Context, ui: &mut Ui) -> bool {
         let mut in_menu = false;
+        #[cfg(target_os = "windows")]
+        let mut caption_gap = None;
         let modern = components::modern_menus(ctx);
         let reference = components::reference(ctx) && !modern;
         let mut bar = egui::MenuBar::new();
@@ -839,6 +872,7 @@ impl Workspace {
                     ui.separator();
                     ui.add_enabled_ui(self.selected.is_some(), |ui| {
                         ui.menu_button("设置选中照片评级", |ui| {
+                            motion::popup_entry(ui);
                             if action(ui, true, "待删除") {
                                 self.apply_review(ctx, review::Change::Rating(-1));
                             }
@@ -849,6 +883,7 @@ impl Workspace {
                             }
                         });
                         ui.menu_button("选择标签", |ui| {
+                            motion::popup_entry(ui);
                             for (id, label) in review::LABELS.into_iter().enumerate() {
                                 if action(ui, true, label) {
                                     self.apply_review(ctx, review::Change::Label(id as u8));
@@ -902,6 +937,7 @@ impl Workspace {
                     }
                     ui.add_enabled_ui(self.clipboard.is_some(), |ui| {
                         ui.menu_button("选择性粘贴", |ui| {
+                            motion::popup_entry(ui);
                             let f = &mut self.paste_fields;
                             ui.checkbox(&mut f.exposure, "只选曝光值");
                             ui.checkbox(&mut f.white_balance, "白平衡与色温");
@@ -930,7 +966,7 @@ impl Workspace {
                             self.status = "正在分析内嵌预览与 RAW…".into();
                         }
                         if e.camera_fit.is_some()
-                            && action(ui, available, "移除当前照片的机内观感估算")
+                            && action(ui, available, "清除当前照片手动估算，恢复默认显影")
                         {
                             self.change_edit(
                                 ctx,
@@ -943,6 +979,7 @@ impl Workspace {
                     }
                     if components::modern(ctx) {
                         ui.menu_button("定位调整工具", |ui| {
+                            motion::popup_entry(ui);
                             if action(ui, true, "搜索工具    Ctrl+F") {
                                 self.locate_tool(ctx, "");
                             }
@@ -977,6 +1014,9 @@ impl Workspace {
             menu(ui, "显示(V)", &mut |ui| self.view_menu(ctx, ui));
             menu(ui, "窗口(W)", &mut |ui| self.window_menu(ctx, ui));
             menu(ui, "帮助(H)", &mut |ui| {
+                #[cfg(windows)]
+                crate::updates::menu(ui);
+                #[cfg(not(windows))]
                 ui.strong(concat!("NefKon  ", env!("CARGO_PKG_VERSION")));
                 ui.hyperlink_to(
                     "快速上手",
@@ -998,6 +1038,10 @@ impl Workspace {
                     ui.add_space((x + 130. - ui.next_widget_position().x).max(0.));
                 }
             }
+            #[cfg(target_os = "windows")]
+            let menu_end = ui.next_widget_position().x;
+            #[cfg(target_os = "windows")]
+            let mut status_start = ui.max_rect().right();
             if ui.available_width() >= 106. {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     self.scale_selector(ui);
@@ -1011,6 +1055,10 @@ impl Workspace {
                         if components::modern(ctx) && ui.available_width() >= required {
                             self.export_line(ui);
                             in_menu = true;
+                        }
+                        #[cfg(target_os = "windows")]
+                        {
+                            status_start = ui.next_widget_position().x;
                         }
                         return;
                     }
@@ -1030,14 +1078,25 @@ impl Workspace {
                         )
                         .on_hover_text(&self.status);
                     }
+                    #[cfg(target_os = "windows")]
+                    {
+                        status_start = ui.next_widget_position().x;
+                    }
                 });
             }
+            #[cfg(target_os = "windows")]
+            {
+                caption_gap = Some((menu_end, status_start));
+            }
         });
+        #[cfg(target_os = "windows")]
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("windows-caption-blank"), caption_gap));
         in_menu
     }
 
     fn album_menu(&mut self, ui: &mut Ui) {
         ui.menu_button("添加选中照片到相册", |ui| {
+            motion::popup_entry(ui);
             let names = self
                 .album_book
                 .albums

@@ -8,7 +8,9 @@ nefkon-core = { path = "../../crates/core" }
 nefkon-desktop = { path = "../../crates/desktop" }
 image.workspace = true
 rayon = "1"
-eframe = { version = "0.33", features = ["wgpu"] }
+# Explicit native backends, without the unused OpenGL/glutin eframe stack.
+wgpu = { version = "27", default-features = false, features = ["dx12", "metal", "vulkan", "wgsl", "std"] }
+eframe = { version = "0.33", default-features = false, features = ["wgpu", "accesskit", "default_fonts", "wayland", "x11"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 tempfile = "3"
@@ -21,3 +23,7 @@ nefkon-apple = { path = "../../crates/apple" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 bytemuck = "1"
+
+[target.'cfg(windows)'.dependencies]
+serde_json = "1"
+sha2 = "0.10"

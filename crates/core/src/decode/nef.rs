@@ -706,7 +706,13 @@ fn decode_rows_streaming_preview<C: PixelCurve>(
     curve: &C,
     pipeline: crate::render::StreamingPreview,
 ) -> Result<(crate::render::LinearRgb, [u32; 2])> {
-    if width < 2 || !width.is_multiple_of(2) || width > MAX_DIM || height == 0 || height > MAX_DIM {
+    if width < 2
+        || !width.is_multiple_of(2)
+        || width > MAX_DIM
+        || height == 0
+        || height > MAX_DIM
+        || width.checked_mul(height).is_none_or(|n| n > MAX_PIXELS)
+    {
         return Err("invalid NEF sensor dimensions".into());
     }
     if src.len() < 4 {
@@ -716,15 +722,38 @@ fn decode_rows_streaming_preview<C: PixelCurve>(
     let out_h = pipeline.out_h;
     let total_out = out_w
         .checked_mul(out_h)
-        .ok_or("oversized NEF preview dimensions")?;
-    let mut preview = crate::render::take_preview_buf(total_out)?;
-
+        .filter(|&n| n != 0 && n <= MAX_PIXELS)
+        .ok_or("invalid NEF preview dimensions")?;
     const BAND_OUT: usize = 16;
     const SLABS: usize = 8;
-    let max_band_rows = BAND_OUT * pipeline.step + 8;
-    let slab_len = max_band_rows * width;
-    let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u16>>(SLABS);
-    for _ in 0..SLABS {
+    let total_bands = out_h.div_ceil(BAND_OUT);
+    // Compute the real row extent for each emitted band, including the
+    // demosaic halo and sensor clipping. `BAND_OUT * step + 8` badly
+    // overestimates tiny previews (edge=1 can request gigabytes of unused rows).
+    let mut max_band_rows = 0usize;
+    let mut previous = None;
+    for band in 0..total_bands {
+        let y0 = band * BAND_OUT;
+        let y1 = (y0 + BAND_OUT).min(out_h);
+        let (start, end) = pipeline.sensor_row_range(y0, y1);
+        if start >= end || end > height || previous.is_some_and(|(ps, pe)| start < ps || end < pe) {
+            return Err("invalid NEF preview band bounds".into());
+        }
+        max_band_rows = max_band_rows.max(end - start);
+        previous = Some((start, end));
+    }
+    // A producer called from a Rayon task must not block every Rayon worker
+    // waiting for a free slab whose consumer is queued on the same pool.
+    // Such nested calls develop bands synchronously with two reusable slabs.
+    let inline = rayon::current_thread_index().is_some();
+    let slabs = (if inline { 2 } else { SLABS }).min(total_bands);
+    let slab_len = max_band_rows
+        .checked_mul(width)
+        .filter(|&n| n <= MAX_PIXELS)
+        .ok_or("oversized NEF band")?;
+    let mut preview = crate::render::take_preview_buf(total_out)?;
+    let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u16>>(slabs);
+    for _ in 0..slabs {
         let slab = take_slab(slab_len)?;
         let _ = free_tx.send(slab);
     }
@@ -738,7 +767,6 @@ fn decode_rows_streaming_preview<C: PixelCurve>(
     let mut truncated = false;
 
     let mut band_idx = 0usize;
-    let total_bands = out_h.div_ceil(BAND_OUT);
     let mut dst_iter = preview.chunks_mut(BAND_OUT * out_w);
     let mut cur_range = if total_bands > 0 {
         Some(pipeline.sensor_row_range(0, BAND_OUT.min(out_h)))
@@ -827,10 +855,15 @@ fn decode_rows_streaming_preview<C: PixelCurve>(
                 let finished_slab = std::mem::replace(&mut cur_slab, next_slab);
                 let finished_base = cur_base_sy;
                 let tx = free_tx.clone();
-                scope.spawn(move |_| {
+                if inline {
                     pipe.develop_band(&finished_slab, finished_base, out_y0, out_y1, dst_band);
                     let _ = tx.send(finished_slab);
-                });
+                } else {
+                    scope.spawn(move |_| {
+                        pipe.develop_band(&finished_slab, finished_base, out_y0, out_y1, dst_band);
+                        let _ = tx.send(finished_slab);
+                    });
+                }
                 band_idx = next_band;
                 cur_range = next_range;
                 cur_base_sy = next_base;
@@ -846,6 +879,11 @@ fn decode_rows_streaming_preview<C: PixelCurve>(
 
     if truncated {
         return Err("truncated compressed NEF bitstream".into());
+    }
+    if band_idx != total_bands {
+        // Recycled preview buffers are not guaranteed zeroed; never publish
+        // stale/unfilled pixels if malformed metadata results in missing bands.
+        return Err("incomplete NEF preview bands".into());
     }
     pipeline.finish(preview)
 }
@@ -1339,6 +1377,89 @@ pub(super) fn try_prepare_preview(
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    #[ignore = "requires public compressed NEF in NEFKON_BENCH_NEF"]
+    fn audit_tiny_nef_streaming_bands_match_reference() -> Result<()> {
+        let path = std::env::var_os("NEFKON_BENCH_NEF")
+            .map(std::path::PathBuf::from)
+            .ok_or("set NEFKON_BENCH_NEF")?;
+        let digest = crate::decode::file_digest(&path)?;
+        for edge in [1, 2, 7, 16] {
+            let source = RawSource::new(&path)?;
+            let tiff = GenericTiffReader::new(&mut source.reader(), 0, 0, None, &[])?;
+            let orientation = crate::decode::tiff_orientation(&tiff)?;
+            let mut prep = prepare_nef(&source, &tiff)?.ok_or("fixture not compressed NEF")?;
+            if let Some(tag) = orientation {
+                prep.raw.orientation = tag;
+            }
+            let params =
+                parse_strip_params(&prep.meta, prep.endian, prep.width, prep.height, prep.bps)?;
+            let pipe =
+                crate::render::StreamingPreview::new(&prep.raw, edge, params.curve.max_output())
+                    .ok_or("streaming unavailable")?;
+            let exact = (0..pipe.out_h.div_ceil(16))
+                .map(|i| {
+                    let (a, b) = pipe.sensor_row_range(i * 16, ((i + 1) * 16).min(pipe.out_h));
+                    b - a
+                })
+                .max()
+                .unwrap();
+            let old = 16 * pipe.step + 8;
+            assert!(exact < old);
+            if edge == 1 {
+                assert!(
+                    exact <= 7,
+                    "one-row preview needs only demosaic halo, got {exact}"
+                );
+            }
+            println!(
+                "edge={edge} exact max slab rows={exact} old rows={old} width={}",
+                prep.width
+            );
+            let (linear, _, _) = try_prepare_preview(&source, &tiff, orientation, edge)?
+                .ok_or("tiny streaming preview unavailable")?;
+            let (reference, _) =
+                crate::render::develop_owned(crate::decode::sensor(&path)?, Some(edge))?;
+            assert_eq!(linear.render(0.)?, reference.render(0.)?, "edge {edge}");
+        }
+        assert_eq!(crate::decode::file_digest(&path)?, digest);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires public compressed NEF in NEFKON_BENCH_NEF"]
+    fn audit_streaming_preview_inside_one_and_two_worker_pools() -> Result<()> {
+        let path = std::env::var_os("NEFKON_BENCH_NEF")
+            .map(std::path::PathBuf::from)
+            .ok_or("set NEFKON_BENCH_NEF")?;
+        fn preview(path: &Path) -> Result<crate::Rgb16> {
+            let source = RawSource::new(path)?;
+            let tiff = GenericTiffReader::new(&mut source.reader(), 0, 0, None, &[])?;
+            let orient = crate::decode::tiff_orientation(&tiff)?;
+            let (linear, _, _) = try_prepare_preview(&source, &tiff, orient, 2048)?
+                .ok_or("fixture does not support streaming")?;
+            linear.render(0.)
+        }
+        let digest = crate::decode::file_digest(&path)?;
+        let expected = preview(&path)?;
+        for threads in [1, 2] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()?;
+            let (left, right) = pool.install(|| rayon::join(|| preview(&path), || preview(&path)));
+            assert_eq!(
+                left?, expected,
+                "nested decode failed with {threads} worker(s)"
+            );
+            assert_eq!(
+                right?, expected,
+                "concurrent nested decode failed with {threads} worker(s)"
+            );
+        }
+        assert_eq!(crate::decode::file_digest(&path)?, digest);
+        Ok(())
+    }
 
     #[test]
     fn fast_huff_tables_build_all_six_variants() {

@@ -79,6 +79,7 @@ impl Settings {
             .resizable(false)
             .default_width(395.)
             .show(ctx, |ui| {
+                crate::motion::popup_entry(ui);
                 ui.set_width(390.);
                 ui.strong("播放范围");
                 ui.horizontal(|ui| {
@@ -310,7 +311,7 @@ impl Run {
                 self.music = None;
             }
         }
-        if self.timer.elapsed >= TRANSITION {
+        if self.timer.elapsed >= TRANSITION || crate::motion::reduced_motion(ctx) {
             self.previous = None;
         }
         let elapsed = self.timer.elapsed >= Duration::from_secs(self.settings.seconds);
@@ -352,6 +353,7 @@ impl Run {
             self.pending = None;
             let manual = self.seek.take().is_some();
             self.previous = if !manual
+                && !crate::motion::reduced_motion(ctx)
                 && self.settings.style != Style::Cut
                 && self.index != next
                 && image.is_ok()
@@ -474,8 +476,8 @@ impl Run {
             || self.timer.paused
             || now.duration_since(self.bars) < Duration::from_secs(3)
             || !self.audio_error.is_empty();
-        if !self.finished {
-            if self.previous.is_some() && !self.timer.paused {
+        if !self.finished && !self.timer.paused {
+            if self.previous.is_some() {
                 ctx.request_repaint();
             } else {
                 ctx.request_repaint_after(Duration::from_millis(65));
@@ -494,7 +496,13 @@ impl Run {
         if !visible {
             ctx.set_cursor_icon(egui::CursorIcon::None);
         }
-        if visible {
+        let controls_opacity = crate::motion::progress(
+            ctx,
+            egui::Id::new("slideshow-visibility"),
+            visible,
+            crate::motion::Token::Popup,
+        );
+        if controls_opacity > 0.001 {
             let anchor = if self.finished {
                 egui::Align2::CENTER_CENTER
             } else {
@@ -504,7 +512,12 @@ impl Run {
                 .order(egui::Order::Foreground)
                 .anchor(anchor, vec2(0., -22.))
                 .movable(false)
+                .interactable(visible)
                 .show(ctx, |ui| {
+                    ui.multiply_opacity(controls_opacity);
+                    if !visible {
+                        ui.disable();
+                    }
                     egui::Frame::new()
                         .fill(Color32::from_black_alpha(216))
                         .corner_radius(9.)

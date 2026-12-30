@@ -10,13 +10,11 @@ pub(super) struct Browser {
     scan: Option<Scan>,
     opening: Option<Opening>,
     recursive: bool,
-    #[cfg(target_os = "macos")]
     listing: Option<Listing>,
 }
 
 pub(super) type FolderContents = (PathBuf, Vec<PathBuf>, Option<PathBuf>);
 
-#[cfg(target_os = "macos")]
 struct Listing {
     dir: PathBuf,
     receiver: mpsc::Receiver<std::result::Result<FolderContents, (String, bool)>>,
@@ -63,6 +61,7 @@ impl Photos {
         let mut result = Self::default();
         // Only skip known absent directories. Saving always rechecks the snapshot.
         let mut folders = HashMap::new();
+        let mut recipe_readers = HashMap::new();
         for (i, path) in paths.iter().enumerate() {
             if let Some(done) = progress
                 && i.is_multiple_of(32)
@@ -107,7 +106,14 @@ impl Photos {
                     .insert(path.clone(), recipe::Snapshot::default());
                 continue;
             }
-            match recipe::load(path) {
+            let reader = recipe_readers
+                .entry(parent.to_owned())
+                .or_insert_with(|| recipe::FolderReader::new(parent).map_err(|e| e.to_string()));
+            match reader
+                .as_ref()
+                .map_err(|e| e.clone())
+                .and_then(|reader| reader.load(path).map_err(|e| e.to_string()))
+            {
                 Ok((snapshot, edit)) => {
                     result.snapshots.insert(path.clone(), snapshot);
                     if let Some(edit) = edit {
@@ -159,10 +165,7 @@ impl Photos {
 
 impl Browser {
     pub(super) fn cancel(&mut self) {
-        #[cfg(target_os = "macos")]
-        {
-            self.listing = None;
-        }
+        self.listing = None;
         self.opening = None;
         self.scan = None;
         self.recursive = false;
@@ -175,7 +178,6 @@ impl Browser {
         }
     }
     pub(super) fn opening(&self) -> bool {
-        #[cfg(target_os = "macos")]
         if self.listing.is_some() {
             return true;
         }
@@ -193,7 +195,6 @@ impl Browser {
         focus: &Option<PathBuf>,
         marked: &HashSet<PathBuf>,
     ) {
-        #[cfg(target_os = "macos")]
         if let Some(listing) = &mut self.listing {
             listing.restore = Some((focus.clone(), marked.clone()));
         }
@@ -218,7 +219,7 @@ impl Workspace {
         self.filter.clear();
         self.visible.clear();
         self.select(None);
-        if files.is_empty() || (!cfg!(target_os = "macos") && files.len() < 256) {
+        if files.is_empty() {
             self.finish_open(Photos::read(files), focus);
             return;
         }
@@ -244,7 +245,6 @@ impl Workspace {
     }
 
     pub(super) fn poll_open(&mut self, ctx: &Context) {
-        #[cfg(target_os = "macos")]
         self.poll_listing(ctx);
         let Some(task) = self.browser.opening.as_ref() else {
             return;
@@ -276,33 +276,6 @@ impl Workspace {
             self.set_view(view);
         }
         self.fixed_zoom_percent = zoom;
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub(super) fn browse_history(&mut self, forward: bool) {
-        let destination = if forward {
-            &self.browser.forward
-        } else {
-            &self.browser.back
-        };
-        let Some(path) = destination.last().cloned() else {
-            return;
-        };
-        let previous = self.current_dir.clone();
-        let mut back = std::mem::take(&mut self.browser.back);
-        let mut next = std::mem::take(&mut self.browser.forward);
-        self.open(path.clone());
-        if self.current_dir == path {
-            if forward {
-                next.pop();
-                back.push(previous);
-            } else {
-                back.pop();
-                next.push(previous);
-            }
-        }
-        self.browser.back = back;
-        self.browser.forward = next;
     }
 
     pub(super) fn start_subfolders(&mut self, ctx: &Context, reload: bool) {
@@ -452,6 +425,7 @@ impl Workspace {
     pub(super) fn browser_menu(&mut self, ui: &mut Ui) {
         let dir = self.active_album.is_none() && !self.current_dir.as_os_str().is_empty();
         ui.menu_button("浏览文件夹", |ui| {
+            super::motion::popup_entry(ui);
             if ui
                 .add_enabled(!self.browser.back.is_empty(), egui::Button::new("后退"))
                 .clicked()
@@ -495,6 +469,7 @@ impl Workspace {
         }
         let mut pick = None;
         ui.menu_button("收藏夹", |ui| {
+            super::motion::popup_entry(ui);
             if self.favorites.is_empty() {
                 ui.weak("尚未收藏");
             }
@@ -648,9 +623,8 @@ fn large_folder_open_is_cancellable_and_preserves_focus_filter_and_selection() {
     assert_eq!(ws.marked, HashSet::from([focus.clone()]));
 }
 
-// An open() of a protected folder can wait indefinitely for a macOS privacy
-// prompt. Keep even the first stat and directory listing off the AppKit thread.
-#[cfg(target_os = "macos")]
+// A protected, disconnected or slow folder can stall a directory read.
+// Keep even the first stat and directory listing off the GUI thread.
 impl Workspace {
     pub(super) fn list_directory(&mut self, dir: PathBuf, history: Option<bool>) {
         let (tx, receiver) = mpsc::channel();
@@ -749,7 +723,11 @@ impl Workspace {
         }
         egui::TopBottomPanel::top("waiting_for_folder").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label("正在读取文件夹。如果 macOS 提示访问权限，请先选择是否允许。");
+                ui.label(if cfg!(target_os = "macos") {
+                    "正在读取文件夹。若系统提示访问权限，请选择允许或取消。"
+                } else {
+                    "正在读取文件夹…"
+                });
                 if ui.button("取消打开").clicked() {
                     self.browser.listing = None;
                     self.status = "已取消打开文件夹".into();
@@ -759,7 +737,6 @@ impl Workspace {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
 #[test]
 fn stalled_directory_does_not_block_or_replace_a_later_selection() {
     let ctx = Context::default();
@@ -790,6 +767,67 @@ fn stalled_directory_does_not_block_or_replace_a_later_selection() {
         std::thread::yield_now();
     }
     assert_eq!(ws.current_dir, dir.path());
+}
+
+#[test]
+fn small_folder_startup_is_async_and_history_commits_only_on_success() {
+    let root = tempfile::tempdir().unwrap();
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    std::fs::create_dir(&first).unwrap();
+    std::fs::create_dir(&second).unwrap();
+    let first_photo = first.join("first.jpg");
+    let second_photo = second.join("second.jpg");
+    std::fs::write(&first_photo, []).unwrap();
+    std::fs::write(&second_photo, []).unwrap();
+    let rating = Edits {
+        rating: 4,
+        ..Default::default()
+    };
+    recipe::save(&second_photo, &Default::default(), rating).unwrap();
+    let ctx = Context::default();
+    let mut ws = Workspace::new(&ctx, first.clone(), Mode::Independent, None);
+    assert!(
+        ws.browser.listing.is_some(),
+        "directory is queued before first frame"
+    );
+    assert!(ws.files.is_empty());
+    let wait = |ws: &mut Workspace| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ws.browser.opening() {
+            ws.poll_open(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    };
+    wait(&mut ws);
+    assert_eq!(ws.current_dir, first);
+    assert_eq!(ws.selected.as_ref(), Some(&first_photo));
+
+    ws.open(second_photo.clone());
+    assert_eq!(
+        ws.current_dir, first,
+        "keep the existing gallery during listing"
+    );
+    wait(&mut ws);
+    assert_eq!(ws.current_dir, second);
+    assert_eq!(ws.selected.as_ref(), Some(&second_photo));
+    assert_eq!(ws.edits[&second_photo], rating);
+    assert_eq!(ws.browser.back, vec![first.clone()]);
+
+    ws.open(root.path().join("missing"));
+    wait(&mut ws);
+    assert_eq!(ws.current_dir, second);
+    assert_eq!(ws.selected.as_ref(), Some(&second_photo));
+    assert_eq!(ws.browser.back, vec![first.clone()]);
+    ws.browse_history(false);
+    wait(&mut ws);
+    assert_eq!(ws.current_dir, first);
+    assert_eq!(ws.browser.forward, vec![second.clone()]);
+    ws.browse_history(true);
+    wait(&mut ws);
+    assert_eq!(ws.current_dir, second);
+    assert_eq!(ws.selected.as_ref(), Some(&second_photo));
 }
 
 #[test]

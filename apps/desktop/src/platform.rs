@@ -30,9 +30,51 @@ pub fn initial_size() -> [f32; 2] {
             (screen.work[3] - 64).clamp(620, 920) as f32,
         ];
     }
+    #[cfg(target_os = "windows")]
+    if let Some(screen) = nefkon_desktop::screens().into_iter().find(|s| s.primary) {
+        return initial_windows_size(screen.work, nefkon_desktop::screen_dpi_scale(screen.work));
+    }
     [1540., 920.]
 }
 
+/// The normal design minimum, capped to the primary monitor's usable physical
+/// workarea converted to egui points. Avoid a fixed larger min that defeats fit.
+pub fn minimum_size() -> [f32; 2] {
+    #[cfg(target_os = "windows")]
+    if let Some(screen) = nefkon_desktop::screens().into_iter().find(|s| s.primary) {
+        let fit = initial_windows_size(screen.work, nefkon_desktop::screen_dpi_scale(screen.work));
+        return [920_f32.min(fit[0]), 620_f32.min(fit[1])];
+    }
+    [920., 620.]
+}
+#[cfg(any(test, target_os = "windows"))]
+fn initial_windows_size(work: [i32; 4], dpi: f32) -> [f32; 2] {
+    let scale = if dpi.is_finite() {
+        dpi.clamp(0.5, 8.)
+    } else {
+        1.
+    };
+    // Working-area coordinates are physical pixels. Allow tiny workareas to
+    // use a smaller layout; the window must not be forced off-screen by min size.
+    let x = (work[2].max(1) as f32 / scale - 24.).max(1.);
+    let y = (work[3].max(1) as f32 / scale - 36.).max(1.);
+    [x.min(1540.), y.min(920.)]
+}
+#[cfg(test)]
+#[test]
+fn windows_initial_size_fits_scaled_1080p_workarea() {
+    for dpi in [1., 1.25, 1.5, 1.75, 2., 2.5, 3.] {
+        for work in [
+            [0, 0, 1920, 1032],
+            [0, 0, 1366, 728],
+            [-1920, -1080, 1920, 1032],
+        ] {
+            let size = initial_windows_size(work, dpi);
+            assert!(size[0] * dpi <= work[2] as f32);
+            assert!(size[1] * dpi <= work[3] as f32);
+        }
+    }
+}
 pub fn start_folder() -> PathBuf {
     #[cfg(target_os = "macos")]
     if let Some(home) = std::env::home_dir() {
@@ -69,17 +111,16 @@ pub fn srgb_profile() -> io::Result<Option<Vec<u8>>> {
 }
 
 pub fn open_local(path: &Path) -> io::Result<()> {
+    #[cfg(target_os = "windows")]
+    return nefkon_desktop::open_shell_path(path);
     #[cfg(target_os = "macos")]
-    let mut cmd = Command::new("/usr/bin/open");
-    #[cfg(not(target_os = "macos"))]
-    let mut cmd = Command::new("explorer.exe");
-    cmd.arg(std::path::absolute(path)?);
-    #[cfg(target_os = "macos")]
-    return launch_open(&mut cmd);
-    #[cfg(not(target_os = "macos"))]
-    cmd.spawn().map(drop)
+    return launch_open(Command::new("/usr/bin/open").arg(std::path::absolute(path)?));
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    Command::new("xdg-open")
+        .arg(std::path::absolute(path)?)
+        .spawn()
+        .map(drop)
 }
-
 #[cfg(target_os = "macos")]
 fn launch_open(cmd: &mut Command) -> io::Result<()> {
     let mut child = cmd.spawn()?;
@@ -180,6 +221,8 @@ mod tests {
                 histogram: Box::new([[0; 256]; 3]),
                 native: false,
                 source_dimensions: None,
+                resolved_edits: None,
+                source: None,
                 stamp: None,
             };
             tx.send(jobs::Event::Preview(

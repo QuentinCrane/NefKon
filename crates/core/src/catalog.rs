@@ -105,7 +105,7 @@ pub struct Edits {
     pub bypass: bool,
     /// Individual independent panel bypass flags: optimization, white balance, exposure.
     pub disabled_groups: u8,
-    /// Independent styles: 0 original, 1 soft, 2 vivid-style, 3 monochrome.
+    /// Stable independent style ID; see looks::LOOKS. Existing 0..=3 never change.
     pub style: u8,
     pub brightness: f32,
     pub dehaze: f32,
@@ -123,6 +123,8 @@ pub struct Edits {
     pub ai_model: u8, // 0 = RawNIND, 1 = Greycard v20, 2 = Nonlocal
     #[serde(default, skip_serializing_if = "no_raw_denoise")]
     pub ai_detail: u8,
+    #[serde(default, skip_serializing_if = "no_raw_denoise")]
+    pub ai_last_amount: u8,
     pub denoise: f32,
     pub sharpness: f32,
     pub quick_sharp: f32,
@@ -239,6 +241,7 @@ impl PasteFields {
             ai_denoise,
             ai_model,
             ai_detail,
+            ai_last_amount,
             denoise,
             grain,
             grain_seed
@@ -298,6 +301,7 @@ impl Edits {
             || self.ai_denoise > 100
             || self.ai_model > 2
             || self.ai_detail > 100
+            || self.ai_last_amount > 100
             || (self.raw_denoise > 0 && self.ai_denoise > 0)
             || self.label > 9
             || !(-5.0..=5.0).contains(&self.ev)
@@ -355,7 +359,7 @@ impl Edits {
             || self.wb_preset > 7
             || (self.wb_kelvin != 0 && !(2500..=10000).contains(&self.wb_kelvin))
             || self.free_curves.iter().any(|c| !c.valid())
-            || self.style > 3
+            || self.style > crate::looks::MAX_STYLE
             || self.turns > 3
             || !(-180.0..=180.).contains(&self.hue)
             || !(-15.0..=15.).contains(&self.straighten)
@@ -566,7 +570,6 @@ pub fn scan(dir: &Path) -> Result<Vec<PathBuf>> {
 }
 pub fn is_photo(path: &Path) -> bool {
     // Finder stores AppleDouble metadata beside photos on removable media.
-    #[cfg(target_os = "macos")]
     if path
         .file_name()
         .is_some_and(|n| n.as_encoded_bytes().starts_with(b"._"))
@@ -947,6 +950,7 @@ mod tests {
             ai_denoise: 0,
             ai_model: 0,
             ai_detail: 0,
+            ai_last_amount: 0,
             denoise: 0.5,
             sharpness: 1.5,
             quick_sharp: 0.2,
@@ -1019,6 +1023,7 @@ mod tests {
             ai_denoise: 0,
             ai_model: 0,
             ai_detail: 0,
+            ai_last_amount: 0,
             denoise: 0.1,
             sharpness: 0.2,
             quick_sharp: -0.3,
@@ -1084,6 +1089,7 @@ mod tests {
             ai_denoise,
             ai_model,
             ai_detail,
+            ai_last_amount,
             denoise,
             sharpness,
             quick_sharp,
@@ -1137,6 +1143,7 @@ mod tests {
         assert_eq!(ai_denoise, source.ai_denoise);
         assert_eq!(ai_model, source.ai_model);
         assert_eq!(ai_detail, source.ai_detail);
+        assert_eq!(ai_last_amount, source.ai_last_amount);
         assert_eq!(denoise, source.denoise);
         assert_eq!(sharpness, source.sharpness);
         assert_eq!(quick_sharp, source.quick_sharp);
@@ -1225,7 +1232,6 @@ mod tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
 #[test]
 fn apple_double_files_are_not_photos_or_import_candidates() {
     let dir = tempfile::tempdir().unwrap();

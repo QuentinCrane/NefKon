@@ -20,9 +20,7 @@ use std::{
     thread,
 };
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod mac_ahead;
-#[cfg(target_os = "macos")]
 mod mac_raster;
 
 pub struct Request {
@@ -41,6 +39,8 @@ pub struct Frame {
     pub label: String,
     pub native: bool,
     pub source_dimensions: Option<[u32; 2]>,
+    pub resolved_edits: Option<Box<Edits>>,
+    pub source: Option<nefkon_core::engine::Source>,
     pub stamp: Option<FileStamp>,
 }
 
@@ -53,6 +53,7 @@ pub enum PreviewState {
 
 pub enum Event {
     Preview(u64, Frame, Box<Edits>, PreviewState),
+    AiProgress(u64, engine::AiProgress),
     Failed(u64, String),
     Offline(u64, PathBuf, bool),
     Export(String),
@@ -224,7 +225,6 @@ fn reject_untrusted_batch_paths_and_output_settings() {
 }
 
 pub struct Jobs {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ahead: Sender<Option<mac_ahead::Plan>>,
     pub events: Receiver<Event>,
     pub generation: Arc<AtomicU64>,
@@ -236,6 +236,15 @@ pub struct Jobs {
     pub progress: Option<Progress>,
 }
 
+impl Drop for Jobs {
+    fn drop(&mut self) {
+        // Invalidate outstanding preview/inference operations and ask the batch
+        // worker to stop; the process Job Object is the backstop on forced exit.
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.cancel.store(true, Ordering::Release);
+        let _ = self.ahead.send(None);
+    }
+}
 fn publish(ctx: &Context, tx: &Sender<Event>, event: Event) {
     if tx.send(event).is_ok() {
         ctx.request_repaint();
@@ -288,10 +297,7 @@ fn display_matches_rgb8_and_histogram_at_every_u16_value() {
 
 fn texture_limit(ctx: &Context) -> u32 {
     // RawInput carries the limit only once; InputState persists it across frames.
-    #[cfg(target_os = "macos")]
-    return ctx.input(|i| i.max_texture_side) as u32;
-    #[cfg(not(target_os = "macos"))]
-    return ctx.input(|i| i.raw.max_texture_side.unwrap_or(8192)) as u32;
+    ctx.input(|i| i.max_texture_side) as u32
 }
 
 fn frame(img: &image::DynamicImage, mut label: String, full: bool, limit: u32) -> Frame {
@@ -305,7 +311,6 @@ fn frame(img: &image::DynamicImage, mut label: String, full: bool, limit: u32) -
     let edge = if full { limit } else { limit.min(2048) };
     let image = if side > edge {
         let thumbnail = || to_color(&img.thumbnail(edge, edge));
-        #[cfg(target_os = "macos")]
         let thumbnail =
             || mac_raster::preview(img, &Edits::default(), edge).unwrap_or_else(thumbnail);
         thumbnail()
@@ -318,6 +323,8 @@ fn frame(img: &image::DynamicImage, mut label: String, full: bool, limit: u32) -
         label,
         native,
         source_dimensions: None,
+        resolved_edits: None,
+        source: None,
         stamp: None,
     }
 }
@@ -344,7 +351,9 @@ pub(super) struct FileStamp {
     #[cfg(unix)]
     identity: (u64, u64, i64, i64),
     #[cfg(windows)]
-    created: u64,
+    identity: (u64, u64),
+    #[cfg(windows)]
+    change: Option<i64>,
 }
 
 impl FileStamp {
@@ -352,7 +361,8 @@ impl FileStamp {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         #[cfg(windows)]
-        use std::os::windows::fs::MetadataExt;
+        let (m, identity, change) = nefkon_desktop::file_snapshot_with_change(path)?;
+        #[cfg(not(windows))]
         let m = std::fs::metadata(path).ok()?;
         Some(Self {
             modified: m.modified().ok()?,
@@ -360,7 +370,9 @@ impl FileStamp {
             #[cfg(unix)]
             identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
             #[cfg(windows)]
-            created: m.creation_time(),
+            identity: identity?,
+            #[cfg(windows)]
+            change,
         })
     }
 }
@@ -385,7 +397,10 @@ impl FrameKey {
         provider: Option<&'static str>,
         fingerprint: Option<FileStamp>,
     ) -> Option<Self> {
-        if r.full_pixels {
+        // AI frames are keyed by cryptographic source/model/runtime identity in
+        // the engine. A timestamp-only ready-frame key must never bypass that
+        // verification (including same-ID model replacement).
+        if r.full_pixels || r.edit.effective().ai_denoise > 0 {
             return None;
         }
         Some(Self {
@@ -405,21 +420,22 @@ struct Cache {
     ai_denoise: u8,
     ai_model: u8,
     ai_detail: u8,
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ahead: mac_ahead::Slot,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     metal: Option<nefkon_apple::MetalPreview>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     metal_ready: bool,
-    #[cfg(target_os = "macos")]
     raster: Option<(image::DynamicImage, decode::RasterColor)>,
     file: PathBuf,
     data: Option<Box<dyn engine::Prepared>>,
     provider: Option<&'static str>,
+    mode: Mode,
     info: String,
     full_pixels: bool,
     ready: std::collections::VecDeque<(FrameKey, Frame)>,
     source_info: Option<FileStamp>,
+    #[cfg(test)]
+    before_publish: Option<Box<dyn FnOnce(&Path)>>,
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -484,8 +500,62 @@ fn metal_preview(
     Some((image, counts))
 }
 
+#[derive(Debug)]
+struct SourceChanged;
+impl std::fmt::Display for SourceChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("原片在预览期间发生变化，请重新选择照片")
+    }
+}
+impl std::error::Error for SourceChanged {}
+fn verify_source_stamp(path: &Path, expected: Option<FileStamp>) -> Result<()> {
+    if expected.is_some() && FileStamp::read(path) != expected {
+        return Err(Box::new(SourceChanged));
+    }
+    Ok(())
+}
 impl Cache {
+    fn verify_publish(&mut self, path: &Path, stamp: Option<FileStamp>) -> Result<()> {
+        #[cfg(test)]
+        if let Some(action) = self.before_publish.take() {
+            action(path);
+        }
+        verify_source_stamp(path, stamp)
+    }
+    fn invalidate_source(&mut self, path: &Path) {
+        self.data = None;
+        self.raster = None;
+        self.source_info = None;
+        self.ready.retain(|(key, _)| key.file != path);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            self.metal_ready = false;
+            self.metal = None;
+        }
+    }
     fn display(
+        &mut self,
+        r: &Request,
+        tx: &Sender<Event>,
+        ctx: &Context,
+        active: &AtomicU64,
+        engines: &Registry,
+    ) -> Result<()> {
+        let first = self.display_once(r, tx, ctx, active, engines);
+        // Retry at most once when a source changes concurrently. Never cache or
+        // publish mixed-era pixels; a repeatedly changing file gets a clear error.
+        if first
+            .as_ref()
+            .is_err_and(|e| e.downcast_ref::<SourceChanged>().is_some())
+        {
+            self.invalidate_source(&r.path);
+            if active.load(Ordering::Acquire) == r.id {
+                return self.display_once(r, tx, ctx, active, engines);
+            }
+        }
+        first
+    }
+    fn display_once(
         &mut self,
         r: &Request,
         tx: &Sender<Event>,
@@ -512,7 +582,6 @@ impl Cache {
                 self.metal_ready = false;
                 self.metal = None;
             }
-            #[cfg(target_os = "macos")]
             {
                 self.raster = None;
             }
@@ -526,7 +595,8 @@ impl Cache {
         // Release the previous linear buffer even on fitted frame hits or
         // switching to a raster file, before allocating any new pixels.
         if self.data.is_some()
-            && (r.path != self.file
+            && (r.edit.effective().ai_denoise > 0
+                || r.path != self.file
                 || fingerprint.is_none()
                 || self.source_info != fingerprint
                 || r.full_pixels != self.full_pixels
@@ -534,7 +604,8 @@ impl Cache {
                 || self.ai_denoise != r.edit.effective().ai_denoise
                 || self.ai_model != r.edit.effective().ai_model
                 || self.ai_detail != r.edit.effective().ai_detail
-                || self.provider != provider)
+                || self.provider != provider
+                || self.mode != r.mode)
         {
             self.data = None;
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -545,7 +616,6 @@ impl Cache {
                 }
             }
         }
-        #[cfg(target_os = "macos")]
         if raw || r.path != self.file || fingerprint.is_none() || fingerprint != self.source_info {
             self.raster = None;
         }
@@ -554,6 +624,7 @@ impl Cache {
             && let Some(i) = self.ready.iter().position(|(k, _)| k == key)
         {
             let (key, frame) = self.ready.remove(i).unwrap();
+            self.verify_publish(&r.path, fingerprint)?;
             if active.load(Ordering::Acquire) == r.id {
                 publish(
                     ctx,
@@ -570,16 +641,12 @@ impl Cache {
             return Ok(());
         }
         if !raw {
-            #[cfg(target_os = "macos")]
             let cached = self.raster.take();
-            #[cfg(not(target_os = "macos"))]
-            let cached = None;
             let (decoded, color) = match cached {
                 Some(cached) => cached,
                 None => decode::raster(&r.path, None)?,
             };
             let limit = texture_limit(ctx);
-            #[cfg(target_os = "macos")]
             let mut retain_source = |img: image::DynamicImage| {
                 if fingerprint.is_some() && img.as_bytes().len() <= mac_raster::CACHE_BYTES {
                     self.file.clone_from(&r.path);
@@ -588,7 +655,6 @@ impl Cache {
                 }
             };
             if active.load(Ordering::Acquire) != r.id {
-                #[cfg(target_os = "macos")]
                 retain_source(decoded);
                 return Ok(());
             }
@@ -603,17 +669,13 @@ impl Cache {
                     r.edit.effective().ev
                 )
             };
-            #[cfg(target_os = "macos")]
             let fast = if !r.full_pixels {
                 mac_raster::preview(&decoded, &r.edit, limit.min(2048))
             } else {
                 None
             };
-            #[cfg(not(target_os = "macos"))]
-            let fast: Option<ColorImage> = None;
             let mut rendered = if let Some(image) = fast {
                 let label = info(decoded.width(), decoded.height());
-                #[cfg(target_os = "macos")]
                 retain_source(decoded);
                 Frame {
                     histogram: Box::new(crate::image_histogram(&image)),
@@ -621,11 +683,21 @@ impl Cache {
                     label,
                     native: false,
                     source_dimensions: None,
+                    resolved_edits: None,
+                    source: None,
                     stamp: fingerprint,
                 }
             } else {
                 if active.load(Ordering::Acquire) != r.id {
                     return Ok(());
+                }
+                // Keep the source for unsupported LUT operations as well, but cap
+                // duplicate source storage and do not retain on native/full view.
+                if !r.full_pixels
+                    && fingerprint.is_some()
+                    && decoded.as_bytes().len() <= mac_raster::CACHE_BYTES
+                {
+                    retain_source(decoded.clone());
                 }
                 let img = render::adjust_rgb(decoded, &r.edit)?;
                 if active.load(Ordering::Acquire) != r.id {
@@ -634,6 +706,7 @@ impl Cache {
                 frame(&img, info(img.width(), img.height()), r.full_pixels, limit)
             };
             rendered.stamp = fingerprint;
+            self.verify_publish(&r.path, fingerprint)?;
             if active.load(Ordering::Acquire) == r.id {
                 if let Some(key) = key {
                     self.ready.push_front((key, rendered.clone()));
@@ -652,10 +725,7 @@ impl Cache {
             }
             return Ok(());
         }
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let mut predicted: Option<Frame> = None;
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        let predicted: Option<Frame> = None;
         if self.data.is_none() {
             if r.embedded {
                 let img = decode::preview(&r.path)?;
@@ -663,6 +733,7 @@ impl Cache {
                     let info = format!("NEF 内嵌预览    {} × {}", img.width(), img.height());
                     let mut rendered = frame(&img, info, r.full_pixels, texture_limit(ctx));
                     rendered.stamp = fingerprint;
+                    self.verify_publish(&r.path, fingerprint)?;
                     publish(
                         ctx,
                         tx,
@@ -680,18 +751,31 @@ impl Cache {
                 nefkon_apple::MetalPreview::warm_up();
             }
             let load = || {
-                c.prepare_for_view(
-                    &r.path,
-                    if r.full_pixels {
-                        Quality::Full
-                    } else {
-                        Quality::Preview(2048)
-                    },
-                )
+                let quality = if r.full_pixels {
+                    Quality::Full
+                } else {
+                    Quality::Preview(2048)
+                };
+                if r.edit.effective().ai_denoise > 0 {
+                    let cancelled = || active.load(Ordering::Acquire) != r.id;
+                    let report = |p| {
+                        if !cancelled() {
+                            publish(ctx, tx, Event::AiProgress(r.id, p));
+                        }
+                    };
+                    let control = engine::AiControl {
+                        cancelled: &cancelled,
+                        progress: &report,
+                    };
+                    c.prepare_for_view_controlled(&r.path, quality, &control)
+                } else {
+                    c.prepare_for_view(&r.path, quality)
+                }
             };
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            let prepared = if c.source.provider == "rust"
+            let prepared = if r.mode != Mode::CameraMatched
+                && c.source.provider == "rust"
                 && !r.full_pixels
+                && r.edit.effective().ai_denoise == 0
                 && let Some(loaded) = self.ahead.take(r, fingerprint, texture_limit(ctx), active)
             {
                 predicted = loaded.rendered;
@@ -702,8 +786,6 @@ impl Cache {
                 }
                 load()?
             };
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-            let prepared = load()?;
             // A later edit may still need the exact same decoded source. Keep
             // its fingerprint, but never publish pixels for an obsolete id.
             self.info = prepared.description().to_owned();
@@ -712,6 +794,7 @@ impl Cache {
             self.ai_model = r.edit.effective().ai_model;
             self.ai_detail = r.edit.effective().ai_detail;
             self.provider = Some(c.source.provider);
+            self.mode = r.mode;
             self.data = Some(prepared);
             self.file = r.path.clone();
             self.source_info = fingerprint;
@@ -759,6 +842,37 @@ impl Cache {
                     label: format!("{info} [Metal]"),
                     native: false,
                     source_dimensions: None,
+                    resolved_edits: None,
+                    source: None,
+                    stamp: fingerprint,
+                }
+            } else if let Some((w, h, pixels, histogram)) = data.render_display_rgb8(
+                &r.edit,
+                if r.full_pixels {
+                    limit
+                } else {
+                    limit.min(2048)
+                },
+            ) {
+                if active.load(Ordering::Acquire) != r.id {
+                    return Ok(());
+                }
+                let label = if r.full_pixels {
+                    format!("{info} [原尺寸就绪] {w}×{h}")
+                } else {
+                    info
+                };
+                Frame {
+                    image: Arc::new(ColorImage::from_rgb(
+                        [w as usize, h as usize],
+                        &pixels.into_flattened(),
+                    )),
+                    histogram: Box::new(histogram),
+                    label,
+                    native: r.full_pixels,
+                    source_dimensions: None,
+                    resolved_edits: None,
+                    source: None,
                     stamp: fingerprint,
                 }
             } else {
@@ -773,10 +887,19 @@ impl Cache {
                     limit,
                 )
             };
+            let actual_fallback = data.actual_source();
+            rendered.source = actual_fallback.clone().or_else(|| choice.as_ref().map(|c|c.source.clone()));
+            if let Some(actual) = &actual_fallback {
+                rendered.label = format!("RAW 显影 · {:+.2} EV [{}]", r.edit.effective().ev, actual.label());
+            }
             rendered.source_dimensions = data.source_dimensions();
+            if r.mode == Mode::CameraMatched {
+                rendered.resolved_edits = Some(Box::new(data.resolved_edits(&r.edit)));
+            }
             rendered.stamp = fingerprint;
+            self.verify_publish(&r.path, fingerprint)?;
             if active.load(Ordering::Acquire) == r.id {
-                if let Some(key) = key {
+                if actual_fallback.is_none() && let Some(key) = key {
                     self.ready.push_front((key, rendered.clone()));
                     self.ready.truncate(4);
                 }
@@ -846,7 +969,6 @@ fn save(
 }
 
 impl Jobs {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub fn plan_next(&self, ctx: &Context, next: Option<(PathBuf, Edits)>) {
         let plan = next.map(|(path, edit)| mac_ahead::Plan {
             path,
@@ -882,6 +1004,7 @@ impl Jobs {
                 if !needed() {
                     continue;
                 }
+                let stamp = FileStamp::read(&path);
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     #[cfg(target_os = "macos")]
                     if let Some(frame) = mac_raster::interim(&path, texture_limit(&ctx)) {
@@ -896,6 +1019,7 @@ impl Jobs {
                 }));
                 if let Ok(Some(img)) = result
                     && needed()
+                    && verify_source_stamp(&path, stamp).is_ok()
                 {
                     publish(
                         &ctx,
@@ -909,13 +1033,11 @@ impl Jobs {
         let ctx = context.clone();
         let tx = send.clone();
         let preview_engines = engines.clone();
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let (ahead, slot) = mac_ahead::start(engines.clone());
         thread::spawn(move || {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             nefkon_apple::user_initiated_worker();
             let new_cache = || Cache {
-                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 ahead: slot.clone(),
                 ..Default::default()
             };
@@ -928,7 +1050,11 @@ impl Jobs {
                     cache.display(&r, &tx, &ctx, &active, &preview_engines)
                 })) {
                     Ok(Ok(())) => finished.store(r.id, Ordering::Release),
-                    Ok(Err(e)) => publish(&ctx, &tx, Event::Failed(r.id, e.to_string())),
+                    Ok(Err(e)) => {
+                        if active.load(Ordering::Acquire) == r.id {
+                            publish(&ctx, &tx, Event::Failed(r.id, e.to_string()));
+                        }
+                    }
                     Err(_) => {
                         cache = new_cache();
                         publish(&ctx, &tx, Event::Failed(r.id, "解码失败".into()));
@@ -947,6 +1073,7 @@ impl Jobs {
                     continue;
                 }
                 let limit = texture_limit(&ctx);
+                let stamp = FileStamp::read(&r.path);
                 let result = std::panic::catch_unwind(|| -> Result<Frame> {
                     if !decode::is_raw(&r.path) || r.embedded {
                         let img = decode::preview(&r.path)?;
@@ -973,22 +1100,29 @@ impl Jobs {
                         return Err("已取消".into());
                     }
                     let rendered = prepared.render(&r.edit)?;
+                    let actual = prepared.actual_source().unwrap_or_else(|| choice.source.clone());
                     let dimensions = prepared.source_dimensions();
+                    let resolved = (r.mode == Mode::CameraMatched)
+                        .then(|| Box::new(prepared.resolved_edits(&r.edit)));
                     drop(prepared);
                     if ticket.strong_count() == 0 {
                         return Err("已取消".into());
                     }
                     let mut result = frame(
                         &image::DynamicImage::ImageRgb16(rendered),
-                        choice.source.label(),
+                        actual.label(),
                         r.full_pixels,
                         limit,
                     );
                     result.source_dimensions = dimensions;
+                    result.source = Some(actual);
+                    result.resolved_edits = resolved;
                     Ok(result)
                 });
                 let value = match result {
-                    Ok(Ok(v)) => Ok(v),
+                    Ok(Ok(v)) => verify_source_stamp(&r.path, stamp)
+                        .map(|_| v)
+                        .map_err(|e| e.to_string()),
                     Ok(Err(e)) => Err(e.to_string()),
                     Err(_) => Err("对比显影异常".into()),
                 };
@@ -1113,7 +1247,6 @@ impl Jobs {
         });
         Self {
             events,
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             ahead,
             generation,
             preview,
@@ -1144,7 +1277,7 @@ impl Jobs {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 #[test]
 #[ignore = "release timing, synthetic 24 MP JPEG"]
 fn macos_raster_edit_latency() {
@@ -1161,6 +1294,7 @@ fn macos_raster_edit_latency() {
     let mut cache = Cache::default();
     let (tx, rx) = mpsc::channel();
     let mut timings = Vec::new();
+    let mut baseline = Vec::new();
     for id in 0..=11 {
         let r = Request {
             id,
@@ -1188,8 +1322,10 @@ fn macos_raster_edit_latency() {
             timings.push(elapsed);
         }
         if matches!(id, 0 | 1 | 11) {
+            let legacy_started = Instant::now();
             let reference = render::adjust_rgb(decode::preview(&path).unwrap(), &r.edit).unwrap();
             let want = to_color(&reference.thumbnail(2048, 2048));
+            baseline.push(legacy_started.elapsed());
             assert!(frame.image.as_ref() == &want, "preview mismatch for {id}");
         }
     }
@@ -1198,4 +1334,136 @@ fn macos_raster_edit_latency() {
         "24 MP JPEG edit n=11 p50={:?} max={:?}",
         timings[5], timings[10]
     );
+    println!("24 MP exact old decode+render+thumbnail times={baseline:?}");
+}
+
+// Real configured-provider regression: use a disposable public RAW copy and the
+// same full-size TIFF save path as the desktop export worker (no resize).
+#[cfg(test)]
+#[test]
+#[ignore = "requires NEFKON_BENCH_NEF and the installed AI runtime"]
+fn ai_export_real_raw_full_size() {
+    let source = PathBuf::from(std::env::var_os("NEFKON_BENCH_NEF").expect("public sample"));
+    let original = std::fs::read(&source).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("verification.NEF");
+    std::fs::copy(&source, &copy).unwrap();
+    let edit = Edits {
+        ai_denoise: 50,
+        ai_detail: 15,
+        ..Default::default()
+    };
+    let engines = Registry::default();
+    let choice = engines.select(Mode::Independent, &copy, &edit).unwrap();
+    assert_eq!(choice.source.provider, "RawNIND AI");
+    let progress = Progress::new(1, false, None);
+    let started = std::time::Instant::now();
+    let (label, dest) = save(
+        &copy,
+        edit,
+        "tif",
+        None,
+        Mode::Independent,
+        &engines,
+        &progress,
+    )
+    .unwrap();
+    let dimensions = image::image_dimensions(&dest).unwrap();
+    assert!(dimensions.0 > 5000 && dimensions.1 > 3000, "{dimensions:?}");
+    let rgb = image::open(&dest).unwrap();
+    assert_eq!(rgb.color(), image::ColorType::Rgb16);
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+    assert_eq!(std::fs::read(&copy).unwrap(), original);
+    println!(
+        "AI_EXPORT_REAL provider={label} dims={dimensions:?} bytes={} seconds={:.3}",
+        std::fs::metadata(dest).unwrap().len(),
+        started.elapsed().as_secs_f64()
+    );
+}
+
+#[test]
+fn ai_frames_cannot_bypass_verified_engine_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("public.NEF");
+    std::fs::write(&path, b"synthetic").unwrap();
+    let ctx = Context::default();
+    let stamp = FileStamp::read(&path);
+    let mut request = Request {
+        id: 1,
+        path,
+        edit: Edits::default(),
+        embedded: false,
+        full_pixels: false,
+        mode: Mode::Independent,
+    };
+    assert!(FrameKey::for_request(&request, &ctx, Some("rust"), stamp).is_some());
+    request.edit.ai_denoise = 50;
+    assert!(FrameKey::for_request(&request, &ctx, Some("RawNIND AI"), stamp).is_none());
+}
+
+#[test]
+fn replaced_raster_during_render_is_retried_before_publication() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("photo.png");
+    let replacement = folder.path().join("replacement.png");
+    image::RgbImage::from_pixel(32, 24, image::Rgb([10, 20, 30]))
+        .save(&path)
+        .unwrap();
+    image::RgbImage::from_pixel(32, 24, image::Rgb([200, 40, 70]))
+        .save(&replacement)
+        .unwrap();
+    let old = folder.path().join("old.png");
+    let mut cache = Cache::default();
+    cache.before_publish = Some(Box::new(move |p| {
+        std::fs::rename(p, &old).unwrap();
+        std::fs::rename(replacement, p).unwrap();
+    }));
+    let ctx = Context::default();
+    let active = AtomicU64::new(1);
+    let (tx, rx) = mpsc::channel();
+    let req = Request {
+        id: 1,
+        path: path.clone(),
+        edit: Edits::default(),
+        embedded: false,
+        full_pixels: false,
+        mode: Mode::Independent,
+    };
+    cache
+        .display(&req, &tx, &ctx, &active, &Registry::default())
+        .unwrap();
+    let Event::Preview(_, frame, _, PreviewState::Ready) = rx.try_recv().unwrap() else {
+        panic!("expected one current preview")
+    };
+    assert_eq!(frame.image.pixels[0].r(), 200);
+    assert_eq!(frame.stamp, FileStamp::read(&path));
+    assert!(rx.try_recv().is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn in_place_rewrite_same_length_and_restored_mtime_changes_file_stamp() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("record.dat");
+    std::fs::write(&path, b"first").unwrap();
+    let before = FileStamp::read(&path).unwrap();
+    if before.change.is_none() {
+        eprintln!("filesystem does not expose change time; skip strong in-place identity check");
+        return;
+    }
+    // Allow filesystem metadata timestamp granularity to distinguish the writes.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let revised = std::fs::File::options().write(true).open(&path).unwrap();
+    use std::io::Write;
+    (&revised).write_all(b"other").unwrap();
+    revised
+        .set_times(std::fs::FileTimes::new().set_modified(before.modified))
+        .unwrap();
+    revised.sync_all().unwrap();
+    drop(revised);
+    let after = FileStamp::read(&path).unwrap();
+    assert_eq!(before.identity, after.identity);
+    assert_eq!(before.modified, after.modified);
+    assert_eq!(before.len, after.len);
+    assert_ne!(before, after);
 }

@@ -205,6 +205,7 @@ impl Manager {
             .open(&mut open)
             .vscroll(true)
             .show(ctx, |ui| {
+                crate::motion::popup_entry(ui);
                 if ui.button("重新载入预设库").clicked() {
                     self.reload();
                     draft = Draft::empty();

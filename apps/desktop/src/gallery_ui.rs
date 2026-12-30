@@ -26,6 +26,7 @@ impl Default for GalleryUi {
 impl GalleryUi {
     pub(super) fn menu(&mut self, ui: &mut Ui) {
         ui.menu_button("显示缩略图信息", |ui| {
+            super::motion::popup_entry(ui);
             ui.checkbox(&mut self.names, "文件名称");
             ui.checkbox(&mut self.reviews, "评级和颜色标签");
             ui.checkbox(&mut self.formats, "文件格式");
@@ -55,6 +56,17 @@ impl GalleryUi {
     }
 }
 
+fn thumbnail_opacity(ctx: &Context, path: &Path, ready: bool) -> f32 {
+    let arriving = super::motion::bounded_progress(
+        ctx,
+        egui::Id::new("gallery-thumb-arrival"),
+        egui::Id::new((ctx.viewport_id(), path)),
+        ready,
+        super::motion::Token::Image,
+    );
+    0.64 + 0.36 * arriving
+}
+
 impl Workspace {
     pub(super) fn browser_panel(&mut self, ui: &mut Ui) {
         if self.visible.is_empty() {
@@ -65,40 +77,60 @@ impl Workspace {
     }
 
     pub(super) fn empty_gallery(&mut self, ui: &mut Ui) {
-        if let Some((processed, total)) = self.browser.progress() {
-            ui.add_space((ui.available_height() * 0.5 - 28.).max(0.));
-            ui.vertical_centered(|ui| {
-                ui.label(format!("正在读取照片记录  {processed} / {total}"));
-                let (bar, _) = ui.allocate_exact_size(
-                    vec2(ui.available_width().clamp(1., 235.), 3.),
-                    egui::Sense::hover(),
-                );
-                ui.painter().rect_filled(bar, 1., Color32::from_gray(64));
-                let mut fill = bar;
-                fill.max.x = bar.left() + bar.width() * processed as f32 / total.max(1) as f32;
-                ui.painter().rect_filled(fill, 1., ACCENT);
-            });
-            return;
-        }
-        let filtered = self.filter.active() && !self.files.is_empty();
-        ui.add_space((ui.available_height() * 0.5 - 24.).max(0.));
-        ui.vertical_centered(|ui| {
-            if self.status.starts_with("无法打开目录") {
-                ui.colored_label(ACCENT, &self.status);
-                if ui.button("选择其他文件夹…").clicked() {
-                    self.request_folder_picker(ui.ctx());
-                }
-            } else if filtered {
-                ui.label("没有符合当前筛选条件的照片。");
-                if ui.button("清除筛选并显示全部").clicked() {
-                    self.clear_filters();
-                }
-            } else if self.active_album.is_some() {
-                ui.label("相册中没有照片。");
-            } else {
-                ui.label("未选择要查看的文件。");
-                ui.label("选择子文件夹，或拖入照片文件夹。");
+        let kind = if self.browser.progress().is_some() {
+            0
+        } else if self.status.starts_with("无法打开目录") {
+            1
+        } else if self.filter.active() && !self.files.is_empty() {
+            2
+        } else if self.active_album.is_some() {
+            3
+        } else {
+            4
+        };
+        let animation = super::motion::reveal(
+            ui.ctx(),
+            egui::Id::new(("gallery-empty", ui.ctx().viewport_id())),
+            egui::Id::new(kind),
+            super::motion::Token::Page,
+        );
+        ui.scope(|ui| {
+            ui.multiply_opacity(0.72 + 0.28 * animation);
+            if let Some((processed, total)) = self.browser.progress() {
+                ui.add_space((ui.available_height() * 0.5 - 28.).max(0.));
+                ui.vertical_centered(|ui| {
+                    ui.label(format!("正在读取照片记录  {processed} / {total}"));
+                    let (bar, _) = ui.allocate_exact_size(
+                        vec2(ui.available_width().clamp(1., 235.), 3.),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(bar, 1., Color32::from_gray(64));
+                    let mut fill = bar;
+                    fill.max.x = bar.left() + bar.width() * processed as f32 / total.max(1) as f32;
+                    ui.painter().rect_filled(fill, 1., ACCENT);
+                });
+                return;
             }
+            let filtered = self.filter.active() && !self.files.is_empty();
+            ui.add_space((ui.available_height() * 0.5 - 24.).max(0.));
+            ui.vertical_centered(|ui| {
+                if self.status.starts_with("无法打开目录") {
+                    ui.colored_label(ACCENT, &self.status);
+                    if ui.button("选择其他文件夹…").clicked() {
+                        self.request_folder_picker(ui.ctx());
+                    }
+                } else if filtered {
+                    ui.label("没有符合当前筛选条件的照片。");
+                    if ui.button("清除筛选并显示全部").clicked() {
+                        self.clear_filters();
+                    }
+                } else if self.active_album.is_some() {
+                    ui.label("相册中没有照片。");
+                } else {
+                    ui.label("未选择要查看的文件。");
+                    ui.label("选择子文件夹，或拖入照片文件夹。");
+                }
+            });
         });
     }
 
@@ -162,7 +194,9 @@ impl Workspace {
 
     pub(super) fn thumbnail_image(&self, ui: &Ui, path: &Path, area: egui::Rect) {
         let p = ui.painter_at(area);
-        if let Some(texture) = self.thumbs.get(path) {
+        let texture = self.thumbs.get(path);
+        let opacity = thumbnail_opacity(ui.ctx(), path, texture.is_some());
+        if let Some(texture) = texture {
             let size = texture.size_vec2();
             let bounds =
                 egui::Rect::from_center_size(area.center(), size * (area.size() / size).min_elem());
@@ -170,7 +204,7 @@ impl Workspace {
                 texture.id(),
                 bounds,
                 egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-                Color32::WHITE,
+                Color32::from_white_alpha((255. * opacity).round() as u8),
             );
             let image = ui.interact(
                 bounds,
@@ -218,6 +252,39 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn thumbnail_arrival_fades_only_after_observed_loading() {
+        let ctx = Context::default();
+        if super::super::motion::reduced_motion(&ctx) {
+            return;
+        }
+        let frame = |time, ready| {
+            let mut loading = 0.;
+            let mut cached = 0.;
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    loading = thumbnail_opacity(ctx, Path::new("synthetic-loading.png"), ready);
+                    cached = thumbnail_opacity(ctx, Path::new("synthetic-cached.png"), true);
+                },
+            );
+            (loading, cached)
+        };
+        let (old, cached) = frame(1., false);
+        assert!((old - 0.64).abs() < 0.001);
+        assert_eq!(cached, 1.);
+        let (start, cached) = frame(1.03, true);
+        assert!((start - old).abs() < 0.001);
+        assert_eq!(cached, 1.);
+        let (mid, cached) = frame(1.10, true);
+        assert!(mid > start && mid < 1.);
+        assert_eq!(cached, 1.);
+        assert_eq!(frame(1.35, true), (1., 1.));
+        assert_eq!(frame(1.8, true), (1., 1.));
+    }
     #[test]
     fn keyboard_moves_by_visible_rows_and_respects_modifiers() {
         let ctx = Context::default();

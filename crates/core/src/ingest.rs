@@ -27,40 +27,99 @@ pub fn inventory_until(
     recursive: bool,
     cancelled: impl Fn() -> bool,
 ) -> Result<Vec<PathBuf>> {
+    let report = inventory_report(source, recursive, cancelled, |p| fs::read_dir(p))?;
+    if let Some(error) = report.errors.first() {
+        return Err(error.clone().into());
+    }
+    Ok(report.files)
+}
+
+#[derive(Default)]
+struct Inventory {
+    files: Vec<PathBuf>,
+    errors: Vec<String>,
+}
+
+// Drive roots commonly contain inaccessible system folders. A failed child
+// must not prevent importing the other photos; root failure remains fatal.
+fn inventory_report(
+    source: &Path,
+    recursive: bool,
+    cancelled: impl Fn() -> bool,
+    read_dir: impl Fn(&Path) -> std::io::Result<fs::ReadDir>,
+) -> Result<Inventory> {
     let root = source.canonicalize()?;
     if !root.is_dir() {
         return Err("source must be a directory".into());
     }
     let mut pending = vec![root.clone()];
     let mut seen = std::collections::HashSet::new();
-    let mut files = Vec::new();
+    let mut report = Inventory::default();
     while let Some(dir) = pending.pop() {
         if cancelled() {
             return Err("inventory cancelled".into());
         }
-        let canonical = dir.canonicalize()?;
+        let is_root = dir == root;
+        let canonical = match dir.canonicalize() {
+            Ok(path) => path,
+            Err(error) if !is_root => {
+                report.errors.push(format!("{}: {error}", dir.display()));
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
         if !canonical.starts_with(&root) || !seen.insert(canonical.clone()) {
             continue;
         }
-        for entry in fs::read_dir(&canonical)? {
+        let children = match read_dir(&canonical) {
+            Ok(children) => children,
+            Err(error) if !is_root => {
+                report.errors.push(format!("{}: {error}", dir.display()));
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        for entry in children {
             if cancelled() {
                 return Err("inventory cancelled".into());
             }
-            let entry = entry?;
-            let ty = entry.file_type()?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    report.errors.push(format!("{}: {error}", dir.display()));
+                    continue;
+                }
+            };
             let p = entry.path();
+            let ty = match entry.file_type() {
+                Ok(ty) => ty,
+                Err(error) => {
+                    report.errors.push(format!("{}: {error}", p.display()));
+                    continue;
+                }
+            };
             if ty.is_symlink() {
                 continue;
             }
             if ty.is_dir() && recursive {
                 pending.push(p);
             } else if ty.is_file() && supported(&p) {
-                files.push(p.strip_prefix(&root)?.to_owned());
+                report.files.push(p.strip_prefix(&root)?.to_owned());
             }
         }
     }
-    files.sort();
-    Ok(files)
+    report.files.sort();
+    Ok(report)
+}
+
+// An existing result is a normal resume skip. An orphan record is a
+// collision: importing a different photo would silently attach its old edits.
+fn already_imported(dst: &Path) -> Result<bool> {
+    match crate::file_ops::occupied_path(dst)? {
+        Some(path) if path == dst => Ok(true),
+        Some(path) => Err(format!("目标存在独立记录，未复制照片：{}", path.display()).into()),
+        None => Ok(false),
+    }
 }
 pub fn copy_directory(
     source: &Path,
@@ -124,7 +183,7 @@ pub fn copy_with_preset(
     if let Some(edit) = adjustments {
         edit.validate()?;
     }
-    let files = match inventory_until(&root, recursive, &cancelled) {
+    let inventory = match inventory_report(&root, recursive, &cancelled, |p| fs::read_dir(p)) {
         Err(_) if cancelled() => {
             return Ok(Report {
                 cancelled: true,
@@ -133,9 +192,12 @@ pub fn copy_with_preset(
         }
         result => result?,
     };
-    let n = files.len();
-    let mut report = Report::default();
-    for (i, rel) in files.into_iter().enumerate() {
+    let n = inventory.files.len();
+    let mut report = Report {
+        errors: inventory.errors,
+        ..Default::default()
+    };
+    for (i, rel) in inventory.files.into_iter().enumerate() {
         if cancelled() {
             report.cancelled = true;
             break;
@@ -148,6 +210,9 @@ pub fn copy_with_preset(
                 return Err("source path changed or is a link".into());
             }
             let dst = target.join(&rel);
+            if already_imported(&dst)? {
+                return Ok(false);
+            }
             let parent = dst.parent().ok_or("invalid output")?;
             // Create and verify individual directory components before writing into them.
             let mut cur = target.clone();
@@ -160,17 +225,16 @@ pub fn copy_with_preset(
                     return Err("destination subfolder redirects outside selected folder".into());
                 }
             }
-            if dst.try_exists()? {
-                return Ok(false);
-            }
-            if preset.is_some() && crate::xmp::preset::Local::load(&dst)?.0.exists() {
-                return Err("目标有遗留的独立 XMP，未复制照片".into());
-            }
             let mut input = File::open(src_real)?;
             let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
             std::io::copy(&mut input, &mut tmp)?;
             tmp.flush()?;
             tmp.as_file().sync_all()?;
+            // A separate writer might have created a record while the photo
+            // was staged. Recheck before atomically publishing its name.
+            if already_imported(&dst)? {
+                return Ok(false);
+            }
             match tmp.persist_noclobber(&dst) {
                 Ok(_) => Ok(true),
                 Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
@@ -223,6 +287,41 @@ pub fn copy_with_preset(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restricted_child_does_not_prevent_inventory_of_accessible_photos() {
+        let d = tempfile::tempdir().unwrap();
+        let protected = d.path().join("restricted");
+        fs::create_dir(&protected).unwrap();
+        fs::write(protected.join("hidden.NEF"), b"private").unwrap();
+        fs::write(d.path().join("valid.NEF"), b"sample").unwrap();
+        fs::write(d.path().join("._valid.NEF"), b"metadata").unwrap();
+        let report = inventory_report(
+            d.path(),
+            true,
+            || false,
+            |dir| {
+                if dir.file_name().is_some_and(|n| n == "restricted") {
+                    Err(std::io::ErrorKind::PermissionDenied.into())
+                } else {
+                    fs::read_dir(dir)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(report.files, [PathBuf::from("valid.NEF")]);
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors[0].contains("restricted"));
+        assert!(
+            inventory_report(
+                d.path(),
+                true,
+                || false,
+                |_| Err(std::io::ErrorKind::PermissionDenied.into())
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn cancelled_inventory_never_publishes_a_partial_listing() {
         let d = tempfile::tempdir().unwrap();
@@ -285,7 +384,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             (r.copied, r.applied, r.skipped, r.errors.len()),
-            (3, 1, 1, 1)
+            (2, 1, 1, 1)
         );
         assert_eq!(recipe::load(&dst.join("d.NEF")).unwrap().1, Some(e));
         assert_eq!(
@@ -293,8 +392,41 @@ mod tests {
             Some(e.appearance())
         );
         assert!(recipe::load(&dst.join("c.jpg")).unwrap().1.is_none());
-        assert_eq!(fs::read(dst.join("d.NEF")).unwrap(), b"test");
+        assert!(!dst.join("d.NEF").exists());
+        assert_eq!(fs::read(src.join("d.NEF")).unwrap(), b"test");
     }
+    #[test]
+    fn orphan_records_never_attach_to_imported_photo() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let src = root.path().join("input");
+        let out = root.path().join("output");
+        fs::create_dir(&src)?;
+        fs::create_dir(&out)?;
+        for (i, name) in ["recipe.NEF", "meta.NEF", "nikon.NEF", "version.NEF"]
+            .into_iter()
+            .enumerate()
+        {
+            let input = src.join(name);
+            let output = out.join(name);
+            fs::write(&input, b"camera bytes")?;
+            let orphan = match i {
+                0 => recipe::path_for(&output)?,
+                1 => crate::xmp::preset::local_path(&output)?,
+                2 => crate::nikon::sidecar_for(&output).ok_or("missing sidecar")?,
+                _ => out.join("NefKon Versions").join(name).join("saved.toml"),
+            };
+            fs::create_dir_all(orphan.parent().unwrap())?;
+            fs::write(&orphan, b"existing orphan")?;
+            let result = copy_directory(&src, &out, false, |_, _, _| {})?;
+            assert_eq!(result.copied, 0);
+            assert_eq!(result.errors.len(), i + 1);
+            assert!(!output.exists());
+            assert_eq!(fs::read(&input)?, b"camera bytes");
+            assert_eq!(fs::read(&orphan)?, b"existing orphan");
+        }
+        Ok(())
+    }
+
     #[test]
     fn copy_only_nested_and_conflict() {
         let t = tempfile::tempdir().unwrap();

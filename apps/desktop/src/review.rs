@@ -61,27 +61,98 @@ fn activated(r: &Response) -> bool {
     r.clicked() && components::first_action(&r.ctx, r.id)
 }
 
+fn review_motion(
+    ui: &Ui,
+    r: &Response,
+    channel: &str,
+    active: bool,
+    token: super::motion::Token,
+) -> f32 {
+    super::motion::bounded_progress(
+        ui.ctx(),
+        egui::Id::new(("review-motion", channel)),
+        r.id,
+        active,
+        token,
+    )
+}
+fn review_popup(ui: &mut Ui, anchor: egui::Id) {
+    // At most one label menu per viewport. Its trigger identity is a value,
+    // not an unbounded persistent temp key for every photo.
+    let ctx = ui.ctx();
+    let frame = ctx.cumulative_frame_nr();
+    let slot = egui::Id::new(("review-label-popup", ctx.viewport_id()));
+    let generation = ctx.data_mut(|d| {
+        let (last, last_anchor, mut generation) = d
+            .get_temp::<(u64, egui::Id, u64)>(slot)
+            .unwrap_or((frame, anchor, frame));
+        if frame > last.saturating_add(1) || last_anchor != anchor {
+            generation = frame;
+        }
+        d.insert_temp(slot, (frame, anchor, generation));
+        generation
+    });
+    let a = super::motion::reveal(
+        ctx,
+        slot,
+        egui::Id::new((anchor, generation)),
+        super::motion::Token::Popup,
+    );
+    ui.multiply_opacity(0.72 + 0.28 * a);
+}
+
 fn tile(ui: &Ui, r: &Response, n: u8, dim: bool, selected: bool) {
-    let [red, green, blue] = if dim && !r.hovered() { DIM } else { COLORS }[n as usize];
+    let hover = review_motion(
+        ui,
+        r,
+        "hover",
+        r.hovered() || r.has_focus(),
+        super::motion::Token::Hover,
+    );
+    let active = review_motion(
+        ui,
+        r,
+        "label-enabled",
+        !dim,
+        super::motion::Token::Selection,
+    );
+    let [dr, dg, db] = DIM[n as usize];
+    let [red, green, blue] = COLORS[n as usize];
+    let tile_color = super::motion::color(
+        Color32::from_rgb(dr, dg, db),
+        Color32::from_rgb(red, green, blue),
+        active.max(hover),
+    );
+    let outline = review_motion(
+        ui,
+        r,
+        "label-outline",
+        selected || r.hovered() || r.has_focus(),
+        super::motion::Token::Selection,
+    );
     let p = ui.painter();
     let rect = Rect::from_center_size(
         r.rect.center(),
         Vec2::splat(r.rect.width().min(r.rect.height()).min(16.)),
     );
-    p.rect_filled(rect, 1., Color32::from_rgb(red, green, blue));
-    if selected || r.hovered() || r.has_focus() {
-        p.rect_stroke(rect, 1., (1., Color32::WHITE), StrokeKind::Inside);
+    p.rect_filled(rect, 1., tile_color);
+    if outline > 0.001 {
+        p.rect_stroke(
+            rect,
+            1.,
+            (
+                1.,
+                Color32::from_white_alpha((255. * outline).round() as u8),
+            ),
+            StrokeKind::Inside,
+        );
     }
     p.text(
         rect.center(),
         Align2::CENTER_CENTER,
         n.to_string(),
         FontId::proportional(10.5),
-        if dim && !r.hovered() {
-            Color32::from_gray(160)
-        } else {
-            Color32::WHITE
-        },
+        super::motion::color(Color32::from_gray(160), Color32::WHITE, active.max(hover)),
     );
 }
 
@@ -108,6 +179,7 @@ fn choose(ui: &mut Ui, value: u8) -> Option<Change> {
 fn picker(ui: &Ui, r: &Response, value: u8, visible: bool) -> Option<Change> {
     let mut change = None;
     let pop = egui::Popup::menu(r).show(|ui| {
+        review_popup(ui, r.id);
         if let Some(v) = choose(ui, value) {
             change = Some(v);
             ui.close();
@@ -141,14 +213,28 @@ fn star(ui: &Ui, r: &Response, value: i8, target: i8, visible: bool) -> Option<C
     } else {
         value >= target
     };
-    if visible || r.has_focus() {
-        let c = if r.hovered() || r.has_focus() {
-            ACCENT
-        } else if lit {
-            Color32::WHITE
-        } else {
-            Color32::from_gray(99)
-        };
+    let shown = review_motion(
+        ui,
+        r,
+        "star-visible",
+        visible || r.has_focus(),
+        super::motion::Token::Hover,
+    );
+    let selected = review_motion(ui, r, "star-selected", lit, super::motion::Token::Selection);
+    let hover = review_motion(
+        ui,
+        r,
+        "hover",
+        r.hovered() || r.has_focus(),
+        super::motion::Token::Hover,
+    );
+    if shown > 0.001 {
+        let c = super::motion::color(
+            super::motion::color(Color32::from_gray(99), Color32::WHITE, selected),
+            ACCENT,
+            hover,
+        )
+        .gamma_multiply(shown);
         if target < 0 {
             bin(ui.painter(), r.rect.center(), c);
         } else {
@@ -313,8 +399,7 @@ impl Workspace {
             // A rating should not sort and stat an entire card on every key
             // press when neither the active order nor membership can change.
             use nefkon_core::catalog::Sort;
-            if !cfg!(target_os = "macos")
-                || self.filter.ratings.contains(&true)
+            if self.filter.ratings.contains(&true)
                 || self.filter.labels.contains(&true)
                 || self.filter.protected.is_some()
                 || matches!(
@@ -354,6 +439,7 @@ impl Workspace {
         let mut apply = false;
         let mut cancel = false;
         let dialog = egui::Modal::new(egui::Id::new("compound_review_selection")).show(ctx, |ui| {
+            super::motion::popup_entry(ui);
             ui.set_max_width(390.);
             ui.heading("组合选择照片");
             ui.label("同组条件任一匹配，两组同时设置时须同时匹配。只在当前可见照片中选择。");
@@ -408,6 +494,7 @@ impl Workspace {
 pub(super) fn menu_filters(ui: &mut Ui, f: &mut Filter) -> bool {
     let mut changed = false;
     ui.menu_button("颜色标签", |ui| {
+        super::motion::popup_entry(ui);
         for (flag, label) in f.labels.iter_mut().zip(LABELS) {
             changed |= ui.checkbox(flag, label).changed();
         }
@@ -421,6 +508,7 @@ pub(super) fn menu_filters(ui: &mut Ui, f: &mut Filter) -> bool {
         changed |= ui.checkbox(flag, caption).changed();
     }
     ui.menu_button("保护状态", |ui| {
+        super::motion::popup_entry(ui);
         for (value, label) in [
             (None, "全部"),
             (Some(true), "已保护"),
@@ -439,11 +527,14 @@ fn filter_buttons(ui: &mut Ui, f: &mut Filter) -> bool {
     for (i, flag) in f.ratings.iter_mut().enumerate() {
         let r = chrome::hit(ui, &format!("筛选{}", RATINGS[i]), vec2(20.25, 22.), *flag);
         let m = r.rect.center();
-        let color = if *flag || r.hovered() {
-            Color32::WHITE
-        } else {
-            Color32::from_gray(116)
-        };
+        let intensity = review_motion(
+            ui,
+            &r,
+            "filter-rating",
+            *flag || r.hovered() || r.has_focus(),
+            super::motion::Token::Selection,
+        );
+        let color = super::motion::color(Color32::from_gray(116), Color32::WHITE, intensity);
         if i == 0 {
             bin(ui.painter(), m, color);
         } else {
@@ -485,11 +576,14 @@ fn filter_buttons(ui: &mut Ui, f: &mut Filter) -> bool {
     for (value, caption) in [(false, "筛选未保护"), (true, "筛选已保护")] {
         let selected = f.protected == Some(value);
         let r = chrome::hit(ui, caption, vec2(22., 22.), selected);
-        let c = if selected || r.hovered() {
-            Color32::WHITE
-        } else {
-            Color32::GRAY
-        };
+        let intensity = review_motion(
+            ui,
+            &r,
+            "filter-protect",
+            selected || r.hovered() || r.has_focus(),
+            super::motion::Token::Selection,
+        );
+        let c = super::motion::color(Color32::GRAY, Color32::WHITE, intensity);
         let m = r.rect.center();
         let p = ui.painter();
         p.circle_stroke(m - vec2(3., 0.), 3., (1.7, c));
@@ -543,6 +637,7 @@ impl Workspace {
                             f.format.label()
                         })
                         .show_ui(ui, |ui| {
+                            super::motion::popup_entry(ui);
                             use catalog::FileFormat::*;
                             for format in [All, Raw, Jpeg, Tiff, Png] {
                                 ui.selectable_value(
@@ -591,6 +686,43 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn star_selection_changes_immediately_and_ink_settles_over_real_frames() {
+        let ctx = Context::default();
+        if super::super::motion::reduced_motion(&ctx) {
+            return;
+        }
+        let frame = |time, rating| {
+            let mut selection = 0.;
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let (_, r) = ui.allocate_exact_size(vec2(20., 20.), Sense::click());
+                        assert!(star(ui, &r, rating, 1, true).is_none());
+                        selection = review_motion(
+                            ui,
+                            &r,
+                            "star-selected",
+                            rating >= 1,
+                            super::super::motion::Token::Selection,
+                        );
+                    });
+                },
+            );
+            selection
+        };
+        assert_eq!(frame(1., 0), 0.);
+        assert_eq!(frame(1.03, 1), 0.);
+        let partial = frame(1.07, 1);
+        assert!(partial > 0. && partial < 1.);
+        assert_eq!(frame(1.3, 1), 1.);
+        assert_eq!(frame(1.4, 0), 1.);
+        assert_eq!(frame(1.7, 0), 0.);
+    }
     #[test]
     fn numeric_shortcuts_distinguish_stars_labels_and_ui_zoom() {
         let ctx = Context::default();

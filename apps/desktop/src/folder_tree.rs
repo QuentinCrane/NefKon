@@ -1,5 +1,5 @@
 //! The tree can browse other branches without changing the active photo directory.
-use crate::{ACCENT, components, name};
+use crate::{ACCENT, components, motion, name};
 use eframe::egui::{self, Color32, Context, Ui, vec2};
 use std::{
     collections::{HashMap, HashSet},
@@ -183,13 +183,25 @@ impl FolderTree {
                     let p = ui.painter_at(rect);
                     let frame =
                         egui::Rect::from_min_size(rect.min + vec2(30.5, 18.5), vec2(side, side));
-                    if index == 0 || r.hovered() || r.has_focus() {
-                        let color = if r.hovered() || r.has_focus() {
-                            ACCENT
-                        } else {
-                            Color32::WHITE
-                        };
-                        p.rect_stroke(frame, 0., (2.6, color), egui::StrokeKind::Inside);
+                    let hover = motion::bounded_progress(
+                        ui.ctx(),
+                        egui::Id::new(("film-folder-feedback", ui.ctx().viewport_id())),
+                        r.id,
+                        r.hovered() || r.has_focus(),
+                        motion::Token::Hover,
+                    );
+                    let resting = if index == 0 {
+                        Color32::WHITE
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    if index == 0 || hover > 0.001 {
+                        p.rect_stroke(
+                            frame,
+                            0.,
+                            (2.6, motion::color(resting, ACCENT, hover)),
+                            egui::StrokeKind::Inside,
+                        );
                     }
                     let at = |x, y| frame.min + vec2(x, y) * side;
                     let back = Color32::from_rgb(246, 178, 21);
@@ -405,7 +417,22 @@ fn row(
     } else {
         path.display().to_string()
     };
-    if selected || response.hovered() {
+    let row_scope = egui::Id::new(("folder-row-motion", ui.ctx().viewport_id()));
+    let selected_t = motion::bounded_progress(
+        ui.ctx(),
+        row_scope,
+        id.with("selected"),
+        selected,
+        motion::Token::Selection,
+    );
+    let hover_t = motion::bounded_progress(
+        ui.ctx(),
+        row_scope,
+        id.with("hover"),
+        response.hovered(),
+        motion::Token::Hover,
+    );
+    if selected_t.max(hover_t) > 0.001 {
         p.rect_filled(
             r,
             if components::reference(ui.ctx()) {
@@ -413,11 +440,15 @@ fn row(
             } else {
                 4.
             },
-            if components::studio(ui.ctx()) && selected {
-                crate::studio::SELECTED
-            } else {
-                Color32::from_gray(if selected { 61 } else { 47 })
-            },
+            motion::color(
+                motion::color(Color32::TRANSPARENT, Color32::from_gray(47), hover_t),
+                if components::studio(ui.ctx()) {
+                    crate::studio::SELECTED
+                } else {
+                    Color32::from_gray(61)
+                },
+                selected_t,
+            ),
         );
     }
     if response.has_focus() {
@@ -436,11 +467,16 @@ fn row(
             Color32::from_gray(171)
         };
         let c = egui::pos2(x + 4., cy);
-        let points = if open {
-            [vec2(-3.5, -1.75), vec2(0., 1.75), vec2(3.5, -1.75)]
-        } else {
-            [vec2(-1.75, -3.5), vec2(1.75, 0.), vec2(-1.75, 3.5)]
-        };
+        let angle = motion::bounded_progress(
+            ui.ctx(),
+            row_scope,
+            id.with("expanded"),
+            open,
+            motion::Token::Disclosure,
+        ) * std::f32::consts::FRAC_PI_2;
+        let (sin, cos) = angle.sin_cos();
+        let points = [vec2(-1.75, -3.5), vec2(1.75, 0.), vec2(-1.75, 3.5)]
+            .map(|p| vec2(p.x * cos - p.y * sin, p.x * sin + p.y * cos));
         for pair in points.windows(2) {
             p.line_segment([c + pair[0], c + pair[1]], (1.4, color));
         }

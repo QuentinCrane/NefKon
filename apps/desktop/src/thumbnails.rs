@@ -35,6 +35,10 @@ struct ResultImage {
 type Pool = Arc<(Mutex<Queue>, Condvar)>;
 
 fn gallery_image(path: &Path) -> Option<egui::ColorImage> {
+    #[cfg(windows)]
+    if let Some((size, rgba)) = nefkon_desktop::raster_thumbnail(path, [200, 140]) {
+        return Some(egui::ColorImage::from_rgba_premultiplied(size, &rgba));
+    }
     #[cfg(target_os = "macos")]
     if path
         .extension()
@@ -52,6 +56,32 @@ fn gallery_image(path: &Path) -> Option<egui::ColorImage> {
     Some(super::jobs::to_color(&small))
 }
 
+/// An identity-less filesystem can still supply readable pictures. Prefer a
+/// strong stamp for cache validation, retry once if the identity changes during
+/// decode, and never publish pixels from an unstable first attempt.
+fn load_stable_thumbnail(
+    path: &Path,
+    mut stamp_of: impl FnMut(&Path) -> Option<crate::jobs::FileStamp>,
+    mut decode: impl FnMut(&Path) -> Option<egui::ColorImage>,
+) -> (Option<crate::jobs::FileStamp>, Option<egui::ColorImage>) {
+    for attempt in 0..=1 {
+        let before = stamp_of(path);
+        if before.is_none() && !path.is_file() {
+            return (None, None);
+        }
+        let image = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode(path)))
+            .ok()
+            .flatten();
+        let after = stamp_of(path);
+        if before == after && (after.is_some() || path.is_file()) {
+            return (after, image);
+        }
+        if attempt == 1 {
+            return (after, None);
+        }
+    }
+    (None, None)
+}
 fn worker(pool: Pool, send: mpsc::SyncSender<ResultImage>, ctx: Context) {
     loop {
         let (generation, revision, path) = {
@@ -70,14 +100,8 @@ fn worker(pool: Pool, send: mpsc::SyncSender<ResultImage>, ctx: Context) {
                 }
             }
         };
-        let stamp = crate::jobs::FileStamp::read(&path);
-        let image = if stamp.is_some() {
-            std::panic::catch_unwind(|| gallery_image(&path))
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
+        let (stamp, image) =
+            load_stable_thumbnail(&path, crate::jobs::FileStamp::read, gallery_image);
         if send
             .send(ResultImage {
                 generation,
@@ -105,6 +129,7 @@ pub(super) struct Thumbnails {
     wanted: HashSet<PathBuf>,
     epoch: u64,
     last: Option<(Range<usize>, Option<PathBuf>)>,
+    frame_wants: Option<Vec<PathBuf>>,
 }
 
 impl Drop for Thumbnails {
@@ -132,6 +157,7 @@ impl Thumbnails {
             wanted: HashSet::new(),
             epoch: 0,
             last: None,
+            frame_wants: None,
         }
     }
 
@@ -236,10 +262,61 @@ impl Thumbnails {
         })
     }
 
+    /// Gather demand from all visible panes in one root frame. Do not let a
+    /// detached browser clear the filmstrip's work queue, or vice versa.
+    pub fn begin_frame(&mut self) {
+        self.frame_wants = Some(Vec::new());
+    }
+    pub fn end_frame(&mut self, selected: Option<&Path>) {
+        let Some(mut paths) = self.frame_wants.take() else {
+            return;
+        };
+        if let Some(p) = selected {
+            paths.insert(0, p.to_owned());
+        }
+        let mut wanted = HashSet::new();
+        paths.retain(|p| wanted.insert(p.clone()));
+        if wanted == self.wanted {
+            return;
+        }
+        self.epoch += 1;
+        self.wanted = wanted;
+        let mut q = self.pool.0.lock().unwrap();
+        q.pending.clear();
+        for p in paths {
+            if let Some(entry) = self.cache.get_mut(&p) {
+                entry.0 = self.epoch;
+            } else if !q.active.contains(&p) {
+                q.pending.push_back(p);
+            }
+        }
+        let wake = !q.pending.is_empty();
+        drop(q);
+        self.evict_lru();
+        if wake {
+            self.pool.1.notify_all();
+        }
+    }
     pub fn plan(&mut self, items: &[Item], range: Range<usize>, selected: Option<&Path>) {
         let start = range.start.min(items.len());
         let end = range.end.clamp(start, items.len());
         let range = start..end;
+        if let Some(paths) = &mut self.frame_wants {
+            self.last = Some((range.clone(), selected.map(Path::to_owned)));
+            if let Some(p) = selected {
+                paths.push(p.to_owned());
+            }
+            paths.extend(items[range.clone()].iter().map(|v| v.path.clone()));
+            for i in 0..AHEAD {
+                if let Some(item) = items.get(range.end + i) {
+                    paths.push(item.path.clone());
+                }
+                if let Some(j) = range.start.checked_sub(i + 1) {
+                    paths.push(items[j].path.clone());
+                }
+            }
+            return;
+        }
         if self
             .last
             .as_ref()
@@ -346,6 +423,74 @@ mod tests {
     }
 
     #[test]
+    fn readable_thumbnail_survives_missing_native_file_id() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("photo.png");
+        std::fs::write(&path, b"synthetic").unwrap();
+        let (stamp, image) = load_stable_thumbnail(
+            &path,
+            |_| None,
+            |_| Some(egui::ColorImage::filled([1, 1], egui::Color32::RED)),
+        );
+        assert!(stamp.is_none());
+        assert_eq!(image.unwrap().pixels[0], egui::Color32::RED);
+    }
+    #[test]
+    fn thumbnail_replacement_during_decode_drops_first_image() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("photo.png");
+        let old = root.path().join("old.png");
+        std::fs::write(&path, b"first").unwrap();
+        let mut calls = 0;
+        let (stamp, image) = load_stable_thumbnail(&path, crate::jobs::FileStamp::read, |p| {
+            calls += 1;
+            if calls == 1 {
+                std::fs::rename(p, &old).unwrap();
+                std::fs::write(p, b"second").unwrap();
+                Some(egui::ColorImage::filled([1, 1], egui::Color32::RED))
+            } else {
+                Some(egui::ColorImage::filled([1, 1], egui::Color32::BLUE))
+            }
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(stamp, crate::jobs::FileStamp::read(&path));
+        assert_eq!(image.unwrap().pixels[0], egui::Color32::BLUE);
+    }
+    #[test]
+    fn two_viewports_merge_demand_without_clearing_each_other() {
+        let (_tx, ready) = mpsc::sync_channel(1);
+        let mut t = Thumbnails {
+            pool: Pool::default(),
+            ready,
+            cache: HashMap::new(),
+            expected_stamps: HashMap::new(),
+            wanted: HashSet::new(),
+            epoch: 0,
+            last: None,
+            frame_wants: None,
+        };
+        let items = files(1000);
+        t.begin_frame();
+        t.plan(&items, 10..20, None);
+        t.plan(&items, 800..810, None);
+        t.end_frame(None);
+        assert!(t.wanted.contains(Path::new("10.jpg")) && t.wanted.contains(Path::new("805.jpg")));
+        assert!(
+            t.pool
+                .0
+                .lock()
+                .unwrap()
+                .pending
+                .contains(&PathBuf::from("805.jpg"))
+        );
+        let epoch = t.epoch;
+        t.begin_frame();
+        t.plan(&items, 10..20, None);
+        t.plan(&items, 800..810, None);
+        t.end_frame(None);
+        assert_eq!(t.epoch, epoch);
+    }
+    #[test]
     fn jump_replaces_backlog_and_reset_rejects_old_results() {
         let (tx, ready) = mpsc::sync_channel(3);
         let mut t = Thumbnails {
@@ -356,6 +501,7 @@ mod tests {
             wanted: HashSet::new(),
             epoch: 0,
             last: None,
+            frame_wants: None,
         };
         let items = files(10_000);
         t.plan(&items, 0..32, None);
@@ -396,6 +542,7 @@ mod tests {
             wanted: HashSet::new(),
             epoch: 0,
             last: None,
+            frame_wants: None,
         };
         let items = files(600);
         let ctx = Context::default();
@@ -465,6 +612,7 @@ mod tests {
             wanted: HashSet::new(),
             epoch: 0,
             last: None,
+            frame_wants: None,
         };
         let items = files(500);
         // Populate 420 cached entries across epochs 1..=420 (higher epoch = more recent).
@@ -509,6 +657,7 @@ mod tests {
             wanted: HashSet::new(),
             epoch: 0,
             last: None,
+            frame_wants: None,
         };
         let items = vec![Item {
             path: a.clone(),

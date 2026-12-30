@@ -32,13 +32,21 @@ fn panel_button(ui: &mut Ui, left: bool, active: bool) -> bool {
     response
         .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, label));
     let p = ui.painter();
-    let c = if active {
-        Color32::from_gray(224)
-    } else {
-        Color32::GRAY
-    };
-    if response.hovered() || response.has_focus() {
-        p.rect_filled(r, 5., Color32::from_gray(67));
+    let selected = super::motion::progress(
+        ui.ctx(),
+        response.id.with("panel-active"),
+        active,
+        super::motion::Token::Selection,
+    );
+    let hover = super::motion::progress(
+        ui.ctx(),
+        response.id.with("panel-hover"),
+        response.hovered() || response.has_focus(),
+        super::motion::Token::Hover,
+    );
+    let c = super::motion::color(Color32::GRAY, Color32::from_gray(224), selected);
+    if hover > 0.001 {
+        p.rect_filled(r, 5., Color32::from_gray(67).gamma_multiply(hover));
     }
     let icon = Rect::from_center_size(r.center(), vec2(17., 14.));
     p.rect_stroke(icon, 2., (1.3, c), StrokeKind::Inside);
@@ -72,13 +80,23 @@ pub(super) fn text_tab(
         )
     });
     let p = ui.painter();
-    let color = if active {
-        ORANGE
-    } else if resp.hovered() || resp.has_focus() {
-        Color32::WHITE
-    } else {
-        MUTED
-    };
+    let selected = super::motion::progress(
+        ui.ctx(),
+        resp.id.with("selected"),
+        active,
+        super::motion::Token::Selection,
+    );
+    let hovered = super::motion::progress(
+        ui.ctx(),
+        resp.id.with("hovered"),
+        resp.hovered() || resp.has_focus(),
+        super::motion::Token::Hover,
+    );
+    let color = super::motion::color(
+        super::motion::color(MUTED, Color32::WHITE, hovered),
+        ORANGE,
+        selected,
+    );
     p.text(
         r.center(),
         Align2::CENTER_CENTER,
@@ -86,12 +104,12 @@ pub(super) fn text_tab(
         FontId::proportional(12.5),
         color,
     );
-    if active || resp.has_focus() || resp.hovered() {
-        let dx = (r.width() * 0.32).min(19.);
+    if selected > 0.001 || hovered > 0.001 {
+        let dx = (r.width() * 0.34).min(29.) * (0.65 + 0.35 * selected);
         p.hline(
             r.center().x - dx..=r.center().x + dx,
             r.bottom() - 0.5,
-            (if active { 2. } else { 1. }, color),
+            (1. + selected, color.gamma_multiply(selected.max(hovered))),
         );
     }
     resp
@@ -175,6 +193,7 @@ impl Workspace {
             self.draw_command(ui, commands[7], icons, true);
             if small {
                 ui.menu_button("•••", |ui| {
+                    super::motion::popup_entry(ui);
                     ui.set_min_width(158.);
                     for &item in &commands[1..7] {
                         self.draw_command(ui, item, false, true);
@@ -246,6 +265,7 @@ impl Workspace {
             self.compare_menu(ui);
             if compact && !self.grid && comparison {
                 ui.menu_button("更多", |ui| {
+                    super::motion::popup_entry(ui);
                     ui.set_min_width(159.);
                     self.filter_row(ui, false);
                 });
@@ -304,7 +324,9 @@ impl Workspace {
                 }
             }
             if !self.grid {
+                self.loupe_button(ui);
                 ui.menu_button("•••", |ui| {
+                    super::motion::popup_entry(ui);
                     ui.set_min_width(174.);
                     ui.checkbox(&mut self.show_strip, "显示胶片");
                     ui.checkbox(&mut self.strip_vertical, "左侧胶片");
@@ -318,6 +340,7 @@ impl Workspace {
                     ui.separator();
                     ui.checkbox(&mut self.viewer_histogram, "图上直方图");
                     ui.menu_button("直方图通道", |ui| {
+                        super::motion::popup_entry(ui);
                         for (i, label) in ["RGB", "红色通道", "绿色通道", "蓝色通道"]
                             .into_iter()
                             .enumerate()

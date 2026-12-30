@@ -1,5 +1,6 @@
 //! RawNIND model-backed local RAW restoration. No network access during render.
 use super::*;
+use crate::engine::{AiControl, AiProgress};
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Write, path::PathBuf, process::Command, sync::Arc};
 
@@ -9,9 +10,11 @@ pub(crate) fn develop_ai(
     model_id: u8,
     detail: u8,
     edge: Option<u32>,
-) -> Result<(LinearRgb, [u32; 2])> {
+    control: Option<&AiControl<'_>>,
+) -> Result<(LinearRgb, [u32; 2], Option<Arc<PreviewPair>>)> {
     if amount == 0 {
-        return develop_owned(raw, edge);
+        let (rgb, dimensions) = develop_owned(raw, edge)?;
+        return Ok((rgb, dimensions, None));
     }
     if amount > 100 || detail > 100 {
         return Err("AI amount exceeds 100".into());
@@ -54,53 +57,32 @@ pub(crate) fn develop_ai(
     {
         return Err("invalid RAW data".into());
     }
-    let cfg = runtime_config()?;
-    let python = runtime_path("NEFKON_AI_PYTHON", cfg.python)
-        .ok_or("AI runtime unavailable: configure NefKonAI/runtime.toml")?;
-    let model = if model_id == 1 {
-        runtime_path("NEFKON_AI_GREYCARD_MODEL", cfg.greycard_model)
-    } else if model_id == 2 {
-        runtime_path("NEFKON_AI_NONLOCAL_MODEL", cfg.nonlocal_model)
-    } else {
-        runtime_path("NEFKON_AI_MODEL", cfg.rawnind_model)
-    }
-    .ok_or("AI model unavailable")?;
-    if !model.is_file() {
-        return Err("AI model file not found".into());
-    }
-    let greycard_code = if model_id == 1 {
-        Some(
-            runtime_path("NEFKON_AI_GREYCARD_CODE", cfg.greycard_code)
-                .ok_or("Greycard CLI source unavailable")?,
-        )
-    } else if model_id == 2 {
-        Some(
-            runtime_path("NEFKON_AI_NONLOCAL_NOISE", cfg.nonlocal_noise)
-                .ok_or("Nonlocal noise estimator unavailable")?,
-        )
-    } else {
-        None
+    let runtime = ResolvedRuntime::load(model_id)?;
+    // A viewer request must not wait behind stale work without checking cancellation.
+    let _serial = loop {
+        check_cancel(control)?;
+        match serial().try_lock() {
+            Ok(lock) => break lock,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(20))
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err("AI worker lock poisoned".into());
+            }
+        }
     };
-    let _serial = serial().lock().map_err(|_| "AI worker lock poisoned")?;
-    let provider = configured_provider(
-        cfg.cpu,
-        cfg.backend.as_deref(),
-        std::env::var("NEFKON_AI_BACKEND").ok().as_deref(),
-        std::env::var_os("NEFKON_AI_CPU").is_some_and(|v| !v.is_empty() && v != "0"),
-    )?;
+    let runtime_key = runtime.identity(model_id, control)?;
+    let ResolvedRuntime {
+        python,
+        model,
+        greycard_code,
+        provider,
+        dependencies,
+        dll_paths,
+    } = runtime;
     // One bounded frame cache, keyed on actual normalized sensor input and backend identity.
     // It contains only worker output, not a second full developed image or disk copy.
-    let key = cache_key(
-        src,
-        raw.width,
-        crop,
-        black,
-        white,
-        model_id,
-        provider,
-        &model,
-        greycard_code.as_deref(),
-    )?;
+    let key = cache_key(src, raw.width, crop, black, white, runtime_key, control)?;
     let enabled = std::env::var_os("NEFKON_AI_CACHE").is_none_or(|v| v != "0");
     let cached = if enabled {
         let mut slot = ai_cache().lock().map_err(|_| "AI cache lock poisoned")?;
@@ -116,7 +98,9 @@ pub(crate) fn develop_ai(
         }
         None
     };
-    let bytes: Arc<[u8]> = if let Some(cached) = cached {
+    let fresh = cached.is_none();
+    let bytes: Arc<Vec<u8>> = if let Some(cached) = cached {
+        report(control, AiProgress::Cached);
         cached
     } else {
         let dir = tempfile::tempdir()?;
@@ -127,6 +111,7 @@ pub(crate) fn develop_ai(
         file.write_all(&(h as u32).to_le_bytes())?;
         let mut row = Vec::with_capacity(w * 4);
         for y in crop.p.y..crop.p.y + h {
+            check_cancel(control)?;
             row.clear();
             for x in crop.p.x..crop.p.x + w {
                 let k = (y % 2) * 2 + x % 2;
@@ -150,20 +135,23 @@ pub(crate) fn develop_ai(
 from pathlib import Path
 import numpy as np, onnxruntime as ort
 model,src,dst,provider,code=sys.argv[1:]
-if hashlib.sha256(Path(model).read_bytes()).hexdigest()!='ba788a97f247058ea03d14bbf2f289adc8f4666039f27d0d530e6f67d23dd73c': raise ValueError('wrong Nonlocal model hash')
-if hashlib.sha256(Path(code).read_bytes()).hexdigest()!='ac5faab5f82c49dda9bd71a390e007a32e78fa8b92a0941a109816991b03ae12': raise ValueError('wrong external noise estimator hash')
+if digest_file(model)!='ba788a97f247058ea03d14bbf2f289adc8f4666039f27d0d530e6f67d23dd73c': raise ValueError('wrong Nonlocal model hash')
+if digest_file(code)!='ac5faab5f82c49dda9bd71a390e007a32e78fa8b92a0941a109816991b03ae12': raise ValueError('wrong external noise estimator hash')
 spec=importlib.util.spec_from_file_location('nonlocal_noise',code);mod=importlib.util.module_from_spec(spec);sys.modules[spec.name]=mod;spec.loader.exec_module(mod)
 s=open_ai_session(model,provider,True)
 w,h=map(int,np.fromfile(src,'<u4',2));raw=np.fromfile(src,'<f4',offset=8).reshape(h,w)
 pos=((0,0),(0,1),(1,1),(1,0));image=np.stack([raw[y::2,x::2] for y,x in pos]);profile=mod.estimate_noise(image)
 variance=profile.variance(image);conditioned=np.concatenate([np.clip(image,0,1),np.sqrt(np.maximum(variance,1e-12))]);height,width=image.shape[1:];halo=40;core=240
 ny,nx=(height+core-1)//core,(width+core-1)//core
+count=0
+print(f"NEFKON_AI_PROGRESS {count} {ny*nx}",flush=True)
 pad=np.pad(conditioned,((0,0),(halo,ny*core-height+halo),(halo,nx*core-width+halo)),mode='reflect');output=np.empty_like(image)
 for y in range(0,height,core):
  for x in range(0,width,core):
   tile=np.ascontiguousarray(pad[None,:,y:y+320,x:x+320]);q=s.run(['denoised_raw'],{'raw_with_noise':tile})[0][0]
   if q.shape!=(4,320,320) or not np.isfinite(q).all(): raise ValueError('invalid Nonlocal prediction')
   cy,cx=min(core,height-y),min(core,width-x);output[:,y:y+cy,x:x+cx]=q[:,halo:halo+cy,halo:halo+cx]
+  count+=1;print(f"NEFKON_AI_PROGRESS {count} {ny*nx}",flush=True)
 mosaic=np.empty((h,w),np.float32)
 for plane,(y,x) in zip(output,pos):mosaic[y::2,x::2]=plane
 finish_ai_session(s,provider)
@@ -176,12 +164,13 @@ with open(dst,'xb') as f: np.ascontiguousarray(mosaic,dtype='<f4').tofile(f)
 from pathlib import Path
 import numpy as np, onnxruntime as ort
 model,src,dst,provider,code=sys.argv[1:]
-if hashlib.sha256(Path(model).read_bytes()).hexdigest()!='c20aed71a45b2a984570e09d8456c54ce8eff43a334b54c7ebb480c21518f9be': raise ValueError('unexpected Greycard model hash')
-if hashlib.sha256(Path(code).read_bytes()).hexdigest()!='023c69ee1009cd3e1d40a39d7c8ef2d615d6bdc9353e7dac7711db12a53a50eb': raise ValueError('unexpected Greycard external code hash')
+if digest_file(model)!='c20aed71a45b2a984570e09d8456c54ce8eff43a334b54c7ebb480c21518f9be': raise ValueError('unexpected Greycard model hash')
+if digest_file(code)!='023c69ee1009cd3e1d40a39d7c8ef2d615d6bdc9353e7dac7711db12a53a50eb': raise ValueError('unexpected Greycard external code hash')
 spec=importlib.util.spec_from_file_location('greycard_cli',code); mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
 sess=open_ai_session(model,provider)
 w,h=map(int,np.fromfile(src,'<u4',2));raw=np.fromfile(src,'<f4',offset=8).reshape(h,w)
 pattern=np.array([[0,1],[1,2]]);aa,bb,_=mod.estimate_noise(raw,pattern)
+print('NEFKON_AI_PROGRESS 0 ?',flush=True)
 rgb=mod.denoise_mosaic(raw,pattern,aa,bb,lambda tile:sess.run(['rgb'],{'packed':tile})[0],tile=768,margin=96)
 if rgb.shape!=(h,w,3) or not np.isfinite(rgb).all(): raise ValueError('invalid Greycard output')
 finish_ai_session(sess,provider)
@@ -190,7 +179,7 @@ with open(dst,'xb') as f: np.ascontiguousarray(rgb,dtype='<f4').tofile(f)
             )
         } else {
             format!(
-                "{code}\nimport sys\nmodel,src,dst,provider=sys.argv[1:]\nif digest(Path(model))!=SHA256: raise ValueError('unexpected model digest')\nsession=open_ai_session(model,provider)\nrgb,_=restore(session,Path(src),384)\nfinish_ai_session(session,provider)\nwith open(dst,'xb') as f: np.ascontiguousarray(rgb,dtype='<f4').tofile(f)\n"
+                "{code}\nimport sys\nmodel,src,dst,provider=sys.argv[1:]\nif digest(Path(model))!=SHA256: raise ValueError('unexpected model digest')\nsession=open_ai_session(model,provider)\nrgb,_=restore(session,Path(src),384,report=lambda n,t:print('NEFKON_AI_PROGRESS',n,t,flush=True))\nfinish_ai_session(session,provider)\nwith open(dst,'xb') as f: np.ascontiguousarray(rgb,dtype='<f4').tofile(f)\n"
             )
         };
         std::fs::write(
@@ -212,22 +201,18 @@ with open(dst,'xb') as f: np.ascontiguousarray(rgb,dtype='<f4').tofile(f)
         if let Some(code) = greycard_code {
             cmd.arg(code);
         }
-        if let Some(deps) = cfg.dependencies {
+        if let Some(deps) = dependencies {
             cmd.env("PYTHONPATH", deps);
         }
-        if !cfg.dll_paths.is_empty() {
-            let mut paths = cfg.dll_paths;
+        if !dll_paths.is_empty() {
+            let mut paths = dll_paths;
             if let Some(path) = std::env::var_os("PATH") {
                 paths.extend(std::env::split_paths(&path));
             }
             cmd.env("PATH", std::env::join_paths(paths)?);
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        let result = cmd.output()?;
+        let result = run_worker(cmd, control)?;
+        check_cancel(control)?;
         if !result.status.success() {
             let msg = String::from_utf8_lossy(&result.stderr);
             return Err(format!(
@@ -257,20 +242,21 @@ with open(dst,'xb') as f: np.ascontiguousarray(rgb,dtype='<f4').tofile(f)
                 }
             }
         }
-        let bytes: Arc<[u8]> = std::fs::read(output)?.into();
         let expected = w
             .checked_mul(h)
-            .and_then(|n| n.checked_mul(if model_id == 2 { 4 } else { 12 }));
-        if expected != Some(bytes.len()) {
-            return Err("invalid AI worker output length".into());
-        }
-        if enabled && bytes.len() <= 256 * 1024 * 1024 {
-            if let Ok(mut slot) = ai_cache().lock() {
-                *slot = Some((key, bytes.clone()));
-            }
-        }
+            .and_then(|n| n.checked_mul(if model_id == 2 { 4 } else { 12 }))
+            .ok_or("AI worker output size overflow")?;
+        // The worker may produce a malformed or unexpectedly large file.
+        // Validate size before allocating, and retain the Vec without copying.
+        let bytes = Arc::new(read_worker_output(&output, expected, control)?);
+        check_cancel(control)?;
         bytes
     };
+    // Keep complete valid worker bytes only if the entire render succeeds.
+    let cache_candidate =
+        (fresh && enabled && bytes.len() <= 256 * 1024 * 1024).then(|| bytes.clone());
+    check_cancel(control)?;
+    report(control, AiProgress::Finishing);
     let (mut pixels, plain) = if model_id == 2 {
         if w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(bytes.len()) {
             return Err("wrong Nonlocal mosaic size".into());
@@ -315,8 +301,31 @@ with open(dst,'xb') as f: np.ascontiguousarray(rgb,dtype='<f4').tofile(f)
         let plain = develop_mapped(raw, None, highlights)?.0;
         (pixels, plain)
     };
+    check_cancel(control)?;
     if plain.dimensions() != (w as u32, h as u32) {
         return Err("AI geometry mismatch".into());
+    }
+    if let Some(n) = edge {
+        let frame = LinearRgb {
+            orientation: plain.orientation,
+            width: plain.width,
+            height: plain.height,
+            pixels: pixels.into(),
+        };
+        let pair = PreviewPair {
+            runtime_key,
+            dimensions: [plain.width, plain.height],
+            plain: plain.preview(n),
+            ai: frame.preview(n),
+        };
+        drop((plain, frame));
+        let pair = Arc::new(pair);
+        check_cancel(control)?;
+        let (rgb, dimensions) = pair.blended(amount, detail, control)?;
+        let retained = (enabled && pair.bytes() <= 64 * 1024 * 1024).then_some(pair);
+        check_cancel(control)?;
+        publish_worker_cache(key, cache_candidate);
+        return Ok((rgb, dimensions, retained));
     }
     // Retain more original luminance at intermediate strengths, while smoothly interpolating chroma.
     pixels
@@ -332,63 +341,846 @@ with open(dst,'xb') as f: np.ascontiguousarray(rgb,dtype='<f4').tofile(f)
         pixels: pixels.into(),
     };
     let dimensions = [frame.width, frame.height];
-    Ok((
-        if let Some(n) = edge {
-            frame.preview(n)
-        } else {
-            frame
-        },
-        dimensions,
-    ))
+    check_cancel(control)?;
+    publish_worker_cache(key, cache_candidate);
+    Ok((frame, dimensions, None))
 }
-type CachedAi = Option<([u8; 32], Arc<[u8]>)>;
+
+fn publish_worker_cache(key: [u8; 32], candidate: Option<Arc<Vec<u8>>>) {
+    if let Some(bytes) = candidate
+        && let Ok(mut slot) = ai_cache().lock()
+    {
+        *slot = Some((key, bytes));
+    }
+}
+
+fn read_worker_output(
+    path: &std::path::Path,
+    expected: usize,
+    control: Option<&AiControl<'_>>,
+) -> Result<Vec<u8>> {
+    use std::io::Read;
+    check_cancel(control)?;
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    let expected_u64 = u64::try_from(expected)?;
+    if !meta.is_file() || meta.len() != expected_u64 {
+        return Err("invalid AI worker output length".into());
+    }
+    // An output that grows after the metadata check must not trigger an
+    // unbounded allocation. One extra byte detects growth; cancellation is
+    // polled while reading bounded chunks.
+    let bound = expected
+        .checked_add(1)
+        .ok_or("AI worker output size overflow")?;
+    let mut reader = file.take(u64::try_from(bound)?);
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(bound)?;
+    let mut chunk = vec![0u8; (256 * 1024).min(bound)];
+    loop {
+        check_cancel(control)?;
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+    if bytes.len() != expected || expected % 4 != 0 {
+        return Err("invalid AI worker output length".into());
+    }
+    // All worker contracts are little-endian float32. Validate the source
+    // values before highlights/max() can mask NaNs and before any cache write.
+    for group in bytes.chunks(256 * 1024) {
+        check_cancel(control)?;
+        if group
+            .chunks_exact(4)
+            .any(|sample| !f32::from_le_bytes(sample.try_into().unwrap()).is_finite())
+        {
+            return Err("non-finite AI worker output".into());
+        }
+    }
+    Ok(bytes)
+}
+
+#[test]
+fn worker_output_read_rejects_nonfinite_values_even_at_exact_length() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0.5f32.to_le_bytes());
+        bytes.extend_from_slice(&invalid.to_le_bytes());
+        std::fs::write(file.path(), bytes).unwrap();
+        let error = read_worker_output(file.path(), 8, None).unwrap_err();
+        assert!(error.to_string().contains("non-finite"));
+    }
+}
+
+#[test]
+fn worker_output_read_rejects_truncated_and_oversized_files() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    for size in [7, 9, 1024 * 1024] {
+        std::fs::write(file.path(), vec![0x55; size]).unwrap();
+        assert!(read_worker_output(file.path(), 8, None).is_err());
+    }
+    std::fs::write(file.path(), [0x33; 8]).unwrap();
+    assert_eq!(read_worker_output(file.path(), 8, None).unwrap(), [0x33; 8]);
+    let cancel = AiControl {
+        cancelled: &|| true,
+        progress: &|_| {},
+    };
+    assert!(read_worker_output(file.path(), 8, Some(&cancel)).is_err());
+}
+
+fn check_cancel(control: Option<&AiControl<'_>>) -> Result<()> {
+    if let Some(c) = control {
+        c.check()?;
+    }
+    Ok(())
+}
+fn report(control: Option<&AiControl<'_>>, progress: AiProgress) {
+    if let Some(c) = control {
+        (c.progress)(progress);
+    }
+}
+fn parse_progress(line: &str) -> Option<AiProgress> {
+    let mut fields = line.split_whitespace();
+    if fields.next()? != "NEFKON_AI_PROGRESS" {
+        return None;
+    }
+    let done: usize = fields.next()?.parse().ok()?;
+    let total = match fields.next()? {
+        "?" => None,
+        text => Some(text.parse::<usize>().ok()?),
+    };
+    if fields.next().is_some() || total.is_some_and(|n| n == 0 || done > n) {
+        return None;
+    }
+    Some(AiProgress::Inference { done, total })
+}
+// Read both pipes concurrently so ONNX warnings cannot deadlock the process.
+// Poll the child independently of the pipes; cancel terminates and reaps it.
+fn run_worker(cmd: Command, control: Option<&AiControl<'_>>) -> Result<std::process::Output> {
+    // A configurable hard bound even if a provider deadlocks or the viewer did not
+    // supply a cancellation callback. CPU inference can take several minutes.
+    let seconds = std::env::var("NEFKON_AI_TIMEOUT_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| (5..=7200).contains(seconds))
+        .unwrap_or(1800);
+    run_worker_with_timeout(cmd, control, std::time::Duration::from_secs(seconds))
+}
+
+const MAX_WORKER_LINE: usize = 65536;
+
+// Keep the protocol line-oriented without allocating unbounded memory for a
+// malformed progress/logger line. An oversized line is discarded entirely,
+// not split into fragments that could be misinterpreted as progress.
+fn read_worker_line(
+    reader: &mut impl std::io::BufRead,
+    bytes: &mut Vec<u8>,
+) -> std::io::Result<Option<bool>> {
+    bytes.clear();
+    let mut overflow = false;
+    let mut seen = false;
+    loop {
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok(seen.then_some(!overflow));
+        }
+        seen = true;
+        let end = buffer.iter().position(|&v| v == b'\n');
+        let count = end.map_or(buffer.len(), |pos| pos + 1);
+        if !overflow {
+            if count > MAX_WORKER_LINE.saturating_sub(bytes.len()) {
+                overflow = true;
+                bytes.clear();
+            } else {
+                bytes.extend_from_slice(&buffer[..count]);
+            }
+        }
+        reader.consume(count);
+        if end.is_some() {
+            return Ok(Some(!overflow));
+        }
+    }
+}
+
+#[test]
+fn oversized_worker_line_is_discarded_without_losing_following_progress() {
+    let mut payload = vec![b'x'; MAX_WORKER_LINE * 32];
+    payload.extend_from_slice(b"NEFKON_AI_PROGRESS 99 99\nNEFKON_AI_PROGRESS 1 9\n");
+    let mut input = std::io::BufReader::with_capacity(113, std::io::Cursor::new(payload));
+    let mut line = Vec::new();
+    assert_eq!(
+        read_worker_line(&mut input, &mut line).unwrap(),
+        Some(false)
+    );
+    assert!(line.is_empty());
+    assert!(line.capacity() <= MAX_WORKER_LINE * 2);
+    assert_eq!(read_worker_line(&mut input, &mut line).unwrap(), Some(true));
+    assert_eq!(
+        parse_progress(&String::from_utf8_lossy(&line)),
+        Some(AiProgress::Inference {
+            done: 1,
+            total: Some(9)
+        })
+    );
+    assert_eq!(read_worker_line(&mut input, &mut line).unwrap(), None);
+}
+
+fn run_worker_with_timeout(
+    mut cmd: Command,
+    control: Option<&AiControl<'_>>,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output> {
+    use std::{
+        io::{BufReader, Read},
+        process::Stdio,
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+    check_cancel(control)?;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    let (job, mut child) = nefkon_windows_worker_job::Job::spawn(&mut cmd)?;
+    #[cfg(not(windows))]
+    let mut child = cmd.spawn()?;
+    let started = Instant::now();
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let (tx, rx) = mpsc::sync_channel(64);
+    let reader = std::thread::spawn(move || {
+        let mut pipe = BufReader::new(stdout);
+        let mut bytes = Vec::new();
+        while let Some(complete) = read_worker_line(&mut pipe, &mut bytes)? {
+            if complete && tx.send(std::mem::take(&mut bytes)).is_err() {
+                return Ok::<_, std::io::Error>(());
+            }
+        }
+        Ok(())
+    });
+    let errors = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = stderr.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.len() > 65536 {
+                buf.drain(..buf.len() - 65536);
+            }
+        }
+        buf
+    });
+    let mut output = Vec::new();
+    let mut consume = |bytes: Vec<u8>| {
+        if let Some(p) = parse_progress(&String::from_utf8_lossy(&bytes)) {
+            report(control, p);
+        } else if output.len() < 65536 {
+            output.extend_from_slice(&bytes[..bytes.len().min(65536 - output.len())]);
+        }
+    };
+    // Session setup/model verification is indeterminate. Tile totals arrive only after known.
+    report(
+        control,
+        AiProgress::Inference {
+            done: 0,
+            total: None,
+        },
+    );
+    let status = loop {
+        if let Err(error) = check_cancel(control) {
+            break Err(error);
+        }
+        if started.elapsed() >= timeout {
+            break Err(format!("AI worker timed out after {} seconds", timeout.as_secs()).into());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {}
+            Err(error) => break Err(error.into()),
+        }
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(bytes) => consume(bytes),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+        }
+    };
+    // Closing the private job also kills any launcher children, before joining
+    // readers. This is necessary even when the immediate child exited first.
+    #[cfg(windows)]
+    drop(job);
+    if status.is_err() {
+        let _ = child.kill();
+    }
+    // Bounded pipe drain and child reap: an inherited handle / misbehaving
+    // provider must never trap a cancelled render in JoinHandle::join().
+    let drain_until = Instant::now() + Duration::from_secs(3);
+    while !(reader.is_finished()
+        && errors.is_finished()
+        && child.try_wait().ok().flatten().is_some())
+        && Instant::now() < drain_until
+    {
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(bytes) if status.is_ok() => consume(bytes),
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+        }
+    }
+    if !(reader.is_finished() && errors.is_finished()) {
+        return Err(status
+            .err()
+            .unwrap_or_else(|| "AI worker pipes did not close".into()));
+    }
+    let reader_status = reader
+        .join()
+        .map_err(|_| "AI worker stdout reader failed")?;
+    if status.is_ok() {
+        reader_status?;
+        for bytes in rx.try_iter() {
+            consume(bytes);
+        }
+    }
+    let stderr = errors
+        .join()
+        .map_err(|_| "AI worker stderr reader failed")?;
+    Ok(std::process::Output {
+        status: status?,
+        stdout: output,
+        stderr,
+    })
+}
+#[test]
+fn actual_worker_progress_protocol_rejects_invalid_counts() {
+    assert_eq!(
+        parse_progress("NEFKON_AI_PROGRESS 3 7"),
+        Some(AiProgress::Inference {
+            done: 3,
+            total: Some(7)
+        })
+    );
+    assert_eq!(
+        parse_progress("NEFKON_AI_PROGRESS 0 ?"),
+        Some(AiProgress::Inference {
+            done: 0,
+            total: None
+        })
+    );
+    for invalid in [
+        "NEFKON_AI_PROGRESS 3 2",
+        "NEFKON_AI_PROGRESS 0 0",
+        "NEFKON_AI_PROGRESS 1 3 extra",
+        "provider warning",
+    ] {
+        assert_eq!(parse_progress(invalid), None);
+    }
+}
+#[test]
+fn worker_fixture() {
+    if std::env::var_os("NEFKON_TEST_AI_FIXTURE").is_some() {
+        println!(
+            "
+NEFKON_AI_PROGRESS 1 9"
+        );
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(15));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn worker_descendant_fixture() {
+    use std::time::Duration;
+    let Some(mode) = std::env::var_os("NEFKON_TEST_AI_DESCENDANT") else {
+        return;
+    };
+    let marker = std::path::PathBuf::from(std::env::var_os("NEFKON_TEST_AI_MARKER").unwrap());
+    if mode == "leaf" {
+        // Report only after a grandchild has really started and owns inherited pipes.
+        println!("\nNEFKON_AI_PROGRESS 1 9");
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        std::fs::write(marker, b"escaped job").unwrap();
+    } else {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "render::bayer::ai::worker_descendant_fixture",
+                "--nocapture",
+            ])
+            .env("NEFKON_TEST_AI_DESCENDANT", "leaf")
+            .spawn()
+            .unwrap();
+        let _ = child.wait();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn worker_cancels_descendants_and_inherited_pipes() {
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("late.txt");
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "render::bayer::ai::worker_descendant_fixture",
+        "--nocapture",
+    ])
+    .env("NEFKON_TEST_AI_DESCENDANT", "parent")
+    .env("NEFKON_TEST_AI_MARKER", &marker);
+    let observed = Cell::new(false);
+    let started = Instant::now();
+    let control = AiControl {
+        cancelled: &|| observed.get(),
+        progress: &|p| {
+            if p == (AiProgress::Inference {
+                done: 1,
+                total: Some(9),
+            }) {
+                observed.set(true);
+            }
+        },
+    };
+    let err = run_worker_with_timeout(cmd, Some(&control), Duration::from_secs(8)).unwrap_err();
+    assert!(observed.get(), "grandchild never started");
+    assert!(err.to_string().contains("cancelled"));
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "inherited pipes delayed cancellation"
+    );
+    std::thread::sleep(Duration::from_millis(3200));
+    assert!(!marker.exists(), "descendant escaped job termination");
+}
+
+// Optional real Windows venv-launcher integration test. The main unit
+// suite is independent of Python; CI or a developer supplies a test venv.
+#[cfg(windows)]
+#[test]
+fn worker_venv_launcher_cancellation() {
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
+    let Some(python) = std::env::var_os("NEFKON_TEST_PYTHON_VENV") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("escaped.txt");
+    let mut cmd = Command::new(python);
+    cmd.args(["-u", "-c", "import pathlib,sys,time; print('NEFKON_AI_PROGRESS 1 9',flush=True); time.sleep(3); pathlib.Path(sys.argv[1]).write_text('escaped')"])
+        .arg(&marker);
+    let saw_worker = Cell::new(false);
+    let start = Instant::now();
+    let control = AiControl {
+        cancelled: &|| saw_worker.get(),
+        progress: &|p| {
+            if p == (AiProgress::Inference {
+                done: 1,
+                total: Some(9),
+            }) {
+                saw_worker.set(true);
+            }
+        },
+    };
+    let error = run_worker_with_timeout(cmd, Some(&control), Duration::from_secs(8)).unwrap_err();
+    assert!(saw_worker.get(), "venv worker did not emit progress");
+    assert!(error.to_string().contains("cancelled"));
+    assert!(start.elapsed() < Duration::from_secs(3));
+    std::thread::sleep(Duration::from_millis(3200));
+    assert!(!marker.exists(), "venv worker survived cancellation");
+}
+
+#[test]
+fn worker_timeout_does_not_block_on_pipes() {
+    use std::time::{Duration, Instant};
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "render::bayer::ai::worker_fixture",
+        "--nocapture",
+    ])
+    .env("NEFKON_TEST_AI_FIXTURE", "1");
+    let start = Instant::now();
+    let error = run_worker_with_timeout(cmd, None, Duration::from_millis(150)).unwrap_err();
+    assert!(error.to_string().contains("timed out"));
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn worker_is_cancelled_immediately_after_real_progress() {
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "render::bayer::ai::worker_fixture",
+        "--nocapture",
+    ])
+    .env("NEFKON_TEST_AI_FIXTURE", "1");
+    let tile_seen = Cell::new(false);
+    let started = Instant::now();
+    let control = AiControl {
+        cancelled: &|| tile_seen.get() || started.elapsed() > Duration::from_secs(3),
+        progress: &|progress| {
+            if progress
+                == (AiProgress::Inference {
+                    done: 1,
+                    total: Some(9),
+                })
+            {
+                tile_seen.set(true);
+            }
+        },
+    };
+    let err = run_worker(cmd, Some(&control)).unwrap_err();
+    assert!(tile_seen.get(), "child tile event was not observed");
+    assert!(err.to_string().contains("cancelled"));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "worker was not promptly reaped"
+    );
+}
+
+// One additional bounded exact-sampling preview pair; no full-size duplicate
+// retained. Pixel-wise blending commutes with the nearest-sample preview.
+pub(crate) struct PreviewPair {
+    pub(crate) runtime_key: [u8; 32],
+    dimensions: [u32; 2],
+    plain: LinearRgb,
+    ai: LinearRgb,
+}
+impl PreviewPair {
+    fn bytes(&self) -> usize {
+        (self.ai.pixels.len() + self.plain.pixels.len()) * std::mem::size_of::<[f32; 3]>()
+    }
+    pub(crate) fn blended(
+        &self,
+        amount: u8,
+        detail: u8,
+        control: Option<&AiControl<'_>>,
+    ) -> Result<(LinearRgb, [u32; 2])> {
+        let pixels = self
+            .ai
+            .pixels
+            .par_iter()
+            .zip(self.plain.pixels.par_iter())
+            .map(|(&ai, &plain)| apply_detail(blend(ai, plain, amount), ai, plain, amount, detail))
+            .collect::<Vec<_>>();
+        check_cancel(control)?;
+        Ok((
+            LinearRgb {
+                orientation: self.ai.orientation,
+                width: self.ai.width,
+                height: self.ai.height,
+                pixels: pixels.into(),
+            },
+            self.dimensions,
+        ))
+    }
+}
+#[test]
+fn sampled_pair_blends_exactly_like_full_frame_then_preview() {
+    let make = |offset: f32| LinearRgb {
+        orientation: image::metadata::Orientation::NoTransforms,
+        width: 8,
+        height: 6,
+        pixels: (0..48)
+            .map(|i| [i as f32 * 0.01 + offset, 0.3 + offset, 0.7])
+            .collect::<Vec<_>>()
+            .into(),
+    };
+    let (plain, ai) = (make(0.1), make(0.0));
+    let pair = PreviewPair {
+        runtime_key: [0; 32],
+        dimensions: [8, 6],
+        plain: plain.preview(3),
+        ai: ai.preview(3),
+    };
+    for amount in [15, 50, 85, 100] {
+        let full = LinearRgb {
+            orientation: ai.orientation,
+            width: ai.width,
+            height: ai.height,
+            pixels: ai
+                .pixels
+                .iter()
+                .zip(plain.pixels.iter())
+                .map(|(&a, &b)| apply_detail(blend(a, b, amount), a, b, amount, 15))
+                .collect::<Vec<_>>()
+                .into(),
+        }
+        .preview(3);
+        let (hot, dimensions) = pair.blended(amount, 15, None).unwrap();
+        assert_eq!(dimensions, [8, 6]);
+        assert_eq!(&*hot.pixels, &*full.pixels);
+    }
+}
+type CachedAi = Option<([u8; 32], Arc<Vec<u8>>)>;
 fn ai_cache() -> &'static std::sync::Mutex<CachedAi> {
     static SLOT: std::sync::Mutex<CachedAi> = std::sync::Mutex::new(None);
     &SLOT
 }
+struct ResolvedRuntime {
+    python: PathBuf,
+    model: PathBuf,
+    greycard_code: Option<PathBuf>,
+    provider: &'static str,
+    dependencies: Option<PathBuf>,
+    dll_paths: Vec<PathBuf>,
+}
+
+impl ResolvedRuntime {
+    fn load(model_id: u8) -> Result<Self> {
+        let cfg = runtime_config()?;
+        let python = runtime_path("NEFKON_AI_PYTHON", cfg.python)
+            .ok_or("AI runtime unavailable: configure NefKonAI/runtime.toml")?;
+        let model = if model_id == 1 {
+            runtime_path("NEFKON_AI_GREYCARD_MODEL", cfg.greycard_model)
+        } else if model_id == 2 {
+            runtime_path("NEFKON_AI_NONLOCAL_MODEL", cfg.nonlocal_model)
+        } else {
+            runtime_path("NEFKON_AI_MODEL", cfg.rawnind_model)
+        }
+        .ok_or("AI model unavailable")?;
+        if !model.is_file() {
+            return Err("AI model file not found".into());
+        }
+        let greycard_code = if model_id == 1 {
+            Some(
+                runtime_path("NEFKON_AI_GREYCARD_CODE", cfg.greycard_code)
+                    .ok_or("Greycard CLI source unavailable")?,
+            )
+        } else if model_id == 2 {
+            Some(
+                runtime_path("NEFKON_AI_NONLOCAL_NOISE", cfg.nonlocal_noise)
+                    .ok_or("Nonlocal noise estimator unavailable")?,
+            )
+        } else {
+            None
+        };
+        let provider = configured_provider(
+            cfg.cpu,
+            cfg.backend.as_deref(),
+            std::env::var("NEFKON_AI_BACKEND").ok().as_deref(),
+            std::env::var_os("NEFKON_AI_CPU").is_some_and(|v| !v.is_empty() && v != "0"),
+        )?;
+        // The worker uses a private temporary working directory. Resolve
+        // path-bearing values against the caller's directory first; a bare
+        // Python executable name retains PATH lookup semantics.
+        let python = if python.components().count() == 1 {
+            python
+        } else {
+            std::path::absolute(python)?
+        };
+        Ok(Self {
+            python,
+            model: std::path::absolute(model)?,
+            greycard_code: greycard_code.map(std::path::absolute).transpose()?,
+            provider,
+            dependencies: cfg.dependencies.map(std::path::absolute).transpose()?,
+            dll_paths: cfg
+                .dll_paths
+                .into_iter()
+                .map(std::path::absolute)
+                .collect::<std::io::Result<Vec<_>>>()?,
+        })
+    }
+
+    fn identity(&self, id: u8, control: Option<&AiControl<'_>>) -> Result<[u8; 32]> {
+        let Self {
+            python,
+            model,
+            greycard_code,
+            provider,
+            dependencies,
+            dll_paths,
+        } = self;
+        let code = greycard_code.as_deref();
+        let dependencies = dependencies.as_deref();
+        let python = python.as_path();
+        let mut sha = Sha256::new();
+        sha.update(b"NefKonAIRuntimeV4");
+        sha.update(include_bytes!("../../../../../scripts/z30_denoise.py"));
+        sha.update(include_bytes!("../../../../../scripts/ai_ort_backend.py"));
+        sha.update([id]);
+        sha.update(provider.as_bytes());
+        for name in [
+            "NEFKON_AI_COREML_UNITS",
+            "NEFKON_AI_PROFILE",
+            "PATH",
+            "PYTHONPATH",
+        ] {
+            hash_runtime_field(&mut sha, name, std::env::var_os(name).as_deref());
+        }
+        // Cache hits must never skip the model/filter integrity check: file paths,
+        // lengths and mtimes can collide. Hash actual bytes with bounded memory.
+        let (model_hash, code_hash) = match id {
+            1 => (
+                "c20aed71a45b2a984570e09d8456c54ce8eff43a334b54c7ebb480c21518f9be",
+                Some("023c69ee1009cd3e1d40a39d7c8ef2d615d6bdc9353e7dac7711db12a53a50eb"),
+            ),
+            2 => (
+                "ba788a97f247058ea03d14bbf2f289adc8f4666039f27d0d530e6f67d23dd73c",
+                Some("ac5faab5f82c49dda9bd71a390e007a32e78fa8b92a0941a109816991b03ae12"),
+            ),
+            _ => (
+                "5111f19a66a9377002e2ff4ca87de8e3303085b33e6dc11746e42ce811bf6cc1",
+                None,
+            ),
+        };
+        sha.update(verified_digest(model, model_hash, control)?);
+        match (code, code_hash) {
+            (Some(path), Some(expected)) => sha.update(verified_digest(path, expected, control)?),
+            (None, None) => {}
+            _ => return Err("AI auxiliary code identity mismatch".into()),
+        }
+        // Role tags matter: a directory supplied as PYTHONPATH and the same
+        // directory supplied as DLL search path are not the same runtime.
+        hash_runtime_paths(&mut sha, python, dependencies, dll_paths);
+        Ok(sha.finalize().into())
+    }
+}
+
+fn hash_runtime_field(sha: &mut Sha256, tag: &str, value: Option<&std::ffi::OsStr>) {
+    sha.update(tag.len().to_le_bytes());
+    sha.update(tag.as_bytes());
+    sha.update([u8::from(value.is_some())]);
+    if let Some(value) = value {
+        let data = value.as_encoded_bytes();
+        sha.update(data.len().to_le_bytes());
+        sha.update(data);
+    }
+}
+
+fn hash_runtime_paths(
+    sha: &mut Sha256,
+    python: &std::path::Path,
+    dependencies: Option<&std::path::Path>,
+    dll_paths: &[PathBuf],
+) {
+    let mut path_field = |tag: &str, path: Option<&std::path::Path>| {
+        hash_runtime_field(sha, tag, path.map(|p| p.as_os_str()));
+        let metadata = path.and_then(|p| std::fs::metadata(p).ok());
+        sha.update([u8::from(metadata.is_some())]);
+        if let Some(meta) = metadata {
+            sha.update(meta.len().to_le_bytes());
+            let modified = meta.modified().ok().map(|t| format!("{t:?}"));
+            hash_runtime_field(sha, "mtime", modified.as_deref().map(std::ffi::OsStr::new));
+        }
+    };
+    path_field("python", Some(python));
+    path_field("dependencies", dependencies);
+    for p in dll_paths {
+        path_field("dll", Some(p));
+    }
+    // Distinguish an empty ordered DLL path list from one with a single entry.
+    sha.update(dll_paths.len().to_le_bytes());
+}
+
+#[test]
+fn runtime_fingerprint_distinguishes_path_roles_and_field_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let python = dir.path().join("python.exe");
+    let deps = dir.path().join("deps");
+    std::fs::write(&python, b"python").unwrap();
+    std::fs::create_dir(&deps).unwrap();
+    let mut a = Sha256::new();
+    let mut b = Sha256::new();
+    hash_runtime_paths(&mut a, &python, Some(&deps), &[]);
+    hash_runtime_paths(&mut b, &python, None, &[deps]);
+    assert_ne!(a.finalize(), b.finalize());
+    let mut a = Sha256::new();
+    let mut b = Sha256::new();
+    hash_runtime_field(&mut a, "a", Some(std::ffi::OsStr::new("xy")));
+    hash_runtime_field(&mut a, "b", Some(std::ffi::OsStr::new("z")));
+    hash_runtime_field(&mut b, "a", Some(std::ffi::OsStr::new("x")));
+    hash_runtime_field(&mut b, "b", Some(std::ffi::OsStr::new("yz")));
+    assert_ne!(a.finalize(), b.finalize());
+}
+
+/// Revalidate model/auxiliary code and the selected backend prior to reusing
+/// cached immutable preview pixels, without decoding the RAW again.
+pub(crate) fn verified_runtime_identity(
+    id: u8,
+    control: Option<&AiControl<'_>>,
+) -> Result<[u8; 32]> {
+    ResolvedRuntime::load(id)?.identity(id, control)
+}
+
 fn cache_key(
     src: &[u16],
     width: usize,
     crop: Rect,
     black: [f32; 4],
     white: [f32; 4],
-    id: u8,
-    provider: &str,
-    model: &std::path::Path,
-    code: Option<&std::path::Path>,
+    runtime_key: [u8; 32],
+    control: Option<&AiControl<'_>>,
 ) -> Result<[u8; 32]> {
     let mut sha = Sha256::new();
-    sha.update([id]);
-    sha.update(provider.as_bytes());
-    for name in ["NEFKON_AI_COREML_UNITS", "NEFKON_AI_PROFILE"] {
-        if let Some(v) = std::env::var_os(name) {
-            sha.update(v.to_string_lossy().as_bytes());
-        }
-    }
+    sha.update(b"NefKonAIFrameV3");
+    sha.update(runtime_key);
     for x in [width, crop.p.x, crop.p.y, crop.d.w, crop.d.h] {
         sha.update(x.to_le_bytes());
     }
     for x in black.into_iter().chain(white) {
         sha.update(x.to_le_bytes());
     }
-    for p in std::iter::once(model).chain(code) {
-        let meta = std::fs::metadata(p)?;
-        sha.update(p.as_os_str().to_string_lossy().as_bytes());
-        sha.update(meta.len().to_le_bytes());
-        if let Ok(t) = meta.modified() {
-            sha.update(format!("{t:?}").as_bytes());
-        }
-    }
     let mut buf = Vec::with_capacity(crop.d.w * 2);
-    for y in crop.p.y..crop.p.y + crop.d.h {
+    for row in src.chunks(width) {
+        check_cancel(control)?;
         buf.clear();
-        for x in crop.p.x..crop.p.x + crop.d.w {
-            buf.extend_from_slice(&src[y * width + x].to_le_bytes());
+        for sample in row {
+            buf.extend_from_slice(&sample.to_le_bytes());
         }
         sha.update(&buf);
     }
     Ok(sha.finalize().into())
 }
+fn verified_digest(
+    path: &std::path::Path,
+    expected: &str,
+    control: Option<&AiControl<'_>>,
+) -> Result<[u8; 32]> {
+    use std::io::Read;
+    let mut file = File::open(path)?;
+    let mut sha = Sha256::new();
+    let mut bytes = vec![0u8; 256 * 1024];
+    loop {
+        check_cancel(control)?;
+        let count = file.read(&mut bytes)?;
+        if count == 0 {
+            break;
+        }
+        sha.update(&bytes[..count]);
+    }
+    let digest = sha.finalize();
+    if format!("{digest:x}") != expected {
+        return Err("AI model or auxiliary code checksum mismatch".into());
+    }
+    Ok(digest.into())
+}
+
+#[test]
+fn verified_digest_rejects_same_length_replacement() {
+    let path = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(path.path(), b"first").unwrap();
+    let expected = format!("{:x}", Sha256::digest(b"first"));
+    assert!(verified_digest(path.path(), &expected, None).is_ok());
+    std::fs::write(path.path(), b"other").unwrap();
+    assert!(verified_digest(path.path(), &expected, None).is_err());
+}
+
 fn serial() -> &'static std::sync::Mutex<()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     &LOCK
@@ -463,7 +1255,7 @@ struct RuntimeConfig {
     backend: Option<String>,
 }
 fn runtime_config_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("NEFKON_AI_CONFIG") {
+    if let Some(p) = std::env::var_os("NEFKON_AI_CONFIG").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(p));
     }
     if cfg!(target_os = "windows") {
@@ -499,12 +1291,15 @@ fn configured_provider(
     };
     let name = if env_cpu {
         "cpu"
-    } else if let Some(s) = requested {
+    } else if let Some(s) = requested.map(str::trim).filter(|s| !s.is_empty()) {
         s
     } else if legacy_cpu {
         "cpu"
     } else {
-        config.unwrap_or(default)
+        config
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default)
     };
     match name.to_ascii_lowercase().as_str() {
         "cpu" => Ok("CPUExecutionProvider"),
@@ -532,7 +1327,14 @@ fn explicit_backend_priority() {
         "CPUExecutionProvider"
     );
     assert!(configured_provider(false, Some("metal"), None, false).is_err());
+    assert_eq!(
+        configured_provider(false, Some("cuda"), Some(""), false).unwrap(),
+        "CUDAExecutionProvider"
+    );
 }
 fn runtime_path(env: &str, config: Option<PathBuf>) -> Option<PathBuf> {
-    std::env::var_os(env).map(PathBuf::from).or(config)
+    std::env::var_os(env)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or(config.filter(|p| !p.as_os_str().is_empty()))
 }

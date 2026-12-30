@@ -123,6 +123,7 @@ pub(super) fn root(
         title = title.size(13.5);
     }
     let result = ui.menu_button(title, |ui| {
+        super::motion::popup_entry(ui);
         if modern {
             let height = ui.ctx().content_rect().height();
             ui.set_min_width(220.);
@@ -164,12 +165,15 @@ pub(super) fn root(
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
         });
-        if result.inner.is_some() || response.has_focus() {
+        let state = super::components::control_motion(ui, response, result.inner.is_some());
+        let amount = state.selected.max(state.focus);
+        if amount > 0.001 {
             let r = response.rect;
+            let half = (r.width() * 0.5 - 4.).max(0.) * amount;
             ui.painter().hline(
-                r.left() + 4. ..=r.right() - 4.,
+                r.center().x - half..=r.center().x + half,
                 r.bottom() - 1.,
-                (1.5, ACTIVE),
+                (1.5, ACTIVE.gamma_multiply(amount)),
             );
         }
     }
@@ -210,7 +214,27 @@ pub(super) fn button(
     if let Some(active) = selected {
         button = button.selected(active);
     }
-    let response = ui.add_enabled(enabled, button);
+    // Paint a backdrop beneath egui's actual Button instead of replacing its
+    // interaction/accessibility path. Preserve the original padding/frame setting.
+    let p = ui.painter().clone();
+    let backdrop = p.add(egui::Shape::Noop);
+    let framed = ui.visuals().button_frame;
+    let response = ui.add_enabled(
+        enabled,
+        button
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .frame(framed),
+    );
+    let state = super::components::control_motion(ui, &response, selected.unwrap_or(false));
+    let selected_fill = crate::motion::color(
+        Color32::TRANSPARENT,
+        ui.visuals().selection.bg_fill,
+        state.selected,
+    );
+    let bg = state.background(selected_fill, HOVER, Color32::from_gray(46));
+    p.set(backdrop, egui::Shape::rect_filled(response.rect, 3., bg));
+    state.focus_ring(ui, response.rect, 3., ACTIVE);
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
@@ -272,28 +296,20 @@ pub(super) fn tool(
     );
     res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     let p = ui.painter();
-    let hot = enabled && (res.hovered() || res.has_focus());
+    let state = super::components::control_motion(ui, &res, false);
     let color = if !enabled {
         Color32::from_gray(122)
-    } else if hot {
-        Color32::WHITE
     } else {
-        TEXT
+        crate::motion::color(TEXT, Color32::WHITE, state.emphasis())
     };
-    if hot {
+    if state.emphasis() > 0.001 {
         p.rect_filled(
             r,
             3.,
-            if res.is_pointer_button_down_on() {
-                Color32::from_gray(32)
-            } else {
-                HOVER
-            },
+            state.background(Color32::TRANSPARENT, HOVER, Color32::from_gray(32)),
         );
     }
-    if res.has_focus() {
-        p.rect_stroke(r, 3., (1., ACTIVE), egui::StrokeKind::Inside);
-    }
+    state.focus_ring(ui, r, 3., ACTIVE);
     let c = if icons {
         r.center()
     } else {
@@ -380,8 +396,7 @@ pub(super) fn tool(
         CommandIcon::Print => "打印    Ctrl+P",
         _ => label,
     };
-    res.on_hover_text(crate::platform::shortcut(hint).as_ref())
-        .clicked()
+    super::components::animated_tip(res, crate::platform::shortcut(hint).as_ref()).clicked()
         && enabled
 }
 

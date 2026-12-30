@@ -110,6 +110,9 @@ pub(super) struct Session {
     return_view: ViewMode,
 }
 fn adjustment(mut e: Edits, fields: [bool; 6], values: [f32; 6], relative: bool) -> Edits {
+    if fields[0] {
+        e.disabled_groups &= !4;
+    }
     for (i, ((enabled, n), v)) in fields
         .into_iter()
         .zip(values)
@@ -316,6 +319,7 @@ impl Workspace {
         // Folder/album replacement closes this session at the navigation entry.
         let mut open = true;
         egui::Window::new("连拍审片 · 独立工作台").open(&mut open).default_width(330.).default_pos(egui::pos2(28.,100.)).resizable(true).show(ctx,|ui|{
+                crate::motion::popup_entry(ui);
             ui.weak("先统一微调，再逐张比较与标记；不会删除任何原片。");
             if s.rx.is_some(){ui.spinner();ui.label("读取拍摄时间…");}
             ui.horizontal_wrapped(|ui|{

@@ -14,6 +14,16 @@ pub enum AdjustmentLayout {
     Lightroom,
 }
 
+/// Overall workspace appearance, independent of the adjustment panel layout.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceAppearance {
+    #[default]
+    Studio,
+    Reference,
+    Classic,
+}
+
 pub const DEFAULT_UI_SCALE: u16 = 125;
 pub const MIN_UI_SCALE: u16 = 80;
 pub const MAX_UI_SCALE: u16 = 175;
@@ -48,6 +58,8 @@ pub struct MonitorPanel {
 pub struct Preferences {
     pub version: u32,
     pub ui_scale_percent: u16,
+    pub reduced_motion: bool,
+    pub workspace_appearance: WorkspaceAppearance,
     pub show_navigation: bool,
     pub show_toolbar: bool,
     pub toolbar_icons_only: bool,
@@ -66,6 +78,7 @@ pub struct Preferences {
     pub adjustment_layout: AdjustmentLayout,
     pub thumb_size: f32,
     pub automatic_engine: bool,
+    pub camera_matched_engine: bool,
     pub favorites: Vec<PathBuf>,
     pub monitor_panels: Vec<MonitorPanel>,
 }
@@ -74,6 +87,8 @@ impl Default for Preferences {
         Self {
             version: 1,
             ui_scale_percent: DEFAULT_UI_SCALE,
+            reduced_motion: false,
+            workspace_appearance: WorkspaceAppearance::Studio,
             show_navigation: true,
             show_toolbar: true,
             toolbar_icons_only: false,
@@ -92,6 +107,7 @@ impl Default for Preferences {
             adjustment_layout: AdjustmentLayout::Workshop,
             thumb_size: 168.,
             automatic_engine: false,
+            camera_matched_engine: cfg!(windows),
             favorites: vec![],
             monitor_panels: Vec::new(),
         }
@@ -189,11 +205,40 @@ pub fn update_ui_scale(path: &Path, percent: u16) -> Result<()> {
     .map(|_| ())
 }
 
+/// Persist the selected workspace appearance independently of photo tools.
+pub fn update_workspace_appearance(path: &Path, appearance: WorkspaceAppearance) -> Result<()> {
+    write_preferences(path, |mut current| {
+        current.workspace_appearance = appearance;
+        current
+    })
+    .map(|_| ())
+}
+
+/// Accessibility setting is saved immediately without rewriting unrelated options.
+pub fn update_reduced_motion(path: &Path, reduced: bool) -> Result<()> {
+    write_preferences(path, |mut current| {
+        current.reduced_motion = reduced;
+        current
+    })
+    .map(|_| ())
+}
+
+/// Reset interface/default options as a single locked write. Keep the user's
+/// collections and saved monitor placement; they are not display defaults.
+pub fn reset_options(path: &Path) -> Result<Preferences> {
+    write_preferences(path, |current| Preferences {
+        favorites: current.favorites,
+        monitor_panels: current.monitor_panels,
+        ..Default::default()
+    })
+}
+
 /// Preserve live settings changed by other windows.
 pub fn save_options(path: &Path, mut options: Preferences) -> Result<Vec<PathBuf>> {
     let saved = write_preferences(path, |current| {
         options.tool_order = current.tool_order;
         options.adjustment_layout = current.adjustment_layout;
+        options.workspace_appearance = current.workspace_appearance;
         options.favorites = current.favorites;
         options.ui_scale_percent = current.ui_scale_percent;
         options.monitor_panels = current.monitor_panels;
@@ -247,6 +292,72 @@ fn write_preferences(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn appearance_defaults_to_studio_and_persists_separately_from_adjustments() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let path = d.path().join("preferences.toml");
+        fs::write(
+            &path,
+            "version = 1
+",
+        )?;
+        assert_eq!(
+            load(&path)?.workspace_appearance,
+            WorkspaceAppearance::Studio
+        );
+        update_workspace_appearance(&path, WorkspaceAppearance::Classic)?;
+        update_adjustment_layout(&path, AdjustmentLayout::Lightroom)?;
+        save_options(&path, Preferences::default())?;
+        let p = load(&path)?;
+        assert_eq!(p.workspace_appearance, WorkspaceAppearance::Classic);
+        assert_eq!(p.adjustment_layout, AdjustmentLayout::Lightroom);
+        update_workspace_appearance(&path, WorkspaceAppearance::Reference)?;
+        assert_eq!(
+            load(&path)?.workspace_appearance,
+            WorkspaceAppearance::Reference
+        );
+        assert_eq!(
+            reset_options(&path)?.workspace_appearance,
+            WorkspaceAppearance::Studio
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn motion_and_default_reset_are_persistent_without_erasing_collections() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let path = d.path().join("preferences.toml");
+        fs::write(
+            &path,
+            "version = 1
+ui_scale_percent = 150
+",
+        )?;
+        assert!(!load(&path)?.reduced_motion);
+        update_reduced_motion(&path, true)?;
+        update_favorite(&path, d.path(), true)?;
+        update_tool_order(&path, vec!["Detail".into()])?;
+        update_adjustment_layout(&path, AdjustmentLayout::Lightroom)?;
+        let monitors = vec![MonitorPanel {
+            role: MonitorRole::Inspector,
+            rect: [0, 0, 300, 400],
+        }];
+        update_monitors(&path, monitors.clone())?;
+        let mut options = load(&path)?;
+        options.show_strip = false;
+        save_options(&path, options)?;
+        assert!(load(&path)?.reduced_motion);
+        let reset = reset_options(&path)?;
+        assert!(!reset.reduced_motion && reset.show_strip);
+        assert_eq!(reset.ui_scale_percent, DEFAULT_UI_SCALE);
+        assert_eq!(reset.adjustment_layout, AdjustmentLayout::Workshop);
+        assert!(reset.tool_order.is_empty());
+        assert_eq!(reset.favorites, [d.path().to_owned()]);
+        assert_eq!(reset.monitor_panels, monitors);
+        assert_eq!(load(&path)?, reset);
+        Ok(())
+    }
+
     #[test]
     fn monitor_layout_roundtrip_survives_other_option_saves() {
         let dir = tempfile::tempdir().unwrap();

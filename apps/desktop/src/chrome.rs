@@ -8,20 +8,46 @@ pub fn hit(ui: &mut Ui, label: &str, size: Vec2, active: bool) -> Response {
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, label)
     });
-    if response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(r, 2., Color32::from_gray(72));
+    let state = super::components::control_motion(ui, &response, active);
+    if state.emphasis() > 0.001 {
+        ui.painter().rect_filled(
+            r,
+            3.,
+            state.background(
+                Color32::TRANSPARENT,
+                Color32::from_gray(72),
+                Color32::from_gray(48),
+            ),
+        );
     }
-    response.on_hover_text(label)
+    state.focus_ring(ui, r, 3., ui.visuals().selection.stroke.color);
+    super::components::animated_tip(response, label)
 }
 
+fn selected_color(ui: &Ui, r: &Response, active: bool, normal: Color32) -> (Color32, f32) {
+    let amount = super::components::control_selection(ui, r, active);
+    (
+        super::motion::color(normal, ui.visuals().selection.stroke.color, amount),
+        amount,
+    )
+}
+fn framed_background(ui: &Ui, r: &Response, base: u8, hover: u8) {
+    let state = super::components::control_motion(ui, r, false);
+    ui.painter().rect_filled(
+        r.rect,
+        2.,
+        state.background(
+            Color32::from_gray(base),
+            Color32::from_gray(hover),
+            Color32::from_gray(base.saturating_sub(18)),
+        ),
+    );
+    state.focus_ring(ui, r.rect, 2., ui.visuals().selection.stroke.color);
+}
 pub fn mode_button(ui: &mut Ui, mode: ViewMode, active: bool) -> bool {
     let r = hit(ui, mode.name(), vec2(32.5, 38.), active);
     let p = ui.painter();
-    let c = if active {
-        ui.visuals().selection.stroke.color
-    } else {
-        Color32::from_gray(200)
-    };
+    let (c, selection) = selected_color(ui, &r, active, Color32::from_gray(200));
     let at = |x, y| r.rect.center() + vec2(x, y);
     let block = |x, y, w, h| {
         p.rect_filled(Rect::from_min_size(at(x, y), vec2(w, h)), 0., c);
@@ -72,8 +98,17 @@ pub fn mode_button(ui: &mut Ui, mode: ViewMode, active: bool) -> bool {
             );
         }
     }
-    if active {
-        block(-13.5, 17.5, 27., 1.7);
+    if selection > 0.001 {
+        let w = 27. * selection;
+        p.rect_filled(
+            Rect::from_min_size(at(-w / 2., 17.5), vec2(w, 1.7)),
+            0.,
+            ui.visuals()
+                .selection
+                .stroke
+                .color
+                .gamma_multiply(selection),
+        );
     }
     r.clicked()
 }
@@ -95,26 +130,26 @@ pub fn triangle(p: &egui::Painter, center: Pos2, down: bool, reverse: bool, c: C
 pub fn heading(ui: &mut Ui, label: &str, open: &mut bool, height: f32) {
     let response = hit(ui, label, vec2(ui.available_width(), height), *open);
     let r = response.rect;
-    if super::components::studio(ui.ctx()) {
-        let c = r.left_center() + vec2(7., 0.);
-        let pts = if *open {
-            [vec2(-3.5, -1.75), vec2(0., 1.75), vec2(3.5, -1.75)]
-        } else {
-            [vec2(-1.75, -3.5), vec2(1.75, 0.), vec2(-1.75, 3.5)]
-        };
-        ui.painter().add(egui::Shape::line(
-            pts.map(|p| c + p).to_vec(),
-            (1.4, Color32::LIGHT_GRAY),
-        ));
-    } else {
-        triangle(
-            ui.painter(),
-            r.left_center() + vec2(7., 0.),
-            *open,
-            false,
-            Color32::from_gray(160),
-        );
-    }
+    let amount = super::motion::progress(
+        ui.ctx(),
+        response.id.with("disclosure"),
+        *open,
+        super::motion::Token::Disclosure,
+    );
+    let c = r.left_center() + vec2(7., 0.);
+    let angle = amount * std::f32::consts::FRAC_PI_2;
+    let rotate = |v: Vec2| {
+        vec2(
+            v.x * angle.cos() - v.y * angle.sin(),
+            v.x * angle.sin() + v.y * angle.cos(),
+        )
+    };
+    ui.painter().add(egui::Shape::line(
+        [vec2(-1.75, -3.5), vec2(1.75, 0.), vec2(-1.75, 3.5)]
+            .map(|v| c + rotate(v))
+            .to_vec(),
+        (1.4, Color32::from_gray(182)),
+    ));
     ui.painter().text(
         r.left_center() + vec2(19., 0.),
         egui::Align2::LEFT_CENTER,
@@ -136,11 +171,7 @@ pub fn zoom(ui: &mut Ui, plus: bool) -> bool {
     );
     let p = ui.painter();
     let color = Color32::from_gray(194);
-    p.rect_filled(
-        r.rect,
-        2.,
-        Color32::from_gray(if r.hovered() { 107 } else { 83 }),
-    );
+    framed_background(ui, &r, 83, 107);
     let c = r.rect.center() - vec2(1.5, 1.3);
     p.circle_stroke(c, 5.9, (1., color));
     p.line_segment([c + vec2(4., 4.), c + vec2(9., 9.)], (1.3, color));
@@ -155,11 +186,7 @@ pub fn expand(ui: &mut Ui, label: &str, fit: bool) -> bool {
     let p = ui.painter();
     let c = Color32::from_gray(195);
     let center = if fit {
-        p.rect_filled(
-            r.rect,
-            2.,
-            Color32::from_gray(if r.hovered() { 107 } else { 83 }),
-        );
+        framed_background(ui, &r, 83, 107);
         let m = r.rect.center() - vec2(6., 0.);
         p.rect_stroke(
             Rect::from_center_size(m, vec2(20., 15.)),
@@ -193,11 +220,7 @@ pub fn expand(ui: &mut Ui, label: &str, fit: bool) -> bool {
 }
 
 pub fn filter(ui: &Ui, r: &Response, active: bool) {
-    let c = if active {
-        ui.visuals().selection.stroke.color
-    } else {
-        Color32::from_gray(194)
-    };
+    let (c, _) = selected_color(ui, r, active, Color32::from_gray(194));
     let m = r.rect.center();
     let at = |x, y| m + vec2(x, y);
     ui.painter().add(egui::Shape::convex_polygon(
@@ -220,11 +243,7 @@ pub fn filter(ui: &Ui, r: &Response, active: bool) {
 
 pub fn film(ui: &mut Ui, on: bool) -> bool {
     let r = hit(ui, "胶片", vec2(25., 28.), on);
-    let c = if on {
-        ui.visuals().selection.stroke.color
-    } else {
-        Color32::from_gray(194)
-    };
+    let (c, _) = selected_color(ui, &r, on, Color32::from_gray(194));
     let p = ui.painter();
     let at = |x, y| r.rect.center() + vec2(x, y);
     for y in [-8., -2., 4.] {
@@ -259,11 +278,7 @@ pub fn review(ui: &mut Ui, edit: Edits, rgb: Option<[u8; 3]>) -> Option<Change> 
             let lock = hit(ui, "切换照片保护", vec2(19., 21.), edit.protected);
             let p = ui.painter();
             let m = lock.rect.center();
-            let color = if edit.protected {
-                ui.visuals().selection.stroke.color
-            } else {
-                c
-            };
+            let (color, _) = selected_color(ui, &lock, edit.protected, c);
             p.rect_stroke(
                 Rect::from_center_size(m, Vec2::splat(16.)),
                 0.,
@@ -307,11 +322,7 @@ pub fn arrow(ui: &mut Ui, label: &str, previous: bool, enabled: bool) -> bool {
         let r = hit(ui, label, vec2(27., 22.), false);
         let p = ui.painter();
         if !super::components::studio(ui.ctx()) {
-            p.rect_filled(
-                r.rect,
-                2.,
-                Color32::from_gray(if r.hovered() { 92 } else { 67 }),
-            );
+            framed_background(ui, &r, 67, 92);
         }
         let d = if previous { -1. } else { 1. };
         let m = r.rect.center();

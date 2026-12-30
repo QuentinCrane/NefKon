@@ -738,6 +738,40 @@ fn fit_color(pairs: &[Pair], fit: &CameraFit, initial: [[f32; 3]; 3]) -> [[f32; 
     mat
 }
 
+// Smooth skies, defocused bokeh, and low-texture scenes do not contain
+// enough distinctive edges to infer a lens map. Allow a color-only estimate
+// only if the corresponding raw/preview patch *luminance* is strongly
+// correlated, has useful tonal spread, and the independent spatial test
+// tiles later confirm a substantial benefit. Never infer geometry or
+// shading from unconfirmed features.
+fn aligned_tone_evidence(pairs: &[Pair]) -> bool {
+    if pairs.len() < 180 {
+        return false;
+    }
+    let y = |p: [u16; 3]| -> f64 {
+        0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2])
+    };
+    let mut sa = 0.;
+    let mut sb = 0.;
+    let mut aa = 0.;
+    let mut bb = 0.;
+    let mut ab = 0.;
+    for &(a, b, _) in pairs {
+        let a = y(a);
+        let b = y(b);
+        sa += a;
+        sb += b;
+        aa += a * a;
+        bb += b * b;
+        ab += a * b;
+    }
+    let n = pairs.len() as f64;
+    let va = (aa / n - (sa / n).powi(2)).max(0.);
+    let vb = (bb / n - (sb / n).powi(2)).max(0.);
+    let correlation = (ab / n - (sa / n) * (sb / n)) / (va * vb).sqrt();
+    va.sqrt() >= 500. && vb.sqrt() >= 500. && correlation.is_finite() && correlation >= 0.97
+}
+
 fn measure(a: &Rgb16, b: &RgbImage) -> Result<Measurement> {
     let (w, h) = a.dimensions();
     if b.dimensions() != (w, h) || w.min(h) < 256 || w.max(h) > w.min(h) * 6 {
@@ -751,9 +785,8 @@ fn measure(a: &Rgb16, b: &RgbImage) -> Result<Measurement> {
             b.as_raw()[3 * i + 1] as f32 / 255.
         }),
     );
-    if matched < 12 {
-        return Err("可匹配的纹理区域不足，未进行估算".into());
-    }
+    let color_only = matched < 12;
+    let radial = if color_only { [0.; 3] } else { radial };
     let mut fit = CameraFit {
         corner_ev: 0.,
         vivid_from_portrait: None,
@@ -774,7 +807,10 @@ fn measure(a: &Rgb16, b: &RgbImage) -> Result<Measurement> {
     if train.len() < 900 || tune.len() < 450 || check.len() < 150 || test.len() < 180 {
         return Err("样本不足".into());
     }
-    let ev = corner_gain(&train);
+    if color_only && !(aligned_tone_evidence(&train) && aligned_tone_evidence(&test)) {
+        return Err("纹理不足，且无可靠同位置色调对应关系".into());
+    }
+    let ev = if color_only { 0. } else { corner_gain(&train) };
     let use_ev = if ev != 0. {
         let simple = fit_tone(&tune, fit, 0.);
         let corrected = fit_tone(&tune, fit, ev);
@@ -809,7 +845,12 @@ fn measure(a: &Rgb16, b: &RgbImage) -> Result<Measurement> {
         }
     }
     let divisor = (test.len() * 3) as f64;
-    if after >= 0.95 * before || after / divisor > 5000. {
+    let (max_relative, max_absolute) = if color_only {
+        (0.6, 1800.)
+    } else {
+        (0.95, 5000.)
+    };
+    if after >= max_relative * before || after / divisor > max_absolute {
         if !fit.geometry {
             return Err("保留区域未显示可靠改善，未更改配方".into());
         }
@@ -818,7 +859,7 @@ fn measure(a: &Rgb16, b: &RgbImage) -> Result<Measurement> {
         fit.curve = std::array::from_fn(|i| (i * 2048) as u16);
         fit.matrix = IDENTITY;
         fit.color_refinement = None;
-    } else {
+    } else if !color_only {
         fit.chroma = chroma_noise(a, b, &fit);
     }
     Ok(Measurement {
@@ -1029,6 +1070,24 @@ mod tests {
         let a = Rgb16::new(512, 384);
         assert!(measure(&a, &RgbImage::new(512, 384)).is_err());
         assert!(measure(&a, &RgbImage::new(384, 512)).is_err());
+    }
+    #[test]
+    fn smooth_aligned_scene_can_fit_color_without_geometry_or_detail_changes() {
+        let a = Rgb16::from_fn(768, 512, |x, y| {
+            let v = (8000. + 22000. * x as f32 / 767. + 7000. * y as f32 / 511.) as u16;
+            image::Rgb([v; 3])
+        });
+        let b = RgbImage::from_fn(768, 512, |x, y| {
+            let v = a[(x, y)][0] as f32 / 65535.;
+            image::Rgb([(v.sqrt() * 255.).round() as u8; 3])
+        });
+        let m = measure(&a, &b).unwrap();
+        assert!(m.matched < 12);
+        assert!(m.fit.tone && !m.fit.geometry && m.fit.chroma.is_none());
+        assert_eq!(m.fit.corner_ev, 0.);
+        assert!(m.after < m.before * 0.6);
+        let rotated = RgbImage::from_fn(768, 512, |x, y| b[(767 - x, 511 - y)]);
+        assert!(measure(&a, &rotated).is_err());
     }
     #[test]
     fn chroma_measurement_requires_excess_sensor_noise_and_round_trips() {

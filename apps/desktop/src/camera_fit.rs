@@ -112,7 +112,7 @@ impl CameraTool {
                 ui.checkbox(&mut noise.enabled, "抑制彩色噪点")
                     .on_hover_text("根据这张照片的平坦区域估算强度，保留亮度细节。");
             }
-            if ui.button("移除机内观感估算").clicked() {
+            if ui.button("清除手动估算，恢复默认显影").clicked() {
                 self.message = None;
                 e.camera_fit = None;
             }

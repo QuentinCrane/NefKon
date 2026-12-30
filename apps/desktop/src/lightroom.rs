@@ -43,14 +43,20 @@ impl Workspace {
             ("手动色温（独立）", 5500),
         ];
         let prior = edit.wb_preset;
+        let width = if ui.layout().main_dir == egui::Direction::RightToLeft {
+            ui.available_width().min(115.).max(68.)
+        } else {
+            ui.available_width()
+        };
         let combo = egui::ComboBox::from_id_salt("wb_preset")
-            .width(ui.available_width())
+            .width(width)
             .selected_text(if empty {
                 ""
             } else {
                 presets[edit.wb_preset.min(7) as usize].0
             })
             .show_ui(ui, |ui| {
+                super::motion::popup_entry(ui);
                 for (i, (label, _)) in presets.iter().enumerate() {
                     ui.selectable_value(&mut edit.wb_preset, i as u8, *label);
                 }
@@ -92,19 +98,40 @@ impl Workspace {
     }
 
     pub(super) fn kelvin(ui: &mut Ui, edit: &mut Edits) {
-        if edit.wb_kelvin > 0 {
+        let open = edit.wb_kelvin > 0;
+        let id = ui.make_persistent_id("wb-kelvin-disclosure");
+        let value_key = id.with("last-kelvin");
+        if open {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(value_key, edit.wb_kelvin));
+        }
+        let mut closing_value = ui
+            .ctx()
+            .data(|d| d.get_temp::<u16>(value_key))
+            .unwrap_or(5500);
+        animated_body(ui, id, open, |ui| {
+            if !open {
+                ui.disable();
+            }
             ui.horizontal(|ui| {
                 ui.label("色温 K");
-                let r = ui.add(
-                    egui::DragValue::new(&mut edit.wb_kelvin)
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let r = ui.add_sized(
+                        [76., 18.],
+                        egui::DragValue::new(if open {
+                            &mut edit.wb_kelvin
+                        } else {
+                            &mut closing_value
+                        })
                         .range(2500..=10000)
                         .speed(10),
-                );
-                r.widget_info(|| {
-                    egui::WidgetInfo::slider(true, f64::from(edit.wb_kelvin), "独立色温 K")
+                    );
+                    r.widget_info(|| {
+                        egui::WidgetInfo::slider(true, f64::from(edit.wb_kelvin), "独立色温 K")
+                    });
                 });
             });
-        }
+        });
     }
 }
 
@@ -199,14 +226,21 @@ pub(super) fn group(
         &mut open,
     );
     ui.ctx().data_mut(|d| d.insert_temp(key, open));
-    if open {
+    animated_body(ui, key.with("body"), open, |ui| {
         ui.push_id(key, |ui| {
             panel().inner_margin(6).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 body(ui);
             })
         });
-    }
+    });
+}
+
+pub(super) fn animated_body(ui: &mut Ui, id: egui::Id, open: bool, content: impl FnOnce(&mut Ui)) {
+    let mut state =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open);
+    state.set_open(open);
+    state.show_body_unindented(ui, content);
 }
 
 const BODY: Color32 = Color32::from_rgb(44, 47, 51);
@@ -225,18 +259,26 @@ pub(super) fn header(ui: &mut Ui, title: &str, open: &mut bool) {
         *open = !*open;
     }
     let p = ui.painter();
-    let color = if r.hovered() || r.has_focus() {
-        Color32::WHITE
-    } else {
-        Color32::from_gray(202)
-    };
-    if r.hovered() || r.has_focus() {
-        p.rect_filled(rect, 6., BODY);
+    let hover = super::motion::progress(
+        ui.ctx(),
+        r.id.with("header-hover"),
+        r.hovered() || r.has_focus(),
+        super::motion::Token::Hover,
+    );
+    let color = super::motion::color(Color32::from_gray(202), Color32::WHITE, hover);
+    if hover > 0.001 {
+        p.rect_filled(rect, 6., BODY.gamma_multiply(hover));
     } else if !*open {
         p.hline(rect.x_range(), rect.bottom(), (1., studio::BAR));
     }
     let c = rect.right_center() - vec2(10., 0.);
-    let dy = if *open { 1. } else { -1. };
+    let openness = super::motion::progress(
+        ui.ctx(),
+        r.id.with("chevron"),
+        *open,
+        super::motion::Token::Disclosure,
+    );
+    let dy = egui::lerp(-1.0..=1.0, openness);
     p.add(egui::Shape::line(
         vec![
             c + vec2(-3.5, -1.5 * dy),
@@ -246,8 +288,8 @@ pub(super) fn header(ui: &mut Ui, title: &str, open: &mut bool) {
         egui::Stroke::new(1.4_f32, if *open || r.hovered() { ACCENT } else { color }),
     ));
     p.text(
-        c - vec2(12., 0.),
-        egui::Align2::RIGHT_CENTER,
+        rect.left_center() + vec2(7., 0.),
+        egui::Align2::LEFT_CENTER,
         title,
         egui::FontId::proportional(12.5),
         color,
@@ -292,15 +334,18 @@ impl Workspace {
             ui.add_enabled_ui(!e.bypass, |ui| {
                 ui.add_enabled_ui(e.disabled_groups & 1 == 0, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("配置文件");
-                        ui.add_space(10.);
-                        let names = ["标准", "柔和", "鲜艳", "单色"];
+                        ui.label("色彩风格").on_hover_text("NefKon 自有色彩渲染风格。尼康原厂优化校准保留在拍摄信息，不等同于 Adobe 相机配对配置文件。");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                        let matched = self.shown_edits.camera_fit.is_some_and(|fit| fit.tone);
+                        let name = |look: &nefkon_core::looks::Look| {
+                            if look.id == 0 && matched { "机内基准" } else { look.name_zh }
+                        };
                         let styles = egui::ComboBox::from_id_salt("develop-profile")
-                            .width(ui.available_width())
-                            .selected_text(names[e.style.min(3) as usize])
-                            .show_ui(ui, |ui| {
-                                for (i, name) in names.into_iter().enumerate() {
-                                    ui.selectable_value(&mut e.style, i as u8, name);
+                            .width(ui.available_width().min(115.).max(68.))
+                            .selected_text(name(nefkon_core::looks::get(e.style)))
+                            .show_ui(ui, |ui| { super::motion::popup_entry(ui);
+                                for look in &nefkon_core::looks::LOOKS {
+                                    ui.selectable_value(&mut e.style, look.id, name(look));
                                 }
                             });
                         styles.response.widget_info(|| {
@@ -309,6 +354,7 @@ impl Workspace {
                                 ui.is_enabled(),
                                 "选择照片风格",
                             )
+                        });
                         });
                     });
                 });
@@ -325,18 +371,19 @@ impl Workspace {
                             self.set_view(super::ViewMode::Single);
                             self.canvas_tool = super::CanvasTool::Gray;
                         }
-                        ui.add_space(23.);
                         ui.label("白平衡");
-                        self.white_balance_preset(ui, e, false);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|self.white_balance_preset(ui,e,false));
                     });
                     Self::kelvin(ui, e);
                     row(ui, "色温", &mut e.warmth, Rail::Temperature);
                     row(ui, "色调", &mut e.tint, Rail::Tint);
                 });
                 divider(ui, "色调");
-                ui.add_enabled_ui(e.disabled_groups & 4 == 0, |ui| {
-                    row(ui, "曝光度", &mut e.ev, Rail::Exposure)
-                });
+                let before = e.ev;
+                row(ui, "曝光度", &mut e.ev, Rail::Exposure);
+                if e.ev != before {
+                    e.disabled_groups &= !4;
+                }
                 ui.add_enabled_ui(e.disabled_groups & 1 == 0, |ui| {
                     row(ui, "对比度", &mut e.contrast, Rail::Neutral);
                     ui.add_space(7.);
@@ -380,8 +427,8 @@ fn row(ui: &mut Ui, label: &str, value: &mut f32, rail: Rail) {
         ui.horizontal(|ui| {
             let (bounds, title) = ui.allocate_exact_size(vec2(53., 15.), egui::Sense::click());
             ui.painter().text(
-                bounds.right_center(),
-                egui::Align2::RIGHT_CENTER,
+                bounds.left_center() + vec2(2., 0.),
+                egui::Align2::LEFT_CENTER,
                 label,
                 egui::FontId::proportional(10.5),
                 Color32::from_gray(223),
@@ -395,7 +442,7 @@ fn row(ui: &mut Ui, label: &str, value: &mut f32, rail: Rail) {
                 Rail::Neutral if label == "鲜艳度" => "使用 NefKon 颜色增强，双击复位",
                 Rail::Neutral => "双击名称或滑杆复位",
             });
-            ui.spacing_mut().slider_width = (ui.available_width() - 39.).max(30.);
+            ui.spacing_mut().slider_width = (ui.available_width() - 42.).max(24.);
             let slider = ui.add(
                 egui::Slider::new(&mut display, -max..=max)
                     .step_by(step)
@@ -415,7 +462,7 @@ fn row(ui: &mut Ui, label: &str, value: &mut f32, rail: Rail) {
                             .button_double_clicked(egui::PointerButton::Primary)
                     }));
             let input = ui.add_sized(
-                [37., 15.],
+                [40., 15.],
                 egui::DragValue::new(&mut display)
                     .speed(step)
                     .range(-max..=max)
@@ -474,18 +521,20 @@ fn row(ui: &mut Ui, label: &str, value: &mut f32, rail: Rail) {
                 );
             }
             let active = slider.hovered() || slider.has_focus() || slider.dragged();
+            let emphasis = super::motion::progress(
+                ui.ctx(),
+                slider.id.with("thumb-emphasis"),
+                active,
+                super::motion::Token::Hover,
+            );
             let thumb = pos2(x, y);
             if display != 0. && matches!(rail, Rail::Neutral | Rail::Exposure) {
                 p.hline(center.min(x)..=center.max(x), y, (2., ACCENT));
             }
             p.circle_filled(
                 thumb,
-                if active { 4.5 } else { 3.5 },
-                if active {
-                    ACCENT
-                } else {
-                    Color32::from_gray(212)
-                },
+                3.5 + emphasis,
+                super::motion::color(Color32::from_gray(212), ACCENT, emphasis),
             );
             slider.on_hover_text("方向键微调，双击复位");
         });
@@ -496,6 +545,32 @@ fn row(ui: &mut Ui, label: &str, value: &mut f32, rail: Rail) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn kelvin_disclosure_closes_without_clamping_hidden_zero_value() {
+        let ctx = egui::Context::default();
+        let mut edit = Edits {
+            wb_kelvin: 7300,
+            ..Default::default()
+        };
+        let frame = |time, edit: &mut Edits| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| Workspace::kelvin(ui, edit));
+                },
+            );
+        };
+        frame(1., &mut edit);
+        assert_eq!(edit.wb_kelvin, 7300);
+        edit.wb_kelvin = 0;
+        for time in [1.03, 1.06, 1.10, 1.30, 1.60] {
+            frame(time, &mut edit);
+            assert_eq!(edit.wb_kelvin, 0);
+        }
+    }
     #[test]
     fn compact_rows_scale_values_and_handle_keyboard_and_double_click() {
         for (rail, factor) in [

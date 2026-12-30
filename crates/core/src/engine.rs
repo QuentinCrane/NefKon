@@ -2,6 +2,10 @@
 //! An optional native adapter must be registered explicitly by its authorized host;
 //! this crate has no discovery, SDK bindings, or Nikon code.
 use crate::{Result, Rgb16, catalog::Edits, decode, render};
+mod camera_match;
+#[cfg(windows)]
+mod external;
+use camera_match::{CameraMatchCache, MatchedPrepared};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
@@ -11,6 +15,8 @@ use std::{
 pub enum Mode {
     #[default]
     Independent,
+    /// Independent RAW rendering with an automatically measured as-shot color baseline.
+    CameraMatched,
     /// Prefer a registered optional provider; fall back only if absent or unsupported.
     Auto,
     /// Never silently use the independent engine.
@@ -21,17 +27,64 @@ pub enum Quality {
     Preview(u32),
     Full,
 }
+/// Report only actual completed inference tiles; unknown work has no percentage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiProgress {
+    Preparing,
+    Inference { done: usize, total: Option<usize> },
+    Finishing,
+    Cached,
+}
+/// Optional cooperative cancellation and progress for interactive AI analysis.
+/// Callbacks execute on the worker thread, never the UI thread.
+pub struct AiControl<'a> {
+    pub cancelled: &'a dyn Fn() -> bool,
+    pub progress: &'a dyn Fn(AiProgress),
+}
+impl AiControl<'_> {
+    pub(crate) fn check(&self) -> Result<()> {
+        if (self.cancelled)() {
+            Err("AI analysis cancelled".into())
+        } else {
+            Ok(())
+        }
+    }
+}
 pub trait Prepared: Send {
     /// Full effective RAW raster before orientation, user edits or preview resizing.
     fn source_dimensions(&self) -> Option<[u32; 2]> {
+        None
+    }
+    fn estimate_awb(&self) -> Option<render::awb::AwbEstimate> {
         None
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn display_input(&self, _: &Edits) -> Option<render::DisplayInput<'_>> {
         None
     }
+    /// Optional no-resampling display-only RGB8 path. Export and unsupported
+    /// edits continue to use the normal 16-bit renderer.
+    fn render_display_rgb8(
+        &self,
+        _: &Edits,
+        _: u32,
+    ) -> Option<(u32, u32, Vec<[u8; 3]>, [[u32; 256]; 3])> {
+        None
+    }
+    /// Actual render coordinates and baseline, kept separate from the user's edit record.
+    fn resolved_edits(&self, edit: &Edits) -> Edits {
+        edit.effective()
+    }
     fn description(&self) -> &str;
+    /// Actual source after an explicitly allowed automatic runtime fallback.
+    fn actual_source(&self) -> Option<Source> { None }
     fn render(&self, edits: &Edits) -> Result<Rgb16>;
+    /// Optional direct, validated target-profile render for full-resolution
+    /// output only. None preserves the normal sRGB working-space contract.
+    /// The caller must not apply the target transform a second time.
+    fn render_target(&self, _edits: &Edits, _target: &crate::color::Target) -> Result<Option<Rgb16>> {
+        Ok(None)
+    }
     fn render_with_progress(&self, edits: &Edits, _report: &render::Reporter<'_>) -> Result<Rgb16> {
         self.render(edits)
     }
@@ -46,6 +99,7 @@ pub trait Provider: Send + Sync + std::panic::RefUnwindSafe {
     /// a failure preparing/rendering supported data is an error, not a fallback.
     fn supports(&self, path: &Path, edits: &Edits) -> bool;
     fn prepare(&self, path: &Path, quality: Quality) -> Result<Box<dyn Prepared>>;
+    fn prepare_automatic(&self, path: &Path, quality: Quality) -> Result<Box<dyn Prepared>> { self.prepare(path,quality) }
 }
 pub struct Independent;
 struct RustPrepared {
@@ -61,9 +115,29 @@ impl Prepared for RustPrepared {
     fn source_dimensions(&self) -> Option<[u32; 2]> {
         Some(self.dimensions)
     }
+    fn estimate_awb(&self) -> Option<render::awb::AwbEstimate> {
+        self.rgb.estimate_awb()
+    }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn display_input(&self, e: &Edits) -> Option<render::DisplayInput<'_>> {
         self.rgb.display_input(e)
+    }
+    fn render_display_rgb8(
+        &self,
+        edits: &Edits,
+        max_edge: u32,
+    ) -> Option<(u32, u32, Vec<[u8; 3]>, [[u32; 256]; 3])> {
+        // Do not bypass prepared-input validation or silently render a stale
+        // demosaiced/AI version. The normal renderer handles rejected cases.
+        let e = edits.effective();
+        if e.raw_denoise != self.raw_denoise
+            || e.ai_denoise != self.ai_denoise
+            || (self.ai_denoise > 0
+                && (e.ai_model != self.ai_model || e.ai_detail != self.ai_detail))
+        {
+            return None;
+        }
+        self.rgb.display_rgb8(edits, max_edge)
     }
     fn description(&self) -> &str {
         &self.info
@@ -111,6 +185,34 @@ impl RustPrepared {
         ai_model: u8,
         ai_detail: u8,
     ) -> Result<Self> {
+        Self::load_controlled(
+            p,
+            q,
+            raw_denoise,
+            ai_denoise,
+            ai_model,
+            ai_detail,
+            None,
+            None,
+        )
+    }
+
+    fn load_controlled(
+        p: &Path,
+        q: Quality,
+        raw_denoise: u8,
+        ai_denoise: u8,
+        ai_model: u8,
+        ai_detail: u8,
+        control: Option<&AiControl<'_>>,
+        ai_slot: Option<&AiPreviewSlot>,
+    ) -> Result<Self> {
+        if ai_denoise > 0
+            && let Some(control) = control
+        {
+            control.check()?;
+            (control.progress)(AiProgress::Preparing);
+        }
         if raw_denoise == 0
             && ai_denoise == 0
             && let Quality::Preview(edge) = q
@@ -126,6 +228,50 @@ impl RustPrepared {
                 dimensions,
             });
         }
+        // The viewer owns a bounded immutable sampled pair from the cold run.
+        // Verify the actual file bytes and current model/backend before reuse;
+        // mtime, length and the desktop preview stamp alone are insufficient.
+        let candidate = ai_slot.filter(|_| ai_denoise > 0 && matches!(q, Quality::Preview(_)));
+        let source_hash = if let Some(slot) = candidate {
+            if std::env::var_os("NEFKON_AI_CACHE").is_some_and(|v| v == "0") {
+                *slot.lock().map_err(|_| "AI preview cache lock poisoned")? = None;
+                None
+            } else {
+                let hash = source_digest(p, control)?;
+                let old = slot
+                    .lock()
+                    .map_err(|_| "AI preview cache lock poisoned")?
+                    .clone();
+                if let Some(entry) = old {
+                    if entry.matches(p, hash, q, raw_denoise, ai_model)
+                        && entry.pair.runtime_key
+                            == render::verified_runtime_identity(ai_model, control)?
+                    {
+                        if let Some(control) = control {
+                            control.check()?;
+                            (control.progress)(AiProgress::Cached);
+                        }
+                        let (rgb, dimensions) =
+                            entry.pair.blended(ai_denoise, ai_detail, control)?;
+                        return Ok(Self {
+                            raw_denoise,
+                            ai_denoise,
+                            ai_model,
+                            ai_detail,
+                            rgb: Arc::new(rgb),
+                            info: entry.info,
+                            dimensions,
+                        });
+                    }
+                    // Avoid retaining the previous 64 MiB preview throughout the
+                    // next full-frame cold analysis.
+                    *slot.lock().map_err(|_| "AI preview cache lock poisoned")? = None;
+                }
+                Some(hash)
+            }
+        } else {
+            None
+        };
         let (mut raw, raw_bits) = decode::sensor_with_bits(p)?;
         render::denoise_raw(&mut raw, raw_denoise)?;
         let bits = raw_bits.map(|v| format!("{v} bit")).unwrap_or_default();
@@ -138,7 +284,29 @@ impl RustPrepared {
             Quality::Full => None,
         };
         let (rgb, dimensions) = if ai_denoise > 0 {
-            render::develop_ai(raw, ai_denoise, ai_model, ai_detail, edge)?
+            let (rgb, dimensions, pair) =
+                render::develop_ai(raw, ai_denoise, ai_model, ai_detail, edge, control)?;
+            if let (Some(slot), Some(hash), Some(pair)) = (candidate, source_hash, pair) {
+                // A file changed during the cold read is not a stable cache
+                // identity. Fail rather than silently binding stale pixels.
+                if source_digest(p, control)? != hash {
+                    return Err("RAW changed during AI analysis".into());
+                }
+                if let Some(control) = control {
+                    control.check()?;
+                }
+                *slot.lock().map_err(|_| "AI preview cache lock poisoned")? =
+                    Some(AiPreviewSource {
+                        path: p.to_owned(),
+                        hash,
+                        quality: q,
+                        raw_denoise,
+                        ai_model,
+                        pair,
+                        info: info.clone(),
+                    });
+            }
+            (rgb, dimensions)
         } else {
             render::develop_owned(raw, edge)?
         };
@@ -152,6 +320,54 @@ impl RustPrepared {
             dimensions,
         })
     }
+}
+
+// Viewer-specific AI preview: at most one sampled pair (64 MiB), shared by
+// cloned registries. No full-resolution duplicate and no cache files on disk.
+#[derive(Clone)]
+struct AiPreviewSource {
+    path: PathBuf,
+    hash: [u8; 32],
+    quality: Quality,
+    raw_denoise: u8,
+    ai_model: u8,
+    pair: Arc<render::PreviewPair>,
+    info: String,
+}
+type AiPreviewSlot = Mutex<Option<AiPreviewSource>>;
+impl AiPreviewSource {
+    fn matches(
+        &self,
+        p: &Path,
+        hash: [u8; 32],
+        quality: Quality,
+        raw_denoise: u8,
+        ai_model: u8,
+    ) -> bool {
+        self.path == p
+            && self.hash == hash
+            && self.quality == quality
+            && self.raw_denoise == raw_denoise
+            && self.ai_model == ai_model
+    }
+}
+fn source_digest(path: &Path, control: Option<&AiControl<'_>>) -> Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut sha = Sha256::new();
+    let mut bytes = vec![0u8; 256 * 1024];
+    loop {
+        if let Some(control) = control {
+            control.check()?;
+        }
+        let n = file.read(&mut bytes)?;
+        if n == 0 {
+            break;
+        }
+        sha.update(&bytes[..n]);
+    }
+    Ok(sha.finalize().into())
 }
 
 // Only the viewer can populate this slot. Batch/compare jobs can borrow the
@@ -207,11 +423,20 @@ pub struct Selection<'a> {
     ai_model: u8,
     ai_detail: u8,
     pub source: Source,
+    automatic: bool,
     provider: &'a dyn Provider,
     native: Option<&'a NativeSlot>,
+    ai_preview: Option<&'a AiPreviewSlot>,
+    camera_match: Option<&'a CameraMatchCache>,
 }
 impl Selection<'_> {
     pub fn prepare(&self, p: &Path, q: Quality) -> Result<Box<dyn Prepared>> {
+        let fit = self.camera_match.map(|cache| cache.resolve(p));
+        let data = self.prepare_plain(p, q)?;
+        Ok(MatchedPrepared::wrap(data, fit))
+    }
+
+    fn prepare_plain(&self, p: &Path, q: Quality) -> Result<Box<dyn Prepared>> {
         if self.raw_denoise > 0 || self.ai_denoise > 0 {
             return Ok(Box::new(RustPrepared::load(
                 p,
@@ -228,15 +453,58 @@ impl Selection<'_> {
         {
             return Ok(Box::new(data));
         }
-        self.provider.prepare(p, q)
+        if self.automatic { self.provider.prepare_automatic(p,q) } else { self.provider.prepare(p,q) }
+    }
+
+    pub fn prepare_for_view_controlled(
+        &self,
+        p: &Path,
+        q: Quality,
+        control: &AiControl<'_>,
+    ) -> Result<Box<dyn Prepared>> {
+        if self.ai_denoise == 0 {
+            return self.prepare_for_view(p, q);
+        }
+        control.check()?;
+        let fit = self.camera_match.map(|cache| cache.resolve(p));
+        control.check()?;
+        let data = Box::new(RustPrepared::load_controlled(
+            p,
+            q,
+            self.raw_denoise,
+            self.ai_denoise,
+            self.ai_model,
+            self.ai_detail,
+            Some(control),
+            self.ai_preview,
+        )?);
+        Ok(MatchedPrepared::wrap(data, fit))
     }
 
     pub fn prepare_for_view(&self, p: &Path, q: Quality) -> Result<Box<dyn Prepared>> {
-        if self.raw_denoise > 0 || self.ai_denoise > 0 {
-            return self.prepare(p, q);
+        let fit = self.camera_match.map(|cache| cache.resolve(p));
+        let data = self.prepare_for_view_plain(p, q)?;
+        Ok(MatchedPrepared::wrap(data, fit))
+    }
+
+    fn prepare_for_view_plain(&self, p: &Path, q: Quality) -> Result<Box<dyn Prepared>> {
+        if self.ai_denoise > 0 {
+            return Ok(Box::new(RustPrepared::load_controlled(
+                p,
+                q,
+                self.raw_denoise,
+                self.ai_denoise,
+                self.ai_model,
+                self.ai_detail,
+                None,
+                self.ai_preview,
+            )?));
+        }
+        if self.raw_denoise > 0 {
+            return self.prepare_plain(p, q);
         }
         let Some(slot) = self.native.filter(|_| q == Quality::Full) else {
-            return self.provider.prepare(p, q);
+            return if self.automatic { self.provider.prepare_automatic(p,q) } else { self.provider.prepare(p,q) };
         };
         let stamp = || {
             let meta = std::fs::metadata(p).ok()?;
@@ -265,6 +533,8 @@ pub struct Registry {
     primary: Arc<dyn Provider>,
     alternate: Option<Arc<dyn Provider>>,
     native: Arc<NativeSlot>,
+    ai_preview: Arc<AiPreviewSlot>,
+    camera_match: Arc<CameraMatchCache>,
 }
 impl Default for Registry {
     fn default() -> Self {
@@ -272,10 +542,23 @@ impl Default for Registry {
             primary: Arc::new(Independent),
             alternate: None,
             native: Arc::default(),
+            ai_preview: Arc::default(),
+            camera_match: Arc::default(),
         }
     }
 }
 impl Registry {
+    /// Opt-in host configuration only. Normal builds, default registry and
+    /// other platforms remain independent with no lookup of SDK files.
+    pub fn configured() -> Self {
+        #[cfg(windows)]
+        if let Some(path)=std::env::var_os("NEFKON_EXTERNAL_RENDERER") {
+            if let Ok(worker)=external::ExternalWorker::explicit(PathBuf::from(path)) {
+                return Self::with_alternate(Arc::new(worker)).unwrap_or_default();
+            }
+        }
+        Self::default()
+    }
     /// Explicit construction only. Do not ship unapproved SDKs or scan for private libraries.
     pub fn with_alternate(alternate: Arc<dyn Provider>) -> Result<Self> {
         if alternate.id().is_empty() || alternate.id() == "rust" {
@@ -292,7 +575,7 @@ impl Registry {
     pub fn select(&self, mode: Mode, p: &Path, e: &Edits) -> Result<Selection<'_>> {
         e.validate()?;
         let mut fallback = None;
-        if mode != Mode::Independent {
+        if matches!(mode, Mode::Auto | Mode::AlternateRequired) {
             match &self.alternate {
                 Some(alt)
                     if (mode == Mode::AlternateRequired || alt.automatic())
@@ -306,11 +589,14 @@ impl Registry {
                             fallback: None,
                         },
                         provider: alt.as_ref(),
+                        automatic: mode==Mode::Auto,
                         raw_denoise: 0,
                         ai_denoise: 0,
                         ai_model: 0,
                         ai_detail: 0,
                         native: None,
+                        ai_preview: None,
+                        camera_match: None,
                     });
                 }
                 Some(alt) if mode == Mode::Auto && !alt.automatic() => {
@@ -342,17 +628,73 @@ impl Registry {
                 fallback,
             },
             provider: self.primary.as_ref(),
+            automatic: false,
             raw_denoise: e.effective().raw_denoise,
             ai_denoise: e.effective().ai_denoise,
             ai_model: e.effective().ai_model,
             ai_detail: e.effective().ai_detail,
             native: Some(&self.native),
+            ai_preview: Some(&self.ai_preview),
+            camera_match: (mode == Mode::CameraMatched).then_some(self.camera_match.as_ref()),
         })
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ai_preview_source_digest_checks_actual_bytes() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"first").unwrap();
+        let first = source_digest(file.path(), None).unwrap();
+        std::fs::write(file.path(), b"other").unwrap();
+        assert_ne!(source_digest(file.path(), None).unwrap(), first);
+    }
+
+    #[test]
+    #[ignore = "requires public Z30 in NEFKON_BENCH_NEF and installed AI runtime"]
+    fn ai_preview_cache_real_raw_matches_full_and_reuses() {
+        use std::{cell::RefCell, time::Instant};
+        let path = PathBuf::from(std::env::var_os("NEFKON_BENCH_NEF").expect("public sample path"));
+        let source_hash = source_digest(&path, None).unwrap();
+        let slot = AiPreviewSlot::default();
+        let events = RefCell::new(Vec::new());
+        let control = AiControl {
+            cancelled: &|| false,
+            progress: &|event| events.borrow_mut().push(event),
+        };
+        let q = Quality::Preview(2048);
+        let started = Instant::now();
+        let cold =
+            RustPrepared::load_controlled(&path, q, 0, 50, 0, 15, Some(&control), Some(&slot))
+                .unwrap();
+        let cold_seconds = started.elapsed().as_secs_f64();
+        assert!(slot.lock().unwrap().is_some());
+        let old = cold.rgb.render_edits(&Edits::default()).unwrap();
+        events.borrow_mut().clear();
+        let started = Instant::now();
+        let hot =
+            RustPrepared::load_controlled(&path, q, 0, 70, 0, 15, Some(&control), Some(&slot))
+                .unwrap();
+        let hot_seconds = started.elapsed().as_secs_f64();
+        let hot_display = hot.rgb.render_edits(&Edits::default()).unwrap();
+        assert_ne!(hot_display.as_raw(), old.as_raw());
+        assert_eq!(
+            &*events.borrow(),
+            &[AiProgress::Preparing, AiProgress::Cached]
+        );
+        let reference = RustPrepared::load(&path, Quality::Full, 0, 70, 0, 15).unwrap();
+        let sampled = reference.rgb.preview(2048);
+        assert_eq!(hot.dimensions, reference.dimensions);
+        let reference_display = sampled.render_edits(&Edits::default()).unwrap();
+        assert_eq!(hot_display.dimensions(), reference_display.dimensions());
+        assert_eq!(hot_display.as_raw(), reference_display.as_raw());
+        assert_eq!(source_digest(&path, None).unwrap(), source_hash);
+        println!(
+            "AI_PREVIEW_CACHE cold_prepare={cold_seconds:.3}s hot_prepare={hot_seconds:.3}s exact_full_sample=true"
+        );
+    }
+
     #[test]
     #[ignore = "requires local Nikon RAW sample"]
     fn native_reuse_requires_same_content_and_a_live_view() {

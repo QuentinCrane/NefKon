@@ -657,6 +657,7 @@ impl Utility {
         if let Some((mut path, mut report, mut valid)) = self.video.take() {
             let mut open = true;
             egui::Window::new("普通视频信息").open(&mut open).default_width(420.).show(ctx,|ui|{
+                crate::motion::popup_entry(ui);
                 ui.label("本地 MP4 / MOV / M4V 路径");
                 let old=path.clone();
                 text_input(ui,egui::Id::new("video_local_path"),"本地视频路径",&mut path);
@@ -686,6 +687,7 @@ impl Utility {
                 .default_width(470.)
                 .vscroll(true)
                 .show(ctx, |ui| {
+                crate::motion::popup_entry(ui);
                     ui.label("来源目录（可填写相机存储卡 DCIM 或照片目录）");
                     text_input(
                         ui,
@@ -737,6 +739,7 @@ impl Utility {
             let mut paths = vec![];
             let mut retry = false;
             egui::Window::new("高级导出设置").open(&mut open).default_width(535.).vscroll(true).show(ctx,|ui|{
+                crate::motion::popup_entry(ui);
                 if let Some(error)=&self.journal_error {ui.label(error);return;}
                 if self.pending.is_some(){
                     self.pending_controls(ui,&mut retry);
@@ -800,6 +803,7 @@ impl Utility {
             .open(&mut open)
             .default_width(460.)
             .show(ctx, |ui| {
+                crate::motion::popup_entry(ui);
                 let mut allowed = true;
                 match &mut form.job {
                     FileJob::Create(p) => {
@@ -963,6 +967,7 @@ impl Utility {
             let mut open = true;
             let mut go = false;
             egui::Window::new("其他应用 · 本地打开方式").open(&mut open).default_width(470.).show(ctx,|ui|{
+                crate::motion::popup_entry(ui);
                 ui.label(format!("照片：{}",photo.display()));
                 ui.label(if cfg!(target_os = "macos") { "输入本机应用的绝对 .app 路径" } else { "选择本机应用的绝对 .exe 路径" });
                 text_input(ui,egui::Id::new("external-program"),"本机应用路径",&mut application);
@@ -986,6 +991,7 @@ impl Utility {
                 .open(&mut open)
                 .default_width(400.)
                 .show(ctx, |ui| {
+                    crate::motion::popup_entry(ui);
                     if let Some(a) = active {
                         ui.spinner();
                         ui.label(&a.latest);

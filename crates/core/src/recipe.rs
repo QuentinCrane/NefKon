@@ -80,6 +80,53 @@ fn decode(b: &[u8]) -> Result<Edits> {
     doc.edits.validate()?;
     Ok(doc.edits)
 }
+/// A folder-scoped read-only inventory. Canonicalize the same library/recipe
+/// directory once, not once per photo. Writes retain the existing per-file
+/// verification and conflict snapshot. Each read still rejects links/non-files.
+pub struct FolderReader {
+    parent: PathBuf,
+    dir: Option<PathBuf>,
+}
+impl FolderReader {
+    pub fn new(parent: &Path) -> Result<Self> {
+        let recipe_dir = parent.join("NefKon Edits");
+        if !recipe_dir.try_exists()? {
+            return Ok(Self {
+                parent: parent.to_owned(),
+                dir: None,
+            });
+        }
+        verify_folder(&parent.join("inventory"), &recipe_dir)?;
+        Ok(Self {
+            parent: parent.to_owned(),
+            dir: Some(recipe_dir.canonicalize()?),
+        })
+    }
+    pub fn load(&self, photo: &Path) -> Result<(Snapshot, Option<Edits>)> {
+        if photo.parent() != Some(self.parent.as_path()) {
+            return Err("photo outside recipe inventory".into());
+        }
+        let Some(dir) = &self.dir else {
+            return Ok((Snapshot::default(), None));
+        };
+        let metadata = fs::symlink_metadata(dir)?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err("recipe folder changed during inventory".into());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 {
+                return Err("recipe folder reparse point".into());
+            }
+        }
+        let mut name = photo.file_name().ok_or("invalid file name")?.to_owned();
+        name.push(".toml");
+        let b = bytes(&dir.join(name))?;
+        let edit = b.as_deref().map(decode).transpose()?;
+        Ok((Snapshot(b), edit))
+    }
+}
 pub fn load(photo: &Path) -> Result<(Snapshot, Option<Edits>)> {
     let path = path_for(photo)?;
     if let Some(dir) = path.parent() {
@@ -100,6 +147,12 @@ impl Snapshot {
         }
         Ok(())
     }
+}
+pub fn decode_toml(bytes: &[u8]) -> Result<Edits> {
+    decode(bytes)
+}
+pub fn encode_toml(edits: Edits) -> Result<Vec<u8>> {
+    encoded(edits)
 }
 pub(crate) fn encoded(edits: Edits) -> Result<Vec<u8>> {
     edits.validate()?;
@@ -177,11 +230,17 @@ pub fn save_version(photo: &Path, name: &str, edits: Edits) -> Result<()> {
     edits.validate()?;
     let path = version_path(photo, name)?;
     let parent = path.parent().ok_or("missing version folder")?;
+    let root = parent.parent().ok_or("missing versions root")?;
+    // Check the existing shared and per-photo folders before creating any
+    // child paths. An out-of-library junction must not cause even an empty
+    // directory to be created on the redirected target.
+    verify_folder(photo, root)?;
+    fs::create_dir_all(root)?;
+    verify_folder(photo, root)?;
+    verify_folder(photo, parent)?;
     fs::create_dir_all(parent)?;
     verify_folder(photo, parent)?;
-    if let Some(root) = parent.parent() {
-        verify_folder(photo, root)?;
-    }
+    verify_folder(photo, root)?;
     let data = encoded(edits)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     tmp.write_all(&data)?;
@@ -200,6 +259,38 @@ pub fn load_version(photo: &Path, name: &str) -> Result<Edits> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn redirected_versions_root_never_creates_directory_outside_photo_root() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let library = d.path().join("library");
+        let outside = d.path().join("outside");
+        fs::create_dir(&library)?;
+        fs::create_dir(&outside)?;
+        let photo = library.join("photo.NEF");
+        fs::write(&photo, b"camera")?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, library.join("NefKon Versions"))?;
+        #[cfg(windows)]
+        {
+            if let Err(e) =
+                std::os::windows::fs::symlink_dir(&outside, library.join("NefKon Versions"))
+            {
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    || e.raw_os_error() == Some(1314)
+                {
+                    eprintln!("symlink fixture skipped: {e}");
+                    return Ok(());
+                }
+                return Err(e.into());
+            }
+        }
+        assert!(save_version(&photo, "one", Edits::default()).is_err());
+        assert!(!outside.join("photo.NEF").exists());
+        assert_eq!(fs::read(&photo)?, b"camera");
+        Ok(())
+    }
+
     #[test]
     fn legacy_red_migrates_only_on_write_and_named_versions_still_load() {
         let dir = tempfile::tempdir().unwrap();
@@ -392,4 +483,21 @@ mod tests {
         assert_eq!(load(&photo).unwrap().1, Some(edits));
         let _ = saved;
     }
+}
+
+#[cfg(test)]
+#[test]
+fn independent_looks_and_dynamic_levels_round_trip_without_original_changes() {
+    let scratch = tempfile::tempdir().unwrap();
+    let photo = scratch.path().join("test.nef");
+    fs::write(&photo, b"unchanged original").unwrap();
+    for look in crate::looks::LOOKS {
+        for (_, value) in crate::looks::DYNAMIC_LEVELS {
+            let edit = Edits { style: look.id, dynamic_tone: value, ..Default::default() };
+            let (snapshot, _) = load(&photo).unwrap();
+            save(&photo, &snapshot, edit).unwrap();
+            assert_eq!(load(&photo).unwrap().1, Some(edit));
+        }
+    }
+    assert_eq!(fs::read(&photo).unwrap(), b"unchanged original");
 }

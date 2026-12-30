@@ -18,8 +18,7 @@ struct Dialog {
 
 struct Undo {
     fields: PasteFields,
-    applied: Edits,
-    originals: Vec<(PathBuf, Edits)>,
+    originals: Vec<(PathBuf, Edits, Edits)>,
 }
 
 #[derive(Default)]
@@ -150,6 +149,7 @@ impl Workspace {
                 after.ai_denoise = before.ai_denoise;
                 after.ai_model = before.ai_model;
                 after.ai_detail = before.ai_detail;
+                after.ai_last_amount = before.ai_last_amount;
             }
             if path == sample.path
                 || !seen.insert(path.clone())
@@ -166,8 +166,10 @@ impl Workspace {
         if !changes.is_empty() {
             self.grade.undo = Some(Undo {
                 fields,
-                applied: sample.edits,
-                originals: changes.iter().map(|(p, e, _)| (p.clone(), *e)).collect(),
+                originals: changes
+                    .iter()
+                    .map(|(p, before, after)| (p.clone(), *before, *after))
+                    .collect(),
             });
         }
         self.finish_grade(changes, "已套用调色", skipped);
@@ -178,11 +180,11 @@ impl Workspace {
             return;
         };
         let mut changes = vec![];
-        undo.originals.retain(|(path, original)| {
+        undo.originals.retain(|(path, original, applied)| {
             let Some(&now) = self.edits.get(path) else {
                 return true;
             };
-            let Some(restored) = reverse(undo.fields, undo.applied, *original, now) else {
+            let Some(restored) = reverse(undo.fields, *applied, *original, now) else {
                 return true;
             };
             if !self.grade_ready(path) {
@@ -206,6 +208,7 @@ impl Workspace {
         let mut cancel = false;
         let mut undo = false;
         let modal = egui::Modal::new(egui::Id::new("batch-grade")).show(ctx, |ui| {
+            crate::motion::popup_entry(ui);
             ui.set_width(470_f32.min(ctx.content_rect().width() * 0.85));
             ui.heading("批量调色");
             if self.grade.sample.is_some() {
@@ -363,6 +366,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn raster_batch_undo_uses_actually_applied_denoise_state() {
+        let sample = Edits {
+            ev: 1.,
+            ai_denoise: 50,
+            ai_detail: 15,
+            ai_last_amount: 50,
+            ..Default::default()
+        };
+        let before = Edits {
+            ev: -0.5,
+            ..Default::default()
+        };
+        let mut applied = tone().apply(before, sample);
+        applied.ai_denoise = 0;
+        applied.ai_detail = 0;
+        applied.ai_last_amount = 0;
+        assert_eq!(reverse(tone(), applied, before, applied), Some(before));
+    }
     #[test]
     fn exposure_only_undo_keeps_subsequent_color_edits() {
         let fields = PasteFields {

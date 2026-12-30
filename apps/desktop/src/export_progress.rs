@@ -169,15 +169,26 @@ impl Progress {
             let selected = engines.select(mode, source, edit)?;
             let prepared = selected.prepare(source, Quality::Full)?;
             self.stage(Step::Edit, "正在调整色彩");
+            // For full output without resampling, ask the explicit provider
+            // to render directly into the validated target ICC. Do not
+            // convert again or change independent editing/resize semantics.
+            if resize.is_none() && let OutputColor::Custom(target) = output
+                && let Some(pixels)=prepared.render_target(edit,target)?
+            {
+                let label=prepared.actual_source().unwrap_or_else(||selected.source.clone()).label();
+                self.stage(Step::Edit, "正在准备输出文件");
+                return Ok((pixels,label));
+            }
             (
                 prepared.render_with_progress(edit, &report)?,
-                selected.source.label(),
+                prepared.actual_source().unwrap_or_else(|| selected.source.clone()).label(),
             )
         } else {
             self.stage(Step::Read, "正在读取照片");
             let unchanged = resize.is_none() && edit.effective().appearance() == Edits::default();
             let (input, color) =
                 decode::raster(source, if unchanged { output.icc() } else { None })?;
+            verify_raster_export_color(color)?;
             if color == decode::RasterColor::Original {
                 // Avoid a lossy wide-gamut -> sRGB -> wide-gamut round trip.
                 return Ok((input.into_rgb16(), "RGB · 保留原配置".to_owned()));
@@ -281,6 +292,11 @@ impl Snapshot {
 impl Progress {
     fn line(&self, ui: &mut Ui, advanced: bool, width: f32) -> Option<PathBuf> {
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let slot = egui::Id::new(("export-line", advanced));
+        let identity = egui::Id::new((self.start, self.result.is_some()));
+        let entry = crate::motion::reveal(ui.ctx(), slot, identity, crate::motion::Token::Popup);
+        // State and stop/open actions remain immediate; only presentation fades.
+        ui.multiply_opacity(0.78 + 0.22 * entry);
         if let Some((end, message, folder)) = &self.result {
             if let Some(dir) = folder
                 && ui.small_button("浏览导出目标").clicked()
@@ -307,11 +323,14 @@ impl Progress {
             };
             let r = ui.add(egui::Label::new(RichText::new(label).size(12.5)).truncate());
             r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, message));
-            r.on_hover_text(format!(
-                "{}\n用时 {:.1} 秒",
-                message,
-                end.saturating_duration_since(self.start).as_secs_f32()
-            ));
+            crate::components::animated_tip(
+                r,
+                format!(
+                    "{}\n用时 {:.1} 秒",
+                    message,
+                    end.saturating_duration_since(self.start).as_secs_f32()
+                ),
+            );
             return None;
         }
 
@@ -334,7 +353,7 @@ impl Progress {
             };
             let r = ui.small_button("停止");
             r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
-            if r.on_hover_text(title).clicked() {
+            if crate::components::animated_tip(r, title).clicked() {
                 stop.store(true, Ordering::Release);
             }
         }
@@ -363,6 +382,7 @@ impl Progress {
         let response =
             ui.add(egui::Label::new(RichText::new(text).size(12.5).color(color)).truncate());
         let details = |ui: &mut Ui| {
+            crate::motion::popup_entry(ui);
             ui.set_max_width(340.);
             if !s.file.is_empty() {
                 ui.strong(&s.file);
@@ -406,11 +426,17 @@ impl Progress {
             if w > 0. {
                 painter.rect_filled(egui::Rect::from_min_size(bar.min, vec2(w, 3.)), 2., ACCENT);
             }
-            let bright = if quiet {
-                0.5
-            } else {
-                0.75 + 0.25 * (elapsed.as_secs_f32() * 5.).cos()
-            };
+            // Preserve truthful width/progress: animate only the indicator's
+            // emphasis when completed work changes, not a perpetual pulse.
+            let mark = egui::Id::new((self.start, s.saved, s.failed, s.step as usize));
+            let flash = crate::motion::reveal(
+                ui.ctx(),
+                slot.with("progress-mark"),
+                mark,
+                crate::motion::Token::Selection,
+            );
+            let resting = if quiet { 0.5 } else { 0.85 };
+            let bright = egui::lerp(1.0..=resting, flash);
             painter.circle_filled(
                 bar.left_center() + vec2(w, 0.),
                 2.8,
@@ -600,5 +626,29 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+// The preview may display an approximate sRGB view for an unrecognized ICC.
+// Export must not silently embed target ICC after assuming unknown source colors.
+fn verify_raster_export_color(color: decode::RasterColor) -> Result<()> {
+    if color == decode::RasterColor::Unsupported {
+        return Err(
+            "无法识别源照片 ICC 色彩配置，已停止导出，原片不变。请先转换为受支持的配置文件。"
+                .into(),
+        );
+    }
+    Ok(())
+}
+#[cfg(test)]
+#[test]
+fn unsupported_icc_cannot_be_silently_exported_as_srgb() {
+    assert!(verify_raster_export_color(decode::RasterColor::Unsupported).is_err());
+    for color in [
+        decode::RasterColor::Original,
+        decode::RasterColor::Untagged,
+        decode::RasterColor::Converted,
+    ] {
+        assert!(verify_raster_export_color(color).is_ok());
     }
 }

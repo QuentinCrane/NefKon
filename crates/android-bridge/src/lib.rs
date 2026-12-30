@@ -1,16 +1,123 @@
 //! Android's JVM owns the descriptors and bitmaps for the duration of each call.
 #![cfg(target_os = "android")]
 
-use nefkon_core::decode;
+use image::{DynamicImage, ImageReader};
+use nefkon_core::{
+    Result, Rgb16, calibration,
+    catalog::Edits,
+    decode,
+    engine::{Mode, Prepared, Quality, Registry},
+    output, photo, recipe, render, xmp,
+};
 use std::{
     ffi::c_void,
+    fmt::Write as _,
     fs::File,
-    io::{BufReader, Cursor, Read, Seek},
+    io::{BufRead, BufReader, Cursor, Read, Seek},
     os::fd::BorrowedFd,
+    path::Path,
     ptr,
+    sync::Mutex,
 };
 
 type Handle = *mut c_void;
+
+// Verified against NDK 28.2.13676358 jni.h (struct JNINativeInterface, 233 entries).
+const JNI_EXCEPTION_CLEAR: usize = 17;
+const JNI_GET_ARRAY_LENGTH: usize = 171;
+const JNI_NEW_BYTE_ARRAY: usize = 176;
+const JNI_GET_BYTE_ARRAY_REGION: usize = 200;
+const JNI_SET_BYTE_ARRAY_REGION: usize = 208;
+const JNI_EXCEPTION_CHECK: usize = 228;
+
+unsafe fn jni_vtable(env: Handle) -> *const *const c_void {
+    unsafe { *(env as *const *const *const c_void) }
+}
+
+unsafe fn jni_clear_if_exception(env: Handle) -> bool {
+    unsafe {
+        let table = jni_vtable(env);
+        let check: unsafe extern "system" fn(Handle) -> u8 =
+            std::mem::transmute(*table.add(JNI_EXCEPTION_CHECK));
+        if check(env) != 0 {
+            let clear: unsafe extern "system" fn(Handle) =
+                std::mem::transmute(*table.add(JNI_EXCEPTION_CLEAR));
+            clear(env);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+unsafe fn jni_read_bytes(env: Handle, array: Handle, max_len: usize) -> Option<Vec<u8>> {
+    if env.is_null() || array.is_null() {
+        return None;
+    }
+    unsafe {
+        let table = jni_vtable(env);
+        let get_len: unsafe extern "system" fn(Handle, Handle) -> i32 =
+            std::mem::transmute(*table.add(JNI_GET_ARRAY_LENGTH));
+        let len = get_len(env, array);
+        if jni_clear_if_exception(env) || len < 0 || (len as usize) > max_len {
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        if len > 0 {
+            let get_region: unsafe extern "system" fn(Handle, Handle, i32, i32, *mut u8) =
+                std::mem::transmute(*table.add(JNI_GET_BYTE_ARRAY_REGION));
+            get_region(env, array, 0, len, buf.as_mut_ptr());
+            if jni_clear_if_exception(env) {
+                return None;
+            }
+        }
+        Some(buf)
+    }
+}
+
+unsafe fn jni_new_bytes(env: Handle, data: &[u8]) -> Handle {
+    if env.is_null() || data.len() > i32::MAX as usize {
+        return ptr::null_mut();
+    }
+    unsafe {
+        let table = jni_vtable(env);
+        let new_arr: unsafe extern "system" fn(Handle, i32) -> Handle =
+            std::mem::transmute(*table.add(JNI_NEW_BYTE_ARRAY));
+        let arr = new_arr(env, data.len() as i32);
+        if arr.is_null() || jni_clear_if_exception(env) {
+            return ptr::null_mut();
+        }
+        if !data.is_empty() {
+            let set_region: unsafe extern "system" fn(Handle, Handle, i32, i32, *const u8) =
+                std::mem::transmute(*table.add(JNI_SET_BYTE_ARRAY_REGION));
+            set_region(env, arr, 0, data.len() as i32, data.as_ptr());
+            if jni_clear_if_exception(env) {
+                return ptr::null_mut();
+            }
+        }
+        arr
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -29,7 +136,22 @@ unsafe extern "C" {
     fn AndroidBitmap_unlockPixels(env: Handle, bitmap: Handle) -> i32;
 }
 
+fn decode_raster_stream<R: BufRead + Seek>(input: R) -> Result<DynamicImage> {
+    let mut reader = ImageReader::new(input).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(12000);
+    limits.max_image_height = Some(12000);
+    limits.max_alloc = Some(192 * 1024 * 1024);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder()?;
+    let orientation = image::ImageDecoder::orientation(&mut decoder)?;
+    let mut img = DynamicImage::from_decoder(decoder)?;
+    img.apply_orientation(orientation);
+    Ok(img)
+}
+
 // Returns the valid top-left rectangle as width << 16 | height. Zero means unsupported.
+// mode: 0 = RAW small thumb, 1 = RAW small preview, 2 = RAW large preview, 3 = raster (TIFF/PNG/JPEG)
 // SAFETY: JNI passes a writable, exclusively owned software bitmap and an open descriptor.
 #[unsafe(no_mangle)]
 unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_decode(
@@ -51,25 +173,27 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_decode(
         // Some SAF providers serve a pipe. Bound sequential reads, even for corrupt files.
         if input.stream_position().is_err() {
             let mut prefix = Vec::new();
-            let budget = if mode == 0 {
-                320 * 1024
-            } else {
-                12 * 1024 * 1024
+            let budget = match mode {
+                0 => 320 * 1024,
+                3 => 32 * 1024 * 1024,
+                _ => 12 * 1024 * 1024,
             };
             if input.take(budget).read_to_end(&mut prefix).is_err() {
                 return 0;
             }
             let cursor = Cursor::new(prefix);
-            let decoded = if mode == 0 {
-                decode::small_raw_thumbnail_from(cursor)
-            } else {
-                decode::embedded_preview(cursor, mode == 2)
+            let decoded = match mode {
+                0 => decode::small_raw_thumbnail_from(cursor),
+                1 | 2 => decode::embedded_preview(cursor, mode == 2),
+                3 => decode_raster_stream(cursor),
+                _ => return 0,
             };
             return decoded.map_or(0, |img| blit(env, bitmap, img));
         }
         let decoded = match mode {
             0 => decode::small_raw_thumbnail_from(input),
             1 | 2 => decode::embedded_preview(input, mode == 2),
+            3 => decode_raster_stream(input),
             _ => return 0,
         };
         let Ok(image) = decoded else { return 0 };
@@ -78,7 +202,7 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_decode(
     .unwrap_or(0)
 }
 
-fn blit(env: Handle, bitmap: Handle, mut image: image::DynamicImage) -> i32 {
+fn blit(env: Handle, bitmap: Handle, mut image: DynamicImage) -> i32 {
     let mut info = Info::default();
     if unsafe { AndroidBitmap_getInfo(env, bitmap, &mut info) } != 0
         || info.format != 1
@@ -116,143 +240,120 @@ fn blit(env: Handle, bitmap: Handle, mut image: image::DynamicImage) -> i32 {
     ((width << 16) | height) as i32
 }
 
-use image::{DynamicImage, codecs::jpeg::JpegEncoder};
-use nefkon_core::{
-    Result,
-    catalog::Edits,
-    engine::{Independent, Prepared, Provider, Quality},
-    render,
-};
-use std::{
-    io::{BufWriter, Write},
-    path::Path,
-    sync::Mutex,
-};
-
 enum Source {
     Sensor(Box<dyn Prepared>),
-    Jpeg(DynamicImage),
+    Raster(DynamicImage),
 }
+
 impl Source {
-    fn open(path: &Path, preview: bool) -> Result<Self> {
+    fn open(path: &Path, edit: &Edits, preview: bool) -> Result<Self> {
         if decode::is_raw(path) {
             let quality = if preview {
                 Quality::Preview(1280)
             } else {
                 Quality::Full
             };
-            return Ok(Self::Sensor(Independent.prepare(path, quality)?));
+            let registry = Registry::default();
+            let selection = registry.select(Mode::Independent, path, edit)?;
+            return Ok(Self::Sensor(selection.prepare(path, quality)?));
         }
         let (w, h) = image::image_dimensions(path)?;
         if u64::from(w) * u64::from(h) > 64_000_000 {
-            return Err("oversized JPEG".into());
+            return Err("oversized image".into());
         }
-        let mut img = decode::preview(path)?;
-        if preview && w.max(h) > 1280 {
+        let mut img = decode::raster(path, None)?.0;
+        if preview && img.width().max(img.height()) > 1280 {
             img = img.thumbnail(1280, 1280);
         }
-        Ok(Self::Jpeg(img))
+        Ok(Self::Raster(img))
     }
-    fn render(&self, edit: &Edits) -> Result<DynamicImage> {
+
+    fn render_rgb16(&self, edit: &Edits) -> Result<Rgb16> {
         match self {
-            Self::Sensor(raw) => Ok(DynamicImage::ImageRgb16(raw.render(edit)?)),
-            Self::Jpeg(img) => render::adjust_rgb(img.clone(), edit),
+            Self::Sensor(raw) => raw.render(edit),
+            Self::Raster(img) => Ok(render::adjust_rgb(img.clone(), edit)?.into_rgb16()),
+        }
+    }
+
+    fn estimate_awb(&self) -> Option<(u16, f32, f32)> {
+        match self {
+            Self::Sensor(raw) => raw.estimate_awb().map(|a| (a.kelvin, a.warmth, a.tint)),
+            Self::Raster(img) => {
+                let rgb = img.to_rgb8();
+                let mut sum = [0u64; 3];
+                let mut count = 0u64;
+                for px in rgb.pixels().step_by(8) {
+                    let [r, g, b] = px.0;
+                    let hi = r.max(g).max(b);
+                    let lo = r.min(g).min(b);
+                    if lo > 35 && hi < 220 && hi - lo < 35 {
+                        sum[0] += u64::from(r);
+                        sum[1] += u64::from(g);
+                        sum[2] += u64::from(b);
+                        count += 1;
+                    }
+                }
+                if count < 10 {
+                    return None;
+                }
+                let sample = [
+                    (sum[0] / count) as u8,
+                    (sum[1] / count) as u8,
+                    (sum[2] / count) as u8,
+                ];
+                render::gray_balance(sample, 0.0, 0.0).map(|(w, t)| (0, w, t))
+            }
         }
     }
 }
 
-// The ID is derived from the complete staged source. Never retain a Java reference.
-static PREVIEW: Mutex<Option<(i64, Source)>> = Mutex::new(None);
+fn sanitize_local_render(mut edit: Edits) -> Edits {
+    // Desktop AI denoise depends on an external Python/ONNX worker unavailable on Android.
+    // Keep the stored recipe intact, but render locally without failing.
+    if edit.ai_denoise > 0 {
+        edit.ai_denoise = 0;
+        edit.ai_model = 0;
+        edit.ai_detail = 0;
+        edit.ai_last_amount = 0;
+    }
+    edit
+}
+
+// The cache key includes raw_denoise because Bayer denoise runs during sensor preparation.
+static PREVIEW: Mutex<Option<(i64, u8, Source)>> = Mutex::new(None);
 
 #[unsafe(no_mangle)]
-unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_develop(
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_developToml(
     env: Handle,
     _receiver: Handle,
     fd: i32,
     id: i64,
     bitmap: Handle,
-    out: i32,
-    edge: i32,
-    ev: f32,
-    warmth: f32,
-    tint: f32,
-    shadows: f32,
-    highlights: f32,
-    contrast: f32,
-    saturation: f32,
-    clarity: f32,
-    sharpness: f32,
-    denoise: f32,
-    turns: i32,
-    style: i32,
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
-    mid: f32,
-    brightness: f32,
-    dehaze: f32,
-    color_boost: f32,
-    dynamic_tone: f32,
-    grain: f32,
-    distortion: f32,
-    vignette: f32,
-    black: f32,
-    white: f32,
-    lightness: f32,
-    chroma: f32,
-    hue: f32,
-    low: f32,
-    medium: f32,
-    high: f32,
+    recipe_bytes: Handle,
+    mode: i32,
+    arg: i32,
 ) -> i32 {
     std::panic::catch_unwind(|| -> Result<i32> {
-        let edit = Edits {
-            ev,
-            warmth,
-            tint,
-            shadows,
-            highlights,
-            contrast,
-            saturation,
-            clarity,
-            sharpness,
-            denoise,
-            turns: turns.try_into()?,
-            style: style.try_into()?,
-            crop: [left, top, right, bottom],
-            mid,
-            brightness,
-            dehaze,
-            color_boost,
-            dynamic_tone,
-            grain,
-            distortion,
-            vignette,
-            tone_ends: [black, white],
-            lch: [lightness, chroma, hue],
-            curves: [[low, medium, high], [0.; 3], [0.; 3], [0.; 3]],
-            ..Default::default()
-        };
-        edit.validate()?;
         let mut slot = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
-        if fd < 0 {
+        if fd < 0 || mode == -3 {
             *slot = None;
             return Ok(0);
         }
-        // Only Kotlin's complete, immutable private copies enter the mmap-based engine.
+        let raw_bytes = unsafe { jni_read_bytes(env, recipe_bytes, 1024 * 1024) }
+            .ok_or("missing recipe bytes")?;
+        let edit = sanitize_local_render(recipe::decode_toml(&raw_bytes)?);
         let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
-        if out == -2 {
+        if mode == -2 {
             if bitmap.is_null() {
                 return Ok(0);
             }
             *slot = None;
-            let source = Source::open(&path, false)?;
-            let image = source.render(&edit)?;
+            let source = Source::open(&path, &edit, false)?;
+            let image = DynamicImage::ImageRgb16(source.render_rgb16(&edit)?);
             drop(source);
             let (w, h) = (image.width(), image.height());
-            let x = ((edge as u32 >> 16) as f32 / 10000.0 * w as f32) as u32;
-            let y = ((edge as u32 & 65535) as f32 / 10000.0 * h as f32) as u32;
+            let x = ((arg as u32 >> 16) as f32 / 10000.0 * w as f32) as u32;
+            let y = ((arg as u32 & 65535) as f32 / 10000.0 * h as f32) as u32;
             let region = image.crop_imm(
                 x.saturating_sub(640).min(w.saturating_sub(1280)),
                 y.saturating_sub(640).min(h.saturating_sub(1280)),
@@ -261,33 +362,375 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_develop(
             );
             return Ok(blit(env, bitmap, region));
         }
-        if out < 0 {
+        if mode == -1 {
             if bitmap.is_null() {
                 return Ok(0);
             }
-            if slot.as_ref().is_none_or(|(key, _)| *key != id) {
+            let raw_dn = edit.effective().raw_denoise;
+            if slot
+                .as_ref()
+                .is_none_or(|(key, dn, _)| *key != id || *dn != raw_dn)
+            {
                 *slot = None;
-                *slot = Some((id, Source::open(&path, true)?));
+                *slot = Some((id, raw_dn, Source::open(&path, &edit, true)?));
             }
-            return Ok(blit(env, bitmap, slot.as_ref().unwrap().1.render(&edit)?));
+            let rendered = DynamicImage::ImageRgb16(slot.as_ref().unwrap().2.render_rgb16(&edit)?);
+            return Ok(blit(env, bitmap, rendered));
         }
-        *slot = None;
-        let source = Source::open(&path, false)?;
-        let mut img = source.render(&edit)?;
+        Ok(0)
+    })
+    .ok()
+    .and_then(|r| r.ok())
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_exportToml(
+    env: Handle,
+    _receiver: Handle,
+    fd: i32,
+    out_fd: i32,
+    recipe_bytes: Handle,
+    xmp_bytes: Handle,
+    format: i32,
+    quality: i32,
+    limit_edge: i32,
+    short_edge: i32,
+    keep_exif: i32,
+) -> i32 {
+    std::panic::catch_unwind(|| -> Result<i32> {
+        if fd < 0 || out_fd < 0 {
+            return Ok(0);
+        }
+        {
+            let mut slot = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = None;
+        }
+        let raw_bytes = unsafe { jni_read_bytes(env, recipe_bytes, 1024 * 1024) }
+            .ok_or("missing recipe bytes")?;
+        let edit = sanitize_local_render(recipe::decode_toml(&raw_bytes)?);
+        let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
+        let source = Source::open(&path, &edit, false)?;
+        let rgb = source.render_rgb16(&edit)?;
         drop(source);
-        if edge > 0 && img.width().max(img.height()) > edge as u32 {
-            img = img.thumbnail(edge as u32, edge as u32);
-        }
-        let rgb = img.into_rgb8();
-        // Kotlin owns the private output file and only publishes a verified JPEG.
-        let owned = unsafe { BorrowedFd::borrow_raw(out) }.try_clone_to_owned()?;
-        let mut writer = BufWriter::new(File::from(owned));
-        JpegEncoder::new_with_quality(&mut writer, 95).encode_image(&rgb)?;
-        writer.flush()?;
-        writer.get_ref().sync_all()?;
+        let rgb = render::limit_delivery(
+            rgb,
+            (limit_edge > 0).then_some(limit_edge as u32),
+            short_edge != 0,
+        )?;
+        let meta = if keep_exif != 0 {
+            photo::read(&path).ok()
+        } else {
+            None
+        };
+        let xmp_values = unsafe { jni_read_bytes(env, xmp_bytes, 512 * 1024) }.and_then(|b| {
+            let text = String::from_utf8(b).ok()?;
+            let fields: Vec<String> = text.split('\u{001f}').map(str::to_owned).collect();
+            (fields.len() == xmp::FIELDS.len() && fields.iter().any(|v| !v.is_empty()))
+                .then_some(fields)
+        });
+        let (ext, opts) = match format {
+            1 => (
+                "tif",
+                output::Options {
+                    jpeg_quality: 95,
+                    tiff8: false,
+                    lzw: true,
+                },
+            ),
+            2 => (
+                "tif",
+                output::Options {
+                    jpeg_quality: 95,
+                    tiff8: true,
+                    lzw: true,
+                },
+            ),
+            3 => (
+                "tif",
+                output::Options {
+                    jpeg_quality: 95,
+                    tiff8: false,
+                    lzw: false,
+                },
+            ),
+            4 => (
+                "tif",
+                output::Options {
+                    jpeg_quality: 95,
+                    tiff8: true,
+                    lzw: false,
+                },
+            ),
+            _ => (
+                "jpg",
+                output::Options {
+                    jpeg_quality: quality.clamp(1, 100) as u8,
+                    tiff8: false,
+                    lzw: false,
+                },
+            ),
+        };
+        let owned = unsafe { BorrowedFd::borrow_raw(out_fd) }.try_clone_to_owned()?;
+        let mut out_file = File::from(owned);
+        output::encode_to(
+            &mut out_file,
+            ext,
+            rgb,
+            None,
+            opts,
+            meta.as_ref(),
+            xmp_values.as_deref(),
+        )?;
+        out_file.sync_all()?;
         Ok(1)
     })
     .ok()
     .and_then(|r| r.ok())
     .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_inspect(
+    env: Handle,
+    _receiver: Handle,
+    fd: i32,
+    is_tiff: i32,
+    recipe_bytes: Handle,
+) -> Handle {
+    let result = std::panic::catch_unwind(|| -> Result<Vec<u8>> {
+        if fd < 0 {
+            return Err("invalid fd".into());
+        }
+        let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+        let file = File::from(owned);
+        let p = photo::read_file(file, is_tiff != 0)?;
+        let edits = unsafe { jni_read_bytes(env, recipe_bytes, 1024 * 1024) }
+            .and_then(|b| recipe::decode_toml(&b).ok())
+            .unwrap_or_default();
+        let focus_geom = p.focus.and_then(|f| f.geometry(p.orientation, &edits));
+
+        let mut json = String::with_capacity(512);
+        json.push('{');
+        let _ = write!(json, "\"make\":{},", json_escape(&p.make));
+        let _ = write!(json, "\"model\":{},", json_escape(&p.model));
+        let _ = write!(json, "\"lens\":{},", json_escape(&p.lens));
+        let _ = write!(json, "\"time\":{},", json_escape(&p.time));
+        let _ = write!(json, "\"subsecond\":{},", json_escape(&p.subsecond));
+        let _ = write!(json, "\"orientation\":{},", p.orientation);
+        if let Some([w, h]) = p.image_dimensions() {
+            let _ = write!(json, "\"width\":{w},\"height\":{h},");
+        }
+        if let Some(iso) = p.iso {
+            let _ = write!(json, "\"iso\":{iso},");
+        }
+        if let Some(s) = p.shutter.filter(|v| v.is_finite()) {
+            let _ = write!(json, "\"shutter\":{s},");
+        }
+        if let Some(a) = p.aperture.filter(|v| v.is_finite()) {
+            let _ = write!(json, "\"aperture\":{a},");
+        }
+        if let Some(f) = p.focal.filter(|v| v.is_finite()) {
+            let _ = write!(json, "\"focal\":{f},");
+        }
+        if let Some(b) = p.exposure_bias.filter(|v| v.is_finite()) {
+            let _ = write!(json, "\"exposure_bias\":{b},");
+        }
+        if let Some(awb) = p.auto_white_balance {
+            let _ = write!(json, "\"auto_wb\":{awb},");
+        }
+        if let Some(v) = p.nikon.raw_size {
+            let _ = write!(json, "\"raw_size\":{v},");
+        }
+        if let Some(v) = p.nikon.image_area {
+            let _ = write!(json, "\"image_area\":{v},");
+        }
+        if let Some(v) = p.nikon.shutter_mode {
+            let _ = write!(json, "\"shutter_mode\":{v},");
+        }
+        if !p.nikon.white_balance.is_empty() {
+            let _ = write!(json, "\"wb\":{},", json_escape(&p.nikon.white_balance));
+        }
+        if let Some([a, b]) = p.nikon.fine_tune {
+            let _ = write!(json, "\"wb_fine_a\":{a},\"wb_fine_b\":{b},");
+        }
+        if let Some(k) = p.nikon.auto_kelvin {
+            let _ = write!(json, "\"auto_kelvin\":{k},");
+        }
+        if let Some(pc) = &p.nikon.picture_control {
+            let _ = write!(json, "\"pc_name\":{},", json_escape(&pc.name));
+            if let Some(v) = pc.contrast {
+                let _ = write!(json, "\"pc_contrast\":{v},");
+            }
+            if let Some(v) = pc.brightness {
+                let _ = write!(json, "\"pc_brightness\":{v},");
+            }
+            if let Some(v) = pc.saturation {
+                let _ = write!(json, "\"pc_saturation\":{v},");
+            }
+            if let Some(v) = pc.hue {
+                let _ = write!(json, "\"pc_hue\":{v},");
+            }
+        }
+        if let Some(g) = focus_geom {
+            let [x0, y0, x1, y1] = g.bounds;
+            let _ = write!(json, "\"focus_bounds\":[{x0},{y0},{x1},{y1}],");
+            if let Some([cx, cy]) = g.point {
+                let _ = write!(json, "\"focus_point\":[{cx},{cy}],");
+            }
+        }
+        json.push_str("\"ok\":true}");
+        Ok(json.into_bytes())
+    });
+    match result {
+        Ok(Ok(bytes)) => unsafe { jni_new_bytes(env, &bytes) },
+        _ => ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_estimateCameraFit(
+    env: Handle,
+    _receiver: Handle,
+    fd: i32,
+) -> Handle {
+    let result = std::panic::catch_unwind(|| -> Result<Vec<u8>> {
+        if fd < 0 {
+            return Err("无效文件描述符".into());
+        }
+        let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
+        let m = calibration::estimate(&path)?;
+        let full = recipe::encode_toml(Edits {
+            camera_fit: Some(m.fit),
+            ..Default::default()
+        })?;
+        let text = String::from_utf8(full)?;
+        let marker = "[edits.camera_fit]";
+        let start = text.find(marker).ok_or("无法提取机内观感配置")?;
+        let section = text[start..].trim().to_owned();
+        let mut json = String::with_capacity(section.len() + 256);
+        json.push('{');
+        let _ = write!(json, "\"section\":{},", json_escape(&section));
+        let _ = write!(json, "\"matched\":{},", m.matched);
+        let _ = write!(json, "\"tone\":{},", m.fit.tone);
+        let _ = write!(json, "\"geometry\":{},", m.fit.geometry);
+        let _ = write!(json, "\"corner_ev\":{},", m.fit.corner_ev);
+        let _ = write!(json, "\"has_radial\":{},", m.fit.has_radial());
+        if let Some(cr) = m.fit.color_refinement {
+            let _ = write!(json, "\"color_refinement\":{},", cr.enabled);
+        }
+        if let Some(vp) = m.fit.vivid_from_portrait {
+            let _ = write!(json, "\"vivid_from_portrait\":{vp},");
+        }
+        if let Some(ch) = m.fit.chroma {
+            let _ = write!(json, "\"chroma\":{},", ch.enabled);
+        }
+        json.push_str("\"ok\":true}");
+        Ok(json.into_bytes())
+    });
+    let payload = match result {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => format!("{{\"ok\":false,\"error\":{}}}", json_escape(&err.to_string())).into_bytes(),
+        Err(_) => b"{\"ok\":false,\"error\":\"\xe8\xa7\xa3\xe7\xa0\x81\xe5\xbc\x82\xe5\xb8\xb8\xef\xbc\x8c\xe4\xb8\x8d\xe8\x83\xbd\xe4\xbc\xb0\xe7\xae\x97\"}".to_vec(),
+    };
+    unsafe { jni_new_bytes(env, &payload) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_estimateAwb(
+    env: Handle,
+    _receiver: Handle,
+    fd: i32,
+    id: i64,
+) -> Handle {
+    let result = std::panic::catch_unwind(|| -> Result<Vec<u8>> {
+        if fd < 0 {
+            return Err("invalid fd".into());
+        }
+        let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
+        let mut slot = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
+        let estimate = if let Some((key, _, src)) = slot.as_ref().filter(|(k, _, _)| *k == id) {
+            let _ = key;
+            src.estimate_awb()
+        } else {
+            let src = Source::open(&path, &Edits::default(), true)?;
+            let est = src.estimate_awb();
+            *slot = Some((id, 0, src));
+            est
+        };
+        let (k, w, t) = estimate.ok_or("没有足够中性样本供独立白平衡估计")?;
+        Ok(format!("{{\"kelvin\":{k},\"warmth\":{w},\"tint\":{t}}}").into_bytes())
+    });
+    match result {
+        Ok(Ok(bytes)) => unsafe { jni_new_bytes(env, &bytes) },
+        _ => ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_grayBalance(
+    env: Handle,
+    _receiver: Handle,
+    r: i32,
+    g: i32,
+    b: i32,
+    warmth: f32,
+    tint: f32,
+) -> Handle {
+    let result = std::panic::catch_unwind(|| {
+        let (w, t) = render::gray_balance(
+            [
+                r.clamp(0, 255) as u8,
+                g.clamp(0, 255) as u8,
+                b.clamp(0, 255) as u8,
+            ],
+            warmth,
+            tint,
+        )?;
+        Some(format!("{{\"warmth\":{w},\"tint\":{t}}}").into_bytes())
+    });
+    match result {
+        Ok(Some(bytes)) => unsafe { jni_new_bytes(env, &bytes) },
+        _ => ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_normalizeRecipe(
+    env: Handle,
+    _receiver: Handle,
+    toml_bytes: Handle,
+) -> Handle {
+    let result = std::panic::catch_unwind(|| -> Result<Vec<u8>> {
+        let bytes = unsafe { jni_read_bytes(env, toml_bytes, 1024 * 1024) }
+            .ok_or("missing recipe bytes")?;
+        let edits = recipe::decode_toml(&bytes)?;
+        recipe::encode_toml(edits)
+    });
+    match result {
+        Ok(Ok(bytes)) => unsafe { jni_new_bytes(env, &bytes) },
+        _ => ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_renderXmp(
+    env: Handle,
+    _receiver: Handle,
+    fields_bytes: Handle,
+) -> Handle {
+    let result = std::panic::catch_unwind(|| -> Result<Vec<u8>> {
+        let bytes =
+            unsafe { jni_read_bytes(env, fields_bytes, 512 * 1024) }.ok_or("missing xmp bytes")?;
+        let text = String::from_utf8(bytes)?;
+        let values: Vec<String> = text.split('\u{001f}').map(str::to_owned).collect();
+        if values.len() != xmp::FIELDS.len() || values.iter().all(|v| v.is_empty()) {
+            return Err("empty xmp".into());
+        }
+        Ok(xmp::Packet::empty().render(&values)?.into_bytes())
+    });
+    match result {
+        Ok(Ok(bytes)) => unsafe { jni_new_bytes(env, &bytes) },
+        _ => ptr::null_mut(),
+    }
 }

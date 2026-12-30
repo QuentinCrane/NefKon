@@ -55,10 +55,7 @@ mod win {
             .ok_or("页数无效")?;
         let mut dlg = PRINTDLGW {
             lStructSize: std::mem::size_of::<PRINTDLGW>() as u32,
-            Flags: PD_RETURNDC
-                | PD_NOSELECTION
-                | PD_USEDEVMODECOPIESANDCOLLATE
-                | PD_HIDEPRINTTOFILE,
+            Flags: PD_RETURNDC | PD_NOSELECTION | PD_HIDEPRINTTOFILE,
             nFromPage: 1,
             nToPage: count,
             nMinPage: 1,
@@ -99,7 +96,63 @@ mod win {
         if first < 1 || last > count || first > last {
             return Err("打印页码无效".into());
         }
+        // Windows Vista+ with PD_RETURNDC and WITHOUT PD_USEDEVMODECOPIESANDCOLLATE:
+        // PrintDlg stores selected copies in the returned HDC as well as nCopies.
+        // Microsoft explicitly says GDI callers must ignore nCopies and submit each
+        // logical page once, otherwise copies are duplicated. Removing the flag also
+        // leaves the Copies/Collate controls available if the driver lacks DM_COPIES.
         device.submit(usize::from(first - 1)..usize::from(last), render, None)
+    }
+    #[derive(Clone, Copy)]
+    struct Paper {
+        // Printable area, physical paper and origin of printable area on paper;
+        // printer reports all three in device units, not the source image DPI.
+        printable: [i32; 2],
+        physical: [i32; 2],
+        offset: [i32; 2],
+        dpi: [i32; 2],
+    }
+    impl Paper {
+        fn valid(self) -> bool {
+            self.printable.into_iter().chain(self.dpi).all(|v| v > 0)
+        }
+        fn geometry(self) -> ([i32; 2], [i32; 2]) {
+            // Defensive fallback for a driver which reports inconsistent/missing physical caps.
+            let valid = (0..2).all(|i| {
+                self.physical[i] > 0
+                    && self.offset[i] >= 0
+                    && self.printable[i].saturating_add(self.offset[i]) <= self.physical[i]
+            });
+            if valid {
+                (self.physical, self.offset)
+            } else {
+                (self.printable, [0, 0])
+            }
+        }
+        fn landscape(self) -> bool {
+            let (phys, _) = self.geometry();
+            f64::from(phys[0]) / f64::from(self.dpi[0])
+                > f64::from(phys[1]) / f64::from(self.dpi[1])
+        }
+        fn placement(self, wh: [u32; 2], source_dpi: u16) -> [i32; 4] {
+            let (phys, offset) = self.geometry();
+            let iw = f64::from(wh[0]) * f64::from(self.dpi[0]) / f64::from(source_dpi);
+            let ih = f64::from(wh[1]) * f64::from(self.dpi[1]) / f64::from(source_dpi);
+            // Source Page is already a full physical paper raster with user margins.
+            // Fit to the actual sheet, NOT the printable rectangle; the printer clips
+            // unprintable margins naturally. Align relative to the printer DC origin.
+            let scale = (f64::from(phys[0]) / iw)
+                .min(f64::from(phys[1]) / ih)
+                .min(1.);
+            let dw = (iw * scale).round().max(1.) as i32;
+            let dh = (ih * scale).round().max(1.) as i32;
+            [
+                (phys[0] - dw) / 2 - offset[0],
+                (phys[1] - dh) / 2 - offset[1],
+                dw,
+                dh,
+            ]
+        }
     }
     impl Device {
         fn submit(
@@ -158,11 +211,16 @@ mod win {
                 return Err("打印机未能开始新页".into());
             }
             let cap = |k: u32| unsafe { GetDeviceCaps(dc, k as i32) };
-            let (pw, ph, dx, dy) = (cap(HORZRES), cap(VERTRES), cap(LOGPIXELSX), cap(LOGPIXELSY));
-            if pw <= 0 || ph <= 0 || dx <= 0 || dy <= 0 {
+            let paper = Paper {
+                printable: [cap(HORZRES), cap(VERTRES)],
+                physical: [cap(PHYSICALWIDTH), cap(PHYSICALHEIGHT)],
+                offset: [cap(PHYSICALOFFSETX), cap(PHYSICALOFFSETY)],
+                dpi: [cap(LOGPIXELSX), cap(LOGPIXELSY)],
+            };
+            if !paper.valid() {
                 return Err("打印机未提供可用纸张尺寸".into());
             }
-            let rotate = (pw as f64 / dx as f64 > ph as f64 / dy as f64) != (w > h);
+            let rotate = paper.landscape() != (w > h);
             let (sw, sh) = if rotate { (h, w) } else { (w, h) };
             let mut bgra = vec![0; sw as usize * sh as usize * 4];
             for (i, src) in rgb.as_chunks::<3>().0.iter().enumerate() {
@@ -173,10 +231,7 @@ mod win {
                 };
                 bgra[4 * j..4 * j + 4].copy_from_slice(&[src[2], src[1], src[0], 255]);
             }
-            let iw = sw as f64 * dx as f64 / dpi as f64;
-            let ih = sh as f64 * dy as f64 / dpi as f64;
-            let scale = (pw as f64 / iw).min(ph as f64 / ih).min(1.);
-            let (dw, dh) = ((iw * scale).round() as i32, (ih * scale).round() as i32);
+            let [x, y, dw, dh] = paper.placement([sw, sh], dpi);
             let bitmap = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -195,8 +250,8 @@ mod win {
                 SetBrushOrgEx(dc, 0, 0, std::ptr::null_mut());
                 StretchDIBits(
                     dc,
-                    (pw - dw) / 2,
-                    (ph - dh) / 2,
+                    x,
+                    y,
                     dw,
                     dh,
                     0,
@@ -223,6 +278,24 @@ mod win {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn physical_page_geometry_preserves_margins_and_does_not_shrink_to_printable() {
+            let paper = Paper {
+                printable: [4600, 6300],
+                physical: [5100, 6600],
+                offset: [300, 120],
+                dpi: [600, 600],
+            };
+            assert!(paper.valid());
+            assert!(!paper.landscape());
+            assert_eq!(paper.placement([2550, 3300], 300), [-300, -120, 5100, 6600]);
+            assert_eq!(paper.placement([1275, 1650], 300), [975, 1530, 2550, 3300]);
+            let bad = Paper {
+                physical: [0, 0],
+                ..paper
+            };
+            assert_eq!(bad.geometry(), ([4600, 6300], [0, 0]));
+        }
         #[test]
         #[ignore = "Windows Microsoft Print to PDF only, explicit local test destination required"]
         fn virtual_output() {

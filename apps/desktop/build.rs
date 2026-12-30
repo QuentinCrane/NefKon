@@ -9,18 +9,28 @@ fn main() {
         return;
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let version = env!("CARGO_PKG_VERSION");
-    let numeric = format!(
-        "{},{},{},{}",
-        env!("CARGO_PKG_VERSION_MAJOR"),
-        env!("CARGO_PKG_VERSION_MINOR"),
-        env!("CARGO_PKG_VERSION_PATCH"),
-        env!("CARGO_PKG_VERSION_PRE")
-            .rsplit('.')
-            .next()
-            .and_then(|v| v.parse::<u16>().ok())
-            .unwrap_or(0)
+    // Pre-window process DPI awareness is required for the startup geometry query.
+    // Keep the normal linker-generated asInvoker UAC fragment and merge settings.
+    let manifest = out.join("nefkon-settings.manifest");
+    fs::write(&manifest, r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2,PerMonitor</dpiAwareness>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+</assembly>"#).unwrap();
+    println!("cargo:rustc-link-arg-bin=nefkon=/MANIFEST:EMBED");
+    println!(
+        "cargo:rustc-link-arg-bin=nefkon=/MANIFESTINPUT:{}",
+        manifest.display()
     );
+    println!("cargo:rerun-if-changed=../../packaging/windows/VERSION");
+    let version = include_str!("../../packaging/windows/VERSION").trim();
+    println!("cargo:rustc-env=NEFKON_WINDOWS_VERSION={version}");
+    let numeric = format!("{},0", version.replace('.', ","));
     let script = out.join("nefkon.rc");
     let resource = out.join("nefkon.res");
     fs::write(

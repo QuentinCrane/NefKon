@@ -81,3 +81,89 @@ fn tablet_jpeg_matches_exported_recipe() {
     println!("Desktop vs Android JPEG pixel MAE {mae:.6}");
     assert!(mae < 0.1);
 }
+
+#[test]
+fn android_v2_toml_recipe_decodes_cleanly_in_desktop_core() {
+    let mut sample = String::from(
+        r#"version = 2
+
+[edits]
+rating = 4
+label = 6
+protected = true
+ev = 0.75
+warmth = -0.25
+wb_preset = 3
+wb_kelvin = 5200
+tint = 0.15
+mid = 0.1
+shadows = 0.3
+highlights = -0.2
+contrast = 0.2
+saturation = 0.15
+bypass = false
+disabled_groups = 10
+style = 2
+brightness = 0.05
+dehaze = 0.25
+hue = -12.0
+color_boost = 0.2
+lch = [0.05, -0.1, 0.15]
+skin_softness = 0.3
+skin_tone = -0.1
+raw_denoise = 35
+denoise = 0.4
+sharpness = 1.2
+quick_sharp = 0.15
+mid_sharp = -0.05
+clarity = 0.2
+dynamic_tone = 0.45
+grain = 0.3
+grain_seed = 12345
+negative = true
+turns = 2
+straighten = -3.2
+perspective = [0.1, -0.05]
+distortion = 0.15
+vignette = -0.2
+levels = [0.04, 0.06]
+tone_ends = [-0.35, 0.4]
+curves = [[0.02, -0.03, 0.04], [0.01, 0.0, -0.01], [0.0, 0.02, 0.0], [-0.02, 0.0, 0.02]]
+smooth_curves = true
+crop = [0.05, 0.06, 0.07, 0.08]
+"#,
+    );
+    for i in 0..8 {
+        if i == 0 {
+            sample.push_str("\n[[edits.patches]]\nactive = true\nsource = [0.2, 0.2]\ntarget = [0.5, 0.5]\nradius = 0.05\n");
+        } else {
+            sample.push_str("\n[[edits.patches]]\nactive = false\nsource = [0.0, 0.0]\ntarget = [0.0, 0.0]\nradius = 0.0\n");
+        }
+    }
+    for i in 0..8 {
+        if i == 0 {
+            sample.push_str("\n[[edits.local]]\nactive = true\nposition = [0.3, 0.7]\nradius = 0.18\nev = -0.5\nsaturation = 0.2\n");
+        } else {
+            sample.push_str("\n[[edits.local]]\nactive = false\nposition = [0.0, 0.0]\nradius = 0.0\nev = 0.0\nsaturation = 0.0\n");
+        }
+    }
+    for i in 0..4 {
+        if i == 0 {
+            sample.push_str("\n[[edits.free_curves]]\nactive = true\ncount = 2\nnodes = [[0.25, 0.3], [0.75, 0.85], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]\n");
+        } else {
+            sample.push_str("\n[[edits.free_curves]]\nactive = false\ncount = 0\nnodes = [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]\n");
+        }
+    }
+    let edits = nefkon_core::recipe::decode_toml(sample.as_bytes()).unwrap();
+    edits.validate().unwrap();
+    assert_eq!(edits.rating, 4);
+    assert_eq!(edits.label, 6);
+    assert!(edits.protected);
+    assert_eq!(edits.raw_denoise, 35);
+    assert!(edits.smooth_curves);
+    assert_eq!(edits.free_curves[0].count, 2);
+    assert!(edits.local[0].active);
+    assert!(edits.patches[0].active);
+    let roundtrip = nefkon_core::recipe::encode_toml(edits).unwrap();
+    assert_eq!(nefkon_core::recipe::decode_toml(&roundtrip).unwrap(), edits);
+}

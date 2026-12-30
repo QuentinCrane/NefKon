@@ -240,10 +240,69 @@ pub fn set_mode(root: &Path, chosen: Mode) -> Result<()> {
     )
 }
 fn record(root: &Path, photo: &Path) -> Result<PathBuf> {
-    let absolute = std::path::absolute(photo)?;
-    let key = digest(absolute.to_str().ok_or("路径无法编码")?.as_bytes());
-    Ok(root.join(format!("{key}.toml")))
+    record_path(root, photo, false)
 }
+
+fn record_path(root: &Path, photo: &Path, requested_leaf: bool) -> Result<PathBuf> {
+    let absolute = std::path::absolute(photo)?;
+    let encode = |path: &Path| -> Result<PathBuf> {
+        let key = digest(path.to_str().ok_or("path cannot be encoded")?.as_bytes());
+        Ok(root.join(format!("{key}.toml")))
+    };
+    let legacy = encode(&absolute)?;
+    #[cfg(not(windows))]
+    {
+        let _ = requested_leaf;
+        Ok(legacy)
+    }
+    #[cfg(windows)]
+    {
+        // Resolve aliases (drive letter case, directory spelling, extended
+        // prefix) to the actual filesystem spelling. A rename destination
+        // must retain its requested leaf even while the old alias exists.
+        let resolve = |path: &Path| match path.canonicalize() {
+            Ok(real) => Ok(Some(real)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        };
+        let current = if requested_leaf {
+            None
+        } else {
+            resolve(&absolute)?
+        };
+        let actual = if let Some(current) = current {
+            current
+        } else if let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) {
+            match resolve(parent)? {
+                Some(parent) => parent.join(name),
+                None => absolute.clone(),
+            }
+        } else {
+            absolute.clone()
+        };
+        let text = actual.to_str().ok_or("path cannot be encoded")?;
+        // Win32 canonicalize returns an extended path. Match the ordinary
+        // representation used by pre-existing records when possible.
+        let normalized = if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+            PathBuf::from(format!(r"\\{unc}"))
+        } else if text.starts_with(r"\\?\") && text.as_bytes().get(5) == Some(&b':') {
+            PathBuf::from(&text[4..])
+        } else {
+            actual
+        };
+        let primary = encode(&normalized)?;
+        if primary != legacy && legacy.try_exists()? {
+            if primary.try_exists()? {
+                return Err(
+                    "conflicting legacy and normalized Nikon sync records; preserve both".into(),
+                );
+            }
+            return Ok(legacy);
+        }
+        Ok(primary)
+    }
+}
+
 pub fn linked(root: &Path, photo: &Path) -> Result<bool> {
     Ok(record(root, photo)?.try_exists()?)
 }
@@ -439,18 +498,22 @@ impl RenamePlan {
         let mut transfer = None;
         let _guard = if let Some(root) = self.root.as_deref() {
             let guard = lock(root)?;
-            if linked(root, &target)? || linked(root, &self.source)? != self.agreement.is_some() {
+            let source_record = record(root, &self.source)?;
+            let target_record = record_path(root, &target, true)?;
+            if (target_record != source_record && target_record.try_exists()?)
+                || source_record.try_exists()? != self.agreement.is_some()
+            {
                 return Err("原同步关联已变化或目标名称已关联，请重新核对。".into());
             }
             if let Some((_, raw, saved)) = &self.agreement {
-                let old = record(root, &self.source)?;
+                let old = source_record;
                 if !keep
                     || !fs::symlink_metadata(&old)?.is_file()
                     || bounded(&old)?.as_ref() != Some(raw)
                 {
                     return Err("尚未确认保留同步关联或关联已变化。".into());
                 }
-                transfer = Some((old, record(root, &target)?, saved));
+                transfer = Some((old, target_record, saved));
             }
             Some(guard)
         } else {
@@ -1183,6 +1246,31 @@ mod tests {
         assert_eq!(fs::read_to_string(sidecar_for(&dst).unwrap()).unwrap(), xml);
         assert_eq!(fs::read(&jpg).unwrap(), b"jpeg");
         assert_eq!(fs::read(&other).unwrap(), b"unrelated");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sync_identity_recognizes_existing_case_and_verbatim_aliases() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let photo = d.path().join("Photo.NEF");
+        fs::write(&photo, b"raw")?;
+        let root = d.path().join("settings");
+        fs::create_dir(&root)?;
+        let key = record(&root, &photo)?;
+        fs::write(&key, b"saved")?;
+        let alias = d.path().join("photo.nef");
+        assert_eq!(record(&root, &alias)?, key);
+        assert_eq!(record(&root, &photo.canonicalize()?)?, key);
+        if let Some(text) = photo.to_str() {
+            let alternate =
+                PathBuf::from(format!("{}{}", text[..1].to_ascii_lowercase(), &text[1..]));
+            assert_eq!(record(&root, &alternate)?, key);
+        }
+        let target_record = record_path(&root, &alias, true)?;
+        // New spelling after actual rename has its own deterministic key.
+        assert_ne!(target_record, key);
+        assert!(!target_record.exists());
+        Ok(())
     }
 
     #[test]

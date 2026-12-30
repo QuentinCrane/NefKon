@@ -38,7 +38,7 @@ impl Block {
     fn label(self) -> &'static str {
         match self {
             Self::Basic => "基本 / 白平衡与曝光",
-            Self::Picture => "优化校准",
+            Self::Picture => "色彩风格",
             Self::Dynamic => "动态范围",
             Self::Color => "亮度与色彩 / 去雾",
             Self::Curve => "色调曲线",

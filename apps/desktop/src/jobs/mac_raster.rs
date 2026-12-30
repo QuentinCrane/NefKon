@@ -226,6 +226,7 @@ fn metal_limit_survives_frames_without_new_device_information() {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn interim(path: &Path, limit: u32) -> Option<Frame> {
     let (bytes, orientation) = decode::embedded_jpeg(path)?;
     // ImageIO saves the large unrotated buffer on portrait files and
@@ -277,10 +278,13 @@ pub(super) fn interim(path: &Path, limit: u32) -> Option<Frame> {
         label: format!("NEF 内嵌预览    {} × {}", size[0], size[1]),
         native: false,
         source_dimensions: None,
+        resolved_edits: None,
+        source: None,
         stamp: None,
     })
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires a local Nikon RAW with an embedded JPEG"]
 fn macos_interim_preview() {

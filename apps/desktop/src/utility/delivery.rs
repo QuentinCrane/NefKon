@@ -144,20 +144,40 @@ impl ExportForm {
         Some(path)
     }
 
-    fn relative<'a>(&self, source: &'a Path) -> Result<&'a Path> {
+    fn relative(&self, source: &Path) -> Result<PathBuf> {
         let Location::Mirror(root) = &self.location else {
-            return Ok(Path::new(""));
+            return Ok(PathBuf::new());
         };
         let parent = source.parent().ok_or("原片没有上级文件夹")?;
-        let relative = parent
-            .strip_prefix(root)
-            .map_err(|_| "原片位于所选根目录之外")?;
+        let relative = if let Ok(relative) = parent.strip_prefix(root) {
+            relative.to_owned()
+        } else {
+            #[cfg(windows)]
+            {
+                if under(parent, root) {
+                    parent
+                        .components()
+                        .skip(root.components().count())
+                        .collect::<PathBuf>()
+                } else {
+                    let canonical_parent = parent.canonicalize()?;
+                    let canonical_root = root.canonicalize()?;
+                    canonical_parent
+                        .strip_prefix(canonical_root)
+                        .map_err(|_| "原片位于所选根目录之外")?
+                        .to_owned()
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                return Err("原片位于所选根目录之外".into());
+            }
+        };
         for part in relative.components() {
             normal(part)?;
         }
         Ok(relative)
     }
-
     pub(super) fn validate_options(&self) -> Result<()> {
         if let Some(name) = &self.batch {
             if self.location == Location::Original {
