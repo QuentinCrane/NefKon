@@ -18,10 +18,11 @@ import kotlinx.coroutines.*
 internal fun BoxScope.DetailCanvas(p:Photo,lib:Library,edit:Recipe,image:Bitmap) {
     var focus by remember {mutableStateOf<Int?>(null)}
     var region by remember {mutableStateOf<Bitmap?>(null)}
-    LaunchedEffect(focus) {
+    val mode by lib.developMode.collectAsState()
+    LaunchedEffect(focus,p.key,edit,mode) {
         region=null
         val point=focus ?: return@LaunchedEffect
-        try {region=lib.studio.preview(p,edit,point)}
+        try {region=lib.studio.preview(p,edit,point,mode)}
         catch (e:CancellationException) {throw e}
         catch (_:Exception) {lib.notice("无法读取原尺寸局部");focus=null}
     }

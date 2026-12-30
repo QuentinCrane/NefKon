@@ -167,3 +167,47 @@ crop = [0.05, 0.06, 0.07, 0.08]
     let roundtrip = nefkon_core::recipe::encode_toml(edits).unwrap();
     assert_eq!(nefkon_core::recipe::decode_toml(&roundtrip).unwrap(), edits);
 }
+
+#[test]
+fn android_native_controls_round_trip_and_reject_invalid() {
+    use nefkon_core::recipe::{decode_toml, encode_toml};
+    let recipe = r#"version = 2
+[edits]
+native_wb = 7
+native_kelvin = 5100
+native_picture = 12
+native_process = 1
+native_adl = 3
+native_tint = 0.0
+native_pc_contrast = 0.0
+native_pc_saturation = -1.0
+native_pc_brightness = 0.0
+native_pc_hue = 0.0
+native_pc_sharpness = 3.0
+native_pc_clarity = 0.0
+native_pc_mid_sharp = 0.0
+native_flex_tone = [0,0,10,-5,0,0]
+native_flex_mixer = [0,12,-5,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+native_flex_grading = [359,10,-3,0,0,0,15,40,7]
+native_flex_shared = [50,0]
+native_nr = 3
+native_dehaze = 0
+native_portrait = [0.25,-0.5]
+native_grain = [0,2]
+ai_model = 1
+ai_denoise = 50
+"#;
+    let edit = decode_toml(recipe.as_bytes()).unwrap();
+    assert_eq!(edit.native_pc_contrast, Some(0.0));
+    assert_eq!(edit.native_dehaze, Some(0));
+    assert_eq!(edit.ai_denoise, 50);
+    let roundtrip = decode_toml(&encode_toml(edit.clone()).unwrap()).unwrap();
+    assert_eq!(edit, roundtrip);
+    for invalid in [
+        recipe.replace("359,10,-3", "360,10,-3"),
+        recipe.replace("[0.25,-0.5]", "[0.13,-0.5]"),
+        recipe.replace("native_dehaze = 0", "unknown_native = 0"),
+    ] {
+        assert!(decode_toml(invalid.as_bytes()).is_err());
+    }
+}

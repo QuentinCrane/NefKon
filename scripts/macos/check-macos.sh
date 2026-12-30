@@ -58,6 +58,9 @@ codesign --verify --strict --verbose "$work/archive/NefKon.app"
 [[ $(plutil -extract CFBundleIconFile raw "$app/Contents/Info.plist") == NefKon.icns ]]
 icon="$app/Contents/Resources/NefKon.icns"
 cmp packaging/macos/NefKon.icns "$icon"
+test -s "$app/Contents/Resources/ThirdPartyNotices.txt"
+grep -q 'GNU LESSER GENERAL PUBLIC LICENSE' "$app/Contents/Resources/ThirdPartyNotices.txt"
+grep -q 'UFL.txt' "$app/Contents/Resources/ThirdPartyNotices.txt"
 iconutil -c iconset "$icon" -o "$work/NefKon.iconset"
 for size in 16 32 128 256 512; do
     test -s "$work/NefKon.iconset/icon_${size}x${size}.png"

@@ -33,6 +33,11 @@ case "$arch" in
     arm64|x86_64) ;;
     *) echo "Expected a native Mac binary, got $arch" >&2; exit 1 ;;
 esac
+case "$arch" in
+    arm64) notice_target=aarch64-apple-darwin ;;
+    x86_64) notice_target=x86_64-apple-darwin ;;
+esac
+python3 scripts/common/collect-notices.py --target "$notice_target" --output "$contents/Resources/ThirdPartyNotices.txt"
 min_os=$(otool -l "$binary" | awk '$1 == "minos" {print $2}')
 [[ "$min_os" =~ ^[0-9]+(\.[0-9]+)+$ ]]
 pkg="NefKon-$version-$arch.pkg"

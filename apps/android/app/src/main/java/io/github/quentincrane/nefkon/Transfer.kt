@@ -8,54 +8,88 @@ import java.io.File
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
-// Desktop recipe v2 uses fractional values. A bundle contains no original images.
-internal fun Mark.recipeText(): String = buildString {
-    appendLine("version = 2")
-    appendLine("[edits]")
-    appendLine("rating = $stars")
-    appendLine("label = $label")
-    val fields=listOf("ev","warmth","tint","shadows","highlights","contrast","saturation","clarity","sharpness","denoise")
-    fields.forEachIndexed { i,key -> appendLine("$key = ${recipe.values[i]/100f}") }
-    listOf("mid","brightness","dehaze","color_boost","dynamic_tone","grain","distortion","vignette")
-        .forEachIndexed { i,key -> appendLine("$key = ${recipe.values[14+i]/100f}") }
-    fun vector(from:Int,to:Int) = recipe.values.subList(from,to).joinToString(", ") { (it/100f).toString() }
-    appendLine("tone_ends = [${vector(22,24)}]")
-    appendLine("lch = [${vector(24,27)}]")
-    val zero = "[0.0, 0.0, 0.0]"
-    appendLine("curves = [[${vector(27,30)}], $zero, $zero, $zero]")
-    appendLine("turns = ${recipe.turns}")
-    appendLine("style = ${recipe.style}")
-    appendLine("crop = [${recipe.values.subList(10,14).joinToString(", ") { (it/100f).toString() }}]")
-}
+// Full Desktop v2 TOML recipe compatible with crates/core/src/recipe.rs.
+internal fun Mark.recipeText(): String = recipe.toToml(rating = stars, label = label, protected = protected)
 
-fun bundle(resolver:ContentResolver,db:Archive,studio:Studio,temp:File,output:Uri,
-           photos:List<Photo>,marks:Map<String,Mark>,progress:(Int)->Unit) {
-    val paths=hashSetOf<String>()
-    val entries=JSONArray()
-    fun ZipOutputStream.entry(path:String,body:String) {
+fun bundle(
+    resolver: ContentResolver,
+    db: Archive,
+    studio: Studio,
+    temp: File,
+    output: Uri,
+    photos: List<Photo>,
+    marks: Map<String, Mark>,
+    progress: (Int) -> Unit
+) {
+    val paths = hashSetOf<String>()
+    val entries = JSONArray()
+    fun ZipOutputStream.entry(path: String, body: ByteArray) {
         require(paths.add(path.lowercase())) { "存在同名文件，请按来源分别打包" }
         putNextEntry(ZipEntry(path))
-        write(body.toByteArray())
+        write(body)
         closeEntry()
     }
+    fun ZipOutputStream.textEntry(path: String, body: String) = entry(path, body.toByteArray(Charsets.UTF_8))
+
     ZipOutputStream(temp.outputStream().buffered()).use { zip ->
-        photos.forEachIndexed { i,p ->
+        photos.forEachIndexed { i, p ->
             progress(i)
-            val relative=p.folder+p.name
-            check(relative.split('/').all { part -> part.isNotBlank() && part!=".." && part!="." &&
-                part.none { it<' ' || it in "\\:*?\"<>|" } }) { "文件名无法用于桌面系统" }
-            val hash=checkNotNull(resolver.openInputStream(studio.source(p))).use {digest(it)}
-            val old=db.hash(p)
-            check(old.isBlank() || old==hash) { "原片已变化，未导出记录" }
-            db.identify(p,hash)
-            val recipe=p.folder+"NefKon Edits/"+p.name+".toml"
-            zip.entry(recipe,marks.getValue(p.key).recipeText())
-            entries.put(JSONObject().put("path",relative).put("bytes",p.bytes).put("sha256",hash).put("recipe",recipe))
+            val relative = p.folder + p.name
+            check(
+                relative.split('/').all { part ->
+                    part.isNotBlank() && part != ".." && part != "." &&
+                        part.none { it < ' ' || it in "\\:*?\"<>|" }
+                }
+            ) { "文件名无法用于桌面系统" }
+            val hash = checkNotNull(resolver.openInputStream(studio.source(p))).use { digest(it) }
+            val old = db.hash(p)
+            check(old.isBlank() || old == hash) { "原片已变化，未导出记录" }
+            db.identify(p, hash)
+            val mark = marks.getValue(p.key)
+            val recipePath = p.folder + "NefKon Edits/" + p.name + ".toml"
+            zip.textEntry(recipePath, mark.recipeText())
+
+            // Export saved named versions matching desktop NefKon Versions/<photo>/<version>.toml.
+            val versionNames = JSONArray()
+            for (ver in db.versions(p)) {
+                val verPath = p.folder + "NefKon Versions/" + p.name + "/" + ver.name + ".toml"
+                zip.textEntry(verPath, ver.recipe.toToml())
+                versionNames.put(verPath)
+            }
+
+            // Export saved XMP/IPTC metadata matching desktop NefKon Metadata/<photo>.xmp.
+            var xmpPath: String? = null
+            if (mark.hasXmp) {
+                val xmpVals = db.xmp(p)
+                if (xmpVals.any { it.isNotEmpty() }) {
+                    val xml = Native.renderXmp(xmpVals.joinToString("\u001f").toByteArray(Charsets.UTF_8))
+                    if (xml != null && xml.isNotEmpty()) {
+                        val path = p.folder + "NefKon Metadata/" + p.name + ".xmp"
+                        zip.entry(path, xml)
+                        xmpPath = path
+                    }
+                }
+            }
+
+            entries.put(
+                JSONObject()
+                    .put("path", relative)
+                    .put("bytes", p.bytes)
+                    .put("sha256", hash)
+                    .put("recipe", recipePath)
+                    .apply {
+                        if (versionNames.length() > 0) put("versions", versionNames)
+                        if (xmpPath != null) put("xmp", xmpPath)
+                    }
+            )
         }
-        zip.entry("manifest.json",JSONObject().put("version",1).put("photos",entries).toString(2))
-        zip.entry("README.txt","请解压至新的空目录，按 manifest.json 中的路径放入对应原片副本并核对 SHA-256。请勿覆盖已有桌面配方。")
+        zip.textEntry("manifest.json", JSONObject().put("version", 2).put("photos", entries).toString(2))
+        zip.textEntry(
+            "README.txt",
+            "请解压至新的空目录，按 manifest.json 中的路径放入对应原片副本并核对 SHA-256。包含独立配方、具名版本与 XMP 记录，请勿覆盖已有桌面配方。"
+        )
     }
-    val expected=temp.inputStream().use {digest(it)}
-    checkNotNull(resolver.openOutputStream(output,"wt")).use { out -> temp.inputStream().use { it.copyTo(out) } }
-    check(resolver.openInputStream(output)?.use {digest(it)}==expected) { "项目包无法回读校验" }
+    val expected = temp.inputStream().use { digest(it) }
+    checkNotNull(resolver.openOutputStream(output, "wt")).use { out -> temp.inputStream().use { it.copyTo(out) } }
+    check(resolver.openInputStream(output)?.use { digest(it) } == expected) { "项目包无法回读校验" }
 }

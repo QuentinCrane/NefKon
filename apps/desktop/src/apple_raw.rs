@@ -26,7 +26,10 @@ impl Provider for AppleRaw {
         false
     }
     fn supports(&self, path: &Path, edits: &Edits) -> bool {
-        decode::is_raw(path) && edits.validate().is_ok() && edits.camera_fit.is_none()
+        decode::is_raw(path)
+            && edits.validate().is_ok()
+            && edits.camera_fit.is_none()
+            && !nefkon_core::native_raw::active(&edits.effective())
     }
     fn prepare(&self, path: &Path, quality: Quality) -> Result<Box<dyn Prepared>> {
         let edge = match quality {
@@ -54,6 +57,9 @@ impl Prepared for ApplePrepared {
         self.render_with_progress(edits, &|_| {})
     }
     fn render_with_progress(&self, edits: &Edits, report: &render::Reporter<'_>) -> Result<Rgb16> {
+        if nefkon_core::native_raw::active(&edits.effective()) {
+            return Err("Core Image 不执行原厂 SDK 参数，请切换独立或已接入的原厂显影".into());
+        }
         if edits.camera_fit.is_some() {
             return Err("请先移除针对独立显影的机内观感估算".into());
         }
@@ -96,4 +102,25 @@ fn core_image_is_never_implicitly_selected() {
                 .is_err()
         );
     }
+}
+
+#[test]
+fn core_image_cannot_claim_original_sdk_parameters() {
+    let provider = AppleRaw;
+    let path = Path::new("sample.NEF");
+    assert!(provider.supports(path, &Edits::default()));
+    assert!(!provider.supports(
+        path,
+        &Edits {
+            native_pc_contrast: Some(0.),
+            ..Default::default()
+        }
+    ));
+    assert!(!provider.supports(
+        path,
+        &Edits {
+            native_picture: 3,
+            ..Default::default()
+        }
+    ));
 }

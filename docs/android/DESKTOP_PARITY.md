@@ -8,6 +8,17 @@
 
 [平板竖屏](../media/android-portrait.png) · [平板四图](../media/android-compare.png) · [原版安卓调整界面](../media/android.png) · [桌面四图](../media/compare.png)
 
+## 1.3.0 与 Windows 版本内容同步（versionCode 8）
+
+- **协议与核心升级**：将 [Android 原生桥接](../../crates/android-bridge/src/lib.rs) 与 [Recipe.kt](../../apps/android/app/src/main/java/io/github/quentincrane/nefkon/Recipe.kt) 从 30 项位置参数升级为与桌面完全一致的 **v2 TOML 协议**（复用 `crates/core/src/recipe.rs` 的 `decode_toml` / `encode_toml`），完整兼容 1.0.x 与 1.2.x 旧 SQLite 配方与导出队列；支持 NEF、NRW、JPEG、TIFF 与 PNG（含内嵌 RGB ICC → sRGB 转换），扫描目录时可自动只读载入同目录桌面 `NefKon Edits/*.toml`。
+- **完整编辑能力与双布局**：在 [Inspector.kt](../../apps/android/app/src/main/java/io/github/quentincrane/nefkon/Inspector.kt)、[CurveEditor.kt](../../apps/android/app/src/main/java/io/github/quentincrane/nefkon/CurveEditor.kt) 与 [PhoneWorkspace.kt](../../apps/android/app/src/main/java/io/github/quentincrane/nefkon/PhoneWorkspace.kt) 中同步了 Windows 的**尼康工坊 / Lightroom 双面板布局**、工具搜索、自定义工具排序、本机常用工具推荐、总旁路与分组旁路开关；补齐 8 种白平衡预设 / 色温 K / 画面灰点吸管、快速锐化 / 中等锐化（纹理）、交互式四通道自由/平滑样条曲线与色阶、色相旋转、肤色色域、传统 Bayer RAW 降噪、颗粒种子、8 控制点 / 8 克隆补丁画面点选、比例预设裁剪（单边 95%）、顺/逆时针旋转、矫正角度、水平/垂直透视、**机内观感估算（CameraFit 全部子开关）**、负片转换、具名版本与 17 项 XMP / IPTC。
+- **审片、叠层与交付**：在 [Review.kt](../../apps/android/app/src/main/java/io/github/quentincrane/nefkon/Review.kt)、[Dialogs.kt](../../apps/android/app/src/main/java/io/github/quentincrane/nefkon/Dialogs.kt)、[TabletWorkspace.kt](../../apps/android/app/src/main/java/io/github/quentincrane/nefkon/TabletWorkspace.kt) 与 [MainActivity.kt](../../apps/android/app/src/main/java/io/github/quentincrane/nefkon/MainActivity.kt) 中补齐网格/列表视图、同名 RAW + JPEG 配对、Windows 十色标签、保护标记、组合筛选、多选批量打标与撤销、拍摄信息卡、AFInfo2 对焦框、参考网格、图上直方图、固定快照对比、选择性粘贴、批量调色及撤销、连拍审片工作台，以及可调质量 JPEG / 8&16 位 TIFF（含 Lanczos3 缩放、白名单 EXIF、嵌入 XMP）和带版本与 XMP 的桌面配方包。
+- **1.3.0 实测验证**：
+  - `cargo test --locked -p nefkon-core`（含新增的 `android_v2_toml_recipe_decodes_cleanly_in_desktop_core`）183 项通过、0 失败；Android `testDebugUnitTest` 全部通过（覆盖 1.0.x/1.2.x 旧配方迁移、全字段 v2 TOML + CameraFit 往返、自然三次样条、选择性粘贴与批量调色撤销、95% 裁切约束、拍摄信息卡、连拍分组与导出选项）。
+  - `scripts/android/package.ps1` 构建并校验 `NefKon-1.3.0-android.apk`（`lintRelease` 0 错误，通过原发布证书 SHA-256、`arm64-v8a` + `x86_64`、16 KB APK 与 ELF 对齐检查），已发布至 `artifacts/android/NefKon-1.3.0-android.apk`。
+  - 在 Android x86_64 模拟器实测：1.0.2 → 1.3.0 覆盖升级、PNG + Nikon Z 30 NEF/JPG 与桌面端 `NefKon Edits/DSC_4305.JPG.toml` 自动只读同步、RAW+JPEG 配对、手机竖屏与平板 1280×800 dp 双布局切换、拍摄信息卡 + AFInfo2 对焦框 + 网格、四通道曲线、Z 30 NEF 机内观感估算（自动识别 `[PT] 人像` 并启用色调/精细颜色/低对比人像鲜艳补偿）、连拍审片工作台、组合筛选，以及原尺寸 5568×3712 JPEG 导出（8.65 MB，回读验证白名单 EXIF 含机型/镜头/时间/NefKon 软件标记且不含定位），全程 `logcat` 零崩溃。
+  - **仍留待真机或桌面专属边界**：依赖外部 Python/ONNX 运行时的 AI 降噪（安卓端保留导入的桌面字段并安全忽略本地 AI 执行）、尼康 `.nksc` 旁文件写回、多显示器与打印/幻灯片、以及 ARM64 实机外接读卡器续航与多指触控手感。
+
 ## 1.2.1 控件与触屏
 
 - 对齐 [Windows 工具栏](../../apps/desktop/src/studio.rs) 和 [参数行](../../apps/desktop/src/components.rs)。普通按钮静止时只显示线条图标或文字，按下时显示圆角底。面板开关分列两端，模式居中，画布操作和缩放分组。选中的工作区和手机调整分组都使用橙色短下划线。
@@ -73,3 +84,12 @@
 - [安卓入口及图库](../../apps/android/app/src/main/java/io/github/quentincrane/nefkon/MainActivity.kt)、[工作区](../../apps/android/app/src/main/java/io/github/quentincrane/nefkon/TabletWorkspace.kt)、[直方图与调整栏](../../apps/android/app/src/main/java/io/github/quentincrane/nefkon/Inspector.kt)、[存储及预览](../../apps/android/app/src/main/java/io/github/quentincrane/nefkon/Library.kt)。
 - [安卓配方](../../apps/android/app/src/main/java/io/github/quentincrane/nefkon/Studio.kt)、[跨端导出](../../apps/android/app/src/main/java/io/github/quentincrane/nefkon/Transfer.kt)、[原生桥接](../../crates/android-bridge/src/lib.rs)、[核心参数与校验](../../crates/core/src/catalog.rs)、[跨端测试](../../crates/core/tests/android_delivery.rs)。
 - [桌面工作区](../../apps/desktop/src/main.rs)、[Studio 样式](../../apps/desktop/src/studio.rs)、[桌面调整](../EDITOR.md)、[工作区与快捷操作](../WORKSPACES.md)、[元数据](../XMP.md)、[旁文件](../EXPOSURE_SYNC.md)、[打印](../PRINTING.md)。
+
+
+### 1.3.1 平台同步测试候选（本地）
+
+- RAW 显影可选「独立显影」和「机内基准」（共享 Rust 估算，而非原厂 SDK），手机查看菜单和平板调整面板可切换，设置持久化，预览、双图/四图对照、原尺寸局部和新入队导出使用同一模式。旧入队任务默认独立显影。
+- 预览身份使用完整源 SHA-256、显影模式、Bayer 参数；配方缓存使用完整规范 TOML 摘要与图库代次。重新扫描清除暂存；导出/离线复制重新校验原片内容，失败不覆盖已有输出。
+- 桌面 v2 原厂字段的合法显式零保留，非法、未知或超 64KiB 的旁文件由共享 Rust 严格校验，不再交给宽松 Kotlin 解析器。Android 无原厂 SDK；原厂参数按可用独立近似显示，原厂混色/分级等仅保留，桌面 AI 参数保留但本机不执行。
+- Windows 上锁定离线 Gradle debug 真实构建 arm64-v8a/x86_64 两套 JNI、17 个单元测试通过、lintDebug 通过；最新共享 Rust 配方回归通过。测试 APK 使用独立 `.debug` 包名，不使用生产签名密钥。
+- 新候选独立 Android 模拟器 ADB 无法连通时不能把构建成功等同于实机 UI 或 JNI 运行；ARM64、OTG、触控性能和真实安卓显影导出仍需设备验收。

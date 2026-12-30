@@ -246,15 +246,19 @@ enum Source {
 }
 
 impl Source {
-    fn open(path: &Path, edit: &Edits, preview: bool) -> Result<Self> {
+    fn open(path: &Path, edit: &Edits, preview: bool, mode: Mode) -> Result<Self> {
         if decode::is_raw(path) {
             let quality = if preview {
                 Quality::Preview(1280)
             } else {
                 Quality::Full
             };
-            let registry = Registry::default();
-            let selection = registry.select(Mode::Independent, path, edit)?;
+            // Shared independent registry: reuse camera-baseline measurements
+            // for the exact same source across sampled/full deliveries. There
+            // is never an external SDK on this Android path.
+            static REGISTRY: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
+            let registry = REGISTRY.get_or_init(Registry::default);
+            let selection = registry.select(mode, path, edit)?;
             return Ok(Self::Sensor(selection.prepare(path, quality)?));
         }
         let (w, h) = image::image_dimensions(path)?;
@@ -275,6 +279,13 @@ impl Source {
         }
     }
 
+    fn status(&self, edit: &Edits, mode: Mode) -> u32 {
+        match self {
+            Self::Sensor(raw) if raw.resolved_edits(edit).camera_fit.is_some() => 1,
+            Self::Sensor(_) if mode == Mode::CameraMatched => 2,
+            _ => 0,
+        }
+    }
     fn estimate_awb(&self) -> Option<(u16, f32, f32)> {
         match self {
             Self::Sensor(raw) => raw.estimate_awb().map(|a| (a.kelvin, a.warmth, a.tint)),
@@ -319,21 +330,52 @@ fn sanitize_local_render(mut edit: Edits) -> Edits {
     edit
 }
 
-// The cache key includes raw_denoise because Bayer denoise runs during sensor preparation.
-static PREVIEW: Mutex<Option<(i64, u8, Source)>> = Mutex::new(None);
+// Exact content digest plus processing mode and Bayer denoise. Truncated
+// fingerprints or an old mode must never reuse another prepared source.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PreviewKey {
+    digest: [u8; 32],
+    mode: Mode,
+    raw_dn: u8,
+}
+static PREVIEW: Mutex<Option<(PreviewKey, Source)>> = Mutex::new(None);
+fn local_mode(wire: i32) -> Result<Mode> {
+    match wire {
+        0 => Ok(Mode::Independent),
+        1 => Ok(Mode::CameraMatched),
+        _ => Err("invalid Android develop mode".into()),
+    }
+}
+unsafe fn source_key(env: Handle, hash: Handle, mode: Mode, raw_dn: u8) -> Result<PreviewKey> {
+    let bytes = unsafe { jni_read_bytes(env, hash, 32) }.ok_or("missing source digest")?;
+    let digest = bytes.try_into().map_err(|_| "wrong source digest length")?;
+    Ok(PreviewKey {
+        digest,
+        mode,
+        raw_dn,
+    })
+}
+fn pack_preview(rect: i32, status: u32) -> i64 {
+    if rect <= 0 {
+        0
+    } else {
+        ((u64::from(status) << 32) | u64::from(rect as u32)) as i64
+    }
+}
 
 #[unsafe(no_mangle)]
 unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_developToml(
     env: Handle,
     _receiver: Handle,
     fd: i32,
-    id: i64,
+    hash: Handle,
     bitmap: Handle,
     recipe_bytes: Handle,
     mode: i32,
     arg: i32,
-) -> i32 {
-    std::panic::catch_unwind(|| -> Result<i32> {
+    engine_mode: i32,
+) -> i64 {
+    std::panic::catch_unwind(|| -> Result<i64> {
         let mut slot = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
         if fd < 0 || mode == -3 {
             *slot = None;
@@ -342,14 +384,16 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_developToml(
         let raw_bytes = unsafe { jni_read_bytes(env, recipe_bytes, 1024 * 1024) }
             .ok_or("missing recipe bytes")?;
         let edit = sanitize_local_render(recipe::decode_toml(&raw_bytes)?);
+        let engine = local_mode(engine_mode)?;
         let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
         if mode == -2 {
             if bitmap.is_null() {
                 return Ok(0);
             }
             *slot = None;
-            let source = Source::open(&path, &edit, false)?;
+            let source = Source::open(&path, &edit, false, engine)?;
             let image = DynamicImage::ImageRgb16(source.render_rgb16(&edit)?);
+            let status = source.status(&edit, engine);
             drop(source);
             let (w, h) = (image.width(), image.height());
             let x = ((arg as u32 >> 16) as f32 / 10000.0 * w as f32) as u32;
@@ -360,22 +404,23 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_developToml(
                 w.min(1280),
                 h.min(1280),
             );
-            return Ok(blit(env, bitmap, region));
+            return Ok(pack_preview(blit(env, bitmap, region), status));
         }
         if mode == -1 {
             if bitmap.is_null() {
                 return Ok(0);
             }
-            let raw_dn = edit.effective().raw_denoise;
-            if slot
-                .as_ref()
-                .is_none_or(|(key, dn, _)| *key != id || *dn != raw_dn)
-            {
+            let key = unsafe { source_key(env, hash, engine, edit.effective().raw_denoise) }?;
+            if slot.as_ref().is_none_or(|(k, _)| *k != key) {
                 *slot = None;
-                *slot = Some((id, raw_dn, Source::open(&path, &edit, true)?));
+                *slot = Some((key, Source::open(&path, &edit, true, engine)?));
             }
-            let rendered = DynamicImage::ImageRgb16(slot.as_ref().unwrap().2.render_rgb16(&edit)?);
-            return Ok(blit(env, bitmap, rendered));
+            let source = &slot.as_ref().unwrap().1;
+            let rendered = DynamicImage::ImageRgb16(source.render_rgb16(&edit)?);
+            return Ok(pack_preview(
+                blit(env, bitmap, rendered),
+                source.status(&edit, engine),
+            ));
         }
         Ok(0)
     })
@@ -397,6 +442,7 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_exportToml(
     limit_edge: i32,
     short_edge: i32,
     keep_exif: i32,
+    engine_mode: i32,
 ) -> i32 {
     std::panic::catch_unwind(|| -> Result<i32> {
         if fd < 0 || out_fd < 0 {
@@ -410,7 +456,7 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_exportToml(
             .ok_or("missing recipe bytes")?;
         let edit = sanitize_local_render(recipe::decode_toml(&raw_bytes)?);
         let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
-        let source = Source::open(&path, &edit, false)?;
+        let source = Source::open(&path, &edit, false, local_mode(engine_mode)?)?;
         let rgb = source.render_rgb16(&edit)?;
         drop(source);
         let rgb = render::limit_delivery(
@@ -641,7 +687,8 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_estimateAwb(
     env: Handle,
     _receiver: Handle,
     fd: i32,
-    id: i64,
+    hash: Handle,
+    engine_mode: i32,
 ) -> Handle {
     let result = std::panic::catch_unwind(|| -> Result<Vec<u8>> {
         if fd < 0 {
@@ -649,13 +696,14 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_estimateAwb(
         }
         let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
         let mut slot = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
-        let estimate = if let Some((key, _, src)) = slot.as_ref().filter(|(k, _, _)| *k == id) {
-            let _ = key;
+        let engine = local_mode(engine_mode)?;
+        let key = unsafe { source_key(env, hash, engine, 0) }?;
+        let estimate = if let Some((_, src)) = slot.as_ref().filter(|(k, _)| *k == key) {
             src.estimate_awb()
         } else {
-            let src = Source::open(&path, &Edits::default(), true)?;
+            let src = Source::open(&path, &Edits::default(), true, engine)?;
             let est = src.estimate_awb();
-            *slot = Some((id, 0, src));
+            *slot = Some((key, src));
             est
         };
         let (k, w, t) = estimate.ok_or("没有足够中性样本供独立白平衡估计")?;
