@@ -22,7 +22,10 @@ try{
     $revision=(git rev-parse HEAD).Trim()
     $records=@(git ls-files -- $paths | Sort-Object | ForEach-Object {
         $file=Join-Path $repo $_
-        [pscustomobject]@{name=$_;sha256=(Get-FileHash -LiteralPath $file).Hash;bytes=(Get-Item -LiteralPath $file).Length}
+        $blob=(git rev-parse "${revision}:$_").Trim()
+        $actual=(git hash-object --no-filters $file).Trim()
+        if($LASTEXITCODE -or $actual-ne$blob){throw "Build input bytes differ from the Git blob (check line endings): $_"}
+        [pscustomobject]@{name=$_;git_blob=$blob;sha256=(Get-FileHash -LiteralPath $file).Hash;bytes=(Get-Item -LiteralPath $file).Length}
     })
     cargo build --release --offline --locked --bin nefkon --bin nefkon-lab
     if($LASTEXITCODE){throw 'SDK-free Windows build failed'}
