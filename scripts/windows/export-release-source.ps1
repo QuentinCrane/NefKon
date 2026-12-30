@@ -1,0 +1,80 @@
+#Requires -Version 7.2
+[CmdletBinding()]
+param([Parameter(Mandatory)][string]$OutputDirectory,[Parameter(Mandatory)][string]$BuildDirectory)
+$ErrorActionPreference='Stop'
+$repo=Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+$build=(Resolve-Path -LiteralPath $BuildDirectory).Path
+if(Test-Path -LiteralPath $OutputDirectory){throw 'Choose new source-kit output'}
+$out=(New-Item -Type Directory $OutputDirectory).FullName
+$stage=(New-Item -Type Directory (Join-Path ([IO.Path]::GetTempPath()) ('NefKon-source-kit-'+[guid]::NewGuid().ToString('N')))).FullName
+$root=(New-Item -Type Directory (Join-Path $stage 'NefKon-source')).FullName
+Push-Location $repo
+try{
+    $files=@(git ls-files -- crates apps/desktop assets/icons Cargo.toml Cargo.lock)
+    $files+=@('packaging/windows/VERSION','packaging/windows/nefkon.ico','packaging/windows/setup-editions.nsi','scripts/z30_denoise.py','scripts/ai_ort_backend.py','scripts/windows/package-sdk-editions.ps1','scripts/windows/build-edition-binaries.ps1','scripts/windows/export-release-source.ps1','scripts/windows/Build-Local-Provider.ps1','scripts/windows/check-sdk-editions.ps1','scripts/windows/check-provider-ui.ps1','scripts/common/collect-notices.ps1','docs/CONNECT_LOCAL_PROVIDER.md')
+    $files=@($files|Sort-Object -Unique)
+    foreach($name in $files){
+        if($name -match '(^research/|^artifacts/|(^|/)target/|\.NEF$|\.NRW$|\.onnx$|\.pth$|\.dll$|\.lib$|\.exe$|\.nlf$|prm\.bin$)'){throw "Forbidden source candidate path $name"}
+        $source=Join-Path $repo $name
+        if(!(Test-Path -LiteralPath $source -PathType Leaf)){throw "Missing required build input $name"}
+        $dest=Join-Path $root $name
+        [IO.Directory]::CreateDirectory((Split-Path $dest -Parent))|Out-Null
+        Copy-Item -LiteralPath $source -Destination $dest
+    }
+    $meta=cargo metadata --offline --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc
+    if($LASTEXITCODE){throw 'Cannot produce dependency license metadata'}
+    $m=$meta|ConvertFrom-Json
+    $deps=@($m.packages|Where-Object source|Sort-Object name,version|ForEach-Object {[pscustomobject]@{name=$_.name;version=$_.version;license=$_.license;repository=$_.repository}})
+    $deps|Export-Csv -NoTypeInformation (Join-Path $out 'dependency-licenses.csv') -Encoding utf8
+    $review=@($deps|Where-Object {$_.license -match '(LGPL|AGPL|(^|[ (])GPL|MPL|EPL|CDDL)' -or !$_.license})
+    $review|Export-Csv -NoTypeInformation (Join-Path $out 'license-review.csv') -Encoding utf8
+    $dep=$m.packages|Where-Object {$_.name-eq'rawler'}
+    if(@($dep).Count-ne1){throw 'Unexpected rawler source version'}
+    $registryIndex=Split-Path (Split-Path $dep.manifest_path -Parent) -Parent
+    $registryRoot=Split-Path (Split-Path $registryIndex -Parent) -Parent
+    $cratePath=Join-Path $registryRoot ('cache\'+(Split-Path $registryIndex -Leaf)+'\rawler-'+$dep.version+'.crate')
+    $lock=Get-Content Cargo.lock -Raw
+    $record=[regex]::Match($lock,'(?ms)^name = "rawler"\s*\r?\nversion = "'+[regex]::Escape($dep.version)+'"\s*\r?\nsource = "[^"]+"\s*\r?\nchecksum = "([0-9a-f]{64})"')
+    if(!$record.Success){throw 'Expected exact rawler crate checksum not found'}
+    $hash=(Get-FileHash -LiteralPath $cratePath).Hash.ToLowerInvariant()
+    if($hash-ne$record.Groups[1].Value){throw 'rawler exact crate source hash differs from Cargo.lock'}
+    $third=(New-Item -Type Directory (Join-Path $root 'third-party')).FullName
+    Copy-Item -LiteralPath $cratePath -Destination $third
+    Copy-Item -LiteralPath (Join-Path (Split-Path $dep.manifest_path -Parent) 'LICENSE') -Destination (Join-Path $third 'rawler-LICENSE.txt')
+    $sourceRev=(git rev-parse HEAD).Trim()
+    $dirty=@(git status --porcelain -- crates apps/desktop scripts/z30_denoise.py scripts/ai_ort_backend.py packaging/windows/VERSION)
+    @"
+NefKon Windows corresponding build-source candidate.
+Git base: $sourceRev
+Captured current build input bytes; uncommitted build-input changes, if any:
+$($dirty -join [Environment]::NewLine)
+Exact cached rawler LGPL source archive SHA-256: $hash
+App SHA-256: $((Get-FileHash "$build\nefkon.exe").Hash)
+Lab SHA-256: $((Get-FileHash "$build\nefkon-lab.exe").Hash)
+Toolchain: $(& rustc --version)
+Cargo: $(& cargo --version)
+
+Build on Windows x64 with Rust MSVC and Windows SDK rc.exe:
+  cargo build --locked --release --bin nefkon --bin nefkon-lab
+Use Cargo.lock and the verified crate source. To exercise LGPL relinking,
+extract the bundled rawler crate into third-party/rawler-0.8.0 and set the
+root Cargo.toml patch.crates-io entry rawler = { path = "third-party/rawler-0.8.0" }.
+Then update the local lock offline and rebuild with your modifications.
+The corresponding LGPL library remains covered by its original license.
+Source/build snapshot is a local candidate for review; this does not select
+the application's own license, grant additional SDK rights or certify
+redistribution requirements have been satisfied. No proprietary SDK runtime,
+private adapter, photos or model weights are included.
+"@|Set-Content -LiteralPath (Join-Path $root 'BUILD-SOURCE.md') -Encoding utf8
+    $inventory=@(Get-ChildItem -LiteralPath $root -File -Recurse | ForEach-Object {[pscustomobject]@{name=[IO.Path]::GetRelativePath($root,$_.FullName);bytes=$_.Length;sha256=(Get-FileHash -LiteralPath $_.FullName).Hash}})
+    $inventory|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $root 'source-checksums.json') -Encoding utf8
+    $archive=Join-Path $out 'NefKon-windows-corresponding-source-candidate.zip'
+    Compress-Archive -LiteralPath $root -DestinationPath $archive -CompressionLevel Optimal
+    Get-FileHash -LiteralPath $archive|Format-List
+    Write-Host "Source files: $($inventory.Count), dependencies: $($deps.Count), flagged for license review: $($review.Count)"
+}finally{
+    Pop-Location
+    $actual=(Resolve-Path -LiteralPath $stage).Path
+    $tmp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')+'\'
+    if($actual.StartsWith($tmp,[StringComparison]::OrdinalIgnoreCase) -and (Split-Path $actual -Leaf) -match '^NefKon-source-kit-[0-9a-f]{32}$'){Remove-Item -LiteralPath $actual -Recurse}
+}

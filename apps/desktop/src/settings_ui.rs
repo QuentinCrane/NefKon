@@ -156,7 +156,10 @@ impl Workspace {
             show_grid: self.show_grid,
             histogram_open: self.histogram_open,
             thumb_size: self.thumb_size,
-            automatic_engine: self.mode == Mode::Auto,
+            automatic_engine: self.mode == Mode::Auto || {
+                #[cfg(windows)] {self.local_provider_ui.pending_auto()}
+                #[cfg(not(windows))] {false}
+            },
             camera_matched_engine: self.mode == Mode::CameraMatched,
             reduced_motion: motion::user_reduced_motion(ctx),
             workspace_appearance: appearance_preference(components::mode(ctx)),
@@ -499,7 +502,15 @@ impl Workspace {
             ui.radio_value(&mut self.mode, Mode::Independent, "独立色调 · Rust");
             ui.radio_value(&mut self.mode, Mode::Auto, "自动选择可用引擎");
             if self.mode != before {
+                #[cfg(windows)] self.local_provider_ui.mode_changed();
                 self.request();
+            }
+        }
+        #[cfg(windows)]
+        {
+            ui.separator();
+            if self.local_provider_ui.controls(ui,self.preference_path.as_deref()){
+                self.mode=Mode::CameraMatched;self.canvas=None;self.request();
             }
         }
         ui.weak("机内色调基准从本张 RAW 的预览估算，不改变曝光值或原片。");

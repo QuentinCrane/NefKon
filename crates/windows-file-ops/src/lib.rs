@@ -1,5 +1,7 @@
 //! Narrow Win32 path adapters. The shared core stays unsafe-free.
 #![cfg(windows)]
+mod pe_version;
+pub use pe_version::pe_file_version;
 
 use std::{
     fs::File,

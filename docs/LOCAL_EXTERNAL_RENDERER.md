@@ -362,3 +362,26 @@ pixel hash and default output unchanged; legacy default NX TIFF MAE
 Evidence target/Open-Denoise-Benchmark/LocalNativeDetail-20261230-r23.
 One isolated UI trial (24,165,648 bytes) cleaned after hashes verified;
 versioned r22 application and bridge preserved.
+
+## r24b: optional provider and two Windows editions
+
+Local SDK remains an external process; the public edition contains no Nikon
+runtime or private adapter. Both Windows editions use byte-identical, path-
+remapped application and CLI files. Private edition adds only the user's
+preconfigured local provider manifest (never share it). Public edition starts
+independently and can explicitly enroll a compatible, locally authorized
+provider, or build and register one from a user-authorized local workspace.
+An official SDK download alone is not a compatible bridge. See
+CONNECT_LOCAL_PROVIDER.md.
+
+Verified on Windows: 392 workspace tests passed, zero failed, 45 ignored.
+Both actual isolated NSIS install/uninstall tests, payload/hash/privacy scan,
+independent and native full-resolution export, registration/persistence,
+tamper rejection, and installed GUI startup passed. GUI automation also
+entered an invalid provider path, enrolled the real provider, confirmed native
+startup, and disconnected/reopened. The offline build-and-enroll script was
+tested with the user's private workspace; it does not copy the official runtime.
+The public candidate is not a license-cleared release: rawler 0.8.0 is LGPL-2.1;
+the application license and corresponding-source/relinking obligations require
+review before distribution. Evidence:
+target/Open-Denoise-Benchmark/LocalProvider-20261231-r24.

@@ -27,6 +27,8 @@ mod motion;
 mod platform;
 mod review;
 mod settings_ui;
+#[cfg(windows)]
+mod provider_ui;
 mod shooting;
 mod sidecar;
 mod slides;
@@ -439,15 +441,43 @@ fn main() -> eframe::Result {
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new("workshop-menus"), true));
             }
             components::set_mode(ctx, appearance);
+            #[cfg(windows)]
+            let private_manifest=std::env::current_exe().ok()
+                .and_then(|p|p.parent().map(|dir|dir.join(nefkon_core::local_provider::PRIVATE_CONFIG_NAME)));
+            let preference_path = settings_dir
+                .map(|p| p.join("preferences.toml"))
+                .or_else(|| {
+                    let normal=nefkon_core::preferences::default_path();
+                    #[cfg(windows)]
+                    if private_manifest.as_ref().is_some_and(|p|p.exists()){
+                        return normal.and_then(|p|p.parent()?.parent().map(|root|root.join("NefKon-Private").join("preferences.toml")));
+                    }
+                    normal
+                });
+            #[cfg(windows)]
+            let provider_state=nefkon_core::local_provider::load(preference_path.as_deref(),private_manifest.as_deref());
+            #[cfg(windows)]
+            let engines={
+                let legacy=Registry::configured();
+                if legacy.alternate_id().is_some(){legacy}
+                else{provider_state.ready_path().and_then(|p|Registry::with_external_path(p).ok()).unwrap_or_default()}
+            };
+            #[cfg(windows)]
+            if !explicit_engine && provider_state.ready_path().is_some() && !preference_path.as_ref().is_some_and(|p|p.exists()){
+                mode=Mode::Auto;
+            }
             startup_trace("before workspace");
+            #[cfg(windows)]
+            let mut workspace=Workspace::new_with_registry(ctx,dir,mode,capture,engines);
+            #[cfg(not(windows))]
             let mut workspace = Workspace::new(ctx, dir, mode, capture);
+            #[cfg(windows)]
+            {workspace.local_provider_ui=provider_ui::ProviderUi::with_state(provider_state);}
             startup_trace("after workspace");
             workspace.reference_layout = capture_size.is_some();
             workspace.capture_menu = capture_menu && workspace.capture.is_some();
             workspace.capture_exit = capture_exit && workspace.capture.is_some();
-            workspace.preference_path = settings_dir
-                .map(|p| p.join("preferences.toml"))
-                .or_else(nefkon_core::preferences::default_path);
+            workspace.preference_path = preference_path;
             // Explicit command-line engine or capture mode takes priority over persisted defaults.
             if !workspace.reference_layout {
                 workspace.load_preferences(ctx, mode == Mode::Auto);
@@ -1019,6 +1049,8 @@ struct Workspace {
     sync: sidecar::Settings,
     preference_path: Option<PathBuf>,
     preference_dialog: bool,
+    #[cfg(windows)]
+    local_provider_ui: provider_ui::ProviderUi,
     review_selection: Option<Filter>,
     culling: Option<cull::Session>,
     monitors: monitors::Desktop,
@@ -2033,11 +2065,15 @@ fn source_caption_uses_completed_result_not_requested_mode(){
     assert_eq!(actual_raw_caption(PreviewState::Failed,Some(&local)),"载入失败");
 }
 impl Workspace {
+    #[cfg(any(not(windows),test))]
     fn new(ctx: &Context, dir: PathBuf, mode: Mode, capture: Option<PathBuf>) -> Self {
         #[cfg(target_os = "macos")]
         let engines = apple_raw::registry();
         #[cfg(not(target_os = "macos"))]
         let engines = Registry::configured();
+        Self::new_with_registry(ctx, dir, mode, capture, engines)
+    }
+    fn new_with_registry(ctx:&Context,dir:PathBuf,mode:Mode,capture:Option<PathBuf>,engines:Registry)->Self{
         let mut w = Self {
             jobs: Jobs::start(ctx, engines.clone()),
 
@@ -2144,6 +2180,8 @@ impl Workspace {
             sync: Default::default(),
             preference_path: None,
             preference_dialog: false,
+            #[cfg(windows)]
+            local_provider_ui: Default::default(),
             review_selection: None,
             culling: None,
             monitors: monitors::Desktop::default(),

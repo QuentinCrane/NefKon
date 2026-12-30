@@ -1,0 +1,57 @@
+# 可选本地 RAW SDK 接入（Windows x64）
+
+NefKon 默认使用内置独立 Rust 显影，无需任何原厂 SDK。公开发布候选包不包含 Nikon SDK、任何原厂 DLL、私有适配器实现、不包含照片或模型。
+
+如果你依法取得 Nikon 的 NEF/NRW Image SDK，且有经授权的、与本项目兼容的本地 RGB16 适配器，可在 NefKon 的「设置 → 处理与元数据 → 可选原厂 SDK 接入」选择其 EXE，点击验证并接入，重新启动后进入本地显影。设置中可断开并继续使用独立引擎。适配器必须与其合法获得的运行时放在同一用户选定目录。当前已验证的私有适配器配套实际 PE 文件版本为 1.47.0.3000；其他版本必须通过相应适配器握手与测试，不能用同名 DLL 直接替换。
+
+官方获取：https://sdk.nikonimaging.com/ （NEF/NRW Image SDK）。
+请自行阅读并决定是否接受 Nikon 的条款。NefKon 不会替你接受条款、登录、下载或重新分发 SDK。官方 SDK 自身不包含 NefKon 的 RGB16 进程协议，因此 **仅下载 SDK 不能自动完成接入**。需另有适配器；其源码或二进制的使用和分享必须获得相应权利。
+
+## 从自己的授权适配器源码本地构建
+
+公开包提供 Build-Local-Provider.ps1。这个脚本不含 SDK 专有代码，也不会复制 SDK DLL、联网或获取协议许可。它仅调用你指定的本地 Cargo 工作区（需具有兼容适配器 bin target），使用离线锁定构建，将你自己的编译产物放入你指定的、已存在的 SDK 运行时目录，再由公开 NefKon CLI 验证和注册。构建会运行你选择的源码及其本地构建脚本，因此请只使用可信且有权使用的源码。默认不覆盖已有不同适配器文件或配置。
+
+PowerShell 示例（替换为你自己的本地路径）：
+
+    .\Build-Local-Provider.ps1 -Workspace "C:\path\to\your-authorized-adapter" -RuntimeDirectory "C:\path\to\your-sdk-runtime" -Bin nefkon-local-render
+
+按照提示重启 NefKon。如要更换现有接入配置，明确加 -ReplaceConfig。无需改动 SDK 内容。
+
+## Vendor-neutral process contract
+
+This contract describes NefKon's own host protocol, not Nikon's C ABI.
+For explicit enrollment launch the adapter with --nefkon-provider-info-v1 OUTPUT.
+The adapter writes a bounded UTF-8 TOML manifest, schema=1, adapter_name,
+adapter_version, render_protocols=[1,2], runtime_name (DLL basename),
+runtime_version (four numeric PE version components), required_files (unique
+basenames including runtime_name). Host checks actual x64 PE architecture,
+runtime PE file version, actual file presence and SHA-256 for the adapter
+and declared dependencies. The adapter should check that its runtime actually
+opens before reporting success. No photos are sent during enrollment.
+
+Render argument v1: --nefkon-render-v1 RAW EV MAX_EDGE ICC OUTPUT.
+Argument v2: --nefkon-render-v2 RAW EV MAX_EDGE ICC OUTPUT OPTIONS.
+RAW is a host-created isolated copy; EV is a decimal exposure compensation;
+MAX_EDGE is 0 for original dimensions; ICC is the target ICC file; OUTPUT
+must be created by the adapter without overwrite. Output starts with the seven ASCII bytes NFRGB16 followed by one NUL byte (8 bytes total, NFRGB16\0), then little-endian
+width, height and ICC-byte-count u32, exact ICC bytes, packed RGB16 LE samples.
+The host validates dimensions, profile, length and source stability. OPTIONS
+is a small UTF-8 newline-separated semantic key=value file; unsupported
+options must cause non-zero exit without a published partial output.
+Semantic v2 options are plain names, not vendor ABI constants. Optional keys:
+wb, kelvin, picture, adl, process, tint, pc-contrast, pc-saturation,
+pc-brightness, pc-hue, pc-sharpness, pc-clarity, pc-mid-sharp,
+flex-tone (6 comma-separated integers), flex-mixer (24), flex-grading (9),
+flex-shared (2), nr, dehaze, portrait (pair), grain (intensity,size).
+Only implement controls verified for your adapter and input; a missing key
+keeps its native default. The host's native_raw, flexible_color and
+native_detail modules define the semantic mapping and bounds. Do not
+pretend that an unsupported value was applied.
+Do not implement this contract by redistributing restricted vendor headers,
+runtime, copied sample implementations or code of uncertain licensing.
+
+The host never automatically starts an adapter unless an explicit user
+configuration or private local installer manifest exists. Fingerprints are
+rechecked on startup; when the adapter or runtime changes, revalidate it.
+Automatic mode can fall back visibly to Rust if a selected photo/setting is
+unsupported; strict mode rejects rather than silently changing engines.

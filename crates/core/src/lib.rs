@@ -12,6 +12,8 @@ pub mod ingest;
 pub mod looks;
 pub mod native_raw;
 pub mod native_detail;
+#[cfg(windows)]
+pub mod local_provider;
 pub mod flexible_color;
 pub mod nikon;
 pub mod output;

@@ -342,6 +342,47 @@ fn main() -> Result<()> {
             if after.changed_pixels != 0 { return Err("transformed pixels differ".into()); }
         }
         (Some("engines"),1)=>println!("rust=available alternate={:?}",engines.alternate_id()),
+        #[cfg(windows)]
+        (Some("provider-enroll"),3)=>{
+            use nefkon_core::local_provider as lp;
+            let p=lp::enroll(Path::new(&args[1]))?;
+            let dest=Path::new(&args[2]);
+            if dest.exists(){return Err("provider-enroll requires a new manifest path".into());}
+            lp::save_at(dest,Some(&p))?;
+            println!("Validated {} {}, runtime {}, {} files",p.info.adapter_name,p.info.adapter_version,p.info.runtime_version,p.dependencies.len());
+        }
+        #[cfg(windows)]
+        (Some("provider-register"),3)=>{
+            use nefkon_core::local_provider as lp;
+            let p=lp::enroll(Path::new(&args[1]))?;
+            let preference=Path::new(&args[2]);
+            lp::save(preference,Some(&p))?;
+            nefkon_core::preferences::update_engine(preference,true,false)?;
+            println!("Validated and registered {} {}, runtime {}",p.info.adapter_name,p.info.adapter_version,p.info.runtime_version);
+        }
+        #[cfg(windows)]
+        (Some("provider-check"),2)=>{
+            use nefkon_core::local_provider as lp;
+            match lp::load(None,Some(Path::new(&args[1]))){
+                lp::State::Ready(p)=>println!("Ready {} {}, runtime {}, {} files",p.info.adapter_name,p.info.adapter_version,p.info.runtime_version,p.dependencies.len()),
+                lp::State::Invalid(e)=>return Err(e.into()),
+                _=>return Err("provider is not enabled".into()),
+            }
+        }
+        #[cfg(windows)]
+        (Some("provider-render"),5)=>{
+            use nefkon_core::local_provider as lp;
+            let lp::State::Ready(p)=lp::load(None,Some(Path::new(&args[1])))else{return Err("provider is not valid".into());};
+            let engines=Registry::with_external_path(&p.adapter)?;
+            let raw=Path::new(&args[2]);let edit=nefkon_core::catalog::Edits::default();
+            let sel=engines.select(Mode::AlternateRequired,raw,&edit)?;
+            let prepared=sel.prepare(raw,Quality::Full)?;
+            let target=nefkon_core::color::Target::open(Path::new(&args[4]))?;
+            let output=prepared.render_target(&edit,&target)?.ok_or("provider did not support target")?;
+            nefkon_core::output::export(Path::new(&args[3]),output,Some(target.icc().to_vec()))?;
+            println!("Validated provider full RGB16 render");
+        }
+
         (Some("render-with"),5|6)=>{
             let mode=match args[1].to_str(){Some("rust")=>Mode::Independent,Some("camera")=>Mode::CameraMatched,Some("auto")=>Mode::Auto,Some("alternate")=>Mode::AlternateRequired,_=>return Err("choose rust, camera, auto or alternate".into())};
             let path=Path::new(&args[2]);let ev=args[3].to_str().ok_or("invalid EV")?.parse()?;

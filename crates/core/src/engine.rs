@@ -559,6 +559,13 @@ impl Registry {
         }
         Self::default()
     }
+    /// Register an explicitly selected local provider. Desktop enrollment
+    /// validates the manifest/fingerprints before calling this method; CLI
+    /// session overrides remain explicit.
+    #[cfg(windows)]
+    pub fn with_external_path(path:&Path)->Result<Self>{
+        Self::with_alternate(Arc::new(external::ExternalWorker::explicit(path.to_owned())?))
+    }
     /// Explicit construction only. Do not ship unapproved SDKs or scan for private libraries.
     pub fn with_alternate(alternate: Arc<dyn Provider>) -> Result<Self> {
         if alternate.id().is_empty() || alternate.id() == "rust" {
