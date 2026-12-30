@@ -180,7 +180,8 @@ fn review_round_trip(mode: Mode) {
     let path = temp.path().join(input.file_name().unwrap());
     std::fs::copy(&input, &path).unwrap();
     let ctx = Context::default();
-    #[cfg(target_os = "macos")]
+    // Headless egui uses a 2048px default; model a GPU supporting native-size
+    // Z30 preview on every desktop platform, as the real renderer reports.
     ctx.input_mut(|i| i.max_texture_side = 16384);
     let open = || Workspace::new(&ctx, path.clone(), mode, None);
     let mut ws = open();

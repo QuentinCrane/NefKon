@@ -25,11 +25,15 @@ try{
  $deadline=(Get-Date).AddSeconds(25);$h=[IntPtr]::Zero;do{$h=[NefKonTrialWindow]::Find($proc);if($h-ne0 -and (Test-Path $env:NEFKON_WINDOW_TRACE)){break};Start-Sleep -Milliseconds 200}while((Get-Date)-lt$deadline)
  if($h-eq0){throw 'No window'};Start-Sleep -Milliseconds 250
  $rect=[NefKonHitProbe+Rect]::new();[void][NefKonHitProbe]::GetClientRect($h,[ref]$rect)
- $dpi=[NefKonHitProbe]::GetDpiForWindow($h);$scale=$dpi/96
- $width=$rect.R-$rect.L; $y=[int](16*$scale)
+ $dpi=[NefKonHitProbe]::GetDpiForWindow($h)
+ $width=$rect.R-$rect.L
+ # App UI zoom multiplies native DPI. Use the measured rendered titlebar width.
+ $geometry=Get-Content $env:NEFKON_WINDOW_TRACE | Where-Object {$_ -match '^bar=\[\[0\.0 0\.0\] - \[(?<width>[0-9.]+) 32\.0\]\]'} | Select-Object -Last 1
+ if(!$geometry -or $geometry -notmatch '^bar=\[\[0\.0 0\.0\] - \[(?<width>[0-9.]+) 32\.0\]\]'){throw 'No measured caption width'}
+ $scale=$width/[double]::Parse($Matches.width,[Globalization.CultureInfo]::InvariantCulture);$y=[int](16*$scale)
  $hits=@();foreach($offset in 23,69,115,180){$hits+= [NefKonHitProbe]::Hit($h,($width-[int]($offset*$scale)),$y)}
- $hits+= [NefKonHitProbe]::Hit($h,($width-[int](69*$scale)),1)
- $corner=[NefKonHitProbe]::CornerPreference($h);$result=[ordered]@{pid=$proc.Id;dpi=$dpi;width=$width;close=$hits[0];maximize=$hits[1];minimize=$hits[2];caption=$hits[3];topEdge=$hits[4];cornerPreference=$corner};$result|ConvertTo-Json;Get-Content $env:NEFKON_WINDOW_TRACE
+ $hits+= [NefKonHitProbe]::Hit($h,($width-[int](69*$scale)),[int](33*$scale))
+ $corner=[NefKonHitProbe]::CornerPreference($h);$result=[ordered]@{pid=$proc.Id;dpi=$dpi;width=$width;close=$hits[0];maximize=$hits[1];minimize=$hits[2];caption=$hits[3];belowCaption=$hits[4];physicalPerPoint=$scale;cornerPreference=$corner};$result|ConvertTo-Json;Get-Content $env:NEFKON_WINDOW_TRACE
  if($hits[1]-ne9 -or $hits[0]-eq9 -or $hits[2]-eq9 -or $hits[3]-eq9 -or $hits[4]-eq9){throw 'native hit target incorrect'}
  if([System.Environment]::OSVersion.Version.Build-ge22000 -and $corner-ne2){throw "DWM ROUND preference not set: $corner"}
  'PASS exact actual HWND HTMAXBUTTON and no false positives outside maximize button; DWM corner preference checked; no mouse moved.'
