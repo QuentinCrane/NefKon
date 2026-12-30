@@ -15,8 +15,10 @@ $env:CARGO_ENCODED_RUSTFLAGS=$flags -join [char]31
 Push-Location $repo
 try{
     $paths=@('Cargo.toml','Cargo.lock','crates','apps/desktop','assets/icons','packaging/windows/VERSION','packaging/windows/nefkon.ico','scripts/z30_denoise.py','scripts/ai_ort_backend.py')
-    $dirty=@(git status --porcelain -- $paths)
-    if($LASTEXITCODE -or $dirty.Count){throw 'Commit all build inputs before building a corresponding-source release candidate'}
+    git diff --quiet HEAD -- $paths
+    if($LASTEXITCODE){throw 'Commit all build inputs before building a corresponding-source release candidate'}
+    $untracked=@(git ls-files --others --exclude-standard -- $paths)
+    if($LASTEXITCODE -or $untracked.Count){throw 'Untracked build inputs must be committed or excluded first'}
     $revision=(git rev-parse HEAD).Trim()
     $records=@(git ls-files -- $paths | Sort-Object | ForEach-Object {
         $file=Join-Path $repo $_
