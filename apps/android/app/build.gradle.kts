@@ -5,6 +5,12 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose") version "2.4.21"
 }
 
+// Release/QA jobs may use an isolated fresh build directory. Reusing an
+// incrementally packaged APK can retain large expired ZIP entry gaps.
+System.getenv("NEFKON_ANDROID_BUILD_DIR")?.takeIf { it.isNotBlank() }?.let {
+    layout.buildDirectory.set(file(it))
+}
+
 val credentials = file(System.getenv("NEFKON_SIGNING_PROPERTIES")
     ?: System.getProperty("user.home") + "/.nefkon/signing/release.properties")
 val jniOutput = layout.buildDirectory.dir("generated/jniLibs")

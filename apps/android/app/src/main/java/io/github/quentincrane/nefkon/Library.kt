@@ -346,12 +346,12 @@ class Library(app: Application) : AndroidViewModel(app) {
                             val ext = name.substringAfterLast('.', "").lowercase()
                             if (ext !in formats) continue
                             photos.add(
-                                Photo(
+                                studio.currentRevision(Photo(
                                     DocumentsContract.buildDocumentUriUsingTree(uri, id),
                                     name,
                                     "${c.getLong(3)}|${c.getLong(4)}",
                                     folder
-                                )
+                                ))
                             )
                             if (photos.size == 12 || photos.size - indexed == 512) {
                                 db.index(tree, photos.subList(indexed, photos.size))
@@ -372,6 +372,8 @@ class Library(app: Application) : AndroidViewModel(app) {
                 if (desktopRecipes.isNotEmpty()) {
                     for (p in photos) {
                         ensureActive()
+                        // A detected content replacement must not inherit an old sidecar merely by filename.
+                        if(SourceRevision.expected(p.revision)!=null) continue
                         val rUri = desktopRecipes["${p.folder}${p.name}".lowercase()] ?: continue
                         try {
                             val doc = resolver.openInputStream(rUri)?.use { input ->
@@ -453,12 +455,14 @@ class Library(app: Application) : AndroidViewModel(app) {
     suspend fun proof(p: Photo,recipe:Recipe,mode:DevelopMode=developMode.value):Bitmap=proofFrame(p,recipe,mode).bitmap
     suspend fun proofFrame(p:Photo,recipe:Recipe,mode:DevelopMode=developMode.value):DevelopedFrame {
         val generation=state.value.generation
-        val key=proofKey(p.key,recipe,mode,generation)
+        val sourceHash=withContext(storage){db.hash(p)}
+        val key=proofKey(p.key,recipe,mode,generation,sourceHash)
         val bitmap=cache[key]
         val status=proofStatus[key]
-        if (bitmap!=null && status!=null) return DevelopedFrame(bitmap,status)
+        if (sourceHash.isNotEmpty() && bitmap!=null && status!=null) return DevelopedFrame(bitmap,status,sourceHash)
         return studio.previewFrame(p,recipe,mode=mode).also {
-            if (state.value.generation==generation) {cache.put(key,it.bitmap);proofStatus.put(key,it.status)}
+            val resolvedKey=proofKey(p.key,recipe,mode,generation,it.sourceHash)
+            if (state.value.generation==generation) {cache.put(resolvedKey,it.bitmap);proofStatus.put(resolvedKey,it.status)}
         }
     }
 
@@ -467,7 +471,7 @@ class Library(app: Application) : AndroidViewModel(app) {
         val ok = save(p, before.copy(recipe = recipe, edited = recipe != Recipe()))
         if (ok) {
             if(bitmap!=null && status!=null) {
-                val key=proofKey(p.key,recipe,mode,state.value.generation)
+                val key=proofKey(p.key,recipe,mode,state.value.generation,db.hash(p))
                 cache.put(key,bitmap);proofStatus.put(key,status)
             }
             recordStep(listOf(p to before))

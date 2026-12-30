@@ -19,6 +19,18 @@ class DevelopModeTest {
         assertNotEquals(k,proofKey("same",r,DevelopMode.CameraMatched,1))
         assertNotEquals(k,proofKey("same",r,DevelopMode.Independent,2))
         assertNotEquals(k,proofKey("same",Recipe(),DevelopMode.Independent,1))
+        assertNotEquals(proofKey("same",r,DevelopMode.Independent,1,"a".repeat(64)),proofKey("same",r,DevelopMode.Independent,1,"b".repeat(64)))
+    }
+    @Test fun sameProviderMetadataReplacementHasDistinctIdentity() {
+        val base="100|12345"
+        val first=SourceRevision.withDigest(base,"a".repeat(64))
+        val second=SourceRevision.withDigest(first,"b".repeat(64))
+        assertNotEquals(first,second)
+        assertEquals(base,SourceRevision.base(second))
+        assertEquals(12345L,SourceRevision.modified(second))
+        assertEquals("b".repeat(64),SourceRevision.expected(second))
+        assertEquals(SourceRevision.mappingKey("content://test",base),SourceRevision.mappingKey("content://test",second))
+        assertNull(SourceRevision.expected(base))
     }
     @Test fun nativeAndAiArePreservedButNotClaimedExecuted() {
         assertNull(Recipe().desktopRenderNotice())

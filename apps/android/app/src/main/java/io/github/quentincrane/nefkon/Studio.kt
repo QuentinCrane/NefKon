@@ -64,6 +64,7 @@ fun digest(input: InputStream, destination: File? = null): String {
 
 class Studio(private val app: Application, private val db: Archive) {
     private val resolver = app.contentResolver
+    private val revisions=app.getSharedPreferences("source_revisions",0)
     private val gate = Mutex()
     private val copies = File(app.filesDir, "originals").apply { mkdirs() }
     private val temp = File(app.cacheDir, "studio").apply { mkdirs() }
@@ -76,6 +77,13 @@ class Studio(private val app: Application, private val db: Archive) {
     fun source(p: Photo): Uri {
         val hash = db.hash(p)
         return if (offline(p, hash)) Uri.fromFile(original(p, hash)) else p.uri
+    }
+
+    fun currentRevision(p:Photo):Photo {
+        val key=SourceRevision.mappingKey(p.uri.toString(),p.revision)
+        val digest=revisions.getString(key,null) ?: return p
+        val revised=runCatching{SourceRevision.withDigest(p.revision,digest)}.getOrNull()?:return p
+        return p.copy(revision=revised)
     }
 
     private fun stage(p: Photo, verify:Boolean=false): Pair<File, String> {
@@ -93,7 +101,12 @@ class Studio(private val app: Application, private val db: Archive) {
         try {
             val actual = checkNotNull(resolver.openInputStream(p.uri)).use { digest(it, f) }
             check(p.bytes <= 0L || f.length() == p.bytes) { "读取不完整，请检查存储设备" }
-            check(hash.isEmpty() || hash == actual) { "原片已变化，请重新选择目录" }
+            val expected=SourceRevision.expected(p.revision)?:hash.takeIf{it.isNotEmpty()}
+            if(expected!=null && expected!=actual) {
+                val key=SourceRevision.mappingKey(p.uri.toString(),p.revision)
+                check(revisions.edit().putString(key,actual).commit()) { "原片内容已变化；无法记录新版本，旧配方未更改" }
+                error("原片内容已变化，旧配方已保留；重新扫描后作为新照片")
+            }
             db.identify(p, actual)
             last = Staged(p.key,f,actual)
             return f to actual
@@ -125,24 +138,29 @@ class Studio(private val app: Application, private val db: Archive) {
             val (file, hash) = stage(p)
             val recipeBytes = edit.toToml().toByteArray(Charsets.UTF_8)
             val buffer = Bitmap.createBitmap(1280, 1280, Bitmap.Config.ARGB_8888)
-            val packed = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use {
-                Native.developToml(
-                    it.fd,
-                    sourceDigest(hash),
-                    buffer,
-                    recipeBytes,
-                    if (point == null) -1 else -2,
-                    point ?: 0, mode.wire
-                )
+            try {
+                val packed = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use {
+                    Native.developToml(
+                        it.fd,
+                        sourceDigest(hash),
+                        buffer,
+                        recipeBytes,
+                        if (point == null) -1 else -2,
+                        point ?: 0, mode.wire
+                    )
+                }
+                ensureActive()
+                val rect=packed.toInt()
+                if (rect <= 0) {
+                    error("无法显影此照片，请检查格式或原片完整性")
+                }
+                val frame=Bitmap.createBitmap(buffer, 0, 0, rect ushr 16, rect and 65535)
+                    .also { if (it !== buffer) buffer.recycle() }
+                DevelopedFrame(frame,DevelopStatus.fromWire((packed ushr 32).toInt()),hash)
+            }catch(t:Throwable) {
+                if(!buffer.isRecycled) buffer.recycle()
+                throw t
             }
-            val rect=packed.toInt()
-            if (rect <= 0) {
-                buffer.recycle()
-                error("无法显影此照片，请检查格式或原片完整性")
-            }
-            val frame=Bitmap.createBitmap(buffer, 0, 0, rect ushr 16, rect and 65535)
-                .also { if (it !== buffer) buffer.recycle() }
-            DevelopedFrame(frame,DevelopStatus.fromWire((packed ushr 32).toInt()))
         }
     }
 

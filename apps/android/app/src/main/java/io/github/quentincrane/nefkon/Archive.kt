@@ -17,7 +17,7 @@ data class Photo(val uri: Uri, val name: String, val revision: String, val folde
     val png = ext == "png"
     val extension = if (ext.isNotEmpty()) ".$ext" else ".jpg"
     val bytes = revision.substringBefore('|').toLongOrNull() ?: 0
-    val modifiedMs = revision.substringAfter('|', "0").toLongOrNull() ?: 0L
+    val modifiedMs=SourceRevision.modified(revision)
 }
 
 data class Mark(

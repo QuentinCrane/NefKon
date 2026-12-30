@@ -11,14 +11,14 @@ enum class DevelopStatus(val wire:Int,val title:String) {
     Independent(0,"独立显影"), Matched(1,"机内基准 · 独立估算"), Unavailable(2,"机内估算不可用 · 独立");
     companion object { fun fromWire(wire:Int)=entries.firstOrNull { it.wire==wire } ?: Independent }
 }
-data class DevelopedFrame(val bitmap:Bitmap,val status:DevelopStatus)
+data class DevelopedFrame(val bitmap:Bitmap,val status:DevelopStatus,val sourceHash:String)
 internal fun sourceDigest(hash:String):ByteArray {
     require(hash.length==64)
     return ByteArray(32) { hash.substring(it*2,it*2+2).toInt(16).toByte() }
 }
-internal fun proofKey(photoKey:String,recipe:Recipe,mode:DevelopMode,generation:Long):String {
+internal fun proofKey(photoKey:String,recipe:Recipe,mode:DevelopMode,generation:Long,sourceHash:String=""):String {
     val digest=MessageDigest.getInstance("SHA-256").digest(recipe.toToml().toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
-    return "proof:$generation:${mode.wire}:$photoKey:$digest"
+    return "proof:$generation:${mode.wire}:$photoKey:$sourceHash:$digest"
 }
 
 internal fun Recipe.desktopRenderNotice():String? {
