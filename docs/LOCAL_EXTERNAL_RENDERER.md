@@ -244,3 +244,59 @@ passed for explicit zero, invalid values and bypass. Android parser/transfer
 retains native fields, but native provider is not implemented there and this
 round did not build or test Android. Local SDK helper/runtime is not packaged,
 published or included in Git. r20 executable and worker remain rollback.
+
+## r22: native Flexible Color mixer, grading and tonal parameters
+
+The native provider now writes and reads back all 41 flexible fields: six tone
+parameters (contrast, highlight, shadow, white level, black level, saturation);
+eight H/C/L bands (red, orange, yellow, green, cyan, blue, purple, magenta);
+three H/C/L grading zones (shadow, midtone, highlight); shared blending and
+balance. The v2 options are flex-tone (6 integers), flex-mixer (24 integers),
+flex-grading (9 integers), flex-shared (2 integers). A missing group keeps the
+native value, an explicit group persists even when neutral, blending=50 and
+balance=0 were read from the actual default mode. Each parameter's real
+available range/step and the active native Flexible Color mode are checked
+by the worker before setter/readback. Host validates shape and bounds.
+
+Selecting Flexible Color switches to the latest native process. The desktop
+UI offers compact eight-band selection, three individual grading views and a
+three-way view. All reuse the same arrays and a single blending/balance pair.
+Tonal fallback uses independent equivalents; native band mixer/grading have
+no exact independent equivalents. Unsupported mode or runtime failure is
+never labelled as native. Android recipe parser preserves the new arrays;
+no Android native processing or build/test is claimed.
+
+Actual isolated Z30 preview tests changed each group and all jointly, read
+back all 41 submitted numeric parameters exactly, and demonstrated separate
+pixel outputs for tone, mixer, grading and combination. Eight color index
+response tests identified red/orange/yellow/green/cyan/blue/purple/magenta
+ordering (limited cyan/purple pixels on this scene), and the three grading
+rows demonstrably affect low/middle/high luma ranges. This is a sampled
+semantic check, not a general calibration of all colors. Curve probe: the
+native SDK's user-defined-curve flag changed from false to true and read
+back true, but there is no documented setter for arbitrary curve points in
+the supplied interface. The tag type is marked unsupported, and the only
+exposed tag operations are get. A flag is not a node editor; arbitrary native
+curves remain unimplemented, and existing independent curves are not claimed
+as original SDK operations. Native lens/detail/HDR remain future work.
+
+Full-resolution same-ICC acceptance: scripts/windows/check-native-flexible.py
+7/7 cases passed. Four new supported cases (full combination, mixer alone,
+grading/shared alone, tone on 3712x5568 portrait) and two legacy r21-reference
+cases are pixel-identical to the actual native bridge at RGB16 and exact ICC.
+The full/mixer/grading/base output hashes differ. The incompatible-mode case
+strictly rejected without output, Auto equals explicit Rust pixel-for-pixel.
+Invalid range was rejected in direct worker probe. Old default matches r21
+worker and its same-ICC NX TIFF MAE 0.88355/65535; no independent NX references
+exist for the new settings. All isolated RAW and recipe SHA values preserved.
+
+Evidence: target/Open-Denoise-Benchmark/LocalFlexibleColor-20261230-r22.
+Windows workspace release tests 388 passed, 0 failed, 45 ignored. Actual
+hidden UIA selected native Flexible Color and all groups, set blending=65 and
+balance=-20, switched grading views and verified preservation, saved/reopened
+recipe without source or recipe mutation. Versioned r21 app and private
+worker remain. As before, optional local worker uses the proprietary SDK
+runtime supplied by the user; no SDK files, sample RAWs or binary artifacts
+are included in the source checkpoint or redistributed.
+
+Additional UIA case: red chroma -22, blue hue +17, middle-grade hue 205 and chroma 24 persisted. Switching shadow, highlight, three-way and back to middle preserved the shared 65/-20 pair. Two isolated UI copies (48,038,960 bytes) were safely removed; saved evidence and rollback hashes remain.

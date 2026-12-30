@@ -11,6 +11,7 @@ pub mod file_ops;
 pub mod ingest;
 pub mod looks;
 pub mod native_raw;
+pub mod flexible_color;
 pub mod nikon;
 pub mod output;
 pub mod photo;

@@ -1,5 +1,6 @@
 //! Explicit native controls are separate from independent look/tonal sliders.
 use eframe::egui;
+mod flexible;
 use nefkon_core::{
     catalog::Edits,
     native_raw::{ADL, PICTURE, WB},
@@ -120,6 +121,10 @@ pub(super) fn controls(ui: &mut egui::Ui, edit: &mut Edits, available: bool) {
                     edit.native_pc_sharpness = None;
                     edit.native_pc_clarity = None;
                     edit.native_pc_mid_sharp = None;
+                    nefkon_core::flexible_color::clear(edit);
+                    if edit.native_picture == 12 {
+                        edit.native_process = 1;
+                    }
                     edit.disabled_groups &= !1;
                 }
                 if edit.native_picture != 12 {
@@ -149,6 +154,9 @@ pub(super) fn controls(ui: &mut egui::Ui, edit: &mut Edits, available: bool) {
                                 0.25,
                             );
                         });
+                }
+                if edit.native_picture == 12 {
+                    flexible::controls(ui, edit);
                 }
                 let names = ADL.map(|x| x.0);
                 if combo(

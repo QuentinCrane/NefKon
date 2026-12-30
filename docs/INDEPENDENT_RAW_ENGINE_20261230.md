@@ -123,3 +123,12 @@ range/readback, full-resolution 7-case matrix, Windows UI persistence and
 remaining limitations. No independent algorithm equivalence claimed. Next:
 actual Flexible Color mixer, grading and tone curve support; verified native
 lens/detail correction, HDR and other RAW operations remain incomplete.
+
+### r22 native Flexible Color integration
+
+The 41 native SDK variables for six tone controls, eight-band H/C/L mixer,
+three-zone H/C/L grading and shared blending/balance are reachable from the
+local Rust bridge and persistent desktop recipe/UI. Actual sample ranges,
+readback, pixel evidence and fallback are documented in LOCAL_EXTERNAL_RENDERER.md.
+Custom curve boolean reads/writes but no exposed arbitrary curve point setter
+was demonstrated; native curves, detail/lens corrections and HDR remain gaps.

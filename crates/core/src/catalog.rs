@@ -134,6 +134,14 @@ pub struct Edits {
     pub native_pc_clarity: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_pc_mid_sharp: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_flex_tone: Option<[i16; 6]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_flex_mixer: Option<[i16; 24]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_flex_grading: Option<[i16; 9]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_flex_shared: Option<[i16; 2]>,
     pub brightness: f32,
     pub dehaze: f32,
     pub hue: f32,
@@ -266,6 +274,10 @@ impl PasteFields {
             native_pc_sharpness,
             native_pc_clarity,
             native_pc_mid_sharp,
+            native_flex_tone,
+            native_flex_mixer,
+            native_flex_grading,
+            native_flex_shared,
             quick_sharp,
             sharpness,
             mid_sharp,
@@ -439,6 +451,7 @@ impl Edits {
                 e.native_pc_sharpness=None;
                 e.native_pc_clarity=None;
                 e.native_pc_mid_sharp=None;
+                crate::flexible_color::clear(&mut e);
                 e.quick_sharp = 0.;
                 e.sharpness = 0.;
                 e.mid_sharp = 0.;
@@ -975,7 +988,7 @@ mod tests {
             bypass: true,
             disabled_groups: 0b010101,
             style: 2,
-            native_wb:3,native_kelvin:6000,native_picture:3,native_adl:4,native_process:1,native_tint:Some(0.5),native_pc_contrast:Some(0.5),native_pc_saturation:Some(0.5),native_pc_brightness:Some(0.5),native_pc_hue:Some(0.5),native_pc_sharpness:Some(0.5),native_pc_clarity:Some(0.5),native_pc_mid_sharp:Some(0.5),
+            native_wb:3,native_kelvin:6000,native_picture:3,native_adl:4,native_process:1,native_tint:Some(0.5),native_pc_contrast:Some(0.5),native_pc_saturation:Some(0.5),native_pc_brightness:Some(0.5),native_pc_hue:Some(0.5),native_pc_sharpness:Some(0.5),native_pc_clarity:Some(0.5),native_pc_mid_sharp:Some(0.5),native_flex_tone:None,native_flex_mixer:None,native_flex_grading:None,native_flex_shared:None,
             brightness: 0.1,
             dehaze: 0.3,
             hue: 15.0,
@@ -1063,7 +1076,7 @@ mod tests {
             bypass: false,
             disabled_groups: 0b101010,
             style: 1,
-            native_wb:1,native_kelvin:4500,native_picture:5,native_adl:2,native_process:1,native_tint:Some(0.5),native_pc_contrast:Some(0.5),native_pc_saturation:Some(0.5),native_pc_brightness:Some(0.5),native_pc_hue:Some(0.5),native_pc_sharpness:Some(0.5),native_pc_clarity:Some(0.5),native_pc_mid_sharp:Some(0.5),
+            native_wb:1,native_kelvin:4500,native_picture:5,native_adl:2,native_process:1,native_tint:Some(0.5),native_pc_contrast:Some(0.5),native_pc_saturation:Some(0.5),native_pc_brightness:Some(0.5),native_pc_hue:Some(0.5),native_pc_sharpness:Some(0.5),native_pc_clarity:Some(0.5),native_pc_mid_sharp:Some(0.5),native_flex_tone:None,native_flex_mixer:None,native_flex_grading:None,native_flex_shared:None,
             brightness: -0.15,
             dehaze: -0.2,
             hue: -30.0,
@@ -1130,7 +1143,7 @@ mod tests {
             saturation,
             disabled_groups,
             style,
-            native_wb,native_kelvin,native_picture,native_adl,native_process,native_tint,native_pc_contrast,native_pc_saturation,native_pc_brightness,native_pc_hue,native_pc_sharpness,native_pc_clarity,native_pc_mid_sharp,
+            native_wb,native_kelvin,native_picture,native_adl,native_process,native_tint,native_pc_contrast,native_pc_saturation,native_pc_brightness,native_pc_hue,native_pc_sharpness,native_pc_clarity,native_pc_mid_sharp,native_flex_tone,native_flex_mixer,native_flex_grading,native_flex_shared,
             brightness,
             dehaze,
             hue,
@@ -1198,6 +1211,11 @@ mod tests {
         assert_eq!(native_pc_sharpness,source.native_pc_sharpness);
         assert_eq!(native_pc_clarity,source.native_pc_clarity);
         assert_eq!(native_pc_mid_sharp,source.native_pc_mid_sharp);
+        assert_eq!(native_flex_tone,source.native_flex_tone);
+        assert_eq!(native_flex_mixer,source.native_flex_mixer);
+        assert_eq!(native_flex_grading,source.native_flex_grading);
+        assert_eq!(native_flex_shared,source.native_flex_shared);
+
 
         assert_eq!(brightness, source.brightness);
         assert_eq!(dehaze, source.dehaze);

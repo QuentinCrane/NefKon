@@ -7590,7 +7590,7 @@ if !empty {if let Err(e)=self.tool_habits.record(block,&before_block,&edit,self.
         if !held && let Some(h) = self.history.get_mut(&path) {
             h.gesture = false;
         }
-        if before.native_picture==edit.native_picture && before.style!=edit.style {edit.native_picture=0;edit.native_process=0;edit.native_pc_contrast=None;edit.native_pc_saturation=None;edit.native_pc_brightness=None;edit.native_pc_hue=None;edit.native_pc_sharpness=None;edit.native_pc_clarity=None;edit.native_pc_mid_sharp=None;}
+        if before.native_picture==edit.native_picture && before.style!=edit.style {edit.native_picture=0;edit.native_process=0;edit.native_pc_contrast=None;edit.native_pc_saturation=None;edit.native_pc_brightness=None;edit.native_pc_hue=None;edit.native_pc_sharpness=None;edit.native_pc_clarity=None;edit.native_pc_mid_sharp=None;nefkon_core::flexible_color::clear(&mut edit);}
         if before.native_adl==edit.native_adl && before.dynamic_tone!=edit.dynamic_tone {edit.native_adl=0;}
         if before.native_wb==edit.native_wb && before.native_kelvin==edit.native_kelvin &&
             (before.wb_preset!=edit.wb_preset || before.wb_kelvin!=edit.wb_kelvin || before.warmth!=edit.warmth || before.tint!=edit.tint){

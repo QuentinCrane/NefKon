@@ -59,6 +59,10 @@ fn supports_edits(e: &Edits) -> bool {
         native_pc_sharpness: e.native_pc_sharpness,
         native_pc_clarity: e.native_pc_clarity,
         native_pc_mid_sharp: e.native_pc_mid_sharp,
+        native_flex_tone: e.native_flex_tone,
+        native_flex_mixer: e.native_flex_mixer,
+        native_flex_grading: e.native_flex_grading,
+        native_flex_shared: e.native_flex_shared,
         ..Default::default()
     }
 }

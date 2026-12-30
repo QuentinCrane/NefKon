@@ -43,7 +43,8 @@ pub(crate) fn zero_u16(x: &u16) -> bool {
     *x == 0
 }
 pub fn valid(e: &Edits) -> bool {
-    e.native_process <= 2
+    crate::flexible_color::valid(e)
+        && e.native_process <= 2
         && (e.native_tint.is_none() || e.native_wb != 0)
         && e.native_tint.is_none_or(|v| (-12.0..=12.0).contains(&v))
         && e.native_pc_contrast
@@ -65,7 +66,8 @@ pub fn valid(e: &Edits) -> bool {
         && (e.native_kelvin == 0 || (e.native_wb != 0 && (2500..=10000).contains(&e.native_kelvin)))
 }
 pub fn active(e: &Edits) -> bool {
-    e.native_wb != 0
+    crate::flexible_color::active(e)
+        || e.native_wb != 0
         || e.native_picture != 0
         || e.native_adl != 0
         || e.native_process != 0
@@ -129,6 +131,7 @@ pub(crate) fn request(e: &Edits) -> crate::Result<String> {
     if let Some(v) = e.native_pc_mid_sharp {
         req.push_str(&format!("pc-mid-sharp={v}\n"));
     }
+    crate::flexible_color::request(e, &mut req);
     Ok(req)
 }
 /// Preserve explicit independent edits on a mixed recipe rather than silently
@@ -188,6 +191,7 @@ pub(crate) fn approximate(mut e: Edits) -> Edits {
             e.mid_sharp = v / 5.0;
         }
     }
+    crate::flexible_color::approximate(&mut e);
     e.native_process = 0;
     e.native_tint = None;
     e.native_pc_contrast = None;

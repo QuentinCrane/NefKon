@@ -260,6 +260,11 @@ data class PasteFields(
                 nativePcSharpness = source.nativePcSharpness,
                 nativePcClarity = source.nativePcClarity,
                 nativePcMidSharp = source.nativePcMidSharp,
+                nativeFlexTone = source.nativeFlexTone,
+                nativeFlexMixer = source.nativeFlexMixer,
+                nativeFlexGrading = source.nativeFlexGrading,
+                nativeFlexShared = source.nativeFlexShared,
+
 
                 quickSharp = source.quickSharp,
                 sharpness = source.sharpness,
@@ -344,6 +349,11 @@ data class Recipe(
     val nativePcSharpness: Float? = null,
     val nativePcClarity: Float? = null,
     val nativePcMidSharp: Float? = null,
+    val nativeFlexTone: List<Int>? = null,
+    val nativeFlexMixer: List<Int>? = null,
+    val nativeFlexGrading: List<Int>? = null,
+    val nativeFlexShared: List<Int>? = null,
+
 
     val brightness: Float = 0f,
     val dehaze: Float = 0f,
@@ -503,6 +513,11 @@ data class Recipe(
             nativePcSharpness = nativePcSharpness?.takeIf { it.isFinite() }?.coerceIn(-3.0f,9.0f),
             nativePcClarity = nativePcClarity?.takeIf { it.isFinite() }?.coerceIn(-5.0f,5.0f),
             nativePcMidSharp = nativePcMidSharp?.takeIf { it.isFinite() }?.coerceIn(-5.0f,5.0f),
+            nativeFlexTone = nativeFlexTone?.takeIf { it.size == 6 },
+            nativeFlexMixer = nativeFlexMixer?.takeIf { it.size == 24 },
+            nativeFlexGrading = nativeFlexGrading?.takeIf { it.size == 9 },
+            nativeFlexShared = nativeFlexShared?.takeIf { it.size == 2 },
+
 
             nativeAdl = nativeAdl.coerceIn(0, 6),
             brightness = clean(brightness, -1f, 1f),
@@ -581,6 +596,11 @@ data class Recipe(
             r.nativePcSharpness?.let { appendLine("native_pc_sharpness = ${f(it)}") }
             r.nativePcClarity?.let { appendLine("native_pc_clarity = ${f(it)}") }
             r.nativePcMidSharp?.let { appendLine("native_pc_mid_sharp = ${f(it)}") }
+            r.nativeFlexTone?.let { appendLine("native_flex_tone = ${it.joinToString(", ", "[", "]")}") }
+            r.nativeFlexMixer?.let { appendLine("native_flex_mixer = ${it.joinToString(", ", "[", "]")}") }
+            r.nativeFlexGrading?.let { appendLine("native_flex_grading = ${it.joinToString(", ", "[", "]")}") }
+            r.nativeFlexShared?.let { appendLine("native_flex_shared = ${it.joinToString(", ", "[", "]")}") }
+
 
             appendLine("brightness = ${f(r.brightness)}")
             appendLine("dehaze = ${f(r.dehaze)}")
@@ -707,6 +727,11 @@ data class Recipe(
             var nativePcSharpness: Float? = null
             var nativePcClarity: Float? = null
             var nativePcMidSharp: Float? = null
+            var nativeFlexTone: List<Int>? = null
+            var nativeFlexMixer: List<Int>? = null
+            var nativeFlexGrading: List<Int>? = null
+            var nativeFlexShared: List<Int>? = null
+
 
             var brightness = 0f; var dehaze = 0f; var hue = 0f; var colorBoost = 0f
             var lch = listOf(0f, 0f, 0f)
@@ -845,6 +870,11 @@ data class Recipe(
                         "native_pc_sharpness" -> nativePcSharpness = value.toFloatOrNull()
                         "native_pc_clarity" -> nativePcClarity = value.toFloatOrNull()
                         "native_pc_mid_sharp" -> nativePcMidSharp = value.toFloatOrNull()
+                        "native_flex_tone" -> nativeFlexTone = value.removeSurrounding("[","]").split(",").mapNotNull { it.trim().toIntOrNull() }.takeIf { it.size == 6 }
+                        "native_flex_mixer" -> nativeFlexMixer = value.removeSurrounding("[","]").split(",").mapNotNull { it.trim().toIntOrNull() }.takeIf { it.size == 24 }
+                        "native_flex_grading" -> nativeFlexGrading = value.removeSurrounding("[","]").split(",").mapNotNull { it.trim().toIntOrNull() }.takeIf { it.size == 9 }
+                        "native_flex_shared" -> nativeFlexShared = value.removeSurrounding("[","]").split(",").mapNotNull { it.trim().toIntOrNull() }.takeIf { it.size == 2 }
+
 
                         "brightness" -> brightness = value.toFloatOrNull() ?: 0f
                         "dehaze" -> dehaze = value.toFloatOrNull() ?: 0f
@@ -933,6 +963,11 @@ data class Recipe(
                 nativePcSharpness = nativePcSharpness,
                 nativePcClarity = nativePcClarity,
                 nativePcMidSharp = nativePcMidSharp,
+                nativeFlexTone = nativeFlexTone,
+                nativeFlexMixer = nativeFlexMixer,
+                nativeFlexGrading = nativeFlexGrading,
+                nativeFlexShared = nativeFlexShared,
+
 
                 brightness = brightness, dehaze = dehaze, hue = hue, colorBoost = colorBoost,
                 lch = lch, skinSoftness = skinSoftness, skinTone = skinTone,
