@@ -401,6 +401,10 @@ impl FrameKey {
 }
 #[derive(Default)]
 struct Cache {
+    raw_denoise: u8,
+    ai_denoise: u8,
+    ai_model: u8,
+    ai_detail: u8,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ahead: mac_ahead::Slot,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -526,6 +530,10 @@ impl Cache {
                 || fingerprint.is_none()
                 || self.source_info != fingerprint
                 || r.full_pixels != self.full_pixels
+                || self.raw_denoise != r.edit.effective().raw_denoise
+                || self.ai_denoise != r.edit.effective().ai_denoise
+                || self.ai_model != r.edit.effective().ai_model
+                || self.ai_detail != r.edit.effective().ai_detail
                 || self.provider != provider)
         {
             self.data = None;
@@ -699,6 +707,10 @@ impl Cache {
             // A later edit may still need the exact same decoded source. Keep
             // its fingerprint, but never publish pixels for an obsolete id.
             self.info = prepared.description().to_owned();
+            self.raw_denoise = r.edit.effective().raw_denoise;
+            self.ai_denoise = r.edit.effective().ai_denoise;
+            self.ai_model = r.edit.effective().ai_model;
+            self.ai_detail = r.edit.effective().ai_detail;
             self.provider = Some(c.source.provider);
             self.data = Some(prepared);
             self.file = r.path.clone();

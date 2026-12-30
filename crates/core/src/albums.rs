@@ -83,6 +83,30 @@ impl Book {
         a.files.retain(|p| !paths.contains(p));
         Ok(old - a.files.len())
     }
+    /// Preserve the source's position unless the destination already occurs
+    /// in this album (for example, a previously offline entry).
+    pub fn relocate(&mut self, source: &Path, target: &Path) -> bool {
+        if source == target {
+            return false;
+        }
+        let mut changed = false;
+        for album in &mut self.albums {
+            let mut present = album.files.iter().any(|p| p == target);
+            album.files.retain_mut(|p| {
+                if p != source {
+                    return true;
+                }
+                changed = true;
+                if present {
+                    return false;
+                }
+                *p = target.to_owned();
+                present = true;
+                true
+            });
+        }
+        changed
+    }
     pub fn delete(&mut self, name: &str) {
         self.albums.retain(|a| a.name != name);
     }
@@ -130,6 +154,23 @@ pub fn save(path: &Path, book: &Book) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn relocation_updates_all_albums_without_duplicating_offline_targets() -> Result<()> {
+        let mut book = Book::default();
+        let old = PathBuf::from("A/photo.NEF");
+        let new = PathBuf::from("B/photo.NEF");
+        let other = PathBuf::from("A/photo.JPG");
+        for name in ["one", "two"] {
+            book.create(name)?;
+            book.add(name, &[old.clone(), other.clone()])?;
+        }
+        book.add("two", std::slice::from_ref(&new))?;
+        assert!(book.relocate(&old, &new));
+        assert_eq!(book.albums[0].files, [new.clone(), other.clone()]);
+        assert!(!book.relocate(&old, &new));
+        assert_eq!(book.albums[1].files, [other, new]);
+        Ok(())
+    }
     #[test]
     fn virtual_membership_without_mutation() {
         let d = tempfile::tempdir().unwrap();

@@ -115,6 +115,14 @@ pub struct Edits {
     pub skin_softness: f32,
     pub skin_tone: f32,
     pub patches: [ClonePatch; 8],
+    #[serde(default, skip_serializing_if = "no_raw_denoise")]
+    pub raw_denoise: u8,
+    #[serde(default, skip_serializing_if = "no_raw_denoise")]
+    pub ai_denoise: u8,
+    #[serde(default, skip_serializing_if = "no_raw_denoise")]
+    pub ai_model: u8, // 0 = RawNIND, 1 = Greycard v20, 2 = Nonlocal
+    #[serde(default, skip_serializing_if = "no_raw_denoise")]
+    pub ai_detail: u8,
     pub denoise: f32,
     pub sharpness: f32,
     pub quick_sharp: f32,
@@ -227,6 +235,10 @@ impl PasteFields {
             highlights,
             shadows,
             tone_ends,
+            raw_denoise,
+            ai_denoise,
+            ai_model,
+            ai_detail,
             denoise,
             grain,
             grain_seed
@@ -282,6 +294,11 @@ impl Edits {
     pub fn validate(&self) -> crate::Result<()> {
         if self.camera_fit.is_some_and(|fit| !fit.valid())
             || !(-1..=5).contains(&self.rating)
+            || self.raw_denoise > 100
+            || self.ai_denoise > 100
+            || self.ai_model > 2
+            || self.ai_detail > 100
+            || (self.raw_denoise > 0 && self.ai_denoise > 0)
             || self.label > 9
             || !(-5.0..=5.0).contains(&self.ev)
             || [
@@ -672,6 +689,9 @@ pub fn visible(files: &[PathBuf], edits: &HashMap<PathBuf, Edits>, filter: &Filt
     result
 }
 
+fn no_raw_denoise(v: &u8) -> bool {
+    *v == 0
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -923,6 +943,10 @@ mod tests {
                 ClonePatch::default(),
                 ClonePatch::default(),
             ],
+            raw_denoise: 45,
+            ai_denoise: 0,
+            ai_model: 0,
+            ai_detail: 0,
             denoise: 0.5,
             sharpness: 1.5,
             quick_sharp: 0.2,
@@ -991,6 +1015,10 @@ mod tests {
             skin_softness: 0.1,
             skin_tone: 0.2,
             patches: [ClonePatch::default(); 8],
+            raw_denoise: 10,
+            ai_denoise: 0,
+            ai_model: 0,
+            ai_detail: 0,
             denoise: 0.1,
             sharpness: 0.2,
             quick_sharp: -0.3,
@@ -1052,6 +1080,10 @@ mod tests {
             skin_softness,
             skin_tone,
             patches,
+            raw_denoise,
+            ai_denoise,
+            ai_model,
+            ai_detail,
             denoise,
             sharpness,
             quick_sharp,
@@ -1101,6 +1133,10 @@ mod tests {
         assert_eq!(skin_softness, source.skin_softness);
         assert_eq!(skin_tone, source.skin_tone);
         assert_eq!(patches, source.patches);
+        assert_eq!(raw_denoise, source.raw_denoise);
+        assert_eq!(ai_denoise, source.ai_denoise);
+        assert_eq!(ai_model, source.ai_model);
+        assert_eq!(ai_detail, source.ai_detail);
         assert_eq!(denoise, source.denoise);
         assert_eq!(sharpness, source.sharpness);
         assert_eq!(quick_sharp, source.quick_sharp);

@@ -370,6 +370,7 @@ impl Workspace {
                     self.edits.clear();
                     self.snapshots.clear();
                     self.history.clear();
+                    self.grade.reset_folder();
                     self.thumbs.clear();
                     self.reference = None;
                     self.compare_view = None;
@@ -550,6 +551,13 @@ impl Workspace {
             "重命名照片 F2",
         ) {
             self.rename_current();
+        }
+        if menus::action(
+            ui,
+            self.selected.is_some() && !self.utility.busy(),
+            "移动照片到文件夹",
+        ) {
+            self.relocate_current(true);
         }
         if ui
             .add_enabled(

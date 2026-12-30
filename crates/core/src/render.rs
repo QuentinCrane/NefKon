@@ -1,14 +1,17 @@
 use crate::{Result, Rgb16, catalog::Edits};
 mod apple_detail;
 pub mod awb;
+#[cfg(feature = "denoise-lab")]
+pub use bayer::lab;
 mod bayer;
+pub(crate) use bayer::ai::develop_ai;
 mod chroma;
 mod denoise;
 mod spline;
 pub use spline::NaturalCurve;
 mod transfer;
 pub use bayer::develop_owned_profiled;
-pub(crate) use bayer::{StreamingPreview, develop_owned};
+pub(crate) use bayer::{StreamingPreview, denoise_raw, develop_owned};
 use rawler::{
     RawImage,
     imgop::develop::{Intermediate, ProcessingStep, RawDevelop},
@@ -974,6 +977,7 @@ impl LinearRgb {
             let combined = combine_orientation(self.orientation, effective.turns);
             let gains = linear_gains(&effective);
             let table = transfer::table();
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             let (out_w, out_h) = match combined {
                 image::metadata::Orientation::Rotate90
                 | image::metadata::Orientation::Rotate270

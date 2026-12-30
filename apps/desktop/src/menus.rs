@@ -662,6 +662,15 @@ impl Workspace {
         if rows.item(ui, single, "重新命名(R)...", "F2", "重命名照片 F2") {
             self.rename_current();
         }
+        if rows.item(
+            ui,
+            selected && !self.utility.busy(),
+            "移动到文件夹…",
+            "",
+            "移动照片到文件夹",
+        ) {
+            self.relocate_current(true);
+        }
         rows.separator(ui);
         if rows.item(
             ui,
@@ -751,11 +760,19 @@ impl Workspace {
     }
 
     pub(super) fn rename_current(&mut self) {
-        if self.marked.len() <= 1
-            && self.flush()
-            && let Some(p) = self.selected.as_deref()
-        {
-            self.utility.rename(p, self.sync.root.as_deref());
+        self.relocate_current(false);
+    }
+
+    pub(super) fn relocate_current(&mut self, moving: bool) {
+        if self.utility.busy() || self.exporting || !self.flush() {
+            return;
+        }
+        let paths = self.marked_paths();
+        if let [path] = paths.as_slice() {
+            self.utility
+                .relocate(path, self.sync.root.as_deref(), moving);
+        } else if moving && !paths.is_empty() {
+            self.utility.batch_move(paths, self.sync.root.clone());
         }
     }
 
@@ -861,6 +878,16 @@ impl Workspace {
             });
             ui.add_enabled_ui(self.selected.is_some(), |ui| {
                 menu(ui, "调整(A)", &mut |ui| {
+                    if action(ui, true, "设为调色样片") {
+                        self.pin_grade();
+                    }
+                    if action(ui, true, "批量调色…") {
+                        self.open_grade();
+                    }
+                    if action(ui, self.grade.can_undo(), "撤销上次批量调色") {
+                        self.undo_grade();
+                    }
+                    ui.separator();
                     if action(ui, true, "复制所有调整 Ctrl+Shift+C")
                         && let Some(p) = &self.selected
                     {

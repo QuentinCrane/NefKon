@@ -329,3 +329,68 @@ fn sequential_raw_navigation() {
         times[7]
     );
 }
+
+#[test]
+fn tool_drag_in_both_layouts() {
+    use tool_order::Block;
+    for compact in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut ws = Workspace::new(&ctx, temp.path().to_owned(), Mode::Independent, None);
+        let settings = temp.path().join("preferences.toml");
+        ws.preference_path = Some(settings.clone());
+        ws.sorting_tools = true;
+        let frame = |ws: &mut Workspace, events: Vec<egui::Event>| {
+            let mut rows = Vec::new();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(340., 800.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            rows = ws.tool_sorter(ui, compact);
+                        });
+                    });
+                },
+            );
+            rows
+        };
+        frame(&mut ws, vec![]);
+        for (source, target, outside) in [
+            (Block::Detail, Block::Basic, true),
+            (Block::Detail, Block::Basic, false),
+            (Block::Detail, Block::Batch, false),
+        ] {
+            let rows = frame(&mut ws, vec![]);
+            assert_eq!(rows.len(), if compact { 13 } else { 14 });
+            let center = |b| rows.iter().find(|r| r.0 == b).unwrap().1.center();
+            let start = center(source);
+            let mut end = center(target);
+            if outside {
+                end.x = 500.;
+            }
+            let old = ws.tool_order.clone();
+            frame(
+                &mut ws,
+                vec![egui::Event::PointerMoved(start), button(start, true)],
+            );
+            frame(&mut ws, vec![egui::Event::PointerMoved(end)]);
+            assert_eq!(ws.tool_order, old);
+            frame(&mut ws, vec![button(end, false)]);
+            if outside {
+                assert_eq!(ws.tool_order, old);
+                continue;
+            }
+            let idx = old.iter().position(|&b| b == target).unwrap();
+            assert_eq!(ws.tool_order[idx], source);
+            let saved = nefkon_core::preferences::load(&settings).unwrap();
+            assert_eq!(tool_order::restore(&saved.tool_order), ws.tool_order);
+        }
+    }
+}

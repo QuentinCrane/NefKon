@@ -49,6 +49,10 @@ pub trait Provider: Send + Sync + std::panic::RefUnwindSafe {
 }
 pub struct Independent;
 struct RustPrepared {
+    raw_denoise: u8,
+    ai_denoise: u8,
+    ai_model: u8,
+    ai_detail: u8,
     rgb: Arc<render::LinearRgb>,
     info: String,
     dimensions: [u32; 2],
@@ -65,9 +69,25 @@ impl Prepared for RustPrepared {
         &self.info
     }
     fn render(&self, edits: &Edits) -> Result<Rgb16> {
+        if edits.effective().raw_denoise != self.raw_denoise
+            || edits.effective().ai_denoise != self.ai_denoise
+            || (self.ai_denoise > 0
+                && (edits.effective().ai_model != self.ai_model
+                    || edits.effective().ai_detail != self.ai_detail))
+        {
+            return Err("RAW denoise amount changed, prepare again".into());
+        }
         self.rgb.render_edits(edits)
     }
     fn render_with_progress(&self, edits: &Edits, report: &render::Reporter<'_>) -> Result<Rgb16> {
+        if edits.effective().raw_denoise != self.raw_denoise
+            || edits.effective().ai_denoise != self.ai_denoise
+            || (self.ai_denoise > 0
+                && (edits.effective().ai_model != self.ai_model
+                    || edits.effective().ai_detail != self.ai_detail))
+        {
+            return Err("RAW denoise amount changed, prepare again".into());
+        }
         self.rgb.render_with_progress(edits, report)
     }
 }
@@ -79,34 +99,54 @@ impl Provider for Independent {
         decode::is_raw(p) && e.validate().is_ok()
     }
     fn prepare(&self, p: &Path, q: Quality) -> Result<Box<dyn Prepared>> {
-        Ok(Box::new(RustPrepared::load(p, q)?))
+        Ok(Box::new(RustPrepared::load(p, q, 0, 0, 0, 0)?))
     }
 }
 impl RustPrepared {
-    fn load(p: &Path, q: Quality) -> Result<Self> {
-        if let Quality::Preview(edge) = q
+    fn load(
+        p: &Path,
+        q: Quality,
+        raw_denoise: u8,
+        ai_denoise: u8,
+        ai_model: u8,
+        ai_detail: u8,
+    ) -> Result<Self> {
+        if raw_denoise == 0
+            && ai_denoise == 0
+            && let Quality::Preview(edge) = q
             && let Some((rgb, info, dimensions)) = decode::prepare_preview(p, edge)?
         {
             return Ok(Self {
+                raw_denoise,
+                ai_denoise,
+                ai_model,
+                ai_detail,
                 rgb: Arc::new(rgb),
                 info,
                 dimensions,
             });
         }
-        let (raw, raw_bits) = decode::sensor_with_bits(p)?;
+        let (mut raw, raw_bits) = decode::sensor_with_bits(p)?;
+        render::denoise_raw(&mut raw, raw_denoise)?;
         let bits = raw_bits.map(|v| format!("{v} bit")).unwrap_or_default();
         let info = format!(
             "{}   {} × {}   {bits}",
             raw.clean_model, raw.width, raw.height
         );
-        let (rgb, dimensions) = render::develop_owned(
-            raw,
-            match q {
-                Quality::Preview(n) => Some(n),
-                Quality::Full => None,
-            },
-        )?;
+        let edge = match q {
+            Quality::Preview(n) => Some(n),
+            Quality::Full => None,
+        };
+        let (rgb, dimensions) = if ai_denoise > 0 {
+            render::develop_ai(raw, ai_denoise, ai_model, ai_detail, edge)?
+        } else {
+            render::develop_owned(raw, edge)?
+        };
         Ok(Self {
+            raw_denoise,
+            ai_denoise,
+            ai_model,
+            ai_detail,
             rgb: Arc::new(rgb),
             info,
             dimensions,
@@ -137,6 +177,10 @@ impl NativeSource {
             return None;
         }
         Some(RustPrepared {
+            raw_denoise: 0,
+            ai_denoise: 0,
+            ai_model: 0,
+            ai_detail: 0,
             rgb,
             info: entry.info,
             dimensions: entry.dimensions,
@@ -158,12 +202,26 @@ impl Source {
     }
 }
 pub struct Selection<'a> {
+    raw_denoise: u8,
+    ai_denoise: u8,
+    ai_model: u8,
+    ai_detail: u8,
     pub source: Source,
     provider: &'a dyn Provider,
     native: Option<&'a NativeSlot>,
 }
 impl Selection<'_> {
     pub fn prepare(&self, p: &Path, q: Quality) -> Result<Box<dyn Prepared>> {
+        if self.raw_denoise > 0 || self.ai_denoise > 0 {
+            return Ok(Box::new(RustPrepared::load(
+                p,
+                q,
+                self.raw_denoise,
+                self.ai_denoise,
+                self.ai_model,
+                self.ai_detail,
+            )?));
+        }
         if q == Quality::Full
             && let Some(slot) = self.native
             && let Some(data) = NativeSource::reuse(slot, p)
@@ -174,6 +232,9 @@ impl Selection<'_> {
     }
 
     pub fn prepare_for_view(&self, p: &Path, q: Quality) -> Result<Box<dyn Prepared>> {
+        if self.raw_denoise > 0 || self.ai_denoise > 0 {
+            return self.prepare(p, q);
+        }
         let Some(slot) = self.native.filter(|_| q == Quality::Full) else {
             return self.provider.prepare(p, q);
         };
@@ -182,7 +243,7 @@ impl Selection<'_> {
             Some((meta.modified().ok()?, meta.len()))
         };
         let before = stamp();
-        let data = RustPrepared::load(p, q)?;
+        let data = RustPrepared::load(p, q, 0, 0, 0, 0)?;
         if before.is_some()
             && let Ok(hash) = decode::file_digest(p)
             && before == stamp()
@@ -235,6 +296,8 @@ impl Registry {
             match &self.alternate {
                 Some(alt)
                     if (mode == Mode::AlternateRequired || alt.automatic())
+                        && e.effective().raw_denoise == 0
+                        && e.effective().ai_denoise == 0
                         && alt.supports(p, e) =>
                 {
                     return Ok(Selection {
@@ -243,6 +306,10 @@ impl Registry {
                             fallback: None,
                         },
                         provider: alt.as_ref(),
+                        raw_denoise: 0,
+                        ai_denoise: 0,
+                        ai_model: 0,
+                        ai_detail: 0,
                         native: None,
                     });
                 }
@@ -261,10 +328,24 @@ impl Registry {
         }
         Ok(Selection {
             source: Source {
-                provider: self.primary.id(),
+                provider: if e.effective().ai_denoise > 0 {
+                    if e.effective().ai_model == 2 {
+                        "Nonlocal AI"
+                    } else if e.effective().ai_model == 1 {
+                        "Greycard AI"
+                    } else {
+                        "RawNIND AI"
+                    }
+                } else {
+                    self.primary.id()
+                },
                 fallback,
             },
             provider: self.primary.as_ref(),
+            raw_denoise: e.effective().raw_denoise,
+            ai_denoise: e.effective().ai_denoise,
+            ai_model: e.effective().ai_model,
+            ai_detail: e.effective().ai_detail,
             native: Some(&self.native),
         })
     }
@@ -305,6 +386,112 @@ mod tests {
         drop(export);
         drop(viewer);
         assert!(NativeSource::reuse(&engines.native, &path).is_none());
+    }
+    #[test]
+    #[ignore = "requires Z30 and configured local RawNIND runtime"]
+    fn ai_real_view_export() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/DSC_4356.NEF");
+        let digest = decode::file_digest(&path).unwrap();
+        let registry = Registry::default();
+        let e = Edits {
+            ai_denoise: 50,
+            ..Default::default()
+        };
+        let selection = registry.select(Mode::Independent, &path, &e).unwrap();
+        assert_eq!(selection.source.provider, "RawNIND AI");
+        let first = selection
+            .prepare_for_view(&path, Quality::Full)
+            .unwrap()
+            .render(&e)
+            .unwrap();
+        let second = selection
+            .prepare(&path, Quality::Full)
+            .unwrap()
+            .render(&e)
+            .unwrap();
+        assert_eq!(first.as_raw(), second.as_raw());
+        let plain = registry
+            .select(Mode::Independent, &path, &Edits::default())
+            .unwrap()
+            .prepare(&path, Quality::Full)
+            .unwrap()
+            .render(&Edits::default())
+            .unwrap();
+        assert_ne!(first.as_raw(), plain.as_raw());
+        assert_eq!(digest, decode::file_digest(&path).unwrap());
+    }
+    #[test]
+    #[ignore = "requires Z30 and configured local Greycard runtime"]
+    fn greycard_real_view_export() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/DSC_4356.NEF");
+        let digest = decode::file_digest(&path).unwrap();
+        let registry = Registry::default();
+        let e = Edits {
+            ai_denoise: 50,
+            ai_model: 1,
+            ..Default::default()
+        };
+        let selection = registry.select(Mode::Independent, &path, &e).unwrap();
+        assert_eq!(selection.source.provider, "Greycard AI");
+        let first = selection
+            .prepare_for_view(&path, Quality::Full)
+            .unwrap()
+            .render(&e)
+            .unwrap();
+        let second = selection
+            .prepare(&path, Quality::Full)
+            .unwrap()
+            .render(&e)
+            .unwrap();
+        assert_eq!(first.as_raw(), second.as_raw());
+        let plain = registry
+            .select(Mode::Independent, &path, &Edits::default())
+            .unwrap()
+            .prepare(&path, Quality::Full)
+            .unwrap()
+            .render(&Edits::default())
+            .unwrap();
+        assert_ne!(first.as_raw(), plain.as_raw());
+        assert_eq!(digest, decode::file_digest(&path).unwrap());
+    }
+    #[test]
+    #[ignore = "requires local Nikon RAW sample"]
+    fn raw_noise_view_export() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/DSC_4301.NEF");
+        let e = Edits {
+            raw_denoise: 60,
+            ..Default::default()
+        };
+        let engine = Registry::default();
+        let load = |edit: &Edits, quality| {
+            engine
+                .select(Mode::Independent, &path, edit)
+                .unwrap()
+                .prepare_for_view(&path, quality)
+                .unwrap()
+        };
+        let plain = load(&Edits::default(), Quality::Full);
+        let filtered = engine
+            .select(Mode::Independent, &path, &e)
+            .unwrap()
+            .prepare(&path, Quality::Full)
+            .unwrap();
+        assert!(filtered.render(&Edits::default()).is_err());
+        let a = plain.render(&Edits::default()).unwrap();
+        let b = filtered.render(&e).unwrap();
+        assert_eq!(a.dimensions(), b.dimensions());
+        assert_ne!(a.as_raw(), b.as_raw());
+        drop((a, b, plain, filtered));
+        let view = load(&e, Quality::Preview(1024));
+        let export = engine
+            .select(Mode::Auto, &path, &e)
+            .unwrap()
+            .prepare(&path, Quality::Preview(1024))
+            .unwrap();
+        assert_eq!(
+            view.render(&e).unwrap().as_raw(),
+            export.render(&e).unwrap().as_raw()
+        );
     }
     struct TestAlternate {
         supported: bool,

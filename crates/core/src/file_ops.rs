@@ -1,5 +1,7 @@
 //! Reversible photo/independent-record file operations with no-overwrite semantics.
 use crate::{Result, recipe};
+#[cfg(windows)]
+mod cross_volume;
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -209,16 +211,21 @@ fn copy_to(
     Ok(target)
 }
 pub fn rename_photo(source: &Path, new_name: &str) -> Result<PathBuf> {
-    rename_checked(source, new_name, None)
+    validate_leaf(new_name)?;
+    relocate_checked(source, source.with_file_name(new_name), None, None)
 }
 
-pub(crate) fn rename_checked(
+pub(crate) fn relocate_checked(
     source: &Path,
-    new_name: &str,
+    target: PathBuf,
     sidecar: Option<&crate::nikon::Snapshot>,
+    transfer: Option<(PathBuf, PathBuf, &recipe::Snapshot)>,
 ) -> Result<PathBuf> {
+    let new_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("missing name")?;
     validate_leaf(new_name)?;
-    let target = source.parent().ok_or("missing parent")?.join(new_name);
     if source
         .extension()
         .map(|v| v.to_string_lossy().to_lowercase())
@@ -232,14 +239,27 @@ pub(crate) fn rename_checked(
     if sidecar.is_none() && original.try_exists()? {
         return Err("需单独确认同步重命名尼康旁文件".into());
     }
-    let old_lock = recipe::path_for(source)?.with_extension("lock");
-    let lock = if old_lock.exists() {
-        let f = OpenOptions::new().read(true).write(true).open(&old_lock)?;
-        f.try_lock().map_err(|_| "independent recipe busy")?;
-        Some(f)
-    } else {
-        None
-    };
+    // Respect active recipe and XMP writers at both names. Keep their lock
+    // files at their original paths, just as the save routines do.
+    let mut locks = Vec::new();
+    for photo in [source, &target] {
+        for record in [recipe::path_for(photo)?, metadata(photo)?] {
+            let path = record.with_extension("lock");
+            match fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+                Ok(m) if !m.is_file() => return Err("记录锁路径异常".into()),
+                _ => {}
+            }
+            if !fs::symlink_metadata(path.parent().ok_or("missing lock folder")?)?.is_dir() {
+                return Err("记录锁目录已重定向".into());
+            }
+            let file = OpenOptions::new().read(true).write(true).open(&path)?;
+            file.try_lock()
+                .map_err(|_| "另一窗口正在保存配方或元数据，请稍后重试")?;
+            locks.push(file);
+        }
+    }
     if recipe::load(source)?.1.is_some_and(|e| e.protected) {
         return Err("photo has independent protection enabled".into());
     }
@@ -265,25 +285,87 @@ pub(crate) fn rename_checked(
             crate::nikon::sidecar_for(&target).ok_or("invalid destination")?,
         ));
     }
-    // Atomic no-clobber hard links on the same filesystem. Do not fall back to unsafe overwrite.
-    let root = source
-        .parent()
-        .ok_or("missing photo directory")?
-        .canonicalize()?;
-    // Preflight every destination before linking any bytes, so directory errors cannot leave aliases.
-    for (_, t) in &pairs {
-        let parent = t.parent().ok_or("missing renamed record directory")?;
-        fs::create_dir_all(parent)?;
-        if !parent.canonicalize()?.starts_with(&root) {
-            return Err("rename record path redirects outside photo folder".into());
+    // Try no-clobber hard links first. Only a volume boundary permits copying.
+    let destination = target.parent().ok_or("missing destination")?;
+    let root = destination.canonicalize()?;
+    // Publish the profile record last, retire it first. The caller holds
+    // sync.lock and supplies both paths within the same settings folder.
+    let profile_count = usize::from(transfer.is_some());
+    if let Some((old, new, saved)) = transfer {
+        saved.verify(source)?;
+        pairs.insert(0, (old, new));
+    }
+    let photo_pairs = &pairs[profile_count..];
+    #[cfg(windows)]
+    for (s, _) in &pairs {
+        use std::os::windows::fs::OpenOptionsExt;
+        if fs::metadata(s)?.permissions().readonly() {
+            return Err(format!("文件为只读，无法改名 {}", s.display()).into());
         }
+        // A handle denying DELETE also prevents rolling back a newly made
+        // hard link. Check this before publishing any of the new names.
+        const DELETE: u32 = 0x0001_0000;
+        OpenOptions::new()
+            .access_mode(DELETE)
+            .open(s)
+            .map_err(|e| format!("文件被占用或没有改名权限 {}：{e}", s.display()))?;
+    }
+    // Only create shared record folders directly below the selected root.
+    // The per-photo versions folder must be new, even on a retry.
+    let source_versions = source
+        .parent()
+        .ok_or("missing parent")?
+        .join("NefKon Versions");
+    let old_versions = source_versions.join(source.file_name().ok_or("missing name")?);
+    let versions = destination.join("NefKon Versions");
+    let new_versions = versions.join(new_name);
+    let mut created_versions = false;
+    // Preflight every destination before linking any bytes, so directory errors cannot leave aliases.
+    for (_, t) in photo_pairs {
+        let parent = t.parent().ok_or("missing renamed record directory")?;
+        if parent == new_versions {
+            created_versions = true;
+            continue;
+        }
+        if parent != destination {
+            prepare_record_folder(&root, parent)?;
+        }
+    }
+    if created_versions {
+        prepare_record_folder(&root, &versions)?;
+        if source_versions.canonicalize()?
+            != source
+                .parent()
+                .ok_or("missing source")?
+                .canonicalize()?
+                .join("NefKon Versions")
+            || !fs::symlink_metadata(&old_versions)?.is_dir()
+        {
+            return Err("version directory redirected".into());
+        }
+        fs::create_dir(&new_versions)?;
     }
     let mut made: Vec<&Path> = Vec::new();
     // Publish the new photo after its records. Retire the old photo first.
     for (s, t) in pairs.iter().rev() {
         if let Err(e) = fs::hard_link(s, t) {
+            #[cfg(windows)]
+            if made.is_empty() && e.kind() == std::io::ErrorKind::CrossesDevices {
+                let result = cross_volume::transfer(&pairs);
+                if created_versions {
+                    let _ = fs::remove_dir(if result.is_ok() {
+                        &old_versions
+                    } else {
+                        &new_versions
+                    });
+                }
+                return result.map(|()| target);
+            }
             for p in made.iter().rev() {
                 let _ = fs::remove_file(p);
+            }
+            if created_versions {
+                let _ = fs::remove_dir(&new_versions);
             }
             return Err(format!("rename cannot safely create target link: {e}").into());
         }
@@ -301,6 +383,9 @@ pub(crate) fn rename_checked(
                 for dest in made.iter().rev() {
                     let _ = fs::remove_file(dest);
                 }
+                if created_versions {
+                    let _ = fs::remove_dir(&new_versions);
+                }
             }
             return Err(format!(
                 "rename incomplete; data preserved in linked paths; restoration {restored}: {e}"
@@ -309,12 +394,125 @@ pub(crate) fn rename_checked(
         }
         removed.push((s, t));
     }
-    drop(lock);
+    if created_versions {
+        let _ = fs::remove_dir(old_versions);
+    }
+    drop(locks);
     Ok(target)
+}
+
+fn prepare_record_folder(root: &Path, dir: &Path) -> Result<()> {
+    let expected = root.join(dir.file_name().ok_or("missing record folder")?);
+    if dir.parent().ok_or("missing parent")?.canonicalize()? != root {
+        return Err("record folder outside destination".into());
+    }
+    if !dir.try_exists()? {
+        fs::create_dir(dir)?;
+    }
+    if !fs::symlink_metadata(dir)?.is_dir() || dir.canonicalize()? != expected {
+        return Err("目标记录目录已重定向，拒绝操作".into());
+    }
+    Ok(())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn relocation_waits_for_active_source_and_target_editors() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let src = d.path().join("before.NEF");
+        let dst = d.path().join("after.NEF");
+        fs::write(&src, b"photo")?;
+        for photo in [&src, &dst] {
+            for record in [recipe::path_for(photo)?, metadata(photo)?] {
+                fs::create_dir_all(record.parent().unwrap())?;
+                let held = File::create(record.with_extension("lock"))?;
+                held.try_lock()?;
+                assert!(rename_photo(&src, "after.NEF").is_err());
+                assert_eq!(fs::read(&src)?, b"photo");
+                assert_eq!(occupied_path(&dst)?, None);
+            }
+        }
+        assert_eq!(rename_photo(&src, "after.NEF")?, dst);
+        Ok(())
+    }
+    #[test]
+    fn move_preserves_sibling_and_all_independent_records() -> Result<()> {
+        use crate::nikon::sync::RenamePlan;
+        let d = tempfile::tempdir()?;
+        let dest = new_folder(d.path(), "已选")?;
+        let src = d.path().join("作品.NEF");
+        let jpg = src.with_extension("JPG");
+        fs::write(&src, b"raw")?;
+        fs::write(&jpg, b"jpeg")?;
+        let edits = crate::catalog::Edits {
+            rating: 4,
+            ..Default::default()
+        };
+        let saved = recipe::save(&src, &Default::default(), edits)?;
+        recipe::save_version(&src, "初稿", edits)?;
+        let xmp = metadata(&src)?;
+        fs::create_dir_all(xmp.parent().unwrap())?;
+        fs::write(&xmp, b"xmp")?;
+        let plan = || RenamePlan::inspect(None, &src);
+        for invalid in [d.path(), xmp.parent().unwrap(), Path::new("relative")] {
+            assert!(plan()?.move_to(invalid, false, false).is_err());
+        }
+        let moved = plan()?.move_to(&dest, false, false)?;
+        assert_eq!(fs::read(jpg)?, b"jpeg");
+        assert_eq!(occupied_path(&src)?, None);
+        saved.verify(&moved)?;
+        assert_eq!(recipe::load_version(&moved, "初稿")?, edits);
+        assert_eq!(fs::read(metadata(&moved)?)?, b"xmp");
+        assert_eq!(
+            RenamePlan::inspect(None, &moved)?.move_to(d.path(), false, false)?,
+            src
+        );
+        Ok(())
+    }
+    #[test]
+    fn versioned_rename_can_retry_after_collision_and_return_to_original_name() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let src = d.path().join("before.NEF");
+        let dst = d.path().join("after.NEF");
+        fs::write(&src, b"photo")?;
+        recipe::save_version(&src, "first", Default::default())?;
+        let old = d.path().join("old.toml");
+        let occupied = d.path().join("occupied.toml");
+        fs::write(&old, b"profile")?;
+        fs::write(&occupied, b"foreign")?;
+        // Simulate a collision at the last link, after publishing the photo.
+        let transfer = (old.clone(), occupied.clone(), &recipe::Snapshot::default());
+        assert!(relocate_checked(&src, dst.clone(), None, Some(transfer)).is_err());
+        assert_eq!(fs::read(old)?, b"profile");
+        assert_eq!(fs::read(occupied)?, b"foreign");
+        assert_eq!(occupied_path(&dst)?, None);
+        assert_eq!(rename_photo(&src, "after.NEF")?, dst);
+        assert_eq!(rename_photo(&dst, "before.NEF")?, src);
+        assert_eq!(recipe::versions(&src)?, ["first"]);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_busy_record_prevents_publishing_aliases() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = tempfile::tempdir()?;
+        let src = d.path().join("before.NEF");
+        let dst = d.path().join("after.NEF");
+        fs::write(&src, b"photo")?;
+        let xmp = metadata(&src)?;
+        fs::create_dir_all(xmp.parent().unwrap())?;
+        fs::write(&xmp, b"metadata")?;
+        let reader = OpenOptions::new().read(true).share_mode(1).open(&xmp)?;
+        assert!(rename_photo(&src, "after.NEF").is_err());
+        assert_eq!(occupied_path(&dst)?, None);
+        assert_eq!(fs::read(&src)?, b"photo");
+        drop(reader);
+        assert_eq!(rename_photo(&src, "after.NEF")?, dst);
+        assert_eq!(fs::read(metadata(&dst)?)?, b"metadata");
+        Ok(())
+    }
     #[test]
     fn save_as_keeps_source_and_carries_versions_metadata_and_live_edits() {
         let dir = tempfile::tempdir().unwrap();

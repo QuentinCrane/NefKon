@@ -189,7 +189,11 @@ cargo test -p nefkon-desktop --locked --release virtual_output -- --ignored
 - 跨版本队列升级测试可向 `check-export-recovery.ps1` 同时传入 `-PreviousExePath` 与 `-ExePath`。
 - 单元测试 `partial_writes_and_permission_failures_never_publish_truncated_photos` 覆盖 JPEG 与 8/16 位 TIFF（含 LZW 开关）共 15 种拒写/截断写入故障，验证不产生损坏成片或残留临时文件。
 
-### 尼康旁文件核对、双向同步与拆分改名
+### Windows 批量调色
+
+运行 `scripts/windows/check-batch-grade.ps1`。脚本在临时目录创建四张 NEF 的副本，验证记录样片、多选、跳过保护、整批撤销、仅套用曝光、重启和原片哈希。单元测试另核对撤销时保留后续选片和其他参数组的修改。
+
+### 尼康旁文件核对、双向同步、拆分改名与移动
 以下脚本依赖本机合法保存的 NX Studio 1.11.0 旁文件对照数据（均不随仓库分发）：
 
 ```powershell
@@ -211,6 +215,17 @@ foreach ($scope in 'Exposure', 'Selection', 'Both', 'InitialSelection', 'Initial
 
 # 星级与九色标签同步（参照文件命名约定：DSC_4345 的 initial / label-0..9 / only5 / only8 及工坊回传 two.nksc；可选联合目录 DSC_4301 的 red / pink / one）
 .\scripts\windows\check-selection-sync.ps1 -Source 'D:\测试\Z30' -ReferenceDirectory 'D:\测试\选片' -CombinedDirectory 'D:\测试\联合' -ReturnedSidecar 'D:\测试\回传\two.nksc'
+
+# 已关联照片改名或移动后的自动接收。只对副本操作
+cargo test --release --locked -p nefkon-core --lib and_resume_across -- --ignored
+.\scripts\windows\check-camera-exposure.ps1 -Cases $env:NEFKON_EXPOSURE_CASES -Scope Both -Rename
+.\scripts\windows\check-camera-exposure.ps1 -Cases $env:NEFKON_EXPOSURE_CASES -Scope Both -Move
+.\scripts\windows\check-batch-move.ps1 -Cases $env:NEFKON_EXPOSURE_CASES
+
+# 当系统本地临时目录与测试工作目录位于不同 NTFS 分区时
+$env:NEFKON_OTHER_VOLUME=Join-Path $env:LOCALAPPDATA 'Temp'
+cargo test --release --locked -p nefkon-core --lib cross_volume -- --include-ignored
+.\scripts\windows\check-batch-move.ps1 -Cases $env:NEFKON_EXPOSURE_CASES -DestinationRoot $env:NEFKON_OTHER_VOLUME
 
 # 拆分配对后仅重命名 NEF 及其旁文件
 .\scripts\windows\check-pair-rename.ps1 -Source 'D:\测试\Z30'

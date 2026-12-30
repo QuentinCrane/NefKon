@@ -304,7 +304,9 @@ fn refill57(src: &[u8], pos: &mut usize, consumed: &mut u32, bits: &mut u64) {
 trait PixelCurve {
     fn map(&self, val: i32, rand: &mut u32) -> u16;
     fn max_output(&self) -> u16;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn max_i32(&self) -> i32;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn dither_pairs(&self) -> Option<&[[u16; 2]]>;
 }
 
@@ -337,10 +339,12 @@ impl PixelCurve for IdentityCurve {
         self.max_u16
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn max_i32(&self) -> i32 {
         self.max_i32
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn dither_pairs(&self) -> Option<&[[u16; 2]]> {
         None
     }
@@ -411,10 +415,12 @@ impl PixelCurve for DitherCurve {
         self.max_out
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn max_i32(&self) -> i32 {
         self.max_i32
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn dither_pairs(&self) -> Option<&[[u16; 2]]> {
         Some(&self.entries)
     }

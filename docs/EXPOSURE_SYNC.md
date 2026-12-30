@@ -175,6 +175,27 @@ foreach ($scope in 'Exposure', 'Selection', 'Both', 'InitialSelection', 'Initial
 - 在 NX Studio 打开 NefKon 写入的副本，缩略图与底栏正确显示「五星 + 粉红 9 号」；在工坊中按 `Ctrl+2` 改为两星并保存后，重启 NefKon 自动读入两星，同时保留粉红标签与本地曝光/饱和度设置。
 - 回归脚本见 [check-selection-sync.ps1](../scripts/windows/check-selection-sync.ps1)。
 
+### Windows 配对改名后继续同步
+
+在上述 9 款机身的 11 份 NEF 临时副本上，`rename_and_resume_across_verified_cameras` 建立曝光、星级和标签的联合关联，改为中文文件名，再回放工坊 1.11 W 保存的返回记录。测试核对旧路径已解除、新路径下关联和配方字节不变、原片哈希不变，以及自动接收和冲突拦截。缺少任一确认、目标已有其他关联、确认期间配方变化均须拒绝。
+
+设置 `NEFKON_EXPOSURE_CASES` 指向上述样本根目录后可分别复测核心逻辑与 Windows 桌面界面。
+
+```powershell
+cargo test --release --locked -p nefkon-core --lib rename_and_resume -- --ignored
+cargo test --release --locked -p nefkon-core --lib move_and_resume -- --ignored
+.\scripts\windows\check-camera-exposure.ps1 -Cases $env:NEFKON_EXPOSURE_CASES -Scope Both -Rename
+.\scripts\windows\check-camera-exposure.ps1 -Cases $env:NEFKON_EXPOSURE_CASES -Scope Both -Move
+```
+
+桌面脚本在写出后重启，通过 F2 改为 `续修_编号.NEF`，分别确认旁文件和原同步范围，核对配方、旁文件和备份，再回放返回记录并重启。工坊读取单独实测。将原片和 `SelectionReturn/Forward` 中的写出记录按上述中文名配对，在 NX Studio 1.11 W 逐张核对标题、曝光框及评级和颜色控件。11 张均显示预期曝光、4 星和蓝色 6 号标签。原片与旁文件哈希对应[复测清单](windows/SELECTION_SYNC.csv)中 `Both` 的 `nef_sha256` 与 `sent_sha256`。此轮没有在工坊内重新写出回传文件。
+
+`-Move` 在保留原文件名的情况下移动到同一分区下的「已选」文件夹，再重启回放工坊返回记录。核心测试还覆盖目标存在孤立旁文件时保留原件、拒绝只确认一项、同名 JPEG 留在原位、独立 XMP 与具名版本随照片迁移。
+
+另用 Nikon 1 J1 样本 1017 核对真实保存。完成上述移动回放后，直接在工坊 1.11 W 打开「已选」内的 NEF，将 +0.51 EV 调到 +0.52 EV，切换照片保存。用移动后同步配置的副本启动 NefKon 并打开同一路径，曝光自动更新到 +0.52 EV，3 星、紫色 7 号标签、饱和度 0.5 保持不变。原片 SHA-256 未变。工坊新旁文件在 NefKon 打开前后的 SHA-256 均为 `fcbc778beafbba6361f6dc1bc8b281686ba47098d279c4e42e382b915545ce61`。
+
+Windows 跨分区移动已在两个本机 NTFS 分区间实测。核心测试将上述 11 份 NEF 及其调整记录往返移动后回放工坊记录。桌面端抽测 1 J1 单张移动及四张混合批量移动，均通过重启回放。跨分区时先核对临时文件和发布后的主数据流 SHA-256，再移除源路径。源盘需支持硬链接。Windows 会先检查各文件的删除权限。测试覆盖已有读取句柄拒绝删除、最后一个链接重名后的回滚，以及带具名版本的照片改回原名。断电中断后仍须核对新旧路径。
+
 ### Z30 曝光往返与改名
 | 步骤 | 实测结果 |
 | --- | --- |

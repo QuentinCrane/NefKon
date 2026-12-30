@@ -281,8 +281,30 @@ fn mac_110_observed_z30_sidecars_round_trip_without_forging_version() -> Result<
 #[derive(Clone, Copy, PartialEq)]
 enum Exchange {
     Existing,
+    Rename,
+    Move,
+    CrossVolume,
     Create,
     CreateThenChangeOnlyGain,
+}
+
+#[test]
+#[ignore = "requires Windows NX Studio 1.11.0 packets and original NEFs"]
+fn rename_and_resume_across_verified_cameras() -> Result<()> {
+    replay_round_trips(Scope::Both, Exchange::Rename)
+}
+
+#[test]
+#[ignore = "requires Windows NX Studio 1.11.0 packets and original NEFs"]
+fn move_and_resume_across_verified_cameras() -> Result<()> {
+    replay_round_trips(Scope::Both, Exchange::Move)
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "requires a separate NTFS volume and NX Studio 1.11.0 samples"]
+fn cross_volume_and_resume_across_verified_cameras() -> Result<()> {
+    replay_round_trips(Scope::Both, Exchange::CrossVolume)
 }
 
 #[test]
@@ -312,7 +334,10 @@ fn gain_only_round_trip_across_verified_cameras() -> Result<()> {
 }
 
 fn replay_round_trips(scope: Scope, exchange: Exchange) -> Result<()> {
-    let initial = exchange != Exchange::Existing;
+    let initial = matches!(
+        exchange,
+        Exchange::Create | Exchange::CreateThenChangeOnlyGain
+    );
     let change_marks = scope.selection() && exchange != Exchange::CreateThenChangeOnlyGain;
     let fixtures = PathBuf::from(
         std::env::var_os("NEFKON_EXPOSURE_CASES").ok_or("missing exposure examples")?,
@@ -447,6 +472,80 @@ fn replay_round_trips(scope: Scope, exchange: Exchange) -> Result<()> {
             assert!(linked.unchanged());
             assert!(Plan::inspect(&root, &photo, local, &packet).is_err());
         }
+        let (photo, path) = if exchange == Exchange::Rename {
+            let name = format!("续修_{id}.NEF");
+            let dst = photo.with_file_name(&name);
+            let inspect = || RenamePlan::inspect(Some(&root), &photo);
+            let prior = fs::read(record(&root, &photo)?)?;
+            assert_eq!(inspect()?.linked_scope(), Some(scope));
+            assert!(inspect()?.commit(&name, true).is_err());
+            assert!(inspect()?.commit_with_link(&name, false, true).is_err());
+            let pending = inspect()?;
+            fs::write(record(&root, &dst)?, "foreign")?;
+            assert!(pending.commit_with_link(&name, true, true).is_err());
+            assert_eq!(fs::read(record(&root, &dst)?)?, b"foreign");
+            unlink(&root, &dst)?;
+            let pending = inspect()?;
+            let edited = recipe::save(
+                &photo,
+                &outgoing.recipe,
+                Edits {
+                    saturation: 0.3,
+                    ..local
+                },
+            )?;
+            assert!(pending.commit_with_link(&name, true, true).is_err());
+            recipe::save(&photo, &edited, local)?;
+            assert_eq!(inspect()?.commit_with_link(&name, true, true)?, dst);
+            assert!(!photo.exists() && !path.exists() && !linked(&root, &photo)?);
+            assert_eq!(fs::read(record(&root, &dst)?)?, prior);
+            outgoing.recipe.verify(&dst)?;
+            let new_path = sidecar_for(&dst).unwrap();
+            assert_eq!(fs::read(&new_path)?, forwarded);
+            (dst, new_path)
+        } else if matches!(exchange, Exchange::Move | Exchange::CrossVolume) {
+            let other = if exchange == Exchange::CrossVolume {
+                let dir = tempfile::tempdir_in(
+                    std::env::var_os("NEFKON_OTHER_VOLUME").ok_or("missing separate volume")?,
+                )?;
+                let err = fs::hard_link(&photo, dir.path().join("probe")).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::CrossesDevices);
+                Some(dir)
+            } else {
+                None
+            };
+            let folder = other.as_ref().unwrap_or(&work).path().join("归档");
+            fs::create_dir_all(&folder)?;
+            let target = folder.join(&name);
+            let inspect = || RenamePlan::inspect(Some(&root), &photo);
+            let prior = fs::read(record(&root, &photo)?)?;
+            assert!(inspect()?.move_to(&folder, true, false).is_err());
+            assert!(inspect()?.move_to(&folder, false, true).is_err());
+            let new_path = sidecar_for(&target).unwrap();
+            fs::create_dir_all(new_path.parent().unwrap())?;
+            fs::write(&new_path, b"foreign")?;
+            assert!(inspect()?.move_to(&folder, true, true).is_err());
+            assert_eq!(fs::read(&new_path)?, b"foreign");
+            fs::remove_file(&new_path)?;
+            assert_eq!(inspect()?.move_to(&folder, true, true)?, target);
+            assert!(!photo.exists() && !path.exists() && !linked(&root, &photo)?);
+            assert_eq!(fs::read(record(&root, &target)?)?, prior);
+            outgoing.recipe.verify(&target)?;
+            assert_eq!(fs::read(&new_path)?, forwarded);
+            if let Some(other) = other {
+                let back =
+                    RenamePlan::inspect(Some(&root), &target)?.move_to(work.path(), true, true)?;
+                assert_eq!(back, photo);
+                assert!(!target.exists() && !new_path.exists() && !linked(&root, &target)?);
+                assert_eq!(fs::read(record(&root, &photo)?)?, prior);
+                other.close()?;
+                (photo, path)
+            } else {
+                (target, new_path)
+            }
+        } else {
+            (photo, path)
+        };
         fs::write(&path, &returned)?;
         let packet = Snapshot::open(&path)?;
         if initial {

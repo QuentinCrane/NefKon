@@ -16,6 +16,11 @@ use rawler::{
 };
 use rayon::prelude::*;
 
+mod adaptive;
+pub(crate) mod ai;
+#[cfg(feature = "denoise-lab")]
+pub mod lab;
+pub(crate) use adaptive::denoise_raw;
 const CFA_R: usize = 0;
 const CFA_G: usize = 1;
 const CFA_B: usize = 2;
@@ -484,6 +489,14 @@ pub fn develop_owned_profiled(raw: RawImage, edge: Option<u32>) -> Result<(Linea
 
 /// Also return the effective raster before preview downsampling and EXIF orientation.
 pub(crate) fn develop_owned(raw: RawImage, edge: Option<u32>) -> Result<(LinearRgb, [u32; 2])> {
+    develop_mapped(raw, edge, clip_euclidean_norm_avg)
+}
+
+fn develop_mapped(
+    raw: RawImage,
+    edge: Option<u32>,
+    map_highlights: impl Fn(&[f32; 3]) -> [f32; 3] + Sync,
+) -> Result<(LinearRgb, [u32; 2])> {
     let Some(matrix) = camera_matrix(&raw) else {
         let rgb = develop(&raw)?;
         let dimensions = [rgb.width, rgb.height];
@@ -572,7 +585,7 @@ pub(crate) fn develop_owned(raw: RawImage, edge: Option<u32>) -> Result<(LinearR
     let wb = raw.wb_coeffs;
     let calibrate = |p: [f32; 3]| {
         let balanced = [p[0] * wb[0], p[1] * wb[1], p[2] * wb[2]];
-        clip_euclidean_norm_avg(&multiply_row1(&matrix, &balanced))
+        map_highlights(&multiply_row1(&matrix, &balanced))
     };
 
     let pixels = if step > 1 {

@@ -62,6 +62,7 @@ pub struct Preferences {
     pub show_overlay: bool,
     pub show_grid: bool,
     pub histogram_open: bool,
+    pub tool_order: Vec<String>,
     pub adjustment_layout: AdjustmentLayout,
     pub thumb_size: f32,
     pub automatic_engine: bool,
@@ -87,6 +88,7 @@ impl Default for Preferences {
             show_overlay: false,
             show_grid: false,
             histogram_open: true,
+            tool_order: Vec::new(),
             adjustment_layout: AdjustmentLayout::Workshop,
             thumb_size: 168.,
             automatic_engine: false,
@@ -144,6 +146,14 @@ pub fn save(path: &Path, p: &Preferences) -> Result<()> {
     write_preferences(path, |_| p.clone()).map(|_| ())
 }
 
+pub fn update_tool_order(path: &Path, order: Vec<String>) -> Result<()> {
+    write_preferences(path, |mut current| {
+        current.tool_order = order;
+        current
+    })
+    .map(|_| ())
+}
+
 pub fn update_adjustment_layout(path: &Path, layout: AdjustmentLayout) -> Result<()> {
     write_preferences(path, |mut current| {
         current.adjustment_layout = layout;
@@ -182,6 +192,7 @@ pub fn update_ui_scale(path: &Path, percent: u16) -> Result<()> {
 /// Preserve live settings changed by other windows.
 pub fn save_options(path: &Path, mut options: Preferences) -> Result<Vec<PathBuf>> {
     let saved = write_preferences(path, |current| {
+        options.tool_order = current.tool_order;
         options.adjustment_layout = current.adjustment_layout;
         options.favorites = current.favorites;
         options.ui_scale_percent = current.ui_scale_percent;
@@ -264,10 +275,12 @@ mod tests {
             load(&path).unwrap().adjustment_layout,
             AdjustmentLayout::Workshop
         );
+        update_tool_order(&path, vec!["Detail".into(), "Basic".into()]).unwrap();
         update_adjustment_layout(&path, AdjustmentLayout::Lightroom).unwrap();
         save_options(&path, Preferences::default()).unwrap();
         let restored = load(&path).unwrap();
         assert_eq!(restored.adjustment_layout, AdjustmentLayout::Lightroom);
+        assert_eq!(restored.tool_order, ["Detail", "Basic"]);
         assert_eq!(restored.ui_scale_percent, 150);
     }
     #[test]

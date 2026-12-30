@@ -13,6 +13,7 @@ mod cull;
 mod export_progress;
 mod folder_tree;
 mod gallery_ui;
+mod grade;
 mod jobs;
 mod lightroom;
 #[cfg(all(test, target_os = "macos"))]
@@ -27,6 +28,7 @@ mod sidecar;
 mod slides;
 mod studio;
 mod thumbnails;
+mod tool_order;
 mod ui_scale;
 use nefkon_core::preferences::{AdjustmentLayout, CommandIcon};
 use ui_scale::FloatingPanel;
@@ -521,11 +523,59 @@ struct ZoomAnchor {
 }
 
 impl ZoomAnchor {
+    fn center(self, shown: Vec2, available: Vec2) -> Vec2 {
+        // A fitted axis remains centered. Otherwise preserve the anchored image point.
+        single_center(
+            self.photo
+                + (Vec2::splat(0.5) - self.viewport) * available / shown.max(Vec2::splat(1.)),
+            shown,
+            available,
+        )
+    }
+    #[cfg(test)]
     fn offset(self, shown: Vec2, available: Vec2) -> Vec2 {
         // Preserve the point under the cursor. A fitted axis remains centered.
         (self.photo * shown - self.viewport * available)
             .clamp(Vec2::ZERO, (shown - available).max(Vec2::ZERO))
     }
+}
+
+// One normalized photo center, independent of scrollbar, DPI, and raster replacement.
+fn single_center(center: Vec2, shown: Vec2, available: Vec2) -> Vec2 {
+    let half = (available / shown.max(Vec2::splat(1.)) * 0.5).min(Vec2::splat(0.5));
+    center.clamp(half, Vec2::splat(1.) - half)
+}
+fn single_image_rect(viewport: egui::Rect, shown: Vec2, center: Vec2) -> egui::Rect {
+    let center = single_center(center, shown, viewport.size());
+    egui::Rect::from_center_size(
+        viewport.center() + (Vec2::splat(0.5) - center) * shown,
+        shown,
+    )
+}
+fn single_drag(center: Vec2, delta: Vec2, shown: Vec2, available: Vec2) -> Vec2 {
+    // Response drag_delta is logical-screen displacement since the last frame.
+    // Divide exactly once by the displayed dimensions so movement is 1:1.
+    single_center(
+        center - delta / shown.max(Vec2::splat(1.)),
+        shown,
+        available,
+    )
+}
+fn image_anchor(pointer: egui::Pos2, image: egui::Rect, viewport: egui::Rect) -> ZoomAnchor {
+    ZoomAnchor {
+        photo: ((pointer - image.min) / image.size().max(Vec2::splat(1.)))
+            .clamp(Vec2::ZERO, Vec2::splat(1.)),
+        viewport: ((pointer - viewport.min) / viewport.size().max(Vec2::splat(1.)))
+            .clamp(Vec2::ZERO, Vec2::splat(1.)),
+    }
+}
+fn wheel_scale(unit: egui::MouseWheelUnit, delta: f32) -> f32 {
+    let log = match unit {
+        egui::MouseWheelUnit::Line => delta * 1.2_f32.ln(),
+        egui::MouseWheelUnit::Point => delta * 0.005,
+        egui::MouseWheelUnit::Page => delta * 0.7,
+    };
+    log.clamp(-0.9, 0.9).exp()
 }
 
 struct Workspace {
@@ -646,6 +696,7 @@ struct Workspace {
     batch_error: Option<String>,
     clipboard: Option<Edits>,
     paste_fields: catalog::PasteFields,
+    grade: grade::BatchGrade,
     version_name: String,
     version_list: Vec<String>,
     tool_search: String,
@@ -654,6 +705,8 @@ struct Workspace {
     last_tool_query: String,
     basic_open: bool,
     adjustment_layout: AdjustmentLayout,
+    tool_order: Vec<tool_order::Block>,
+    sorting_tools: bool,
     lr_basic_open: bool,
     lr_curve_open: bool,
     nav_path_open: bool,
@@ -661,6 +714,7 @@ struct Workspace {
     fixed_zoom_percent: Option<f32>,
     shown_percent: Option<f32>,
     zoom_anchor: Option<ZoomAnchor>,
+    single_center: Vec2,
     shift_restore: Option<(Option<f32>, f32)>,
 }
 
@@ -1706,6 +1760,7 @@ impl Workspace {
             batch_error: None,
             clipboard: None,
             paste_fields: Default::default(),
+            grade: Default::default(),
             version_name: String::new(),
             version_list: vec![],
             tool_search: String::new(),
@@ -1714,6 +1769,8 @@ impl Workspace {
             last_tool_query: String::new(),
             basic_open: true,
             adjustment_layout: AdjustmentLayout::Workshop,
+            tool_order: tool_order::Block::ALL.to_vec(),
+            sorting_tools: false,
             lr_basic_open: true,
             lr_curve_open: true,
             nav_path_open: false,
@@ -1721,6 +1778,7 @@ impl Workspace {
             fixed_zoom_percent: None,
             shown_percent: None,
             zoom_anchor: None,
+            single_center: Vec2::splat(0.5),
             shift_restore: None,
         };
         w.open(dir);
@@ -1817,6 +1875,7 @@ impl Workspace {
         self.marked.clear();
         self.edits.clear();
         self.history.clear();
+        self.grade.reset_folder();
         self.snapshots.clear();
         self.dirty.clear();
         self.save_error = false;
@@ -1852,6 +1911,7 @@ impl Workspace {
         self.marked.clear();
         self.edits.clear();
         self.history.clear();
+        self.grade.reset_folder();
         self.snapshots.clear();
         self.save_error = false;
         self.thumbs.clear();
@@ -1905,6 +1965,7 @@ impl Workspace {
     fn select(&mut self, path: Option<PathBuf>) {
         self.reveal_selected = true;
         self.gallery_ui.align_page = false;
+        self.single_center = Vec2::splat(0.5);
         self.zoom_anchor = (cfg!(target_os = "macos")
             && self.native_zoom
             && self.selected.is_none()
@@ -2252,6 +2313,7 @@ impl Workspace {
             self.zoom = factor;
         }
         self.zoom_anchor = None;
+        self.single_center = Vec2::splat(0.5);
         self.reference = None;
         self.compare_view = None;
         if kind != ViewMode::Single {
@@ -2939,7 +3001,7 @@ impl Workspace {
     fn canvas_interaction(&mut self, ui: &Ui, r: egui::Rect, response: &egui::Response) {
         if let Some(pos) = ui
             .input(|i| i.pointer.hover_pos())
-            .filter(|p| r.contains(*p))
+            .filter(|p| r.contains(*p) && ui.clip_rect().contains(*p))
         {
             if let Some(img) = &self.preview_pixels {
                 let xx = ((pos.x - r.left()) / r.width() * img.size[0] as f32).floor() as usize;
@@ -3273,6 +3335,7 @@ impl Workspace {
         self.active_album = Some(name.to_owned());
         self.edits.clear();
         self.history.clear();
+        self.grade.reset_folder();
         self.snapshots.clear();
         self.save_error = false;
         self.thumbs.clear();
@@ -3347,6 +3410,7 @@ impl Workspace {
         self.show_overlay = p.show_overlay;
         self.show_grid = p.show_grid;
         self.histogram_open = p.histogram_open;
+        self.tool_order = tool_order::restore(&p.tool_order);
         self.adjustment_layout = p.adjustment_layout;
         self.thumb_size = p.thumb_size;
         self.ui_scale = p.ui_scale_percent;
@@ -3946,6 +4010,7 @@ impl Workspace {
     }
     fn fit_view(&mut self) {
         self.zoom_anchor = None;
+        self.single_center = Vec2::splat(0.5);
         if let Some(v) = &mut self.compare_view {
             v.pan(v.active, Vec2::ZERO);
         }
@@ -3972,12 +4037,19 @@ impl Workspace {
     }
     fn source_zoom(&mut self, pct: f32) {
         self.zoom_anchor = None;
-        if pct >= 100. {
-            self.native_view();
-            self.zoom = (pct / 100.).clamp(1., 5.);
+        if pct >= 100.
+            || (self.native_zoom
+                && self.current_view() == ViewMode::Single
+                && self.reference.is_none())
+        {
+            if !self.native_zoom {
+                self.native_view();
+            }
+            self.fixed_zoom_percent = None;
+            self.zoom = (pct / 100.).clamp(0.01, 5.);
             return;
         }
-        self.fixed_zoom_percent = Some(pct.clamp(5., 100.));
+        self.fixed_zoom_percent = Some(pct.clamp(0.1, 100.));
         self.zoom = 1.;
         if self.native_zoom {
             self.native_zoom = false;
@@ -4001,6 +4073,37 @@ impl Workspace {
         } else {
             self.zoom = (self.zoom * ratio).clamp(0.5, 5.);
         }
+    }
+    fn single_wheel_zoom(
+        &mut self,
+        ratio: f32,
+        shown: Vec2,
+        available: Vec2,
+        source: Option<Vec2>,
+        ppp: f32,
+        anchor: ZoomAnchor,
+    ) {
+        if !ratio.is_finite() || ratio <= 0. {
+            return;
+        }
+        if let Some(src) = source {
+            let fit = (available / src).min_elem() * ppp * 100.;
+            let current = shown.x * ppp / src.x * 100.;
+            let target = (current * ratio).min(500.);
+            if ratio < 1. && target <= fit.max(0.1) {
+                self.fit_view();
+                return;
+            }
+            self.source_zoom(target.max(fit.min(500.)));
+        } else {
+            let target = (self.zoom * ratio).clamp(1., 5.);
+            if target <= 1. {
+                self.fit_view();
+                return;
+            }
+            self.zoom = target;
+        }
+        self.zoom_anchor = Some(anchor);
     }
     fn viewer_bottom_tools(&mut self, ui: &mut Ui, ctx: &Context, reference: bool) {
         let studio = components::modern(ctx);
@@ -5730,30 +5833,133 @@ impl Workspace {
         }
         let searching = components::filtering(ui.ctx());
         let compact = self.adjustment_layout == AdjustmentLayout::Lightroom && !searching;
+        if !empty && !searching {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("设为调色样片").clicked() {
+                    self.pin_grade();
+                }
+                if ui.button("批量调色…").clicked() {
+                    self.open_grade();
+                }
+            });
+        }
         if searching {
             ui.weak("匹配的调整工具");
-        } else if compact {
-            lightroom::header(ui, "基本", &mut self.lr_basic_open);
-        } else {
-            chrome::heading(ui, "基本编辑板块", &mut self.basic_open, 21.);
         }
+        self.tool_sorter(ui, compact);
         ui.scope(|ui| {
             let old = self.mode;
             ui.add_enabled_ui(!raw || !self.embedded, |ui| {
+for block in self.tool_order.clone(){
+ui.push_id(block,|ui| match block {
+tool_order::Block::Basic=>{
+                if compact {
+                    lightroom::header(ui,"基本",&mut self.lr_basic_open);
+                } else if !searching {
+                    chrome::heading(ui,"基本编辑板块",&mut self.basic_open,21.);
+                }
                 if compact && self.lr_basic_open {
                     self.basic_sliders(ui,&mut edit);
                 }
-                if compact {
-                    lightroom::header(ui,"色调曲线",&mut self.lr_curve_open);
-                    if self.lr_curve_open {
-                        lightroom::panel().inner_margin(8).show(ui,|ui|{
-                            ui.set_min_width(ui.available_width());
-                            studio::flat_controls(ui);
-                            self.curve_editor(ui,&mut edit);
+                if !compact && (self.basic_open || searching) {
+                section(ui, Module::WhiteBalance, |ui| {
+                    let mut clicked = false;
+                    let mut state=egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(),ui.make_persistent_id("nx_wb"),empty);
+                    if components::filtering(ui.ctx()){state.set_open(true);}
+                    let mut header=state.show_header(ui, |ui| {
+                            clicked = ui.add(egui::Button::new("白平衡").frame(false)).clicked();
+                            if components::reference(ui.ctx()) {
+                                let (tag,_) = ui.allocate_exact_size(vec2(32.,14.),egui::Sense::hover());
+                                chrome::format_badge(ui.painter(), tag.min, if raw {"RAW"} else {"RGB"});
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| group_switch(ui, &mut edit, 2, "启用白平衡"),
+                            );
                         });
+                    if clicked {
+                        header.toggle();
                     }
+                    header.body(|ui| {
+                        self.white_balance_preset(ui,&mut edit,empty);
+                        Self::kelvin(ui,&mut edit);
+                        if !empty { ui.weak("5500K 中性参考上的独立 RGB 色温近似；不是原厂按机身标定的 K 值和范围。"); }
+                        if ui.small_button("设定灰点").clicked() {
+                            self.set_view(ViewMode::Single);
+                            self.canvas_tool = CanvasTool::Gray;
+                        }
+                        nx_slider(
+                            ui,
+                            "色温（冷 / 暖）",
+                            "冷 / 暖",
+                            &mut edit.warmth,
+                            -100.,
+                            100.,
+                            100.,
+                            1.,
+                        );
+                        nx_slider(
+                            ui,
+                            "调色（绿 / 品红）",
+                            "绿 / 品红",
+                            &mut edit.tint,
+                            -100.,
+                            100.,
+                            100.,
+                            1.,
+                        );
+                        if ui.small_button("重设白平衡").clicked() {
+                            edit.warmth = 0.;
+                            edit.tint = 0.;edit.wb_preset=0;edit.wb_kelvin=0;
+                        }
+                    });
+                });
+                section(ui, Module::Exposure, |ui| {
+                    if components::reference(ui.ctx()) {
+                        let id=ui.make_persistent_id("reference-exposure");
+                        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(),id,true);
+                        if searching {state.set_open(true);}
+                        let mut clicked = false;
+                        let mut header = state.show_header(ui, |ui|{
+                                clicked = ui.add(egui::Button::new(RichText::new("曝光补偿").strong()).frame(false)).clicked();
+                                let (tag,_) = ui.allocate_exact_size(vec2(32.,14.),egui::Sense::hover());
+                                chrome::format_badge(ui.painter(), tag.min, if raw {"RAW"} else {"RGB"});
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|group_switch(ui,&mut edit,4,"启用曝光补偿"));
+                            });
+                        if clicked {header.toggle();}
+                        header.body(|ui|{
+                                egui::ComboBox::from_id_salt("exposure-value-source")
+                                    .selected_text(if empty { "" } else if edit.ev.abs()<0.005 {"原始值"} else {"当前值"})
+                                    .width((ui.available_width()-4.).max(46.))
+                                    .show_ui(ui,|ui|{
+                                        if ui.selectable_label(edit.ev.abs()<0.005,"原始值").on_hover_text("恢复本地配方的曝光补偿为 0.00 EV").clicked(){edit.ev=0.;}
+                                        if edit.ev.abs()>=0.005 { ui.label(format!("当前值 {:+.2} EV",edit.ev)); }
+                                    });
+                                nx_slider(ui, "", "EV", &mut edit.ev,-5.,5.,1.,0.01);
+                            });
+                        return;
+                    }
+                    if components::studio(ui.ctx()){
+                        ui.horizontal(|ui|{
+                            ui.strong("曝光补偿");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|group_switch(ui,&mut edit,4,"启用曝光补偿"));
+                        });
+                        nx_slider(ui,"EV","EV",&mut edit.ev,-5.,5.,1.,0.01);
+                        return;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.strong("曝光补偿");
+                        group_switch(ui, &mut edit, 4, "启用曝光补偿");
+                        ui.colored_label(ACCENT, format!("{:+.2} EV", edit.ev));
+                        if ui.small_button("重置").clicked() {
+                            edit.ev = 0.;
+                        }
+                    });
+                    nx_slider(ui, "曝光补偿 (EV)", "EV", &mut edit.ev, -5., 5., 1., 0.01);
+                });
                 }
-                if self.basic_open || searching || compact {
+},
+tool_order::Block::Picture=>{
                 section(ui, Module::Picture, |ui| {
                     let mut clicked = false;
                     let mut state=egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(),ui.make_persistent_id(("nx_optimization",compact)),!compact);
@@ -5956,103 +6162,8 @@ impl Workspace {
                             });
                     });
                 });
-                if !compact {
-                section(ui, Module::WhiteBalance, |ui| {
-                    let mut clicked = false;
-                    let mut state=egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(),ui.make_persistent_id("nx_wb"),empty);
-                    if components::filtering(ui.ctx()){state.set_open(true);}
-                    let mut header=state.show_header(ui, |ui| {
-                            clicked = ui.add(egui::Button::new("白平衡").frame(false)).clicked();
-                            if components::reference(ui.ctx()) {
-                                let (tag,_) = ui.allocate_exact_size(vec2(32.,14.),egui::Sense::hover());
-                                chrome::format_badge(ui.painter(), tag.min, if raw {"RAW"} else {"RGB"});
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| group_switch(ui, &mut edit, 2, "启用白平衡"),
-                            );
-                        });
-                    if clicked {
-                        header.toggle();
-                    }
-                    header.body(|ui| {
-                        self.white_balance_preset(ui,&mut edit,empty);
-                        Self::kelvin(ui,&mut edit);
-                        if !empty { ui.weak("5500K 中性参考上的独立 RGB 色温近似；不是原厂按机身标定的 K 值和范围。"); }
-                        if ui.small_button("设定灰点").clicked() {
-                            self.set_view(ViewMode::Single);
-                            self.canvas_tool = CanvasTool::Gray;
-                        }
-                        nx_slider(
-                            ui,
-                            "色温（冷 / 暖）",
-                            "冷 / 暖",
-                            &mut edit.warmth,
-                            -100.,
-                            100.,
-                            100.,
-                            1.,
-                        );
-                        nx_slider(
-                            ui,
-                            "调色（绿 / 品红）",
-                            "绿 / 品红",
-                            &mut edit.tint,
-                            -100.,
-                            100.,
-                            100.,
-                            1.,
-                        );
-                        if ui.small_button("重设白平衡").clicked() {
-                            edit.warmth = 0.;
-                            edit.tint = 0.;edit.wb_preset=0;edit.wb_kelvin=0;
-                        }
-                    });
-                });
-                section(ui, Module::Exposure, |ui| {
-                    if components::reference(ui.ctx()) {
-                        let id=ui.make_persistent_id("reference-exposure");
-                        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(),id,true);
-                        if searching {state.set_open(true);}
-                        let mut clicked = false;
-                        let mut header = state.show_header(ui, |ui|{
-                                clicked = ui.add(egui::Button::new(RichText::new("曝光补偿").strong()).frame(false)).clicked();
-                                let (tag,_) = ui.allocate_exact_size(vec2(32.,14.),egui::Sense::hover());
-                                chrome::format_badge(ui.painter(), tag.min, if raw {"RAW"} else {"RGB"});
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|group_switch(ui,&mut edit,4,"启用曝光补偿"));
-                            });
-                        if clicked {header.toggle();}
-                        header.body(|ui|{
-                                egui::ComboBox::from_id_salt("exposure-value-source")
-                                    .selected_text(if empty { "" } else if edit.ev.abs()<0.005 {"原始值"} else {"当前值"})
-                                    .width((ui.available_width()-4.).max(46.))
-                                    .show_ui(ui,|ui|{
-                                        if ui.selectable_label(edit.ev.abs()<0.005,"原始值").on_hover_text("恢复本地配方的曝光补偿为 0.00 EV").clicked(){edit.ev=0.;}
-                                        if edit.ev.abs()>=0.005 { ui.label(format!("当前值 {:+.2} EV",edit.ev)); }
-                                    });
-                                nx_slider(ui, "", "EV", &mut edit.ev,-5.,5.,1.,0.01);
-                            });
-                        return;
-                    }
-                    if components::studio(ui.ctx()){
-                        ui.horizontal(|ui|{
-                            ui.strong("曝光补偿");
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|group_switch(ui,&mut edit,4,"启用曝光补偿"));
-                        });
-                        nx_slider(ui,"EV","EV",&mut edit.ev,-5.,5.,1.,0.01);
-                        return;
-                    }
-                    ui.horizontal(|ui| {
-                        ui.strong("曝光补偿");
-                        group_switch(ui, &mut edit, 4, "启用曝光补偿");
-                        ui.colored_label(ACCENT, format!("{:+.2} EV", edit.ev));
-                        if ui.small_button("重置").clicked() {
-                            edit.ev = 0.;
-                        }
-                    });
-                    nx_slider(ui, "曝光补偿 (EV)", "EV", &mut edit.ev, -5., 5., 1., 0.01);
-                });
-                }
+},
+tool_order::Block::Dynamic=>{
                 lightroom::group(ui,compact,Module::Dynamic,if compact {"亮度与动态范围"} else {"动态 D-Lighting"},|ui| {
                         if compact {nx_slider(ui,"亮度","亮度",&mut edit.brightness,-100.,100.,100.,1.);}
                         nx_slider(
@@ -6067,6 +6178,8 @@ impl Workspace {
                         );
                         ui.weak("独立明暗部压缩与提升，不是原厂动态D-Lighting或HDR恢复。");
                 });
+},
+tool_order::Block::Color=>{
                 if !compact {
                 lightroom::group(ui,compact,Module::Color,"亮度与色彩",|ui| {
                         nx_slider(
@@ -6133,6 +6246,17 @@ impl Workspace {
                         ui.weak("显示域对比度近似，非原厂大气估计。");
                 });
                 }
+},
+tool_order::Block::Curve=>{
+                if compact {
+                    lightroom::header(ui,"色调曲线",&mut self.lr_curve_open);
+                    if self.lr_curve_open {
+                        lightroom::panel().inner_margin(8).show(ui,|ui|{
+                            ui.set_min_width(ui.available_width());
+                            studio::flat_controls(ui);
+                            self.curve_editor(ui,&mut edit);
+                        });
+                    }
                 }
                 if !compact {
                 if !compact { components::heading(ui,"色阶和色调曲线",&[Module::Curve]); }
@@ -6140,6 +6264,8 @@ impl Workspace {
                         self.curve_editor(ui, &mut edit);
                 });
                 }
+},
+tool_order::Block::Lch=>{
                 if !compact { components::heading(ui,"色明度、色度和色相调整",&[Module::Lch]); }
                 lightroom::group(ui,compact,Module::Lch,"色相与色度（独立）",|ui| {
                         nx_slider(
@@ -6168,12 +6294,40 @@ impl Workspace {
                         nx_slider(ui,"LCH 色相","LCH 色相",&mut edit.lch[2],-180.,180.,180.,1.);
                         ui.weak("独立 CIE Lab/LCh 色彩转换，非原厂 LCH 工具。");
                 });
+},
+tool_order::Block::Portrait=>{
                 if !compact { components::heading(ui,"人像增强",&[Module::PortraitNotice,Module::Portrait]); }
                 lightroom::group(ui,compact,Module::PortraitNotice,"皮肤柔化 / 人像印象平衡",|ui| {
                         ui.weak("尚未实现可靠人脸分区及原厂算法");
                 });
+                lightroom::group(ui,compact,Module::Portrait,"人像增强（独立）",|ui| {
+                        nx_slider(ui,"肤色色域柔化","肤色色域柔化",&mut edit.skin_softness,0.,100.,100.,1.);
+                        nx_slider(ui,"肤色色域色调","肤色色域色调",&mut edit.skin_tone,-100.,100.,100.,1.);
+                        ui.weak("独立肤色色域混合，不是人脸识别或原厂人像增强；色域相近背景也可能受到影响。");
+                });
+},
+tool_order::Block::Detail=>{
                 if !compact { components::heading(ui,"调整细节",&[Module::Detail]); }
                 lightroom::group(ui,compact,Module::Detail,"降噪 / 锐化",|ui| {
+                        if raw {
+                            let mut ai=edit.ai_denoise as f32;
+                            let mut detail=edit.ai_detail as f32;
+                            ui.add_enabled_ui(self.mode!=Mode::AlternateRequired,|ui|{
+                                nx_slider(ui,"去杂色（AI / Z30）","去杂色",&mut ai,0.,100.,1.,1.);
+                                ui.horizontal(|ui| {ui.radio_value(&mut edit.ai_model,1,"Greycard v20（推荐）");ui.radio_value(&mut edit.ai_model,0,"RawNIND 快速");});
+                                ui.radio_value(&mut edit.ai_model,2,"Nonlocal 极致（慢）");
+                                nx_slider(ui,"亮度纹理恢复","纹理",&mut detail,0.,100.,1.,1.);
+                            });
+                            edit.ai_detail=detail.round() as u8;
+                            if ai.round() as u8 != edit.ai_denoise { edit.ai_denoise=ai.round() as u8; if edit.ai_denoise>0 {edit.raw_denoise=0;} }
+                            if edit.ai_denoise>0 {ui.weak("首次本地推理较慢；同图调整强度或纹理可复用模型结果。推荐 Greycard 日常，Nonlocal 高画质慢速。" );}
+                            let mut strength=edit.raw_denoise as f32;
+                            ui.add_enabled_ui(self.mode!=Mode::AlternateRequired,|ui|{
+                                nx_slider(ui,"RAW 降噪（实验）","RAW 降噪",&mut strength,0.,100.,1.,1.);
+                            });
+                            if strength.round() as u8 != edit.raw_denoise {edit.raw_denoise=strength.round() as u8; if edit.raw_denoise>0 {edit.ai_denoise=0;}}
+                            if edit.raw_denoise>0 {ui.weak("独立显影 · 插值前处理，调整强度会重新解码。");}
+                        }
                         nx_slider(
                             ui,
                             "独立降噪",
@@ -6221,11 +6375,8 @@ impl Workspace {
                         ui.weak("独立可复现噪声颗粒，非原厂模式。");
                 });
                 ui.separator();
-                lightroom::group(ui,compact,Module::Portrait,"人像增强（独立）",|ui| {
-                        nx_slider(ui,"肤色色域柔化","肤色色域柔化",&mut edit.skin_softness,0.,100.,100.,1.);
-                        nx_slider(ui,"肤色色域色调","肤色色域色调",&mut edit.skin_tone,-100.,100.,100.,1.);
-                        ui.weak("独立肤色色域混合，不是人脸识别或原厂人像增强；色域相近背景也可能受到影响。");
-                });
+},
+tool_order::Block::Local=>{
                 if !compact { components::heading(ui,"润饰",&[Module::Local]); }
                 lightroom::group(ui,compact,Module::Local,"润饰画笔 / 色彩控制点",|ui| {
                         group_switch(ui, &mut edit, 32, "启用独立局部调整");
@@ -6311,6 +6462,8 @@ impl Workspace {
                         }
                         ui.weak("独立圆形羽化蒙版与克隆补丁；原厂基于色彩邻域的控制点及内容修复算法未复现。");
                 });
+},
+tool_order::Block::Crop=>{
                 if !compact { components::heading(ui,"调整构图",&[Module::Crop,Module::Rotate,Module::Perspective]); }
                 lightroom::group(ui,compact,Module::Crop,"裁剪",|ui| {
                         group_switch(ui, &mut edit, 16, "启用裁剪");
@@ -6389,7 +6542,8 @@ impl Workspace {
                         if ui.button("恢复独立透视").clicked(){edit.perspective=[0.;2];}
                         ui.weak("独立投影变换，保留原尺寸画布；无数据区域黑色。原厂透视校正未校准。");
                 });
-                // File-dependent controls require a real selection, even in the disabled inspector.
+},
+tool_order::Block::Lens=>{
                 let Some(path) = selection.as_ref() else { return; };
                 if !compact { components::heading(ui,"相机和镜头校正",&[Module::Lens,Module::Negative]); }
                 lightroom::group(ui,compact,Module::Lens,"相机校正 / 镜头校正",|ui| {
@@ -6409,6 +6563,9 @@ impl Workspace {
                         ui.checkbox(&mut edit.negative, "启用独立负片转换");
                         ui.weak("独立的显示域反相。原厂胶片基色、相机负片配置未复现。");
                 });
+},
+tool_order::Block::Version=>{
+                let Some(path) = selection.as_ref() else { return; };
                 components::heading(ui,"变更记录与版本",&[Module::Version]);
                 if components::visible(ui,Module::Version) { components::collapse(ui,"独立版本历史",|ui|{
                     let counts=self.history.get(path).map(|h|(h.undo.len(),h.redo.len())).unwrap_or_default();
@@ -6424,6 +6581,9 @@ impl Workspace {
                     ui.weak("独立具名版本可在重启后继续使用；尼康原厂版本记录未写入。");
                 });
                 }
+},
+tool_order::Block::Output=>{
+                let Some(path) = selection.as_ref() else { return; };
                 components::heading(ui,if raw {"从原始采样导出"}else{"从图像像素导出"},&[Module::Output]);
                 if components::visible(ui,Module::Output) {
                 ui.checkbox(&mut self.small_export, "长边最多 2000 像素");
@@ -6446,7 +6606,9 @@ impl Workspace {
                 });
                 ui.weak("保存到同目录的 NefKon Exports，保留已有文件。");
                 }
-                if components::visible(ui,Module::Batch) {components::collapse(ui,"批量导出与复制调整", |ui| {
+},
+tool_order::Block::Batch=>{
+if let Some(path)=selection.as_ref() && components::visible(ui,Module::Batch) {components::collapse(ui,"批量导出与复制调整", |ui| {
                     ui.horizontal(|ui| {
                         if ui.button("复制调整").clicked() {
                             self.clipboard = Some(edit.appearance());
@@ -6508,6 +6670,9 @@ impl Workspace {
                         });
                     });
                 });}
+},
+});
+}
             });
         });
         let Some(path) = selection else {
@@ -6650,6 +6815,7 @@ impl eframe::App for Workspace {
         let shortcuts = self.slide_run.is_none()
             && !ctx.wants_keyboard_input()
             && self.review_selection.is_none()
+            && !self.grade.active()
             && self.sidecar_review.is_none()
             && !self.sync.choosing
             && self.sync.notice.is_none()
@@ -7575,32 +7741,36 @@ impl eframe::App for Workspace {
                             }
                         });
                     }
-                    let available = ui.available_size();
-                    let size: Vec2 = tex.size_vec2();
+                    let available = ui.available_size().max(Vec2::splat(1.));
+                    let (viewport, response) =
+                        ui.allocate_exact_size(available, egui::Sense::click_and_drag());
+                    let size = tex.size_vec2();
                     let source = self.original_display_size();
-                    // Scale the existing preview immediately while the full raster decodes.
-                    // The final texture can then replace it in place, without an animated pan.
-                    let shown = if self.native_zoom
-                        && self.preview_state != PreviewState::Failed
-                        && let Some(src) = source
-                    {
-                        src * (self.zoom / ctx.pixels_per_point())
-                    } else if let (Some(percent), Some(src)) = (self.fixed_zoom_percent, source) {
-                        size * (src.x / size.x) * (percent / 100.) / ctx.pixels_per_point()
-                    } else {
-                        size * (available / size).min_elem() * self.zoom
+                    let ppp = ctx.pixels_per_point();
+                    let shown_size = |ws: &Self| {
+                        if ws.native_zoom
+                            && ws.preview_state != PreviewState::Failed
+                            && let Some(src) = source
+                        {
+                            src * (ws.zoom / ppp)
+                        } else if let (Some(percent), Some(src)) = (ws.fixed_zoom_percent, source) {
+                            size * (src.x / size.x) * (percent / 100.) / ppp
+                        } else {
+                            size * (available / size).min_elem() * ws.zoom
+                        }
                     };
-                    let percent = source.map(|src| shown.x * ctx.pixels_per_point() / src.x * 100.);
-                    if self
-                        .shown_percent
-                        .zip(percent)
-                        .is_none_or(|(a, b)| (a - b).abs() > 0.02)
-                        && self.shown_percent != percent
-                    {
-                        self.shown_percent = percent;
-                        ctx.request_repaint();
+                    let shift = ui.input(|i| i.modifiers.shift);
+                    if !shift && let Some((fixed, factor)) = self.shift_restore.take() {
+                        self.fit_view();
+                        self.fixed_zoom_percent = fixed;
+                        self.zoom = factor;
                     }
-                    let viewport = ui.available_rect_before_wrap();
+                    let mut shown = shown_size(self);
+                    if let Some(anchor) = self.zoom_anchor.take() {
+                        self.single_center = anchor.center(shown, available);
+                    }
+                    self.single_center = single_center(self.single_center, shown, available);
+                    let mut image_rect = single_image_rect(viewport, shown, self.single_center);
                     let plain = self.canvas_tool == CanvasTool::None
                         && self.review_selection.is_none()
                         && !self.preference_dialog
@@ -7610,156 +7780,159 @@ impl eframe::App for Workspace {
                     let inside = ui
                         .input(|i| i.pointer.hover_pos())
                         .filter(|p| viewport.contains(*p));
-                    // Wheel zoom only over the displayed photo; scrolling panels or filmstrips
-                    // keeps its normal meaning. Do not intercept a gesture in an edit tool.
-                    let centered = egui::Rect::from_center_size(viewport.center(), shown);
-                    if plain
-                        && inside.is_some_and(|p| centered.contains(p))
-                        && !egui::Popup::is_any_open(ctx)
-                    {
-                        let dy = ui.input_mut(|i| {
-                            // Precise two-finger scrolling pans a zoomed photo.
-                            // A physical wheel continues to control magnification.
-                            #[cfg(target_os = "macos")]
-                            if i.events.iter().any(|e| {
-                                matches!(
-                                    e,
-                                    egui::Event::MouseWheel {
-                                        unit: egui::MouseWheelUnit::Point,
-                                        ..
-                                    }
-                                )
-                            }) {
-                                return 0.;
-                            }
-                            if i.modifiers.is_none() && i.raw_scroll_delta.y != 0. {
-                                let dy = i.raw_scroll_delta.y;
-                                i.smooth_scroll_delta.y = 0.;
-                                i.raw_scroll_delta.y = 0.;
-                                dy
-                            } else {
-                                0.
-                            }
+                    let on_image = inside.filter(|p| image_rect.contains(*p));
+                    if plain {
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                "照片画布，点击切换原尺寸",
+                            )
                         });
-                        if dy != 0. {
-                            self.adjust_zoom((dy * 0.006).clamp(-0.7, 0.7).exp());
-                        }
-                    }
-                    let shift = ui.input(|i| i.modifiers.shift);
-                    if !shift && let Some((fixed, factor)) = self.shift_restore.take() {
-                        self.fit_view();
-                        self.fixed_zoom_percent = fixed;
-                        self.zoom = factor;
-                    }
-                    let mut area = egui::ScrollArea::both();
-                    if (self.native_zoom
-                        || (cfg!(target_os = "macos") && self.fixed_zoom_percent.is_some()))
-                        && source.is_some()
-                        && let Some(anchor) = self.zoom_anchor
-                    {
-                        area = area.scroll_offset(anchor.offset(shown, available));
-                        if self.preview_state != PreviewState::Loading {
-                            self.zoom_anchor = None;
-                        }
-                    } else if shown.x <= available.x && shown.y <= available.y {
-                        area = area.scroll_offset(Vec2::ZERO);
-                    }
-                    area.show(ui, |ui| {
-                        let (rect, response) = ui.allocate_exact_size(
-                            shown.max(available),
-                            egui::Sense::click_and_drag(),
-                        );
-                        ui.painter().image(
-                            tex.id(),
-                            egui::Rect::from_center_size(rect.center(), shown),
-                            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-                            Color32::WHITE,
-                        );
-                        let image_rect = egui::Rect::from_center_size(rect.center(), shown);
-                        viewer_marks(
-                            ui.painter(),
-                            image_rect,
-                            self.meta.as_ref(),
-                            &self.shown_edits,
-                            self.show_grid,
-                            self.show_focus,
-                            self.show_focus_box,
-                            self.show_focus_center,
-                        );
-                        if plain {
-                            let name = "照片画布：单击切换原尺寸";
-                            response.widget_info(|| {
-                                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name)
-                            });
-                            let on_image = inside.filter(|p| image_rect.contains(*p));
-                            let pt = on_image.or_else(|| {
-                                response
-                                    .clicked()
-                                    .then_some(image_rect.center())
-                                    .filter(|_| response.interact_pointer_pos().is_none())
-                            });
-                            if let Some(pt) = pt {
-                                let anchor = ZoomAnchor {
-                                    photo: ((pt - image_rect.min) / image_rect.size())
-                                        .clamp(Vec2::ZERO, Vec2::splat(1.)),
-                                    viewport: (pt - viewport.min)
-                                        / viewport.size().max(Vec2::splat(1.)),
-                                };
-                                #[cfg(target_os = "macos")]
-                                if !egui::Popup::is_any_open(ctx) && !shift {
-                                    let pinch = ui.input(|i| {
-                                        i.events
-                                            .iter()
-                                            .filter_map(|e| match e {
-                                                egui::Event::Zoom(f)
-                                                    if f.is_finite() && *f > 0. =>
-                                                {
-                                                    Some(*f)
-                                                }
-                                                _ => None,
-                                            })
-                                            .product::<f32>()
-                                    });
-                                    if pinch != 1. {
-                                        self.adjust_zoom(pinch.clamp(0.25, 4.));
-                                        self.zoom_anchor = Some(anchor);
-                                        ctx.request_repaint();
+                        if let Some(pt) = on_image
+                            && !egui::Popup::is_any_open(ctx)
+                        {
+                            let anchor = image_anchor(pt, image_rect, viewport);
+                            // Physical wheels zoom. On macOS keep precise two-finger Point scroll as pan;
+                            // pinch is explicit magnification. No canvas ScrollArea/kinetic double-pan.
+                            let (ratio, pan) = ui.input_mut(|i| {
+                                let mut ratio = 1.;
+                                let mut pan = Vec2::ZERO;
+                                let mut used = false;
+                                if i.modifiers.is_none() {
+                                    for event in &i.events {
+                                        if let egui::Event::MouseWheel { unit, delta, .. } = event {
+                                            used = true;
+                                            if cfg!(target_os = "macos")
+                                                && *unit == egui::MouseWheelUnit::Point
+                                            {
+                                                pan += *delta;
+                                            } else if delta.y != 0. {
+                                                ratio *= wheel_scale(*unit, delta.y);
+                                            }
+                                        }
                                     }
                                 }
-                                if shift && !self.native_zoom && self.shift_restore.is_none() {
-                                    self.shift_restore = Some((self.fixed_zoom_percent, self.zoom));
-                                    self.zoom_anchor = Some(anchor);
-                                    self.native_view();
-                                } else if !shift
-                                    && response.clicked()
-                                    && components::first_action(ctx, response.id)
-                                {
-                                    if self.native_zoom {
-                                        self.fit_view();
-                                    } else {
-                                        self.zoom_anchor = Some(anchor);
-                                        self.native_view();
+                                if cfg!(target_os = "macos") && !shift {
+                                    for event in &i.events {
+                                        if let egui::Event::Zoom(f) = event
+                                            && f.is_finite()
+                                            && *f > 0.
+                                        {
+                                            ratio *= *f;
+                                            used = true;
+                                        }
                                     }
                                 }
+                                if used {
+                                    i.raw_scroll_delta = Vec2::ZERO;
+                                    i.smooth_scroll_delta = Vec2::ZERO;
+                                }
+                                (ratio, pan)
+                            });
+                            if (ratio - 1.).abs() > 1e-5
+                                && components::first_action(ctx, response.id.with("wheel"))
+                            {
+                                self.single_wheel_zoom(
+                                    ratio.clamp(0.25, 4.),
+                                    shown,
+                                    available,
+                                    source,
+                                    ppp,
+                                    anchor,
+                                );
+                                ctx.request_repaint();
+                            } else if pan != Vec2::ZERO
+                                && components::first_action(ctx, response.id.with("pan"))
+                            {
+                                self.single_center =
+                                    single_drag(self.single_center, pan, shown, available);
                             }
-                            if response.dragged() {
-                                self.zoom_anchor = None;
-                                ui.scroll_with_delta(response.drag_delta());
+                            if shift && !self.native_zoom && self.shift_restore.is_none() {
+                                self.shift_restore = Some((self.fixed_zoom_percent, self.zoom));
+                                self.zoom_anchor = Some(anchor);
+                                self.native_view();
                             }
-                            let cursor = if response.dragged() {
-                                egui::CursorIcon::Grabbing
-                            } else if self.native_zoom {
-                                egui::CursorIcon::ZoomOut
+                        }
+                        let pt = on_image.or_else(|| {
+                            response
+                                .clicked()
+                                .then_some(image_rect.center())
+                                .filter(|_| response.interact_pointer_pos().is_none())
+                        });
+                        if !shift
+                            && response.clicked()
+                            && components::first_action(ctx, response.id.with("click"))
+                            && let Some(pt) = pt
+                        {
+                            if self.native_zoom {
+                                self.fit_view();
                             } else {
-                                egui::CursorIcon::ZoomIn
-                            };
-                            if on_image.is_some() {
-                                response
-                                    .clone()
-                                    .on_hover_cursor(cursor)
-                                    .on_hover_text("单击切换原尺寸；按住 Shift 暂看细节；拖动平移");
+                                self.zoom_anchor = Some(image_anchor(pt, image_rect, viewport));
+                                self.native_view();
                             }
                         }
+                        if response.dragged()
+                            && components::first_action(ctx, response.id.with("drag"))
+                        {
+                            self.zoom_anchor = None;
+                            self.single_center = single_drag(
+                                self.single_center,
+                                response.drag_delta(),
+                                shown,
+                                available,
+                            );
+                        }
+                        // Apply interactive state in this same frame, before painting and updating percent.
+                        shown = shown_size(self);
+                        if let Some(anchor) = self.zoom_anchor.take() {
+                            self.single_center = anchor.center(shown, available);
+                        }
+                        self.single_center = single_center(self.single_center, shown, available);
+                        image_rect = single_image_rect(viewport, shown, self.single_center);
+                        let cursor = if response.dragged() {
+                            egui::CursorIcon::Grabbing
+                        } else if self.native_zoom {
+                            egui::CursorIcon::ZoomOut
+                        } else {
+                            egui::CursorIcon::ZoomIn
+                        };
+                        if on_image.is_some() {
+                            response.clone().on_hover_cursor(cursor).on_hover_text(
+                                "点击切换原尺寸；滚轮围绕鼠标缩放；拖动平移；按住 Shift 暂看细节",
+                            );
+                        }
+                    }
+                    let percent = source.map(|src| shown.x * ppp / src.x * 100.);
+                    if self
+                        .shown_percent
+                        .zip(percent)
+                        .is_none_or(|(a, b)| (a - b).abs() > 0.02)
+                        && self.shown_percent != percent
+                    {
+                        self.shown_percent = percent;
+                        ctx.request_repaint();
+                    }
+                    let painter = ui.painter().with_clip_rect(viewport);
+                    painter.image(
+                        tex.id(),
+                        image_rect,
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                        Color32::WHITE,
+                    );
+                    viewer_marks(
+                        &painter,
+                        image_rect,
+                        self.meta.as_ref(),
+                        &self.shown_edits,
+                        self.show_grid,
+                        self.show_focus,
+                        self.show_focus_box,
+                        self.show_focus_center,
+                    );
+                    // Every edit tool keeps its original image coordinates, clipped to the canvas viewport.
+                    ui.scope(|ui| {
+                        ui.set_clip_rect(viewport.intersect(ui.clip_rect()));
                         self.canvas_interaction(ui, image_rect, &response);
                     });
                     if self.viewer_histogram {
@@ -7864,6 +8037,7 @@ impl eframe::App for Workspace {
             self.export_dialog = visible && !advanced;
         }
         self.sidecar_window(ctx);
+        self.grade_window(ctx);
         self.preferences_ui(ctx);
         let visible: Vec<_> = if self.utility.needs_paths() {
             self.visible.iter().map(|v| v.path.clone()).collect()
@@ -7889,22 +8063,17 @@ impl eframe::App for Workspace {
                 utility::Action::ShowSubfolders(true) => self.start_subfolders(ctx, false),
                 utility::Action::ShowSubfolders(false) => self.stop_subfolders(),
                 utility::Action::OpenFolder(path) => self.open(path),
-                utility::Action::SelectFile(path) => {
-                    if let Some(old) = self.selected.clone() {
-                        let mut changed = false;
-                        for a in &mut self.album_book.albums {
-                            for p in &mut a.files {
-                                if *p == old {
-                                    *p = path.clone();
-                                    changed = true;
-                                }
-                            }
-                        }
-                        if changed {
-                            self.save_albums();
-                        }
+                utility::Action::Relocated(moved) => {
+                    let mut changed = false;
+                    for (old, path) in &moved {
+                        changed |= self.album_book.relocate(old, path);
                     }
-                    self.open(path);
+                    if changed && !self.save_albums() {
+                        self.utility.album_warning(&self.status);
+                    }
+                    if let Some((_, path)) = moved.into_iter().next() {
+                        self.open(path);
+                    }
                 }
             }
         }

@@ -16,6 +16,7 @@ use std::{
     thread,
 };
 
+mod batch_move;
 mod color;
 mod delivery;
 mod export_ui;
@@ -34,7 +35,7 @@ pub struct FolderView<'a> {
 }
 
 pub enum Action {
-    SelectFile(PathBuf),
+    Relocated(Vec<(PathBuf, PathBuf)>),
     StartSlides(super::slides::Settings),
     OpenFolder(PathBuf),
     ShowSubfolders(bool),
@@ -97,11 +98,13 @@ enum Message {
 }
 enum FileJob {
     Create(PathBuf),
-    Rename(
-        PathBuf,
-        Result<Box<nefkon_core::nikon::sync::RenamePlan>, String>,
-        bool,
-    ),
+    Relocate {
+        source: PathBuf,
+        plan: Result<Box<nefkon_core::nikon::sync::RenamePlan>, String>,
+        moving: bool,
+        confirmed: bool,
+        keep: bool,
+    },
     SaveAs(PathBuf, Box<Edits>),
     Copy(Vec<PathBuf>),
 }
@@ -128,6 +131,7 @@ pub struct Utility {
     video: Option<(String, Option<String>, bool)>,
     slides: Option<super::slides::Settings>,
     files: Option<FileForm>,
+    batch: Option<batch_move::Batch>,
     active: Option<Active>,
     pub progress: Option<crate::export_progress::Progress>,
     report: String,
@@ -247,17 +251,30 @@ impl Utility {
                 .to_string(),
         });
     }
-    pub fn rename(&mut self, path: &Path, root: Option<&Path>) {
+    pub fn album_warning(&mut self, message: &str) {
+        self.report.push('\n');
+        self.report.push_str(message);
+    }
+    pub fn relocate(&mut self, path: &Path, root: Option<&Path>, moving: bool) {
         let plan = nefkon_core::nikon::sync::RenamePlan::inspect(root, path)
             .map(Box::new)
             .map_err(|e| e.to_string());
         self.files = Some(FileForm {
-            job: FileJob::Rename(path.to_owned(), plan, false),
-            value: path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string(),
+            job: FileJob::Relocate {
+                source: path.to_owned(),
+                plan,
+                moving,
+                confirmed: false,
+                keep: false,
+            },
+            value: if moving {
+                String::new()
+            } else {
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string()
+            },
         });
     }
     pub fn copy(&mut self, paths: Vec<PathBuf>) {
@@ -275,10 +292,11 @@ impl Utility {
             || self.video.is_some()
             || self.slides.is_some()
             || self.files.is_some()
+            || self.batch.is_some()
     }
 
     pub fn busy(&self) -> bool {
-        self.active.is_some()
+        self.active.is_some() || self.batch.as_ref().is_some_and(batch_move::Batch::running)
     }
     pub fn exporting(&self) -> bool {
         self.progress.as_ref().is_some_and(|p| p.running())
@@ -626,6 +644,15 @@ impl Utility {
         mode: Mode,
         engines: &Registry,
     ) -> Option<Action> {
+        if let Some(mut batch) = self.batch.take() {
+            if let Some((report, moved)) = batch.show(ctx) {
+                self.report = report;
+                self.imported = None;
+                return (!moved.is_empty()).then_some(Action::Relocated(moved));
+            }
+            self.batch = Some(batch);
+            return None;
+        }
         let mut action = None;
         if let Some((mut path, mut report, mut valid)) = self.video.take() {
             let mut open = true;
@@ -765,7 +792,8 @@ impl Utility {
             let mut go = false;
             egui::Window::new(match form.job {
                 FileJob::Create(_) => "新建文件夹",
-                FileJob::Rename(..) => "重命名照片",
+                FileJob::Relocate {moving:true,..} => "移动照片到文件夹",
+                FileJob::Relocate {..} => "重命名照片",
                 FileJob::SaveAs(_, _) => "另存为",
                 FileJob::Copy(_) => "复制选中照片",
             })
@@ -781,15 +809,29 @@ impl Utility {
                         ui.label(format!("当前照片 {}", p.display()));
                         ui.weak("输入新文件的完整路径，保留原扩展名。另存原图、当前独立调整和版本记录。保留已有文件及尼康记录。");
                     }
-                    FileJob::Rename(p, plan, confirmed) => {
+                    FileJob::Relocate {source:p, plan, moving, confirmed, keep} => {
                         ui.label(format!("当前照片 {}", p.display()));
-                        ui.weak("仅更改当前照片与其独立记录的文件名。保留原扩展名。同名的其他格式照片保持不变。");
+                        if *moving {
+                            ui.weak("输入已有文件夹的完整路径。仅移动当前照片、配方、元数据和版本，同名的其他格式照片保持原位。");
+                            #[cfg(windows)]
+                            ui.weak("跨分区移动会先复制并校验文件，请预留足够空间。");
+                            if !form.value.is_empty() {
+                                ui.label(format!("移至 {}", Path::new(&form.value).join(p.file_name().unwrap_or_default()).display()));
+                            }
+                        } else {
+                            ui.weak("仅更改当前照片与其独立记录的文件名。保留原扩展名。同名的其他格式照片保持不变。");
+                        }
                         match plan {
                             Ok(plan) => if let Some(path) = plan.sidecar() {
                                 ui.label(format!("尼康旁文件 {}", path.display()));
-                                ui.weak("请先在尼康工坊保存并切到另一张照片。改名后如需同步，请重新确认关联。");
-                                ui.checkbox(confirmed, "同时重命名这张 NEF 的尼康旁文件");
+                                ui.weak("请先在尼康工坊保存并切到另一张照片。");
+                                ui.checkbox(confirmed, if *moving {"同时移动这张 NEF 的尼康旁文件"} else {"同时重命名这张 NEF 的尼康旁文件"});
                                 allowed = *confirmed;
+                                if let Some(scope) = plan.linked_scope() {
+                                    let where_to = if *moving {"在新文件夹中"} else {"在新文件名下"};
+                                    ui.checkbox(keep, format!("{where_to}保留同步关联 · {}", scope.title()));
+                                    allowed &= *keep;
+                                }
                             },
                             Err(e) => {
                                 ui.colored_label(Color32::LIGHT_RED, e.as_str());
@@ -802,12 +844,21 @@ impl Utility {
                         ui.weak("不修改原照片；重名拒绝覆盖。");
                     }
                 }
+                let previous = form.value.clone();
                 text_input(
                     ui,
                     egui::Id::new("file-operation-value"),
                     "文件操作输入",
                     &mut form.value,
                 );
+                if previous != form.value
+                    && let FileJob::Relocate {confirmed,keep,plan:Ok(plan),..} = &mut form.job
+                    && plan.sidecar().is_some()
+                {
+                    *confirmed = false;
+                    *keep = false;
+                    allowed = false;
+                }
                 go = ui
                     .add_enabled(
                         allowed && !self.busy() && !form.value.trim().is_empty(),
@@ -838,16 +889,32 @@ impl Utility {
                                 Err(e) => format!("另存为失败，{e}"),
                             };
                     }
-                    FileJob::Rename(_, plan, confirmed) => {
-                        self.report = match plan.and_then(|p| {
-                            p.commit(&form.value, confirmed).map_err(|e| e.to_string())
-                        }) {
-                            Ok(p) => {
-                                action = Some(Action::SelectFile(p.clone()));
-                                format!("已重命名：{}", p.display())
-                            }
-                            Err(e) => format!("重命名失败：{e}"),
-                        };
+                    FileJob::Relocate {
+                        source,
+                        plan,
+                        moving,
+                        confirmed,
+                        keep,
+                    } => {
+                        if moving {
+                            self.batch = Some(batch_move::Batch::single(source, move || {
+                                plan?
+                                    .move_to(Path::new(&form.value), confirmed, keep)
+                                    .map_err(|e| e.to_string())
+                            }));
+                            ctx.request_repaint();
+                        } else {
+                            self.report = match plan.and_then(|p| {
+                                p.commit_with_link(&form.value, confirmed, keep)
+                                    .map_err(|e| e.to_string())
+                            }) {
+                                Ok(p) => {
+                                    action = Some(Action::Relocated(vec![(source, p.clone())]));
+                                    format!("已重命名：{}", p.display())
+                                }
+                                Err(e) => format!("重命名失败：{e}"),
+                            };
+                        }
                     }
                     FileJob::Copy(paths) => {
                         let target = PathBuf::from(form.value);
@@ -931,7 +998,11 @@ impl Utility {
                         }
                         ui.weak("正在进行本地任务；不会改动原片。");
                     } else {
-                        ui.label(&self.report);
+                        egui::ScrollArea::vertical()
+                            .max_height(ctx.content_rect().height() * 0.6)
+                            .show(ui, |ui| {
+                                ui.label(&self.report);
+                            });
                         if let Some(path) = &self.imported
                             && ui.button("浏览导入目标").clicked()
                         {

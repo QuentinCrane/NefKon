@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "pipeline_revision": "nefkon-raw-ai-2026-12-30-v2",
+  "production_camera_contract": "Nikon Z30 even integer RGGB crop; 3-model local non-destructive pipeline",
+  "profiles": {
+    "windows": {"preferred": "cuda", "tested": ["cuda", "cpu"], "hardware": "RTX 4060 Laptop 8188 MiB + host CPU", "ort_tested": "1.22.0"},
+    "macos": {"preferred": "cpu", "candidate": "coreml", "tested": [], "hardware": "Apple Silicon unverified", "coreml_note": "ORT node execution audit required; actual GPU/ANE assignment not inferred"},
+    "linux": {"preferred": "cpu", "candidate": "cuda", "tested": []}
+  },
+  "models": [
+    {"id": 0, "name": "RawNIND UTNet2", "role": "fast / legacy default", "source": "https://huggingface.co/pch/rawmakase-models/tree/main/rawnind-utnet2-bayer", "upstream": "https://github.com/trougnouf/rawnind_jddc", "license": "upstream GPL3/CC-BY-4.0 dual; converted package license not independently verified", "distribute": false, "model_key": "rawnind_model", "bytes": 31057086, "sha256": "5111f19a66a9377002e2ff4ca87de8e3303085b33e6dc11746e42ce811bf6cc1", "input": [1,4,512,512], "output": [1,3,1024,1024], "cfa": "RGGB", "domain": "normalized raw mosaic to camera RGB, global Bayer gain match", "tile_overlap_sensor": 384, "precision": "FP32", "synthetic_median_psnr": 39.12775, "synthetic_median_edge": 0.44346, "synthetic_median_chroma_rmse": 0.01613, "windows_full_cold_s": 4.573, "windows_full_warm_s": 0.325},
+    {"id": 1, "name": "Greycard v20", "role": "balanced daily recommendation", "source": "https://huggingface.co/jessolmstead/greycard-denoise/resolve/39bced6/denoise-v20.onnx", "license": "GPL-3.0-or-later", "distribute": false, "model_key": "greycard_model", "bytes": 20297204, "sha256": "c20aed71a45b2a984570e09d8456c54ce8eff43a334b54c7ebb480c21518f9be", "external_code_key": "greycard_code", "external_code_source": "https://github.com/agriggio/greycard-denoise-raw", "external_code_sha256": "023c69ee1009cd3e1d40a39d7c8ef2d615d6bdc9353e7dac7711db12a53a50eb", "input": [1,4,"h","w"], "output": [1,3,"2h","2w"], "cfa": "RGGB", "domain": "camera-native linear raw with fitted noise variance stabilization, inverse VST to camera RGB", "tile_core": 768, "tile_margin": 96, "precision": "FP32", "synthetic_median_psnr": 39.87882, "synthetic_median_edge": 0.48918, "synthetic_median_chroma_rmse": 0.01504, "windows_full_cold_s": 9.182, "windows_full_warm_s": 0.336, "windows_gpu_dedicated_sample_peak_mib": 3241},
+    {"id": 2, "name": "Nonlocal MatchFilter 25/15/9", "role": "quality / slow optional", "source": "https://huggingface.co/sheldonxxxx/RapidRAW-Nonlocal-Denoise/resolve/af6bf36/onnx/model.onnx", "upstream": "https://github.com/MIA-UIB/nonlocal-matchfilter", "license": "MIT model conversion and original weights; separate reference estimator license must be retained", "distribute": false, "model_key": "nonlocal_model", "bytes": 86325002, "sha256": "ba788a97f247058ea03d14bbf2f289adc8f4666039f27d0d530e6f67d23dd73c", "external_code_key": "nonlocal_noise", "external_code_source": "https://github.com/sheldonxxxx/RapidRAW/blob/main/denoise/rapidraw_denoise/noise.py", "external_code_sha256": "ac5faab5f82c49dda9bd71a390e007a32e78fa8b92a0941a109816991b03ae12", "input": [1,8,320,320], "output": [1,4,320,320], "cfa": "RGBG R,G_R,B,G_B", "domain": "normalized raw + per-CFA sigma map, output raw then NefKon PPG demosaic", "tile_core_packed": 240, "tile_halo_packed": 40, "precision": "FP32", "synthetic_median_psnr": 40.11340, "synthetic_median_edge": 0.49217, "synthetic_median_chroma_rmse": 0.01494, "windows_full_cold_s": 33.424, "windows_full_warm_s": 0.462, "windows_gpu_dedicated_sample_peak_mib": 5897}
+  ],
+  "regression_gate": {
+    "protocol": "same source hash, Bayer phase, crop, normalization, WB, renderer, seed and controls; no per-model exposure fitting",
+    "synthetic": "8 fixed Nikon Z30 samples / seed 730 XOR source SHA; synthetic noise is not ISO ground truth",
+    "real": "public Nikon Z30 ISO6400 no clean pair; RawBench Sony A7CII Scene_0001 ISO100 x3 vs ISO6400; CC-BY-SA, possible training overlap",
+    "quality": "compare fixed-strength and matched residual color noise, PSNR and edge/chroma metrics, inspect 100% details, seams and color drift; do not upgrade defaults on PSNR alone",
+    "performance": "record cold/warm full / warm preview / CPU fallback, p95 when repeated, peak process memory and sampled GPU memory. Mac unified memory is not discrete VRAM; report RSS and memory pressure separately",
+    "promotion": "require model hash/license + real renderer tests + platform provider execution proof + quality and resource tradeoff review",
+    "cache": "256 MiB one-frame model-output cache, backend and exact sensor content isolated; no disk cache except optional separate CoreML compilation cache"
+  }
+}

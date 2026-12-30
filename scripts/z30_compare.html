@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<title>NefKon · Z30 去杂色实验</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#181a1e;color:#efeff1;font:14px system-ui,"Microsoft YaHei",sans-serif}
+header,footer{display:flex;align-items:center;gap:12px;padding:12px 16px;flex-wrap:wrap}
+body{display:flex;flex-direction:column;height:100vh}strong{font-size:18px;margin-right:auto}
+button,select,a{background:#31343b;color:inherit;border:0;border-radius:5px;padding:7px 10px;font:inherit;cursor:pointer;text-decoration:none}
+button:hover,a:hover,button.active{background:#236298}
+main{flex:1;min-height:0;display:grid;grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;gap:2px}
+article{position:relative;overflow:hidden;background:#0d0f12;cursor:grab;touch-action:none}
+img{position:absolute;pointer-events:none;max-width:none}
+span{position:absolute;background:#13161add;padding:5px 10px;left:12px;top:12px;border-radius:4px}
+article a{position:absolute;bottom:10px;right:10px;background:#13161ac9;font-size:12px}
+footer{color:#afb6c1;font-size:13px}#info{margin-left:auto}
+</style>
+<header><strong>NefKon　/　Z30 去杂色实验</strong><select id="photo" aria-label="照片"></select>
+<button data-s="0">全图</button><button data-s="1">100%</button><button data-s="2">200%</button><button id="reset">居中</button><button id="point" hidden>检查亮边</button></header>
+<main></main><footer>拖动任意一幅同步平移，双击切换全图和原尺寸。预览使用 8 位 PNG，原尺寸 TIFF 为 16 位。<div id="info"></div></footer>
+<script>
+const photos=/*DATA*/[];
+const select=document.querySelector('#photo'),main=document.querySelector('main');
+const variants=[['A-plain','关闭'],['B-adaptive50','传统 RAW 降噪 50'],['D-rawNIND50','去杂色 50'],['C-rawNIND100','去杂色 100']];
+let zoom=1,x=.5,y=.5,drag;
+for(const p of photos)select.add(new Option(p.id+'　ISO '+p.iso,p.id));
+for(const [file,label] of variants){
+ const el=document.createElement('article');
+ el.innerHTML='<img alt=""><span>'+label+'</span><a>TIFF ↗</a>';
+ main.append(el);
+ el.querySelector('img').onload=draw;
+ el.onpointerdown=e=>{if(e.target.closest('a'))return;el.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY,x,y]};
+ el.onpointermove=e=>{if(!drag||!zoom)return;const img=el.querySelector('img');
+ x=Math.min(1,Math.max(0,drag[2]-(e.clientX-drag[0])/img.width));
+ y=Math.min(1,Math.max(0,drag[3]-(e.clientY-drag[1])/img.height));draw()};
+ el.onlostpointercapture=()=>drag=null;
+ el.ondblclick=e=>{if(e.target.closest('a'))return;
+ const r=el.firstChild.getBoundingClientRect();
+ if(!zoom&&r.width&&r.height){x=(e.clientX-r.left)/r.width;y=(e.clientY-r.top)/r.height}
+ zoom=zoom?0:1;draw()};
+}
+function draw(){
+ for(const img of main.querySelectorAll('img')){
+ const el=img.parentNode,W=el.clientWidth,H=el.clientHeight;if(!img.naturalWidth)continue;
+ const s=zoom/devicePixelRatio||Math.min(W/img.naturalWidth,H/img.naturalHeight);
+ const w=s*img.naturalWidth,h=s*img.naturalHeight;
+ const offset=(a,b,u)=>b<=a?(a-b)/2:Math.min(0,Math.max(a-b,a/2-b*u));
+ const px=v=>Math.round(v*devicePixelRatio)/devicePixelRatio+'px';
+ Object.assign(img.style,{width:px(w),height:px(h),left:px(offset(W,w,x)),top:px(offset(H,h,y)),imageRendering:zoom===2?'pixelated':'auto'});
+ }
+ for(const b of document.querySelectorAll('[data-s]'))b.classList.toggle('active',Number(b.dataset.s)===zoom)
+}
+const marks={DSC_4356:[870,1752],DSC_4387:[4790,2538]};
+const point=document.querySelector('#point');
+point.onclick=()=>{
+ const m=marks[select.value];
+ if(!m)return;
+ x=m[0]/5568;y=m[1]/3712;zoom=2;draw();
+};
+function load(){
+ point.hidden=!marks[select.value];
+ const p=photos[select.selectedIndex];x=y=.5;
+ [...main.children].forEach((el,i)=>{const base=encodeURIComponent(p.id)+'/'+variants[i][0];
+ el.querySelector('img').src=base+'.png';el.querySelector('a').href=base+'.tif'});
+ const check=p.checked==null?'':p.checked===0?'　·　双网格结果一致':'　·　双网格差异 '+p.checked+' 个通道值';
+ document.querySelector('#info').textContent='RawNIND UTNet2　·　'+p.provider.replace('ExecutionProvider','')+'　·　模型处理 '+p.stage.toFixed(2)+' 秒'+check;
+}
+select.onchange=load;window.onresize=draw;document.querySelector('#reset').onclick=()=>{x=y=.5;draw()};
+for(const b of document.querySelectorAll('[data-s]'))b.onclick=()=>{zoom=Number(b.dataset.s);draw()};
+load();
+</script></html>

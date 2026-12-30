@@ -258,22 +258,80 @@ pub fn unlink(root: &Path, photo: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Keep the exact pair shown in the confirmation dialog. A rename never
-/// grants automatic write permission for another path.
+/// Only an explicitly confirmed, up-to-date agreement may follow a pair.
 pub struct RenamePlan {
     root: Option<PathBuf>,
     source: PathBuf,
     pair: Option<(Snapshot, String)>,
+    agreement: Option<(Scope, String, recipe::Snapshot)>,
+}
+
+/// A batch review can stay open while other editors change the library.
+/// Bind each row to its reviewed destination, photo and local recipe.
+pub struct MovePlan {
+    plan: RenamePlan,
+    folder: PathBuf,
+    resolved: PathBuf,
+    photo: Option<String>,
+    local: recipe::Snapshot,
+}
+
+impl MovePlan {
+    pub fn inspect(root: Option<&Path>, source: &Path, folder: &Path) -> Result<Self> {
+        let resolved = folder.canonicalize()?;
+        let name = source.file_name().ok_or("无照片名称")?;
+        if !fs::symlink_metadata(source)?.is_file() {
+            return Err("原片不是普通文件".into());
+        }
+        let target = folder.join(name);
+        if let Some(path) = crate::file_ops::occupied_path(&target)? {
+            return Err(format!("目标已有照片或记录 {}", path.display()).into());
+        }
+        if let Some(root) = root
+            && linked(root, &target)?
+        {
+            return Err("目标名称已有关联".into());
+        }
+        let (local, edit) = recipe::load(source)?;
+        if edit.is_some_and(|e| e.protected) || fs::metadata(source)?.permissions().readonly() {
+            return Err("照片已保护或只读".into());
+        }
+        let plan = RenamePlan::inspect(root, source)?;
+        plan.check_folder(folder)?;
+        let photo = plan.pair.is_none().then(|| identity(source)).transpose()?;
+        Ok(Self {
+            plan,
+            folder: folder.to_owned(),
+            resolved,
+            photo,
+            local,
+        })
+    }
+    pub fn sidecar(&self) -> Option<&Path> {
+        self.plan.sidecar()
+    }
+    pub fn linked_scope(&self) -> Option<Scope> {
+        self.plan.linked_scope()
+    }
+    pub fn commit(self, confirmed: bool, keep: bool) -> Result<PathBuf> {
+        self.local.verify(&self.plan.source)?;
+        if self.folder.canonicalize()? != self.resolved
+            || (self.photo.is_some() && Some(identity(&self.plan.source)?) != self.photo)
+        {
+            return Err("目标目录或原片已变化，请重新核对。".into());
+        }
+        self.plan.move_to(&self.folder, confirmed, keep)
+    }
 }
 
 impl RenamePlan {
     pub fn inspect(root: Option<&Path>, source: &Path) -> Result<Self> {
         let side = sidecar_for(source).ok_or("无旁文件路径")?;
-        if let Some(dir) = root
-            && linked(dir, source)?
-        {
-            return Err("请先在「核对尼康旁文件」中解除当前照片的同步关联。".into());
-        }
+        let mut agreement = None;
+        let linked = root
+            .map(|dir| linked(dir, source))
+            .transpose()?
+            .unwrap_or(false);
         let pair = if side.try_exists()? {
             if root.is_none()
                 || !source
@@ -282,13 +340,32 @@ impl RenamePlan {
                 || !fs::symlink_metadata(source)?.is_file()
                 || !fs::symlink_metadata(&side)?.is_file()
                 || !fs::symlink_metadata(side.parent().ok_or("无旁文件目录")?)?.is_dir()
-                || crate::photo::read(source)?.model.trim() != "NIKON Z 30"
+                || !Scope::Exposure.supported_on(&crate::photo::read(source)?)
             {
-                return Err("此照片带有尼康记录，当前只支持已验证的 Z30 NEF 配对重命名。".into());
+                return Err("仅支持已验证机型的 NEF 与同目录尼康旁文件配对改名。".into());
             }
             let snapshot = Snapshot::open(&side)?;
             super::exchange::verified_container(&Document::parse(&snapshot.xml)?, &snapshot.xml)?;
-            Some((snapshot, identity(source)?))
+            let hash = if linked {
+                let dir = root.ok_or("缺少同步目录")?;
+                let path = record(dir, source)?;
+                let raw = bounded(&path)?.ok_or("同步关联已变化")?;
+                let (saved, edits) = recipe::load(source)?;
+                let plan = Plan::inspect(dir, source, edits.ok_or("缺少本地配方")?, &snapshot)?;
+                if !plan.unchanged()
+                    || plan.state() != State::Equal
+                    || plan.previous != Some(toml::from_str(&raw)?)
+                {
+                    return Err("请先核对两端调整并完成同步，或解除关联后再改名。".into());
+                }
+                agreement = Some((plan.scope(), raw, saved));
+                plan.current.photo
+            } else {
+                identity(source)?
+            };
+            Some((snapshot, hash))
+        } else if linked {
+            return Err("已关联的尼康旁文件缺失，请先恢复或解除关联。".into());
         } else {
             None
         };
@@ -296,6 +373,7 @@ impl RenamePlan {
             root: root.map(Path::to_owned),
             source: source.to_owned(),
             pair,
+            agreement,
         })
     }
 
@@ -303,13 +381,76 @@ impl RenamePlan {
         self.pair.as_ref().map(|(packet, _)| packet.path.as_path())
     }
 
+    pub fn linked_scope(&self) -> Option<Scope> {
+        self.agreement.as_ref().map(|a| a.0)
+    }
+
     pub fn commit(self, new_name: &str, confirmed: bool) -> Result<PathBuf> {
+        self.commit_with_link(new_name, confirmed, false)
+    }
+
+    pub fn commit_with_link(self, new_name: &str, confirmed: bool, keep: bool) -> Result<PathBuf> {
         crate::file_ops::validate_leaf(new_name)?;
         let target = self.source.with_file_name(new_name);
+        self.relocate(target, confirmed, keep)
+    }
+
+    pub fn move_to(self, folder: &Path, confirmed: bool, keep: bool) -> Result<PathBuf> {
+        self.check_folder(folder)?;
+        let target = folder.join(self.source.file_name().ok_or("missing name")?);
+        self.relocate(target, confirmed, keep)
+    }
+
+    fn check_folder(&self, folder: &Path) -> Result<()> {
+        if !folder.is_absolute()
+            || !folder.is_dir()
+            || folder
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err("请输入已存在的目标文件夹的完整路径。".into());
+        }
+        let resolved = folder.canonicalize()?;
+        if resolved
+            == self
+                .source
+                .parent()
+                .ok_or("missing source")?
+                .canonicalize()?
+        {
+            return Err("照片已在这个文件夹中。".into());
+        }
+        if resolved.components().any(|c| {
+            [
+                "NKSC_PARAM",
+                "NefKon Edits",
+                "NefKon Metadata",
+                "NefKon Versions",
+            ]
+            .iter()
+            .any(|name| c.as_os_str().eq_ignore_ascii_case(name))
+        }) {
+            return Err("请勿将照片移入调整记录文件夹。".into());
+        }
+        Ok(())
+    }
+
+    fn relocate(self, target: PathBuf, confirmed: bool, keep: bool) -> Result<PathBuf> {
+        let mut transfer = None;
         let _guard = if let Some(root) = self.root.as_deref() {
             let guard = lock(root)?;
-            if linked(root, &self.source)? || linked(root, &target)? {
-                return Err("原名称或目标名称存在同步关联，请先解除关联或换用新名称。".into());
+            if linked(root, &target)? || linked(root, &self.source)? != self.agreement.is_some() {
+                return Err("原同步关联已变化或目标名称已关联，请重新核对。".into());
+            }
+            if let Some((_, raw, saved)) = &self.agreement {
+                let old = record(root, &self.source)?;
+                if !keep
+                    || !fs::symlink_metadata(&old)?.is_file()
+                    || bounded(&old)?.as_ref() != Some(raw)
+                {
+                    return Err("尚未确认保留同步关联或关联已变化。".into());
+                }
+                transfer = Some((old, record(root, &target)?, saved));
             }
             Some(guard)
         } else {
@@ -319,9 +460,9 @@ impl RenamePlan {
             if !confirmed || identity(&self.source)? != *expected {
                 return Err("尚未确认或照片已经变化，请重新核对。".into());
             }
-            crate::file_ops::rename_checked(&self.source, new_name, Some(packet))
+            crate::file_ops::relocate_checked(&self.source, target, Some(packet), transfer)
         } else {
-            crate::file_ops::rename_photo(&self.source, new_name)
+            crate::file_ops::relocate_checked(&self.source, target, None, None)
         }
     }
 }
@@ -1018,6 +1159,7 @@ mod tests {
             root: Some(root.clone()),
             source: src.clone(),
             pair: Some((Snapshot::open(&side).unwrap(), identity(&src).unwrap())),
+            agreement: None,
         };
         assert!(crate::file_ops::rename_photo(&src, "only.NEF").is_err());
         assert!(inspect().commit("only.NEF", false).is_err());

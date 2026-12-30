@@ -3,10 +3,14 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Cases,
+    [switch]$Rename,
+    [switch]$Move,
+    [string]$DestinationRoot,
     [string]$ExePath=(Join-Path $PSScriptRoot '..\..\target\release\nefkon.exe'),
     [ValidateSet('Exposure','Selection','Both','InitialSelection','InitialBoth','InitialGainOnly')][string]$Scope='Exposure'
 )
 $ErrorActionPreference='Stop'
+if($Rename -and $Move){throw 'Choose either -Rename or -Move'}
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 . (Join-Path $PSScriptRoot 'reference-ui-helpers.ps1')
@@ -96,6 +100,57 @@ foreach($id in $targets.Keys){
         if((Get-FileHash -LiteralPath $backup).Hash -ne $before){throw "Invalid backup for $id"}
         Assert-LocalRecipe ([decimal]$localEv) 4 $localLabel
     }finally{ Close-Trial }
+    if($Rename -or $Move){
+        $new=if($Move){$name}else{"续修_$id.NEF"}
+        $targetFolder=if($Move -and $DestinationRoot){
+            New-Item -ItemType Directory (Join-Path (Resolve-Path -LiteralPath $DestinationRoot).Path ("NefKon-已选-$id-"+[guid]::NewGuid().ToString('N')))
+        }elseif($Move){New-Item -ItemType Directory -Path (Join-Path $folder '已选')}else{$folder}
+        Write-Host "Destination: $targetFolder"
+        $value=if($Move){$targetFolder.FullName}else{$new}
+        $verb=if($Move){'移动'}else{'重命名'}
+        $menu=if($Move){'移动照片到文件夹'}else{'重命名照片 F2'}
+        $location=if($Move){'在新文件夹中'}else{'在新文件名下'}
+        $saved=(Get-FileHash -LiteralPath $recipe).Hash
+        try {
+            Start-ExposureTrial
+            Invoke-Control '浏览器(B)'
+            Invoke-Control $menu
+            Wait-ForControl '文件操作输入'
+            $edit=@(Get-Controls | Where-Object {
+                $_.Current.Name -eq '文件操作输入' -and $_.Current.ControlType.ProgrammaticName -eq 'ControlType.Edit'
+            })[0]
+            $edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($value)
+            Start-Sleep -Milliseconds 300
+            if((Find-Control '确认文件操作').Current.IsEnabled){throw "Missing consent for $id"}
+            Invoke-Control "同时${verb}这张 NEF 的尼康旁文件"
+            if((Find-Control '确认文件操作').Current.IsEnabled){throw "Missing link confirmation for $id"}
+            Invoke-Control "${location}保留同步关联 · $title"
+            if($id -eq '1017'){
+                if(!(Find-Control '确认文件操作').Current.IsEnabled){throw 'Both confirmations should enable submission'}
+                foreach($v in @("$value.tmp",$value)){
+                    $field=@(Get-Controls | Where-Object {
+                        $_.Current.Name -eq '文件操作输入' -and $_.Current.ControlType.ProgrammaticName -eq 'ControlType.Edit'
+                    })[0]
+                    $field.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($v)
+                    Start-Sleep -Milliseconds 400
+                    if((Find-Control '确认文件操作').Current.IsEnabled){throw 'Consent carried over to another path'}
+                }
+                Invoke-Control "同时${verb}这张 NEF 的尼康旁文件"
+                Invoke-Control "${location}保留同步关联 · $title"
+            }
+            Invoke-Control '确认文件操作'
+            Wait-ForControl "已${verb}*$new"
+        }finally{ Close-Trial }
+        foreach($old in $raw,$packet,$recipe){
+            if(Test-Path -LiteralPath $old){throw "Old path still present $old"}
+        }
+        $raw=Join-Path $targetFolder $new
+        $packet=Join-Path $targetFolder "NKSC_PARAM\$new.nksc"
+        $recipe=Join-Path $targetFolder "NefKon Edits\$new.toml"
+        if((Get-FileHash -LiteralPath $recipe).Hash -ne $saved -or
+           (Get-FileHash -LiteralPath $packet).Hash -ne $expected -or
+           (Get-FileHash -LiteralPath $backup).Hash -ne $before){throw "Relocation changed records for $id"}
+    }
     Copy-Item -LiteralPath $received -Destination $packet -Force
     try {
         Start-ExposureTrial
@@ -109,5 +164,5 @@ foreach($id in $targets.Keys){
     if((Get-FileHash -LiteralPath $raw).Hash -ne $photoHash -or
        (Get-FileHash -LiteralPath $original).Hash -ne $photoHash -or
        (Get-FileHash -LiteralPath $inputSidecar).Hash -ne $before){throw "Changed input for $id"}
-    Write-Result "PASS $id $Scope, exact outbound and backup, automatic return, unrelated edits preserved."
+    Write-Result "PASS $id $Scope, rename=$Rename, move=$Move, exact outbound and backup, automatic return, unrelated edits preserved."
 }

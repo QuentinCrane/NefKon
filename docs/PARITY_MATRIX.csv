@@ -9,9 +9,9 @@ UI07,工作区,全屏、菜单退出与恢复,partial,研究03；官方9,check-v
 UI08,工作区,DPI、中文/快捷键、键鼠行为,partial,研究02/03,check-ui-scale.ps1 实测界面 80% 至 175% 共五档下照片 100% 物理尺寸不变、175% 窄窗面板；快捷键事件单测,所有组件DPI/字体/键鼠/模态行为全覆盖与原厂对照
 UI09,工作区,首选项、工具栏自定义、面板持久布局,partial,研究03；官方窗口/设置,check-menus.ps1 实测工具栏按项隐藏及恢复、相册隐藏、保存后重启；check-reference-ui.ps1 工具栏整体收起及旧版兼容；check-ui-scale.ps1 界面比例即时保存与重启、设置入口恢复推荐比例,原厂全部工具及自定义项、面板尺寸与展开状态持久化、快捷键和主题对照
 BM01,浏览管理,格式、配对与星级/标签交集筛选,partial,研究04,check-reference-ui.ps1 21 张真实副本配对拆分 11/21/11；红标及精确三星 2/1/11；排除四星、哈希不变；同组任意命中、跨组同时满足；九色、未评级和待删除，并测试空结果,机内双格式及 HEIF/NEFX/MPO；原厂所有图标激活色
-BM02,浏览管理,文件夹新建、重命名、打开资源管理器,partial,研究04,file_ops tests；check-utilities.ps1 实机新建目录、改名复制件且配方跟随,文件夹重命名/系统打开未实测；带尼康旁文件的改名限已验证的 Z30 NEF改名
+BM02,浏览管理,文件夹新建、重命名、打开资源管理器,partial,研究04,file_ops tests；check-utilities.ps1 实机新建目录、改名复制件且配方跟随,文件夹重命名/系统打开未实测；带尼康旁文件的改名限曝光同步支持的 9 款机型
 BM03,浏览管理,完整多选、反选、排序、搜索,partial,研究03/04,check-menus.ps1 按星级、红标、JPEG 选择，多选后翻页清除旧选择，刷新保留递归多选；check-utilities.ps1 搜索与全选；编辑菜单组合选择有命中计数，取消不改选中对象，实测跨组和组内多值；可选连拍审片实现 EXIF 时间近邻临时分组和手选组整组轻调、逐张标记；check-culling.ps1 六张副本跨批固定、联动原尺寸、独立适窗/原尺寸、候选替换与取消固定；标签、文件类型、大小和评级排序单测,全部排序、真实 Ctrl/Shift 鼠标组控制、图像内容相似度及原厂实测
-BM04,浏览管理,复制、剪切、粘贴、删除/恢复、保护,partial,研究03,check-utilities.ps1 复制及安全改名；check-albums.ps1 独立保护拒绝重命名；选择保持原件,回收站、剪切、粘贴及系统撤销；保护原始文件
+BM04,浏览管理,复制、剪切、粘贴、删除/恢复、保护,partial,研究03,check-utilities.ps1 复制及安全改名；check-albums.ps1 独立保护拒绝重命名；单张及批量同分区和跨分区移动与目标重名拦截,回收站、剪切、粘贴及系统撤销；保护原始文件
 BM05,浏览管理,相册、序列组、关键照片、语音留言,partial,研究03/04,check-albums.ps1 实际跨目录虚拟相册、两张RAW重启恢复,原厂收藏夹、序列、叠片、语音记录仍缺
 AF01,元数据,标准 EXIF、机身镜头拍摄信息,partial,研究04/05,check-shooting-card.ps1 验证三套布局的 Z30 拍摄信息。check-camera-info.ps1 核对 12 份公开样片的有效尺寸、优化校准与可用画幅。check-metadata-export.ps1 实测八项白名单。源文件哈希不变,其他机型标准字段、原厂专用字段及更多元数据
 AF02,元数据,真实 AFInfo2 对焦、旋转裁切映射,partial,用户2048参考；研究05,check-editor-focus.ps1 和 check-editor-geometry.ps1 核对 Z30 旋转与几何映射。check-camera-info.ps1 实测 Z50II 的 0402 方形与宽屏裁切、Z 5 与 Z 30 的 0301、Z 6 与 Z 50 的 0300 及六份未识别到坐标的样片,各机型不同AFInfo2版本、AF阵列与原厂全部状态
@@ -32,7 +32,7 @@ ED12,编辑,矫正、旋转、无图像区域、透视,partial,研究05,check-ed
 ED13,编辑,镜头、相机、暗角、失真与色差,partial,研究05/06,check-editor-geometry.ps1 独立手动畸变、暗角和透视；真实焦点映射；CAMERA_FIT.md 逐张估算径向偏移与边角亮度,原厂自动镜头校准数据库、像差、镜头和机型参数
 ED14,编辑,负片转换,partial,研究05/计划,check-editor-local.ps1 独立负片：真实GUI设置和RGB16输出,原厂负片基色、相机配置、色彩校准未复现
 ED15,编辑,变更记录、历史、保存后可逆,partial,研究07,原始文件不动；check-editor-advanced.ps1；独立具名版本重启恢复，焦点映射与撤销重做；check-culling.ps1 逐张验证整组撤销和重做、保留后续评级；同参数冲突和外部变更单测,原厂历史浏览、版本互通与嵌入记录
-ED16,编辑,复制调整、单/多选与NKA预设,partial,研究05 BATCH-001,check-albums.ps1 实际多选粘贴+.75EV且保留保护状态；只粘贴+1.25EV保留旋转；check-gui-trial.ps1,独立七组选择性粘贴已实现；Nikon NKA 互通、原厂全部选择和预设仍待验
+ED16,编辑,复制调整、单/多选与NKA预设,partial,研究05 BATCH-001,check-albums.ps1 实际多选粘贴+.75EV且保留保护状态；只粘贴+1.25EV保留旋转；check-batch-grade.ps1 样片批量套用、保护跳过、整批撤销和重启；check-gui-trial.ps1,独立七组选择性粘贴已实现；Nikon NKA 互通、原厂全部选择和预设仍待验
 RA01,显影,嵌入预览而非伪 RAW、真实16位渲染,partial,研究05/08,check-z30.ps1; check-gui-trial.ps1,已验证部分 NEF 和 NRW 基础显影；更多规格及原厂对照未验
 RA02,显影,全部支持机型/全部NEF、NRW有效规格,blocked-evidence,官方1.11机型支持表；PLAN,本地 Z30 样片10张。CAMERAS.md 与 check-camera-samples.ps1 -Render 另测13份公开样片。10款机身12份显影重复一致；8 份本地样片已补充 CIEDE2000 感知色差基线与空间均匀验证（6/8 预留区误差再降 2.3%–7.3%）。Z8 无损压缩通过，高效率压缩涉及 intoPIX TicoRAW 专利授权边界（macOS Core Image 可显式解码，独立引擎明确报不支持）,缺各机型各规格真实未改样片、原厂参考输出及高效率压缩合规解码方案
 RA03,显影,HDR、HLG、PQ 与灵活色彩 FC,blocked-evidence,研究05/06；官方格式,HDR按钮禁用,缺真实样片、公开或授权算法；不伪造原厂
@@ -43,7 +43,7 @@ SV01,保存/互通,独立配方、冲突与原片保留,partial,研究07,recipe 
 SV02,保存/互通,NKSC_PARAM 初读取/部分参数,partial,研究07,check-sidecar-review.ps1 实测曝光与选片选择导入、取消和外部变化拦截。check-curve-sync.ps1 验证四通道节点导入及保留无关字段,更多机型和滤镜、混合 XMP、未知节点与版本差异待验
 SV03,保存/互通,首次两模式选择、原厂双向同步冲突,partial,PLAN；研究07；EXPOSURE_SYNC.md,windows/SELECTION_SYNC.csv。Windows 9 款机身 11 份 NEF 共 66 组桌面重放；Z30 另有 12 份选片对照及四通道曲线改点回传。macOS NX Studio 1.10.1 实机已确认 +0.75 EV、3 星与橙标回读且原片哈希不变；Z30 曲线首次启用和重置通过工坊实机回读，暂不写入停用且带节点的曲线,更多字段与机型、其他软件混合 XMP、嵌入保存、断电及并发保护仍待验证
 SV04,保存/互通,RAW内嵌/普通格式保存、Original备份,blocked-evidence,PLAN；官方76,原片不会写入,缺公开安全写入格式、真实副本两端往返
-SV05,保存/互通,另存为、文件移动时配方/附属文件跟随,partial,研究07/计划,check-menus.ps1 中文另存为及后续独立修改；单元测试验证独立配方、XMP、版本、冲突拒绝；check-utilities.ps1 复制改名；check-pair-rename.ps1 拆分并仅改 NEF 及记录后重启核验四份哈希,原厂全部记录迁移、多文件提交中断恢复、硬件文件系统故障与双向互通
+SV05,保存/互通,另存为、文件移动时配方/附属文件跟随,partial,研究07/计划,check-menus.ps1 中文另存为及后续独立修改；单元测试验证独立配方、XMP、版本、冲突拒绝；check-utilities.ps1 复制改名；check-pair-rename.ps1 拆分并仅改 NEF 及记录后重启核验四份哈希；check-camera-exposure.ps1 -Scope Both -Rename 对 11 张 NEF 双确认改名和重启回放；工坊 1.11 W 读出 11 份中文名副本的曝光、评级与标签；占用与末项冲突回滚单测；-Move 对 11 张 NEF 同分区移动与重启回放；1 J1 移动后实测工坊新保存 +0.52 EV 自动接收；check-batch-move.ps1 四张混合选择及重启回放；两个 NTFS 分区间 11 张 NEF 核心往返及单张与批量界面抽测,可移动介质、大批量中断恢复、原厂全部记录迁移、多文件提交中断恢复、硬件文件系统故障与双向互通
 EX01,导出,JPEG、TIFF16、尺寸、LZW、ICC与批量,partial,研究08,check-gui-trial.ps1 验证 RGB16 和 LZW。check-metadata-export.ps1 验证 JPEG 与 TIFF16 拍摄信息。check-export-profile.ps1 验证自选 RGB 配置转换与嵌入，40 组工坊对照见 CAMERA_FIT.md,工坊 RAW 像素不一致。完整元数据、更多 ICC 类型及显示色彩管理待验
 EX02,导出,TIFF8及JPEG质量、长短边、目的地,partial,研究08,check-preferences-export.ps1 验证 TIFF8 和长短边。check-xmp-delivery.ps1 验证 JPEG 与 TIFF 双位深内嵌 17 项 XMP。color 测试覆盖三种格式嵌入 RGB 配置再读入,完整原厂选项、HEIF 和其他标签待验
 EX03,导出,HEIF HLG/PQ、元数据移除/保留,blocked-evidence,研究08,无,合法编码器、HDR样片及检查器

@@ -1,7 +1,7 @@
-//! RGB16 Gaussian passes for Apple Silicon. Each worker owns an output
+//! RGB16 Gaussian passes. Each worker owns an output
 //! stripe and a small float tile instead of two full-frame float images.
 //! Use the same symmetric kernel, clamped edges, FMA order and intermediate
-//! rounding as image 0.25.10 on arm64.
+//! rounding as image 0.25.10 on each build target.
 use super::Rgb16;
 use rayon::prelude::*;
 
@@ -34,7 +34,19 @@ fn convolve(input: &[f32], step: usize, weights: &[f32], out: &mut [f32]) {
         let left = &input[i * step..][..n];
         let right = &input[(2 * r - i) * step..][..n];
         for ((y, &a), &b) in out.iter_mut().zip(left).zip(right) {
-            *y = (a + b).mul_add(k, *y);
+            // Match image's compile-time multiply_accumulate choice. Fusing
+            // on generic x86 changes samples near half-integer boundaries.
+            if cfg!(any(
+                all(
+                    any(target_arch = "x86", target_arch = "x86_64"),
+                    target_feature = "fma"
+                ),
+                all(target_arch = "aarch64", target_feature = "neon")
+            )) {
+                *y = (a + b).mul_add(k, *y);
+            } else {
+                *y += (a + b) * k;
+            }
         }
     }
 }

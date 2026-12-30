@@ -20,3 +20,10 @@ tiff = { version = "0.11", default-features = false, features = ["lzw"] }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 nefkon-apple = { path = "../apple" }
+
+[features]
+denoise-lab = []
+
+[[example]]
+name = "z30-denoise"
+required-features = ["denoise-lab"]
