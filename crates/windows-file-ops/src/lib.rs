@@ -154,3 +154,53 @@ pub fn retire_opened_file(file: &File) -> io::Result<()> {
     let deletion = unsafe { File::from_raw_handle(raw.cast()) };
     discard_created_file(&deletion)
 }
+
+/// Exact Windows file identity and change time from one metadata-only handle.
+/// Return an error when the filesystem cannot provide a trustworthy stamp;
+/// callers must then use content verification instead of timestamp caching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    pub bytes: u64,
+    pub volume: u32,
+    pub identity: u64,
+    pub change: i64,
+}
+pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
+    };
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(path)?;
+    let mut identity = BY_HANDLE_FILE_INFORMATION::default();
+    let mut basic = FILE_BASIC_INFO::default();
+    // SAFETY: both queries use the same live file handle and initialized writable structures.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut identity) } == 0
+        || unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle().cast(),
+                FileBasicInfo,
+                (&mut basic as *mut FILE_BASIC_INFO).cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let id = (u64::from(identity.nFileIndexHigh) << 32) | u64::from(identity.nFileIndexLow);
+    if id == 0 || basic.ChangeTime <= 0 {
+        return Err(io::Error::other(
+            "reliable file change identity unavailable",
+        ));
+    }
+    Ok(FileStamp {
+        bytes: (u64::from(identity.nFileSizeHigh) << 32) | u64::from(identity.nFileSizeLow),
+        volume: identity.dwVolumeSerialNumber,
+        identity: id,
+        change: basic.ChangeTime,
+    })
+}

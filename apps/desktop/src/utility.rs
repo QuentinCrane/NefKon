@@ -796,7 +796,7 @@ impl Utility {
             }
         }
         if let Some(mut form) = self.files.take() {
-            let escape = ctx.input_mut(|i|i.consume_key(egui::Modifiers::NONE,egui::Key::Escape));
+            let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
             let mut open = !escape;
             let mut cancel = escape;
             let mut go = false;
@@ -879,7 +879,9 @@ impl Utility {
                     go = ui.add_enabled(allowed && !self.busy() && !form.value.trim().is_empty(),egui::Button::new("确认文件操作")).clicked();
                 });
             });
-            if cancel {ctx.memory_mut(|m|m.surrender_focus(egui::Id::new("file-operation-value")));}
+            if cancel {
+                ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("file-operation-value")));
+            }
             if go && !cancel {
                 match form.job {
                     FileJob::Create(parent) => {
@@ -1187,15 +1189,43 @@ impl XmpEditor {
 
 #[test]
 fn save_as_escape_closes_even_with_path_editor_focused_without_writing() {
-    let ctx=egui::Context::default();
-    let temp=tempfile::tempdir().unwrap();let raw=temp.path().join("sample.NEF");
-    std::fs::write(&raw,b"raw fixture").unwrap();
-    let mut utility=Utility::default();utility.save_as(&raw,Edits::default());
-    let marked=std::collections::HashSet::new();let edits=HashMap::new();let registry=Registry::default();
-    let show=|ctx:&Context,utility:&mut Utility|{utility.show(ctx,None,Some(&raw),&[],&marked,&edits,Mode::Independent,&registry);};
-    let _=ctx.run(egui::RawInput::default(),|ctx|show(ctx,&mut utility));
+    let ctx = egui::Context::default();
+    let temp = tempfile::tempdir().unwrap();
+    let raw = temp.path().join("sample.NEF");
+    std::fs::write(&raw, b"raw fixture").unwrap();
+    let mut utility = Utility::default();
+    utility.save_as(&raw, Edits::default());
+    let marked = std::collections::HashSet::new();
+    let edits = HashMap::new();
+    let registry = Registry::default();
+    let show = |ctx: &Context, utility: &mut Utility| {
+        utility.show(
+            ctx,
+            None,
+            Some(&raw),
+            &[],
+            &marked,
+            &edits,
+            Mode::Independent,
+            &registry,
+        );
+    };
+    let _ = ctx.run(egui::RawInput::default(), |ctx| show(ctx, &mut utility));
     assert!(utility.files.as_ref().unwrap().focused);
-    let _=ctx.run(egui::RawInput{focused:true,events:vec![egui::Event::Key{key:egui::Key::Escape,physical_key:None,pressed:true,repeat:false,modifiers:egui::Modifiers::NONE}],..Default::default()},|ctx|show(ctx,&mut utility));
+    let _ = ctx.run(
+        egui::RawInput {
+            focused: true,
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ctx| show(ctx, &mut utility),
+    );
     assert!(utility.files.is_none());
-    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(),1);
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
 }

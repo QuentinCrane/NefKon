@@ -233,13 +233,12 @@ with open(dst,'xb') as f: np.ascontiguousarray(rgb,dtype='<f4').tofile(f)
         {
             eprintln!("{line}");
             if let Some(root) = runtime_config_path().and_then(|x| x.parent().map(|p| p.to_owned()))
+                && root.is_dir()
             {
-                if root.is_dir() {
-                    let _ = std::fs::write(
-                        root.join("last-provider.json"),
-                        line.trim_start_matches("NEFKON_AI_BACKEND "),
-                    );
-                }
+                let _ = std::fs::write(
+                    root.join("last-provider.json"),
+                    line.trim_start_matches("NEFKON_AI_BACKEND "),
+                );
             }
         }
         let expected = w
@@ -266,11 +265,11 @@ with open(dst,'xb') as f: np.ascontiguousarray(rgb,dtype='<f4').tofile(f)
         let RawImageData::Integer(src) = &mut raw.data else {
             return Err("not integer RAW".into());
         };
-        for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+        for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
             let y = crop.p.y + i / w;
             let x = crop.p.x + i % w;
             let k = (y % 2) * 2 + x % 2;
-            let v = f32::from_le_bytes(chunk.try_into().unwrap());
+            let v = f32::from_le_bytes(*chunk);
             if !v.is_finite() {
                 return Err("non-finite Nonlocal output".into());
             }
@@ -385,7 +384,7 @@ fn read_worker_output(
         }
         bytes.extend_from_slice(&chunk[..n]);
     }
-    if bytes.len() != expected || expected % 4 != 0 {
+    if bytes.len() != expected || !expected.is_multiple_of(4) {
         return Err("invalid AI worker output length".into());
     }
     // All worker contracts are little-endian float32. Validate the source
@@ -393,8 +392,10 @@ fn read_worker_output(
     for group in bytes.chunks(256 * 1024) {
         check_cancel(control)?;
         if group
-            .chunks_exact(4)
-            .any(|sample| !f32::from_le_bytes(sample.try_into().unwrap()).is_finite())
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|sample| !f32::from_le_bytes(*sample).is_finite())
         {
             return Err("non-finite AI worker output".into());
         }

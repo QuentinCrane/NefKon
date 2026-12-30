@@ -11,7 +11,7 @@ $root=(New-Item -Type Directory (Join-Path $stage 'NefKon-source')).FullName
 Push-Location $repo
 try{
     $files=@(git ls-files -- crates apps/desktop assets/icons Cargo.toml Cargo.lock)
-    $files+=@('packaging/windows/VERSION','packaging/windows/nefkon.ico','packaging/windows/setup-editions.nsi','scripts/z30_denoise.py','scripts/ai_ort_backend.py','scripts/windows/package-sdk-editions.ps1','scripts/windows/build-edition-binaries.ps1','scripts/windows/export-release-source.ps1','scripts/windows/Build-Local-Provider.ps1','scripts/windows/check-sdk-editions.ps1','scripts/windows/check-provider-ui.ps1','scripts/windows/check-native-phase-ui.ps1','scripts/windows/check-native-compact.ps1','scripts/windows/check-native-ai-cancel.ps1','scripts/windows/check-native-detail.py','scripts/windows/reference-ui-helpers.ps1','scripts/windows/trial-window.ps1','scripts/common/collect-notices.ps1','docs/CONNECT_LOCAL_PROVIDER.md')
+    $files+=@('packaging/windows/VERSION','packaging/windows/nefkon.ico','packaging/windows/setup-editions.nsi','scripts/z30_denoise.py','scripts/ai_ort_backend.py','scripts/check_ai_helpers.py','.gitattributes','scripts/windows/package-sdk-editions.ps1','scripts/windows/build-edition-binaries.ps1','scripts/windows/export-release-source.ps1','scripts/windows/Build-Local-Provider.ps1','scripts/windows/check-sdk-editions.ps1','scripts/windows/check-provider-ui.ps1','scripts/windows/check-native-phase-ui.ps1','scripts/windows/check-native-compact.ps1','scripts/windows/check-native-ai-cancel.ps1','scripts/windows/check-native-detail.py','scripts/windows/reference-ui-helpers.ps1','scripts/windows/trial-window.ps1','scripts/common/collect-notices.ps1','docs/CONNECT_LOCAL_PROVIDER.md')
     $files=@($files|Sort-Object -Unique)
     foreach($name in $files){
         if($name -match '(^research/|^artifacts/|(^|/)target/|\.NEF$|\.NRW$|\.onnx$|\.pth$|\.dll$|\.lib$|\.exe$|\.nlf$|prm\.bin$)'){throw "Forbidden source candidate path $name"}
@@ -25,6 +25,17 @@ try{
     if($LASTEXITCODE){throw 'Source archive failed'}
     Expand-Archive -LiteralPath $committed -DestinationPath $root
     foreach($name in $files){if(!(Test-Path -LiteralPath (Join-Path $root $name) -PathType Leaf)){throw "Missing committed input $name"}}
+    $provenancePath=Join-Path $build 'build-provenance.json'
+    if(!(Test-Path -LiteralPath $provenancePath)){throw 'Run build-edition-binaries.ps1 first to capture exact build provenance'}
+    $provenance=Get-Content -LiteralPath $provenancePath -Raw|ConvertFrom-Json
+    $sourceRev=(git rev-parse HEAD).Trim()
+    if($provenance.schema-ne1 -or $provenance.revision-ne$sourceRev -or $provenance.app_sha256-ne(Get-FileHash "$build\nefkon.exe").Hash -or $provenance.lab_sha256-ne(Get-FileHash "$build\nefkon-lab.exe").Hash){throw 'Binaries and committed source revision do not match build provenance'}
+    foreach($record in $provenance.inputs){
+        if($record.name-match '(^research/|^artifacts/|(^|/)target/|\.NEF$|\.NRW$|\.onnx$|\.pth$|\.dll$|\.lib$|\.exe$|\.nlf$|prm\.bin$)'){throw 'Invalid provenance input'}
+        $file=Join-Path $root $record.name
+        if(!(Test-Path -LiteralPath $file -PathType Leaf) -or (Get-Item -LiteralPath $file).Length-ne$record.bytes -or (Get-FileHash -LiteralPath $file).Hash-ne$record.sha256){throw "Source kit does not exactly match actual build input $($record.name)"}
+    }
+    Copy-Item -LiteralPath $provenancePath -Destination (Join-Path $root 'BUILD-PROVENANCE.json')
     $meta=cargo metadata --offline --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc
     if($LASTEXITCODE){throw 'Cannot produce dependency license metadata'}
     $m=$meta|ConvertFrom-Json
@@ -55,13 +66,11 @@ try{
     $third=(New-Item -Type Directory (Join-Path $root 'third-party')).FullName
     Copy-Item -LiteralPath $cratePath -Destination $third
     Copy-Item -LiteralPath (Join-Path (Split-Path $dep.manifest_path -Parent) 'LICENSE') -Destination (Join-Path $third 'rawler-LICENSE.txt')
-    $sourceRev=(git rev-parse HEAD).Trim()
-    $dirty=@(git status --porcelain -- crates apps/desktop scripts/z30_denoise.py scripts/ai_ort_backend.py packaging/windows/VERSION)
     @"
 NefKon Windows corresponding build-source candidate.
 Git base: $sourceRev
-Captured current build input bytes; uncommitted build-input changes, if any:
-$($dirty -join [Environment]::NewLine)
+Every actual build input byte hash matches this committed archive.
+Binary hashes and all input hashes are recorded in BUILD-PROVENANCE.json.
 Exact cached rawler LGPL source archive SHA-256: $hash
 App SHA-256: $((Get-FileHash "$build\nefkon.exe").Hash)
 Lab SHA-256: $((Get-FileHash "$build\nefkon-lab.exe").Hash)

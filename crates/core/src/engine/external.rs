@@ -1,7 +1,11 @@
 //! Vendor-neutral, explicitly configured local RGB16 process provider.
 //! No SDK dependencies, bindings, bundled runtime, path scanning, or shell.
 use super::{Independent, Prepared, Provider, Quality, Source};
+mod preview_cache;
+mod runtime_guard;
 use crate::{Result, Rgb16, catalog::Edits, decode};
+use preview_cache::{Cache, Key};
+use runtime_guard::Guard;
 use std::{
     fs::{self, File},
     io::{BufReader, Read},
@@ -13,6 +17,8 @@ use std::{
 
 pub(super) struct ExternalWorker {
     executable: PathBuf,
+    guard: Arc<Guard>,
+    cache: Arc<Mutex<Cache>>,
 }
 impl ExternalWorker {
     pub(super) fn explicit(path: PathBuf) -> Result<Self> {
@@ -23,7 +29,19 @@ impl ExternalWorker {
         if !executable.is_file() {
             return Err("external renderer is not a regular file".into());
         }
-        Ok(Self { executable })
+        Ok(Self {
+            guard: Arc::new(Guard::new(executable.clone(), None)),
+            cache: Arc::new(Mutex::new(Cache::default())),
+            executable,
+        })
+    }
+    pub(super) fn registered(provider: crate::local_provider::LocalProvider) -> Result<Self> {
+        let mut worker = Self::explicit(provider.adapter.clone())?;
+        if worker.executable != provider.adapter {
+            return Err("registered adapter path changed".into());
+        }
+        worker.guard = Arc::new(Guard::new(worker.executable.clone(), Some(provider)));
+        Ok(worker)
     }
 }
 fn split_edits(e: &Edits) -> Result<(Edits, Edits)> {
@@ -115,35 +133,73 @@ impl Provider for ExternalWorker {
             && (ext.eq_ignore_ascii_case("nef") || ext.eq_ignore_ascii_case("nrw"))
             && split_edits(edits).is_ok()
     }
-    fn capabilities(&self, source: &Path, selected: crate::native_capabilities::Selection, cancelled: &dyn Fn()->bool) -> Result<crate::native_capabilities::Capabilities> {
-        if cancelled() { return Err("capability request cancelled".into()); }
-        let scratch = tempfile::Builder::new().prefix("nefkon-native-cap-").tempdir()?;
-        let raw=scratch.path().join(source.file_name().ok_or("missing RAW filename")?);
-        let before=decode::file_digest(source)?;
-        fs::copy(source,&raw)?;
-        if decode::file_digest(&raw)?!=before||decode::file_digest(source)?!=before{return Err("RAW changed while copying".into());}
-        let options=scratch.path().join("options.txt");fs::write(&options,selected.request()?)?;
-        let output=scratch.path().join("capabilities.toml");
-        let mut cmd=Command::new(&self.executable);
-        cmd.arg("--nefkon-probe-v1").arg(&raw).arg(&output).arg(&options).current_dir(scratch.path())
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        if cancelled() { return Err("capability request cancelled".into()); }
-        let (job,mut child)=nefkon_windows_worker_job::Job::spawn(&mut cmd)?;
-        let started=Instant::now();
+    fn capabilities(
+        &self,
+        source: &Path,
+        selected: crate::native_capabilities::Selection,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<crate::native_capabilities::Capabilities> {
+        if cancelled() {
+            return Err("capability request cancelled".into());
+        }
+        let runtime = self.guard.identity()?;
+        let scratch = tempfile::Builder::new()
+            .prefix("nefkon-native-cap-")
+            .tempdir()?;
+        let raw = scratch
+            .path()
+            .join(source.file_name().ok_or("missing RAW filename")?);
+        let before = decode::file_digest(source)?;
+        fs::copy(source, &raw)?;
+        if decode::file_digest(&raw)? != before || decode::file_digest(source)? != before {
+            return Err("RAW changed while copying".into());
+        }
+        let options = scratch.path().join("options.txt");
+        fs::write(&options, selected.request()?)?;
+        let output = scratch.path().join("capabilities.toml");
+        let mut cmd = Command::new(&self.executable);
+        cmd.arg("--nefkon-probe-v1")
+            .arg(&raw)
+            .arg(&output)
+            .arg(&options)
+            .current_dir(scratch.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if cancelled() {
+            return Err("capability request cancelled".into());
+        }
+        let (job, mut child) = nefkon_windows_worker_job::Job::spawn(&mut cmd)?;
+        let started = Instant::now();
         loop {
-            if let Some(status)=child.try_wait()?{
-                if !status.success(){return Err("provider capability readback unavailable".into());}
+            if let Some(status) = child.try_wait()? {
+                if !status.success() {
+                    return Err("provider capability readback unavailable".into());
+                }
                 break;
             }
-            if cancelled()||started.elapsed()>Duration::from_secs(12){
-                drop(job);let _=child.wait();return Err("capability request superseded or timed out".into());
+            if cancelled() || started.elapsed() > Duration::from_secs(12) {
+                drop(job);
+                let _ = child.wait();
+                return Err("capability request superseded or timed out".into());
             }
             std::thread::sleep(Duration::from_millis(20));
         }
         drop(job);
-        if cancelled()||decode::file_digest(source)?!=before||decode::file_digest(&raw)?!=before{return Err("capability source changed or superseded".into());}
-        if !fs::symlink_metadata(&output)?.is_file(){return Err("invalid capability output".into());}
-        let mut text=String::new();File::open(&output)?.take(16385).read_to_string(&mut text)?;
+        if cancelled()
+            || decode::file_digest(source)? != before
+            || decode::file_digest(&raw)? != before
+        {
+            return Err("capability source changed or superseded".into());
+        }
+        if self.guard.identity()? != runtime {
+            return Err("registered runtime changed during capability probe".into());
+        }
+        if !fs::symlink_metadata(&output)?.is_file() {
+            return Err("invalid capability output".into());
+        }
+        let mut text = String::new();
+        File::open(&output)?.take(16385).read_to_string(&mut text)?;
         crate::native_capabilities::Capabilities::parse(&text)
     }
     fn prepare(&self, path: &Path, quality: Quality) -> Result<Box<dyn Prepared>> {
@@ -152,6 +208,8 @@ impl Provider for ExternalWorker {
             path,
             quality,
             false,
+            self.guard.clone(),
+            self.cache.clone(),
         )))
     }
     fn prepare_automatic(&self, path: &Path, quality: Quality) -> Result<Box<dyn Prepared>> {
@@ -160,14 +218,10 @@ impl Provider for ExternalWorker {
             path,
             quality,
             true,
+            self.guard.clone(),
+            self.cache.clone(),
         )))
     }
-}
-struct CachedBase {
-    source_hash: String,
-    worker_hash: String,
-    edits: Edits,
-    raster: Arc<Rgb16>,
 }
 struct ExternalPrepared {
     executable: PathBuf,
@@ -176,10 +230,18 @@ struct ExternalPrepared {
     automatic: bool,
     actual: Mutex<Option<Source>>,
     dimensions: Mutex<Option<[u32; 2]>>,
-    base_cache: Mutex<Option<CachedBase>>,
+    guard: Arc<Guard>,
+    base_cache: Arc<Mutex<Cache>>,
 }
 impl ExternalPrepared {
-    fn new(executable: PathBuf, source: &Path, quality: Quality, automatic: bool) -> Self {
+    fn new(
+        executable: PathBuf,
+        source: &Path,
+        quality: Quality,
+        automatic: bool,
+        guard: Arc<Guard>,
+        base_cache: Arc<Mutex<Cache>>,
+    ) -> Self {
         Self {
             executable,
             source: source.to_owned(),
@@ -187,10 +249,17 @@ impl ExternalPrepared {
             automatic,
             actual: Mutex::new(None),
             dimensions: Mutex::new(None),
-            base_cache: Mutex::new(None),
+            guard,
+            base_cache,
         }
     }
-    fn execute(&self, e: &Edits, profile: &[u8], before: &str, cancelled: &dyn Fn() -> bool) -> Result<Rgb16> {
+    fn execute(
+        &self,
+        e: &Edits,
+        profile: &[u8],
+        before: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Rgb16> {
         if !supports_edits(e) {
             return Err("worker does not support this effective edit".into());
         }
@@ -200,7 +269,9 @@ impl ExternalPrepared {
         let path = scratch
             .path()
             .join(self.source.file_name().ok_or("missing RAW name")?);
-        if cancelled() { return Err("render cancelled".into()); }
+        if cancelled() {
+            return Err("render cancelled".into());
+        }
         fs::copy(&self.source, &path)?;
         if decode::file_digest(&path)? != before || decode::file_digest(&self.source)? != before {
             return Err("RAW changed while making external worker copy".into());
@@ -247,12 +318,19 @@ impl ExternalPrepared {
             if cancelled() || started.elapsed() > Duration::from_secs(120) {
                 drop(job);
                 let _ = child.wait();
-                return Err(if cancelled() {"render cancelled"} else {"external worker timed out"}.into());
+                return Err(if cancelled() {
+                    "render cancelled"
+                } else {
+                    "external worker timed out"
+                }
+                .into());
             }
             std::thread::sleep(Duration::from_millis(20));
         }
         drop(job);
-        if cancelled() { return Err("render cancelled".into()); }
+        if cancelled() {
+            return Err("render cancelled".into());
+        }
         let result = read_frame(&output, profile, edge)?;
         if decode::file_digest(&path)? != before || decode::file_digest(&self.source)? != before {
             return Err("RAW changed during external rendering".into());
@@ -289,44 +367,88 @@ impl Prepared for ExternalPrepared {
 }
 
 impl ExternalPrepared {
-    fn render_profile(&self, e: &Edits, target: Option<&crate::color::Target>, cancelled: &dyn Fn() -> bool) -> Result<Rgb16> {
+    fn render_profile(
+        &self,
+        e: &Edits,
+        target: Option<&crate::color::Target>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Rgb16> {
         let (base, post) = split_edits(e)?;
         let hybrid = post != Edits::default();
         if hybrid && !self.automatic {
             return Err("strict external mode does not permit independent post-processing".into());
         }
         let srgb = moxcms::ColorProfile::new_srgb().encode()?;
-        let profile = if !hybrid { target.map_or(srgb.as_slice(), |t| t.icc()) } else { &srgb };
+        let profile = if !hybrid {
+            target.map_or(srgb.as_slice(), |t| t.icc())
+        } else {
+            &srgb
+        };
         *self.actual.lock().map_err(|_| "external result lock")? = None;
         *self.dimensions.lock().map_err(|_| "external result lock")? = None;
         let source_hash = decode::file_digest(&self.source)?;
-        if cancelled() { return Err("render cancelled".into()); }
+        if cancelled() {
+            return Err("render cancelled".into());
+        }
         let result = (|| {
-            let mut image = if matches!(self.quality, Quality::Preview(_)) {
-                let worker_hash = decode::file_digest(&self.executable)?;
-                let mut cache = self.base_cache.lock().map_err(|_| "external cache lock")?;
-                if let Some(cached) = cache.as_ref().filter(|c| c.edits == base && c.source_hash == source_hash && c.worker_hash == worker_hash) {
-                    (*cached.raster).clone()
+            let runtime = self.guard.identity()?;
+            let mut pending = None;
+            let mut image = if let Quality::Preview(edge) = self.quality {
+                let key = Key {
+                    source: self.source.clone(),
+                    source_hash: source_hash.clone(),
+                    provider: runtime.fingerprint.clone(),
+                    edge,
+                    edits: base,
+                };
+                // Never hold the shared LRU lock while the SDK worker runs.
+                let hit = self
+                    .base_cache
+                    .lock()
+                    .map_err(|_| "external cache lock")?
+                    .get(&key);
+                if let Some(raster) = hit {
+                    (*raster).clone()
                 } else {
-                    *cache = None;
                     let image = self.execute(&base, profile, &source_hash, cancelled)?;
-                    // Single preview entry, bounded to 48 MiB. Full output is never cached.
-                    if image.as_raw().len()*2 <= 48*1024*1024 {
-                        *cache = Some(CachedBase { source_hash: source_hash.clone(), worker_hash, edits: base, raster: Arc::new(image.clone()) });
-                    }
+                    pending = Some((key, Arc::new(image.clone())));
                     image
                 }
             } else {
                 self.execute(&base, profile, &source_hash, cancelled)?
             };
-            if cancelled() { return Err("render cancelled".into()); }
-            if hybrid {
-                image = crate::render::adjust_rgb(image::DynamicImage::ImageRgb16(image), &post)?.into_rgb16();
-                if let Some(target) = target { target.convert(&mut image)?; }
-                *self.actual.lock().map_err(|_| "external result lock")? = Some(Source { provider: "local RGB16 + Rust raster", fallback: None });
+            if cancelled() {
+                return Err("render cancelled".into());
             }
-            if cancelled() { return Err("render cancelled".into()); }
-            if decode::file_digest(&self.source)? != source_hash { return Err("RAW changed during rendering".into()); }
+            if hybrid {
+                image = crate::render::adjust_rgb(image::DynamicImage::ImageRgb16(image), &post)?
+                    .into_rgb16();
+                if let Some(target) = target {
+                    target.convert(&mut image)?;
+                }
+                *self.actual.lock().map_err(|_| "external result lock")? = Some(Source {
+                    provider: "local RGB16 + Rust raster",
+                    fallback: None,
+                });
+            }
+            if cancelled() {
+                return Err("render cancelled".into());
+            }
+            if decode::file_digest(&self.source)? != source_hash {
+                return Err("RAW changed during rendering".into());
+            }
+            if self.guard.identity()? != runtime {
+                return Err("registered runtime changed during rendering".into());
+            }
+            if cancelled() {
+                return Err("render cancelled".into());
+            }
+            if let Some((key, raster)) = pending {
+                self.base_cache
+                    .lock()
+                    .map_err(|_| "external cache lock")?
+                    .put(key, raster);
+            }
             Ok(image)
         })();
         match result {
@@ -401,8 +523,10 @@ fn read_frame(path: &Path, profile: &[u8], edge: u32) -> Result<Rgb16> {
         input.read_exact(&mut block[..len * 2])?;
         pixels.extend(
             block[..len * 2]
-                .chunks_exact(2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair)),
         );
         remaining -= len;
     }
@@ -441,8 +565,16 @@ mod tests {
     }
     #[test]
     fn automatic_split_preserves_native_stage_and_never_applies_it_twice() {
-        let edit = Edits { ev: 0.75, native_picture: 3, native_pc_contrast: Some(-1.),
-            contrast: 0.2, turns: 1, crop: [0.1, 0., 0., 0.], rating: 5, ..Default::default() };
+        let edit = Edits {
+            ev: 0.75,
+            native_picture: 3,
+            native_pc_contrast: Some(-1.),
+            contrast: 0.2,
+            turns: 1,
+            crop: [0.1, 0., 0., 0.],
+            rating: 5,
+            ..Default::default()
+        };
         let (base, post) = split_edits(&edit).unwrap();
         assert_eq!(base.ev, 0.75);
         assert_eq!(base.native_pc_contrast, Some(-1.));
@@ -455,9 +587,28 @@ mod tests {
         assert_eq!(post.rating, 0);
         assert!(supports_edits(&base));
         assert!(!supports_edits(&edit));
-        assert!(split_edits(&Edits { ai_denoise: 50, ..Default::default() }).is_err());
-        assert!(split_edits(&Edits { raw_denoise: 30, ..Default::default() }).is_err());
-        assert_eq!(split_edits(&Edits { bypass: true, ..edit }).unwrap(), (Edits::default(), Edits::default()));
+        assert!(
+            split_edits(&Edits {
+                ai_denoise: 50,
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            split_edits(&Edits {
+                raw_denoise: 30,
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert_eq!(
+            split_edits(&Edits {
+                bypass: true,
+                ..edit
+            })
+            .unwrap(),
+            (Edits::default(), Edits::default())
+        );
     }
     #[test]
     fn rejects_wrong_icc_truncation_and_oversized_worker_output() {

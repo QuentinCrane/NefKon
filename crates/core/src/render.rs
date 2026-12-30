@@ -1,3 +1,5 @@
+/// Display-only preview dimensions, RGB codes and channel histogram.
+pub type DisplayPreview = (u32, u32, Vec<[u8; 3]>, [[u32; 256]; 3]);
 use crate::{Result, Rgb16, catalog::Edits};
 mod apple_detail;
 pub mod awb;
@@ -533,9 +535,7 @@ fn extra_tone_prepared(rgb: [u16; 3], e: &Edits, constants: ToneConstants) -> [u
     let k = if constants.look.monochrome {
         0.
     } else {
-        1. + e.saturation
-            + e.color_boost * (1. - spread) * 0.5
-            + constants.look.saturation
+        1. + e.saturation + e.color_boost * (1. - spread) * 0.5 + constants.look.saturation
     };
     let mut out = [r, g, b].map(|x| (l + k * (x - l)).clamp(0., 1.));
     if e.hue != 0. {
@@ -1133,11 +1133,7 @@ impl LinearRgb {
     /// full-range 8-bit quantization exactly. Return None for non-linear edits,
     /// resampling, invalid input or an allocation failure so callers use the
     /// standard 16-bit render path. Export remains on the RGB16 path.
-    pub fn display_rgb8(
-        &self,
-        e: &Edits,
-        max_edge: u32,
-    ) -> Option<(u32, u32, Vec<[u8; 3]>, [[u32; 256]; 3])> {
+    pub fn display_rgb8(&self, e: &Edits, max_edge: u32) -> Option<DisplayPreview> {
         use image::metadata::Orientation as O;
         use rayon::prelude::*;
         e.validate().ok()?;
@@ -2525,10 +2521,10 @@ mod windows_core_audit_regressions {
     fn bounded_clone_snapshot_preserves_overlapping_operations() {
         let mut edit = Edits::default();
         for size in [0.035, 0.5] {
-            for i in 0..8 {
+            for (i, patch) in edit.patches.iter_mut().enumerate() {
                 let x = (i % 3) as f32 * 0.5;
                 let y = (i / 3) as f32 * 0.5;
-                edit.patches[i] = crate::catalog::ClonePatch {
+                *patch = crate::catalog::ClonePatch {
                     active: true,
                     source: [x, y],
                     target: [1. - x, 1. - y],
@@ -2883,20 +2879,50 @@ fn invalid_hidden_raster_edits_fail_instead_of_using_identity_shortcut() {
 #[test]
 fn independent_look_outputs_are_distinct_and_monochrome_neutral() {
     use std::collections::HashSet;
-    let inputs = [[14000, 40000, 50000], [38000, 22000, 19000], [1200, 8000, 2300], [60000, 55000, 40000]];
+    let inputs = [
+        [14000, 40000, 50000],
+        [38000, 22000, 19000],
+        [1200, 8000, 2300],
+        [60000, 55000, 40000],
+    ];
     let mut signatures = HashSet::new();
     for look in crate::looks::LOOKS {
-        let edit = Edits { style: look.id, ..Default::default() };
+        let edit = Edits {
+            style: look.id,
+            ..Default::default()
+        };
         edit.validate().unwrap();
         let values: Vec<_> = inputs.iter().map(|&rgb| extra_tone(rgb, &edit)).collect();
-        assert!(signatures.insert(values.clone()), "duplicate look {}", look.name_en);
+        assert!(
+            signatures.insert(values.clone()),
+            "duplicate look {}",
+            look.name_en
+        );
         for value in values {
-            if look.monochrome { assert_eq!(value[0], value[1]); assert_eq!(value[1], value[2]); }
+            if look.monochrome {
+                assert_eq!(value[0], value[1]);
+                assert_eq!(value[1], value[2]);
+            }
         }
         let grey = extra_tone([35000; 3], &edit);
         assert_eq!(grey, [grey[0]; 3]);
         assert_eq!(edit.effective().style, look.id);
-        assert_eq!(Edits { disabled_groups: 1, ..edit }.effective().style, 0);
+        assert_eq!(
+            Edits {
+                disabled_groups: 1,
+                ..edit
+            }
+            .effective()
+            .style,
+            0
+        );
     }
-    assert!(Edits { style: crate::looks::MAX_STYLE + 1, ..Default::default() }.validate().is_err());
+    assert!(
+        Edits {
+            style: crate::looks::MAX_STYLE + 1,
+            ..Default::default()
+        }
+        .validate()
+        .is_err()
+    );
 }

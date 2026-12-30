@@ -183,7 +183,7 @@ fn schedule(ctx: &Context, sample: Sample) {
     // request another frame. Maximum frame rate 60-ish, never busy-loop.
     if sample.remaining > 0. {
         ctx.request_repaint_after(Duration::from_secs_f64(
-            sample.remaining.min(1. / 60.).max(0.001),
+            sample.remaining.clamp(0.001, 1. / 60.),
         ));
     }
 }
@@ -392,7 +392,7 @@ pub(super) fn viewer_rect(
         (result, remaining)
     });
     if remaining > 0. {
-        ctx.request_repaint_after(Duration::from_secs_f64(remaining.min(1. / 60.).max(0.001)));
+        ctx.request_repaint_after(Duration::from_secs_f64(remaining.clamp(0.001, 1. / 60.)));
     }
     result
 }
@@ -410,6 +410,10 @@ fn slide_body_rect(visible: egui::Rect, width: f32, right: bool) -> egui::Rect {
         egui::vec2(width, visible.height()),
     )
 }
+#[allow(
+    clippy::too_many_arguments,
+    reason = "panel geometry and one closure form one cohesive interaction contract"
+)]
 pub(super) fn slide_side<R>(
     ctx: &Context,
     key: Id,
@@ -479,6 +483,10 @@ pub(super) fn slide_side<R>(
 }
 /// Command bar collapses by translating its normal-height contents above the
 /// clipping edge, not by replacing them with a blank block.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "panel geometry and one closure form one cohesive interaction contract"
+)]
 fn slide_horizontal<R>(
     ctx: &Context,
     key: Id,

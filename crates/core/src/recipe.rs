@@ -493,7 +493,11 @@ fn independent_looks_and_dynamic_levels_round_trip_without_original_changes() {
     fs::write(&photo, b"unchanged original").unwrap();
     for look in crate::looks::LOOKS {
         for (_, value) in crate::looks::DYNAMIC_LEVELS {
-            let edit = Edits { style: look.id, dynamic_tone: value, ..Default::default() };
+            let edit = Edits {
+                style: look.id,
+                dynamic_tone: value,
+                ..Default::default()
+            };
             let (snapshot, _) = load(&photo).unwrap();
             save(&photo, &snapshot, edit).unwrap();
             assert_eq!(load(&photo).unwrap().1, Some(edit));
@@ -505,19 +509,42 @@ fn independent_looks_and_dynamic_levels_round_trip_without_original_changes() {
 #[cfg(test)]
 #[test]
 fn native_raw_controls_persist_without_changing_legacy_recipe_or_original() {
-    let dir=tempfile::tempdir().unwrap();
-    let photo=dir.path().join("sample.nef");
-    fs::write(&photo,b"original").unwrap();
-    let (snapshot,_) = load(&photo).unwrap();
-    let e=Edits { native_wb:3,native_kelvin:6400,native_picture:3,native_adl:4,ev:1.,..Default::default() };
-    save(&photo,&snapshot,e).unwrap();
-    assert_eq!(load(&photo).unwrap().1,Some(e));
-    assert_eq!(e.style,0);
-    assert_eq!(e.independent_effective().style,2);
-    assert_eq!(Edits{disabled_groups:3,..e}.effective().native_wb,0);
-    assert_eq!(Edits{disabled_groups:3,..e}.effective().native_picture,0);
-    assert_eq!(Edits{bypass:true,..e}.effective().native_adl,0);
-    let old=decode(b"version = 2\n[edits]\nev = 0.5\n").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let photo = dir.path().join("sample.nef");
+    fs::write(&photo, b"original").unwrap();
+    let (snapshot, _) = load(&photo).unwrap();
+    let e = Edits {
+        native_wb: 3,
+        native_kelvin: 6400,
+        native_picture: 3,
+        native_adl: 4,
+        ev: 1.,
+        ..Default::default()
+    };
+    save(&photo, &snapshot, e).unwrap();
+    assert_eq!(load(&photo).unwrap().1, Some(e));
+    assert_eq!(e.style, 0);
+    assert_eq!(e.independent_effective().style, 2);
+    assert_eq!(
+        Edits {
+            disabled_groups: 3,
+            ..e
+        }
+        .effective()
+        .native_wb,
+        0
+    );
+    assert_eq!(
+        Edits {
+            disabled_groups: 3,
+            ..e
+        }
+        .effective()
+        .native_picture,
+        0
+    );
+    assert_eq!(Edits { bypass: true, ..e }.effective().native_adl, 0);
+    let old = decode(b"version = 2\n[edits]\nev = 0.5\n").unwrap();
     assert!(!crate::native_raw::active(&old));
-    assert_eq!(fs::read(&photo).unwrap(),b"original");
+    assert_eq!(fs::read(&photo).unwrap(), b"original");
 }

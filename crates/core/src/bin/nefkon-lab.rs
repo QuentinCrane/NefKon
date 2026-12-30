@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use nefkon_core::Rgb16;
 use nefkon_core::{
     Result,
     catalog::Edits,
@@ -373,7 +375,7 @@ fn main() -> Result<()> {
         (Some("provider-capability-test"),4)=>{
             use nefkon_core::{local_provider as lp,native_capabilities::Selection};
             let lp::State::Ready(p)=lp::load(None,Some(Path::new(&args[1])))else{return Err("provider is not valid".into());};
-            let engines=Registry::with_external_path(&p.adapter)?;
+            let engines=Registry::with_local_provider(p)?;
             let raw=Path::new(&args[2]);
             let output=Path::new(&args[3]);
             let base=Edits::default();
@@ -406,7 +408,7 @@ fn main() -> Result<()> {
             use nefkon_core::local_provider as lp;
             use std::time::{Instant,Duration};
             let lp::State::Ready(p)=lp::load(None,Some(Path::new(&args[1])))else{return Err("provider is not valid".into());};
-            let engines=Registry::with_external_path(&p.adapter)?;
+            let engines=Registry::with_local_provider(p)?;
             let raw=Path::new(&args[2]);
             let target=nefkon_core::color::Target::open(Path::new(&args[3]))?;
             let output=Path::new(&args[4]);
@@ -450,10 +452,84 @@ fn main() -> Result<()> {
             println!("HYBRID_TEST_PASS");
         }
         #[cfg(windows)]
+        (Some("provider-cache-test"),4)=>{
+            use nefkon_core::local_provider as lp;
+            let lp::State::Ready(p)=lp::load(None,Some(Path::new(&args[1])))else{return Err("provider not valid".into());};
+            let engines=Registry::with_local_provider(p)?;
+            let (a,b)=(Path::new(&args[2]),Path::new(&args[3]));
+            let base=Edits::default();let q=Quality::Preview(1600);
+            let run=|raw:&Path,edit:&Edits,desc:&str|->Result<Rgb16>{
+                let t=Instant::now();
+                let prepared=engines.select(Mode::Auto,raw,edit)?.prepare(raw,q)?;
+                let image=prepared.render(edit)?;
+                assert!(prepared.actual_source().is_none_or(|s|s.provider!="rust"));
+                println!("{desc}={:.3}",t.elapsed().as_secs_f64()*1000.);
+                Ok(image)
+            };
+            let one=run(a,&base,"cold-a-ms")?;
+            let two=run(b,&base,"cold-b-ms")?;
+            assert_ne!(one,two);
+            assert_eq!(run(a,&base,"return-a-ms")?,one);
+            let post=Edits{contrast:0.2,..base};
+            let expected=render::adjust_rgb(image::DynamicImage::ImageRgb16(one.clone()),&post)?.into_rgb16();
+            assert_eq!(run(a,&post,"return-a-post-ms")?,expected);
+            let changed=Edits{ev:0.8,..base};
+            assert_ne!(run(a,&changed,"changed-a-ms")?,one);
+            assert_eq!(run(a,&base,"undo-a-ms")?,one);
+            assert_eq!(run(b,&base,"return-b-ms")?,two);
+            // Each Registry has its own LRU; no cross-session caches.
+            println!("PROVIDER_SHARED_LRU_PASS");
+        }
+        #[cfg(windows)]
+        (Some("provider-runtime-guard-test"),3)=>{
+            use nefkon_core::local_provider as lp;
+            use std::fs::{File,FileTimes};
+            let lp::State::Ready(original)=lp::load(None,Some(Path::new(&args[1])))else{return Err("provider not valid".into());};
+            let raw=Path::new(&args[2]);
+            let scratch=tempfile::Builder::new().prefix("nefkon-guard-").tempdir()?;
+            let exe=scratch.path().join(original.adapter.file_name().ok_or("missing adapter filename")?);
+            fs::copy(&original.adapter,&exe)?;
+            let src=original.adapter.parent().ok_or("missing adapter directory")?;
+            for dep in &original.dependencies{fs::copy(src.join(&dep.name),scratch.path().join(&dep.name))?;}
+            let local=lp::enroll(&exe)?;
+            let engines=Registry::with_local_provider(local.clone())?;
+            let q=Quality::Preview(1024);
+            let e=Edits::default();
+            let strict=engines.select(Mode::AlternateRequired,raw,&e)?.prepare(raw,q)?;
+            let baseline=strict.render(&e)?;
+            let dep=local.dependencies.iter().find(|d| !d.name.to_ascii_lowercase().ends_with(".dll") && d.bytes<=32*1024*1024).ok_or("no suitable private data dependency")?;
+            let path=scratch.path().join(&dep.name);
+            let initial=fs::read(&path)?;
+            assert!(!initial.is_empty());
+            let mut modified=initial.clone();modified[0]^=0x01;
+            let mtime=fs::metadata(&path)?.modified()?;
+            let stamp=nefkon_windows_file_ops::file_stamp(&path)?;
+            fs::write(&path,&modified)?;
+            File::options().write(true).open(&path)?.set_times(FileTimes::new().set_modified(mtime))?;
+            let changed=nefkon_windows_file_ops::file_stamp(&path)?;
+            assert_eq!(stamp.bytes,changed.bytes);
+            assert_eq!(stamp.identity,changed.identity);
+            assert_ne!(stamp.change,changed.change);
+            // A previous valid cached preview cannot conceal runtime replacement.
+            let error=strict.render(&e).err().ok_or("modified runtime was accepted")?;
+            println!("strict-cache-refused={error}");
+            assert!(error.to_string().contains("runtime dependency changed"));
+            let auto=engines.select(Mode::Auto,raw,&e)?.prepare(raw,q)?;
+            auto.render(&e)?;
+            assert_eq!(auto.actual_source().unwrap().provider,"rust");
+            assert!(engines.native_capabilities(raw,nefkon_core::native_capabilities::Selection::from_edits(&e),&||false).is_err());
+            fs::write(&path,&initial)?;
+            File::options().write(true).open(&path)?.set_times(FileTimes::new().set_modified(mtime))?;
+            lp::verify(&local)?;
+            assert_eq!(strict.render(&e)?,baseline);
+            lp::verify(&original)?;
+            println!("PROVIDER_RUNTIME_GUARD_PASS");
+        }
+        #[cfg(windows)]
         (Some("provider-render"),5)=>{
             use nefkon_core::local_provider as lp;
             let lp::State::Ready(p)=lp::load(None,Some(Path::new(&args[1])))else{return Err("provider is not valid".into());};
-            let engines=Registry::with_external_path(&p.adapter)?;
+            let engines=Registry::with_local_provider(p)?;
             let raw=Path::new(&args[2]);let edit=nefkon_core::catalog::Edits::default();
             let sel=engines.select(Mode::AlternateRequired,raw,&edit)?;
             let prepared=sel.prepare(raw,Quality::Full)?;

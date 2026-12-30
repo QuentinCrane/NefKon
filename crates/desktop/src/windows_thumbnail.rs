@@ -423,7 +423,7 @@ mod tests {
             let d = if o >= 5 { [93, 140] } else { [200, 133] };
             assert_eq!([w, h], d);
             assert_eq!(rgba.len(), w * h * 4);
-            assert!(rgba.chunks_exact(4).all(|p| p[3] == 255));
+            assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
             let corner = color(&rgba, w, 15, 15);
             let expected = match o {
                 1 | 5 => [240, 20, 15],
@@ -475,7 +475,9 @@ mod tests {
                 assert_eq!([a, b], [ew as usize, eh as usize]);
                 assert_eq!(rgba.len(), a * b * 4);
                 assert!(
-                    rgba.chunks_exact(4)
+                    rgba.as_chunks::<4>()
+                        .0
+                        .iter()
                         .all(|p| p[3] == 255 && p[..3].iter().all(|c| c.abs_diff(128) <= 3))
                 );
             } else {
@@ -494,7 +496,7 @@ mod tests {
         use std::time::Instant;
         let (w, h) = (6000u32, 4000u32);
         let mut pixels = vec![0; (w * h * 3) as usize];
-        for (i, p) in pixels.chunks_exact_mut(3).enumerate() {
+        for (i, p) in pixels.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             let (x, y) = (i as u32 % w, i as u32 / w);
             p.copy_from_slice(&[
                 ((x / 17 + y / 7) % 256) as u8,

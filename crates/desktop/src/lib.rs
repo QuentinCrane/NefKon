@@ -727,14 +727,15 @@ pub fn file_snapshot(path: &std::path::Path) -> Option<(std::fs::Metadata, (u64,
     let f = open_metadata_handle(path)?;
     Some((f.metadata().ok()?, file_identity_from_handle(&f)?))
 }
+/// Metadata, optional file identity, and optional NTFS change time.
+pub type FileSnapshot = (std::fs::Metadata, Option<(u64, u64)>, Option<i64>);
+
 /// Metadata, identity (when supported), and NTFS-style change time from one
 /// open metadata-only shared handle. ChangeTime is the raw 100ns FILETIME,
 /// not LastWriteTime; it is optional on unsupported filesystems/drivers.
 /// Neither file contents nor other application locks are required.
 #[cfg(windows)]
-pub fn file_snapshot_with_change(
-    path: &std::path::Path,
-) -> Option<(std::fs::Metadata, Option<(u64, u64)>, Option<i64>)> {
+pub fn file_snapshot_with_change(path: &std::path::Path) -> Option<FileSnapshot> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_BASIC_INFO, FILE_READ_ATTRIBUTES, FileBasicInfo, GetFileInformationByHandleEx,
@@ -765,9 +766,7 @@ pub fn file_snapshot_with_change(
     Some((metadata, identity, change))
 }
 #[cfg(not(windows))]
-pub fn file_snapshot_with_change(
-    _: &std::path::Path,
-) -> Option<(std::fs::Metadata, Option<(u64, u64)>, Option<i64>)> {
+pub fn file_snapshot_with_change(_: &std::path::Path) -> Option<FileSnapshot> {
     None
 }
 #[cfg(not(windows))]

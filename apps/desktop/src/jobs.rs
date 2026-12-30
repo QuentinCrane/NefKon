@@ -247,23 +247,47 @@ impl Drop for Jobs {
 }
 // Diagnostic only; no file or per-frame work in normal usage. Include
 // process and request generations so isolated system tests can prove identity.
-pub(super) fn preview_trace(action:&str,id:u64,path:&Path,detail:&str){
+pub(super) fn preview_trace(action: &str, id: u64, path: &Path, detail: &str) {
     use std::io::Write;
-    use std::sync::{OnceLock,Mutex};
-    static TRACE:OnceLock<Option<Mutex<std::fs::File>>>=OnceLock::new();
-    if let Some(file)=TRACE.get_or_init(||std::env::var_os("NEFKON_PREVIEW_TRACE")
-        .and_then(|p|std::fs::OpenOptions::new().create(true).append(true).open(p).ok()).map(Mutex::new)){
-        if let Ok(mut file)=file.lock(){
-            let name=path.file_name().unwrap_or_default().to_string_lossy().replace(['\t','\r','\n'],"_");
-            let _=writeln!(file,"{}\t{id}\t{action}\t{name}\t{detail}",std::process::id());
-        }
+    use std::sync::{Mutex, OnceLock};
+    static TRACE: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    if let Some(file) = TRACE.get_or_init(|| {
+        std::env::var_os("NEFKON_PREVIEW_TRACE")
+            .and_then(|p| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p)
+                    .ok()
+            })
+            .map(Mutex::new)
+    }) && let Ok(mut file) = file.lock()
+    {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .replace(['\t', '\r', '\n'], "_");
+        let _ = writeln!(
+            file,
+            "{}\t{id}\t{action}\t{name}\t{detail}",
+            std::process::id()
+        );
     }
 }
 fn publish(ctx: &Context, tx: &Sender<Event>, event: Event) {
-    if let Event::Preview(id,path,frame,shown,state)=&event{
-        if std::env::var_os("NEFKON_PREVIEW_TRACE").is_some(){
-            preview_trace("deliver",*id,path,&format!("{state:?} ev={:+.2} {}x{}",shown.ev,frame.image.size[0],frame.image.size[1]));
-        }
+    if let Event::Preview(id, path, frame, shown, state) = &event
+        && std::env::var_os("NEFKON_PREVIEW_TRACE").is_some()
+    {
+        preview_trace(
+            "deliver",
+            *id,
+            path,
+            &format!(
+                "{state:?} ev={:+.2} {}x{}",
+                shown.ev, frame.image.size[0], frame.image.size[1]
+            ),
+        );
     }
     if tx.send(event).is_ok() {
         ctx.request_repaint();
@@ -433,6 +457,8 @@ impl FrameKey {
         })
     }
 }
+#[cfg(test)]
+type BeforePublish = Box<dyn FnOnce(&Path)>;
 #[derive(Default)]
 struct Cache {
     raw_denoise: u8,
@@ -454,7 +480,7 @@ struct Cache {
     ready: std::collections::VecDeque<(FrameKey, Frame)>,
     source_info: Option<FileStamp>,
     #[cfg(test)]
-    before_publish: Option<Box<dyn FnOnce(&Path)>>,
+    before_publish: Option<BeforePublish>,
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -758,7 +784,13 @@ impl Cache {
                     publish(
                         ctx,
                         tx,
-                        Event::Preview(r.id, r.path.clone(), rendered, Box::default(), PreviewState::Ready),
+                        Event::Preview(
+                            r.id,
+                            r.path.clone(),
+                            rendered,
+                            Box::default(),
+                            PreviewState::Ready,
+                        ),
                     );
                 }
                 return Ok(());
@@ -897,7 +929,8 @@ impl Cache {
                     stamp: fingerprint,
                 }
             } else {
-                let rgb = data.render_controlled(&r.edit, &|| active.load(Ordering::Acquire) != r.id)?;
+                let rgb =
+                    data.render_controlled(&r.edit, &|| active.load(Ordering::Acquire) != r.id)?;
                 if active.load(Ordering::Acquire) != r.id {
                     return Ok(());
                 }
@@ -909,9 +942,15 @@ impl Cache {
                 )
             };
             let actual_fallback = data.actual_source();
-            rendered.source = actual_fallback.clone().or_else(|| choice.as_ref().map(|c|c.source.clone()));
+            rendered.source = actual_fallback
+                .clone()
+                .or_else(|| choice.as_ref().map(|c| c.source.clone()));
             if let Some(actual) = &actual_fallback {
-                rendered.label = format!("RAW 显影 · {:+.2} EV [{}]", r.edit.effective().ev, actual.label());
+                rendered.label = format!(
+                    "RAW 显影 · {:+.2} EV [{}]",
+                    r.edit.effective().ev,
+                    actual.label()
+                );
             }
             rendered.source_dimensions = data.source_dimensions();
             if r.mode == Mode::CameraMatched {
@@ -920,7 +959,9 @@ impl Cache {
             rendered.stamp = fingerprint;
             self.verify_publish(&r.path, fingerprint)?;
             if active.load(Ordering::Acquire) == r.id {
-                if actual_fallback.is_none() && let Some(key) = key {
+                if actual_fallback.is_none()
+                    && let Some(key) = key
+                {
                     self.ready.push_front((key, rendered.clone()));
                     self.ready.truncate(4);
                 }
@@ -1043,11 +1084,17 @@ impl Jobs {
                     && needed()
                     && verify_source_stamp(&path, stamp).is_ok()
                 {
-                    img.stamp=stamp;
+                    img.stamp = stamp;
                     publish(
                         &ctx,
                         &tx,
-                        Event::Preview(id, path.clone(), img, Box::default(), PreviewState::Loading),
+                        Event::Preview(
+                            id,
+                            path.clone(),
+                            img,
+                            Box::default(),
+                            PreviewState::Loading,
+                        ),
                     );
                 }
             }
@@ -1123,7 +1170,9 @@ impl Jobs {
                         return Err("已取消".into());
                     }
                     let rendered = prepared.render(&r.edit)?;
-                    let actual = prepared.actual_source().unwrap_or_else(|| choice.source.clone());
+                    let actual = prepared
+                        .actual_source()
+                        .unwrap_or_else(|| choice.source.clone());
                     let dimensions = prepared.source_dimensions();
                     let resolved = (r.mode == Mode::CameraMatched)
                         .then(|| Box::new(prepared.resolved_edits(&r.edit)));
@@ -1436,11 +1485,13 @@ fn replaced_raster_during_render_is_retried_before_publication() {
         .save(&replacement)
         .unwrap();
     let old = folder.path().join("old.png");
-    let mut cache = Cache::default();
-    cache.before_publish = Some(Box::new(move |p| {
-        std::fs::rename(p, &old).unwrap();
-        std::fs::rename(replacement, p).unwrap();
-    }));
+    let mut cache = Cache {
+        before_publish: Some(Box::new(move |p| {
+            std::fs::rename(p, &old).unwrap();
+            std::fs::rename(replacement, p).unwrap();
+        })),
+        ..Default::default()
+    };
     let ctx = Context::default();
     let active = AtomicU64::new(1);
     let (tx, rx) = mpsc::channel();

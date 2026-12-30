@@ -25,6 +25,7 @@ pub fn valid(e: &Edits) -> bool {
         && e.native_grain
             .is_none_or(|v| v[0] <= 6 && (v[1] as usize) < GRAIN.len())
 }
+#[cfg(any(windows, test))]
 pub(crate) fn request(e: &Edits, buf: &mut String) {
     use std::fmt::Write;
     if e.native_nr != 0 {
@@ -44,15 +45,15 @@ pub(crate) fn approximate(e: &mut Edits) {
     if e.native_nr != 0 && e.denoise == 0. && e.ai_denoise == 0 && e.raw_denoise == 0 {
         e.denoise = NR.get(e.native_nr as usize).map_or(0., |x| x.2);
     }
-    if let Some(v) = e.native_dehaze {
-        if e.dehaze == 0. {
-            e.dehaze = f32::from(v) / 9.;
-        }
+    if let Some(v) = e.native_dehaze
+        && e.dehaze == 0.
+    {
+        e.dehaze = f32::from(v) / 9.;
     }
-    if let Some(v) = e.native_grain {
-        if e.grain == 0. {
-            e.grain = f32::from(v[0]) / 6.;
-        }
+    if let Some(v) = e.native_grain
+        && e.grain == 0.
+    {
+        e.grain = f32::from(v[0]) / 6.;
     }
     // The independent processor has no matching native portrait hue/brightness
     // or native grain-size algorithm; retain the recipe, not false equivalence.

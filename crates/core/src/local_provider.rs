@@ -51,6 +51,8 @@ struct Selection {
     #[serde(skip_serializing_if = "Option::is_none")]
     provider: Option<LocalProvider>,
 }
+// A single ready manifest is stored inline; avoid an extra allocation and preserve the public API.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum State {
     #[default]

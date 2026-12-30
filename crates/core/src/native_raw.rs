@@ -82,6 +82,7 @@ pub fn active(e: &Edits) -> bool {
         || e.native_pc_clarity.is_some()
         || e.native_pc_mid_sharp.is_some()
 }
+#[cfg(any(windows, test))]
 pub(crate) fn request(e: &Edits) -> crate::Result<String> {
     if !valid(e) {
         return Err("invalid native RAW controls".into());
@@ -154,45 +155,45 @@ pub(crate) fn approximate(mut e: Edits) -> Edits {
     if e.native_adl != 0 && e.dynamic_tone == 0. {
         e.dynamic_tone = ADL.get(e.native_adl as usize).map_or(0., |x| x.2);
     }
-    if let Some(v) = e.native_tint {
-        if e.tint == 0. {
-            e.tint = v / 12.0;
-        }
+    if let Some(v) = e.native_tint
+        && e.tint == 0.
+    {
+        e.tint = v / 12.0;
     }
-    if let Some(v) = e.native_pc_contrast {
-        if e.contrast == 0. {
-            e.contrast = v / 3.0;
-        }
+    if let Some(v) = e.native_pc_contrast
+        && e.contrast == 0.
+    {
+        e.contrast = v / 3.0;
     }
-    if let Some(v) = e.native_pc_saturation {
-        if e.saturation == 0. {
-            e.saturation = v / 3.0;
-        }
+    if let Some(v) = e.native_pc_saturation
+        && e.saturation == 0.
+    {
+        e.saturation = v / 3.0;
     }
-    if let Some(v) = e.native_pc_brightness {
-        if e.brightness == 0. {
-            e.brightness = v / 1.5;
-        }
+    if let Some(v) = e.native_pc_brightness
+        && e.brightness == 0.
+    {
+        e.brightness = v / 1.5;
     }
-    if let Some(v) = e.native_pc_hue {
-        if e.hue == 0. {
-            e.hue = v / 0.1;
-        }
+    if let Some(v) = e.native_pc_hue
+        && e.hue == 0.
+    {
+        e.hue = v / 0.1;
     }
-    if let Some(v) = e.native_pc_sharpness {
-        if e.sharpness == 0. {
-            e.sharpness = v / 3.0;
-        }
+    if let Some(v) = e.native_pc_sharpness
+        && e.sharpness == 0.
+    {
+        e.sharpness = v / 3.0;
     }
-    if let Some(v) = e.native_pc_clarity {
-        if e.clarity == 0. {
-            e.clarity = v / 5.0;
-        }
+    if let Some(v) = e.native_pc_clarity
+        && e.clarity == 0.
+    {
+        e.clarity = v / 5.0;
     }
-    if let Some(v) = e.native_pc_mid_sharp {
-        if e.mid_sharp == 0. {
-            e.mid_sharp = v / 5.0;
-        }
+    if let Some(v) = e.native_pc_mid_sharp
+        && e.mid_sharp == 0.
+    {
+        e.mid_sharp = v / 5.0;
     }
     crate::native_detail::approximate(&mut e);
     crate::flexible_color::approximate(&mut e);

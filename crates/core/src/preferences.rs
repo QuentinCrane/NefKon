@@ -234,10 +234,13 @@ pub fn reset_options(path: &Path) -> Result<Preferences> {
 }
 
 /// Persist just the selected render mode while preserving unrelated preferences.
-pub fn update_engine(path:&Path,automatic:bool,camera_matched:bool)->Result<()>{
-    write_preferences(path,|mut p|{
-        p.automatic_engine=automatic;p.camera_matched_engine=camera_matched;p
-    }).map(|_|())
+pub fn update_engine(path: &Path, automatic: bool, camera_matched: bool) -> Result<()> {
+    write_preferences(path, |mut p| {
+        p.automatic_engine = automatic;
+        p.camera_matched_engine = camera_matched;
+        p
+    })
+    .map(|_| ())
 }
 /// Preserve live settings changed by other windows.
 pub fn save_options(path: &Path, mut options: Preferences) -> Result<Vec<PathBuf>> {

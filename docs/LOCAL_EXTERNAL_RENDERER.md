@@ -421,3 +421,33 @@ from request; no obsolete recipe commit. Latest workspace suite 400 passed,
 zero failed, 45 ignored before cross-platform-only code changes. Evidence:
 target/Open-Denoise-Benchmark/Hybrid-20261231-r25 (hybrid-final.log,
 workspace-final3.log, ui-trace, ui-compact-final, ui-ai6).
+
+## r26: shared native preview LRU, verified runtime identity, platform synchronization
+
+For a registered provider, exact Windows file identity and ChangeTime are
+checked against the enrolled adapter and runtime dependency stamps before
+and after rendering/probing. A changed or unavailable stamp triggers full
+manifest/hash verification; an invalid dependency cannot be hidden by
+cached previews. Legacy explicit process overrides have no dependency
+manifest and are limited to executable identity. Preview bases are shared
+only within one provider registry (up to four entries and 48 MiB), keyed
+by full source content, path, effective native edits, quality and provider
+fingerprint. LRU locks are released before the external SDK work. Full
+resolution exports remain uncached.
+
+The r25 corresponding-source ZIP was an interim candidate: the actual
+build had two pre-existing unstaged project-owned Python helper changes
+embedded by include_str/include_bytes. The r26 revision includes those
+streaming SHA and true tile-progress updates, verified with synthetic
+unit tests. Build provenance now records all actual compiler input and
+binary hashes before the corresponding-source archive is produced; the
+archive must match each input byte hash. The previously demonstrated
+r25 rawler relink remains a local NRW/library proof but is not a claim
+of byte-exact correspondence for the two embedded AI helpers.
+
+The SDK is still a local external process. The private same-device
+installation may point to the user's verified local runtime in a stable
+private application-data directory rather than a disposable research
+build directory. Neither public distribution candidate nor the source
+archive contains the private SDK/adapter bytes. Legal review remains a
+separate release gate.

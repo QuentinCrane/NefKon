@@ -42,23 +42,30 @@ pub fn initial_size() -> [f32; 2] {
 pub fn minimum_size() -> [f32; 2] {
     #[cfg(target_os = "windows")]
     if let Some(screen) = nefkon_desktop::screens().into_iter().find(|s| s.primary) {
-        return minimum_windows_size(screen.work,nefkon_desktop::screen_dpi_scale(screen.work));
+        return minimum_windows_size(screen.work, nefkon_desktop::screen_dpi_scale(screen.work));
     }
     [920., 620.]
 }
-#[cfg(any(test,target_os="windows"))]
-fn minimum_windows_size(work:[i32;4],dpi:f32)->[f32;2]{
-    let scale=if dpi.is_finite(){dpi.clamp(0.5,8.)}else{1.};
-    let fit=initial_windows_size(work,scale);
+#[cfg(any(test, target_os = "windows"))]
+fn minimum_windows_size(work: [i32; 4], dpi: f32) -> [f32; 2] {
+    let scale = if dpi.is_finite() {
+        dpi.clamp(0.5, 8.)
+    } else {
+        1.
+    };
+    let fit = initial_windows_size(work, scale);
     // Keep a physical-size allowance for borders and scaled 720p windows.
     // Inspector and filmstrip already adapt and scroll at compact sizes.
-    [920_f32.min(fit[0]).min(1248./scale),620_f32.min(fit[1]).min(680./scale)]
+    [
+        920_f32.min(fit[0]).min(1248. / scale),
+        620_f32.min(fit[1]).min(680. / scale),
+    ]
 }
 #[test]
-fn scaled_windows_minimum_allows_720p_physical_window(){
-    for dpi in [1.,1.25,1.5,1.75,2.,2.5,3.]{
-        let min=minimum_windows_size([0,0,1920,1032],dpi);
-        assert!(min[0]*dpi<=1248.1&&min[1]*dpi<=680.1);
+fn scaled_windows_minimum_allows_720p_physical_window() {
+    for dpi in [1., 1.25, 1.5, 1.75, 2., 2.5, 3.] {
+        let min = minimum_windows_size([0, 0, 1920, 1032], dpi);
+        assert!(min[0] * dpi <= 1248.1 && min[1] * dpi <= 680.1);
     }
 }
 #[cfg(any(test, target_os = "windows"))]
@@ -224,7 +231,11 @@ mod tests {
         use crate::{Mode, PreviewState, Workspace, egui, jobs};
         use std::sync::{Arc, mpsc};
         let ctx = egui::Context::default();
-        let mut ws = Workspace::new(&ctx, "missing-test-folder".into(), Mode::Independent, None);
+        let tmp = tempfile::tempdir().unwrap();
+        let photo = tmp.path().join("source.NEF");
+        std::fs::write(&photo, b"synthetic texture test").unwrap();
+        let mut ws = Workspace::new(&ctx, tmp.path().to_owned(), Mode::Independent, None);
+        ws.selected = Some(photo.clone());
         let (tx, rx) = mpsc::channel();
         ws.jobs.events = rx;
         let mut upload = |size, color| {
@@ -241,6 +252,7 @@ mod tests {
             };
             tx.send(jobs::Event::Preview(
                 ws.id,
+                photo.clone(),
                 frame,
                 Box::default(),
                 PreviewState::Ready,

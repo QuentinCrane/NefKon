@@ -4,11 +4,16 @@ use egui::{Pos2, Rect};
 // Slider focus is useful for arrows but is not text entry. Preserve literal
 // backslashes inside real path/search/value editors while allowing preview
 // comparison keys after a slider interaction.
-fn typing(ctx:&Context)->bool{
-    ctx.memory(|m|m.focused()).is_some_and(|id|egui::TextEdit::load_state(ctx,id).is_some())
+fn typing(ctx: &Context) -> bool {
+    ctx.memory(|m| m.focused())
+        .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
 }
-pub(super) fn held_before_key(ctx:&Context)->bool{
-    !typing(ctx)&&!egui::Popup::is_any_open(ctx)&&ctx.input(|i|i.focused&&i.modifiers==egui::Modifiers::NONE&&i.key_down(Key::Backslash))
+pub(super) fn held_before_key(ctx: &Context) -> bool {
+    !typing(ctx)
+        && !egui::Popup::is_any_open(ctx)
+        && ctx.input(|i| {
+            i.focused && i.modifiers == egui::Modifiers::NONE && i.key_down(Key::Backslash)
+        })
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Basis {
@@ -428,16 +433,20 @@ mod tests {
 
 #[test]
 fn comparison_shortcut_distinguishes_slider_focus_from_text_entry() {
-    let ctx=Context::default();let mut value=0.;let mut text=String::new();
-    let _=ctx.run(egui::RawInput::default(),|ctx|{
-        egui::CentralPanel::default().show(ctx,|ui|{
-            let r=ui.add(egui::Slider::new(&mut value,0.0..=1.0));r.request_focus();
+    let ctx = Context::default();
+    let mut value = 0.;
+    let mut text = String::new();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let r = ui.add(egui::Slider::new(&mut value, 0.0..=1.0));
+            r.request_focus();
         });
     });
     assert!(!typing(&ctx));
-    let _=ctx.run(egui::RawInput::default(),|ctx|{
-        egui::CentralPanel::default().show(ctx,|ui|{
-            let r=ui.text_edit_singleline(&mut text);r.request_focus();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let r = ui.text_edit_singleline(&mut text);
+            r.request_focus();
         });
     });
     assert!(typing(&ctx));

@@ -20,15 +20,15 @@ mod loupe;
 #[cfg(all(test, target_os = "macos"))]
 mod mac_tests;
 mod menu_style;
-mod native_controls;
 mod menus;
 mod monitors;
 mod motion;
+mod native_controls;
 mod platform;
-mod review;
-mod settings_ui;
 #[cfg(windows)]
 mod provider_ui;
+mod review;
+mod settings_ui;
 mod shooting;
 mod sidecar;
 mod slides;
@@ -108,8 +108,8 @@ fn inspector_probe<T: Clone + Send + Sync + 'static>(
         });
         probe
     };
-    let value = probe.value.lock().ok()?.clone();
-    value
+
+    probe.value.lock().ok()?.clone()
 }
 fn ai_error_summary(error: &str) -> &'static str {
     let lower = error.to_lowercase();
@@ -369,10 +369,9 @@ fn main() -> eframe::Result {
                 } else if arg == "--ui=studio" {
                     appearance = Appearance::Studio;
                     appearance_override = true;
-                } else if cfg!(target_os = "macos") && arg == "--engine=core-image" {
-                    mode = Mode::AlternateRequired;
-                    explicit_engine = true;
-                } else if arg == "--engine=alternate" {
+                } else if arg == "--engine=alternate"
+                    || (cfg!(target_os = "macos") && arg == "--engine=core-image")
+                {
                     mode = Mode::AlternateRequired;
                     explicit_engine = true;
                 } else if arg == "--engine=auto" {
@@ -406,8 +405,12 @@ fn main() -> eframe::Result {
                         .parse::<f32>()
                         .ok()
                         .filter(|x| x.is_finite() && (5.0..=100.).contains(x));
-                } else if let Some(size)=arg.to_str().and_then(|s|s.strip_prefix("--window-size=")){
-                    window_size=size.split_once('x').and_then(|(w,h)|Some((w.parse::<f32>().ok()?,h.parse::<f32>().ok()?)));
+                } else if let Some(size) =
+                    arg.to_str().and_then(|s| s.strip_prefix("--window-size="))
+                {
+                    window_size = size
+                        .split_once('x')
+                        .and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)));
                 } else if let Some(size) =
                     arg.to_str().and_then(|s| s.strip_prefix("--capture-size="))
                 {
@@ -434,46 +437,70 @@ fn main() -> eframe::Result {
             let dir = first
                 .map(PathBuf::from)
                 .unwrap_or_else(platform::start_folder);
-            let requested_window_size=window_size.or(capture_size).filter(|(w,h)|*w>=920.&&*h>=620.&&*w<=3840.&&*h<=2160.);
+            let requested_window_size = window_size
+                .or(capture_size)
+                .filter(|(w, h)| *w >= 920. && *h >= 620. && *w <= 3840. && *h <= 2160.);
             if workshop_menus {
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new("workshop-menus"), true));
             }
             components::set_mode(ctx, appearance);
             #[cfg(windows)]
-            let private_manifest=std::env::current_exe().ok()
-                .and_then(|p|p.parent().map(|dir|dir.join(nefkon_core::local_provider::PRIVATE_CONFIG_NAME)));
+            let private_manifest = std::env::current_exe().ok().and_then(|p| {
+                p.parent()
+                    .map(|dir| dir.join(nefkon_core::local_provider::PRIVATE_CONFIG_NAME))
+            });
             let preference_path = settings_dir
                 .map(|p| p.join("preferences.toml"))
                 .or_else(|| {
-                    let normal=nefkon_core::preferences::default_path();
+                    let normal = nefkon_core::preferences::default_path();
                     #[cfg(windows)]
-                    if private_manifest.as_ref().is_some_and(|p|p.exists()){
-                        return normal.and_then(|p|p.parent()?.parent().map(|root|root.join("NefKon-Private").join("preferences.toml")));
+                    if private_manifest.as_ref().is_some_and(|p| p.exists()) {
+                        return normal.and_then(|p| {
+                            p.parent()?
+                                .parent()
+                                .map(|root| root.join("NefKon-Private").join("preferences.toml"))
+                        });
                     }
                     normal
                 });
             #[cfg(windows)]
-            let provider_state=nefkon_core::local_provider::load(preference_path.as_deref(),private_manifest.as_deref());
+            let provider_state = nefkon_core::local_provider::load(
+                preference_path.as_deref(),
+                private_manifest.as_deref(),
+            );
             #[cfg(windows)]
-            let engines={
-                let legacy=Registry::configured();
-                if legacy.alternate_id().is_some(){legacy}
-                else{provider_state.ready_path().and_then(|p|Registry::with_external_path(p).ok()).unwrap_or_default()}
+            let engines = {
+                let legacy = Registry::configured();
+                if legacy.alternate_id().is_some() {
+                    legacy
+                } else {
+                    match &provider_state {
+                        nefkon_core::local_provider::State::Ready(p) => {
+                            Registry::with_local_provider(p.clone()).unwrap_or_default()
+                        }
+                        _ => Registry::default(),
+                    }
+                }
             };
             #[cfg(windows)]
-            if !explicit_engine && provider_state.ready_path().is_some() && !preference_path.as_ref().is_some_and(|p|p.exists()){
-                mode=Mode::Auto;
+            if !explicit_engine
+                && provider_state.ready_path().is_some()
+                && !preference_path.as_ref().is_some_and(|p| p.exists())
+            {
+                mode = Mode::Auto;
             }
             startup_trace("before workspace");
             #[cfg(windows)]
-            let mut workspace=Workspace::new_with_registry(ctx,dir,mode,capture,engines);
+            let mut workspace = Workspace::new_with_registry(ctx, dir, mode, capture, engines);
             #[cfg(not(windows))]
             let mut workspace = Workspace::new(ctx, dir, mode, capture);
             #[cfg(windows)]
-            {workspace.local_provider_ui=provider_ui::ProviderUi::with_state(provider_state);}
+            {
+                workspace.local_provider_ui = provider_ui::ProviderUi::with_state(provider_state);
+            }
             startup_trace("after workspace");
             workspace.reference_layout = capture_size.is_some();
-            workspace.requested_window_size=requested_window_size;
+            workspace.requested_window_size = requested_window_size;
             workspace.capture_menu = capture_menu && workspace.capture.is_some();
             workspace.capture_exit = capture_exit && workspace.capture.is_some();
             workspace.preference_path = preference_path;
@@ -528,15 +555,14 @@ fn main() -> eframe::Result {
     // preserve arguments, avoid touching preferences or restarting an active edit.
     if preferred_dx12 && result.is_err() && !constructed.load(Ordering::Acquire) {
         startup_trace("DX12 initialization failed; fallback relaunch");
-        if let Ok(exe) = std::env::current_exe() {
-            if std::process::Command::new(exe)
+        if let Ok(exe) = std::env::current_exe()
+            && std::process::Command::new(exe)
                 .args(std::env::args_os().skip(1))
                 .env("NEFKON_WGPU_FALLBACK", "1")
                 .spawn()
                 .is_ok()
-            {
-                return Ok(());
-            }
+        {
+            return Ok(());
         }
     }
     result
@@ -984,7 +1010,7 @@ struct Workspace {
     capture: Option<PathBuf>,
     capture_sent: bool,
     capture_menu: bool,
-    requested_window_size:Option<(f32,f32)>,
+    requested_window_size: Option<(f32, f32)>,
 
     capture_exit: bool,
     reference_layout: bool,
@@ -1227,10 +1253,6 @@ fn viewer_hist(ui: &mut Ui, area: egui::Rect, bins: &[[u32; 256]; 3], channel: u
 fn section(ui: &mut Ui, module: Module, body: impl FnOnce(&mut Ui)) {
     components::section(ui, module, body);
 }
-#[allow(
-    clippy::too_many_arguments,
-    reason = "compact numeric control contract"
-)]
 fn exposure_slider(ui: &mut Ui, label: &str, edit: &mut Edits) {
     let before = edit.ev;
     nx_slider(ui, label, "EV", &mut edit.ev, -5., 5., 1., 0.01);
@@ -1238,6 +1260,10 @@ fn exposure_slider(ui: &mut Ui, label: &str, edit: &mut Edits) {
         edit.disabled_groups &= !4;
     }
 }
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one compact numeric control contract"
+)]
 fn nx_slider(
     ui: &mut Ui,
     label: &str,
@@ -2044,38 +2070,82 @@ fn name(path: &Path) -> String {
         .into_owned()
 }
 
-fn actual_raw_caption(state: PreviewState, source: Option<&nefkon_core::engine::Source>) -> &'static str {
-    if state==PreviewState::Loading {return "正在显影";}
-    if state==PreviewState::Failed {return "载入失败";}
+fn actual_raw_caption(
+    state: PreviewState,
+    source: Option<&nefkon_core::engine::Source>,
+) -> &'static str {
+    if state == PreviewState::Loading {
+        return "正在显影";
+    }
+    if state == PreviewState::Failed {
+        return "载入失败";
+    }
     match source {
-        Some(s) if s.provider.ends_with(" AI")=>{
-            if s.fallback.is_some_and(|reason|reason.contains("approximated")){
-                match s.provider{"Greycard AI"=>"Greycard AI · 原厂近似","RawNIND AI"=>"RawNIND AI · 原厂近似",_=>"Nonlocal AI · 原厂近似"}
-            }else{s.provider}
+        Some(s) if s.provider.ends_with(" AI") => {
+            if s.fallback
+                .is_some_and(|reason| reason.contains("approximated"))
+            {
+                match s.provider {
+                    "Greycard AI" => "Greycard AI · 原厂近似",
+                    "RawNIND AI" => "RawNIND AI · 原厂近似",
+                    _ => "Nonlocal AI · 原厂近似",
+                }
+            } else {
+                s.provider
+            }
         }
-        Some(s) if s.fallback.is_some_and(|reason|reason.contains("approximated"))=>"Rust 近似",
-        Some(s) if s.fallback.is_some()=>"Rust 回退",
-        Some(s) if s.provider=="local RGB16 + Rust raster"=>"本地显影 · 独立后处理",
-        Some(s) if s.provider=="local RGB16 worker"=>"本地外部显影",
-        Some(s) if s.provider!="rust"=>s.provider,
-        _=>"独立 sRGB",
+        Some(s)
+            if s.fallback
+                .is_some_and(|reason| reason.contains("approximated")) =>
+        {
+            "Rust 近似"
+        }
+        Some(s) if s.fallback.is_some() => "Rust 回退",
+        Some(s) if s.provider == "local RGB16 + Rust raster" => "本地显影 · 独立后处理",
+        Some(s) if s.provider == "local RGB16 worker" => "本地外部显影",
+        Some(s) if s.provider != "rust" => s.provider,
+        _ => "独立 sRGB",
     }
 }
 #[cfg(test)]
 #[test]
-fn source_caption_uses_completed_result_not_requested_mode(){
+fn source_caption_uses_completed_result_not_requested_mode() {
     use nefkon_core::engine::Source;
-    let local=Source{provider:"local RGB16 worker",fallback:None};
-    let fallback=Source{provider:"rust",fallback:Some("external worker failed")};
-    let hybrid=Source{provider:"local RGB16 + Rust raster",fallback:None};
-    assert_eq!(actual_raw_caption(PreviewState::Ready,Some(&hybrid)),"本地显影 · 独立后处理");
-    assert_eq!(actual_raw_caption(PreviewState::Ready,Some(&local)),"本地外部显影");
-    assert_eq!(actual_raw_caption(PreviewState::Ready,Some(&fallback)),"Rust 回退");
-    assert_eq!(actual_raw_caption(PreviewState::Loading,Some(&local)),"正在显影");
-    assert_eq!(actual_raw_caption(PreviewState::Failed,Some(&local)),"载入失败");
+    let local = Source {
+        provider: "local RGB16 worker",
+        fallback: None,
+    };
+    let fallback = Source {
+        provider: "rust",
+        fallback: Some("external worker failed"),
+    };
+    let hybrid = Source {
+        provider: "local RGB16 + Rust raster",
+        fallback: None,
+    };
+    assert_eq!(
+        actual_raw_caption(PreviewState::Ready, Some(&hybrid)),
+        "本地显影 · 独立后处理"
+    );
+    assert_eq!(
+        actual_raw_caption(PreviewState::Ready, Some(&local)),
+        "本地外部显影"
+    );
+    assert_eq!(
+        actual_raw_caption(PreviewState::Ready, Some(&fallback)),
+        "Rust 回退"
+    );
+    assert_eq!(
+        actual_raw_caption(PreviewState::Loading, Some(&local)),
+        "正在显影"
+    );
+    assert_eq!(
+        actual_raw_caption(PreviewState::Failed, Some(&local)),
+        "载入失败"
+    );
 }
 impl Workspace {
-    #[cfg(any(not(windows),test))]
+    #[cfg(any(not(windows), test))]
     fn new(ctx: &Context, dir: PathBuf, mode: Mode, capture: Option<PathBuf>) -> Self {
         #[cfg(target_os = "macos")]
         let engines = apple_raw::registry();
@@ -2083,7 +2153,13 @@ impl Workspace {
         let engines = Registry::configured();
         Self::new_with_registry(ctx, dir, mode, capture, engines)
     }
-    fn new_with_registry(ctx:&Context,dir:PathBuf,mode:Mode,capture:Option<PathBuf>,engines:Registry)->Self{
+    fn new_with_registry(
+        ctx: &Context,
+        dir: PathBuf,
+        mode: Mode,
+        capture: Option<PathBuf>,
+        engines: Registry,
+    ) -> Self {
         let mut w = Self {
             jobs: Jobs::start(ctx, engines.clone()),
 
@@ -2122,7 +2198,7 @@ impl Workspace {
             capture,
             capture_sent: false,
             capture_menu: false,
-            requested_window_size:None,
+            requested_window_size: None,
 
             capture_exit: false,
             reference_layout: false,
@@ -2520,18 +2596,17 @@ impl Workspace {
     fn request(&mut self) {
         // Zoom may change while the initial full-frame AI inference is running.
         // Do not restart that inference; subsequent display quality comes from its cache.
-        if let Some(p) = &self.ai_pending {
-            if self.selected.as_ref() == Some(&p.path)
-                && self
-                    .edits
-                    .get(&p.path)
-                    .copied()
-                    .unwrap_or_default()
-                    .appearance()
-                    == p.before.appearance()
-            {
-                return;
-            }
+        if let Some(p) = &self.ai_pending
+            && self.selected.as_ref() == Some(&p.path)
+            && self
+                .edits
+                .get(&p.path)
+                .copied()
+                .unwrap_or_default()
+                .appearance()
+                == p.before.appearance()
+        {
+            return;
         }
         self.ai_pending = None;
         self.request_render(None);
@@ -2540,7 +2615,9 @@ impl Workspace {
         self.id += 1;
         self.canvas_native &= self.canvas.is_some() && self.native_zoom;
         self.preview_state = PreviewState::Loading;
-        if self.canvas.is_none(){self.shown_source=None;}
+        if self.canvas.is_none() {
+            self.shown_source = None;
+        }
         self.ai_progress = None;
         self.jobs.generation.store(self.id, Ordering::Release);
         if let Some(path) = self.selected.clone() {
@@ -2556,8 +2633,8 @@ impl Workspace {
             if self.canvas.is_none() && !self.embedded && decode::is_raw(&path) {
                 let _ = self.jobs.interim.send((self.id, path.clone()));
             }
-            if std::env::var_os("NEFKON_PREVIEW_TRACE").is_some(){
-                jobs::preview_trace("request",self.id,&path,&format!("ev={:+.2}",edit.ev));
+            if std::env::var_os("NEFKON_PREVIEW_TRACE").is_some() {
+                jobs::preview_trace("request", self.id, &path, &format!("ev={:+.2}", edit.ev));
             }
             let _ = self.jobs.preview.send(Request {
                 id: self.id,
@@ -2583,7 +2660,7 @@ impl Workspace {
             target,
             id: self.id + 1,
             native_requested: self.native_zoom,
-            previous_ready:self.preview_state==PreviewState::Ready&&self.canvas.is_some(),
+            previous_ready: self.preview_state == PreviewState::Ready && self.canvas.is_some(),
         });
         self.canvas_tool = CanvasTool::None;
         self.status = "正在去杂色".into();
@@ -2608,12 +2685,12 @@ impl Workspace {
     }
     fn cancel_ai(&mut self, ctx: &Context) {
         self.ai_error = None;
-        if let Some(pending)=self.ai_pending.take() {
+        if let Some(pending) = self.ai_pending.take() {
             ai_trace(self.id, "cancel pending");
             self.id += 1;
             self.jobs.generation.store(self.id, Ordering::Release);
             self.ai_progress = None;
-            if pending.previous_ready&&self.canvas.is_some() {
+            if pending.previous_ready && self.canvas.is_some() {
                 self.preview_state = PreviewState::Ready;
             } else {
                 self.request();
@@ -2654,23 +2731,56 @@ impl Workspace {
                     self.ai_progress = Some((id, progress));
                     ctx.request_repaint();
                 }
-                Event::Preview(id, path, frame, shown, state) if id == self.id && self.selected.as_ref()==Some(&path) => {
+                Event::Preview(id, path, frame, shown, state)
+                    if id == self.id && self.selected.as_ref() == Some(&path) =>
+                {
                     // A camera preview can finish after the actual RAW or an error.
                     // Never downgrade a completed image or hide a development error.
                     let interim = state == PreviewState::Loading;
-                    if (interim&&!path.is_file()) || frame.stamp.is_some_and(|stamp|jobs::FileStamp::read(&path)!=Some(stamp)){
-                        jobs::preview_trace("reject-source-change",id,&path,"file disappeared or changed");
-                        if !interim&&path.is_file(){self.ai_pending=None;self.request_render(None);}
+                    if (interim && !path.is_file())
+                        || frame
+                            .stamp
+                            .is_some_and(|stamp| jobs::FileStamp::read(&path) != Some(stamp))
+                    {
+                        jobs::preview_trace(
+                            "reject-source-change",
+                            id,
+                            &path,
+                            "file disappeared or changed",
+                        );
+                        if !interim && path.is_file() {
+                            self.ai_pending = None;
+                            self.request_render(None);
+                        }
                         continue;
                     }
                     if interim
                         && (self.canvas.is_some() || self.preview_state == PreviewState::Ready)
                     {
-                        jobs::preview_trace("reject-interim",id,&path,"after completed/retained frame");
+                        jobs::preview_trace(
+                            "reject-interim",
+                            id,
+                            &path,
+                            "after completed/retained frame",
+                        );
                         continue;
                     }
-                    if std::env::var_os("NEFKON_PREVIEW_TRACE").is_some(){
-                        jobs::preview_trace("accept",id,&path,&format!("{state:?} ev={:+.2} {}x{} hist={}",shown.ev,frame.image.size[0],frame.image.size[1],frame.histogram[0].iter().map(|x|u64::from(*x)).sum::<u64>()));
+                    if std::env::var_os("NEFKON_PREVIEW_TRACE").is_some() {
+                        jobs::preview_trace(
+                            "accept",
+                            id,
+                            &path,
+                            &format!(
+                                "{state:?} ev={:+.2} {}x{} hist={}",
+                                shown.ev,
+                                frame.image.size[0],
+                                frame.image.size[1],
+                                frame.histogram[0]
+                                    .iter()
+                                    .map(|x| u64::from(*x))
+                                    .sum::<u64>()
+                            ),
+                        );
                     }
                     let mut refresh_ai_quality = false;
                     if !interim {
@@ -2738,7 +2848,10 @@ impl Workspace {
                         meta.dimensions = meta.dimensions.or(source_dimensions);
                     }
                     self.canvas_native = native;
-                    if state==PreviewState::Ready {self.shown_source=source;startup_trace("first preview ready");}
+                    if state == PreviewState::Ready {
+                        self.shown_source = source;
+                        startup_trace("first preview ready");
+                    }
                     if !failed {
                         self.preview_state = state;
                     }
@@ -2811,8 +2924,15 @@ impl Workspace {
                         self.request();
                     }
                 }
-                Event::Preview(id,path,_,_,state)=> {
-                    if std::env::var_os("NEFKON_PREVIEW_TRACE").is_some(){jobs::preview_trace("reject",id,&path,&format!("{state:?} current={}",self.id));}
+                Event::Preview(id, path, _, _, state) => {
+                    if std::env::var_os("NEFKON_PREVIEW_TRACE").is_some() {
+                        jobs::preview_trace(
+                            "reject",
+                            id,
+                            &path,
+                            &format!("{state:?} current={}", self.id),
+                        );
+                    }
                 }
                 Event::Offline(id, path, dir_missing) if id == self.id => {
                     self.ai_pending = None;
@@ -2838,10 +2958,10 @@ impl Workspace {
                     if let Some(p) = self.ai_pending.take() {
                         self.ai_error = Some((p.path, p.target, err.clone()));
                         self.status = "去杂色失败".into();
-                        if p.previous_ready&&self.canvas.is_some() {
+                        if p.previous_ready && self.canvas.is_some() {
                             self.preview_state = PreviewState::Ready;
                             continue;
-                        }else{
+                        } else {
                             self.request_render(None);
                             continue;
                         }
@@ -3948,8 +4068,10 @@ impl Workspace {
                 } else if self.embedded && self.selected.as_deref().is_some_and(decode::is_raw) {
                     "内嵌预览"
                 } else if self.selected.as_deref().is_some_and(decode::is_raw) {
-                    actual_raw_caption(self.preview_state,self.shown_source.as_ref())
-                } else { "独立 sRGB" };
+                    actual_raw_caption(self.preview_state, self.shown_source.as_ref())
+                } else {
+                    "独立 sRGB"
+                };
                 let status = ui
                     .menu_button(caption, |ui| {
                         motion::popup_entry(ui);
@@ -4921,10 +5043,14 @@ impl Workspace {
                 let width = (ui.available_width() - 105.).max(20.);
                 ui.scope(|ui| {
                     ui.set_max_width(width);
-                    let label = if !self.embedded && self.selected.as_deref().is_some_and(decode::is_raw) {
-                        actual_raw_caption(self.preview_state,self.shown_source.as_ref())
-                    } else if self.native_zoom && self.canvas_native { "原尺寸纹理" }
-                    else { "本地图像" };
+                    let label =
+                        if !self.embedded && self.selected.as_deref().is_some_and(decode::is_raw) {
+                            actual_raw_caption(self.preview_state, self.shown_source.as_ref())
+                        } else if self.native_zoom && self.canvas_native {
+                            "原尺寸纹理"
+                        } else {
+                            "本地图像"
+                        };
                     let r = ui.add(egui::Label::new(label).truncate());
                     r.widget_info(|| {
                         egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &self.info)
@@ -5822,12 +5948,18 @@ impl Workspace {
         } else {
             115.
         };
-        let short=ui.ctx().content_rect().height()<620.;
-        let search_small=short&&self.tool_search_open;
-        let blend=motion::progress(ui.ctx(),ui.make_persistent_id("compact-search-histogram"),search_small,motion::Token::Disclosure);
-        let compact_h=if short{normal_h.min(58.)}else{normal_h};
-        let h=egui::lerp(compact_h..=38.,blend);
-        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), h), egui::Sense::hover());
+        let short = ui.ctx().content_rect().height() < 620.;
+        let search_small = short && self.tool_search_open;
+        let blend = motion::progress(
+            ui.ctx(),
+            ui.make_persistent_id("compact-search-histogram"),
+            search_small,
+            motion::Token::Disclosure,
+        );
+        let compact_h = if short { normal_h.min(58.) } else { normal_h };
+        let h = egui::lerp(compact_h..=38., blend);
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), h), egui::Sense::hover());
         response.on_hover_text("当前已完成预览的 RGB 统计；调整前局部对比不替换直方图。");
         let p = ui.painter();
         p.rect_filled(
@@ -5881,9 +6013,26 @@ impl Workspace {
             p.add(egui::Shape::line(line, (1., color)));
         }
         if !desk {
-            ui.weak(if self.preview_state==PreviewState::Loading {"预览更新中"}else{"当前预览 · RGB"});
-        } else if self.loupe.active()||loupe::held_before_key(ui.ctx())||self.preview_state==PreviewState::Loading{
-            p.text(rect.right_top()-vec2(2.,-2.),egui::Align2::RIGHT_TOP,if self.preview_state==PreviewState::Loading {"预览更新中"}else{"当前预览"},egui::FontId::proportional(10.),Color32::from_gray(183));
+            ui.weak(if self.preview_state == PreviewState::Loading {
+                "预览更新中"
+            } else {
+                "当前预览 · RGB"
+            });
+        } else if self.loupe.active()
+            || loupe::held_before_key(ui.ctx())
+            || self.preview_state == PreviewState::Loading
+        {
+            p.text(
+                rect.right_top() - vec2(2., -2.),
+                egui::Align2::RIGHT_TOP,
+                if self.preview_state == PreviewState::Loading {
+                    "预览更新中"
+                } else {
+                    "当前预览"
+                },
+                egui::FontId::proportional(10.),
+                Color32::from_gray(183),
+            );
         }
     }
     fn locate_tool(&mut self, ctx: &Context, query: &str) {
@@ -6143,23 +6292,25 @@ impl Workspace {
                     self.tool_search.clear();
                 }
             });
-            if self.tool_search.trim().is_empty()||ui.ctx().content_rect().height()>=620. {ui.horizontal_wrapped(|ui| {
-                for (label, filter) in [
-                    ("全部", ""),
-                    ("曝光", "曝光"),
-                    ("白平衡", "白平衡"),
-                    ("曲线", "曲线"),
-                    ("裁剪", "裁剪"),
-                ] {
-                    if ui
-                        .selectable_label(self.tool_search == filter, label)
-                        .on_hover_text("仅显示相关工具；可随时恢复全部")
-                        .clicked()
-                    {
-                        self.tool_search = filter.into();
+            if self.tool_search.trim().is_empty() || ui.ctx().content_rect().height() >= 620. {
+                ui.horizontal_wrapped(|ui| {
+                    for (label, filter) in [
+                        ("全部", ""),
+                        ("曝光", "曝光"),
+                        ("白平衡", "白平衡"),
+                        ("曲线", "曲线"),
+                        ("裁剪", "裁剪"),
+                    ] {
+                        if ui
+                            .selectable_label(self.tool_search == filter, label)
+                            .on_hover_text("仅显示相关工具；可随时恢复全部")
+                            .clicked()
+                        {
+                            self.tool_search = filter.into();
+                        }
                     }
-                }
-            });}
+                });
+            }
             components::set_filter(ui.ctx(), &self.tool_search);
             if !self.tool_search.trim().is_empty() {
                 let n = Module::ALL
@@ -6169,7 +6320,11 @@ impl Workspace {
                 ui.weak(if n == 0 {
                     "无匹配工具，试试色温、曝光、裁剪。".into()
                 } else {
-                    if ui.ctx().content_rect().height()<620.{format!("{n} 组匹配")}else{format!("找到 {n} 组调整；清除搜索显示全部。")}
+                    if ui.ctx().content_rect().height() < 620. {
+                        format!("{n} 组匹配")
+                    } else {
+                        format!("找到 {n} 组调整；清除搜索显示全部。")
+                    }
                 });
             }
             ui.separator();
@@ -6550,9 +6705,12 @@ impl Workspace {
         if !raw {
             return;
         }
-        let eligible =
-            !empty && !self.embedded && !edit.bypass && self.mode != Mode::AlternateRequired
-                && self.preview_state==PreviewState::Ready && self.canvas.is_some();
+        let eligible = !empty
+            && !self.embedded
+            && !edit.bypass
+            && self.mode != Mode::AlternateRequired
+            && self.preview_state == PreviewState::Ready
+            && self.canvas.is_some();
         let busy = self.ai_initial_busy();
         let ready = edit.ai_denoise > 0
             && self.shown_edits.ai_denoise > 0
@@ -6635,7 +6793,14 @@ impl Workspace {
                         ui.label("模型");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             egui::ComboBox::from_id_salt("ai-model")
-                                .width(ui.available_width().min(155.).max(80.))
+                                .width({
+                                    let width = ui.available_width();
+                                    if width.is_nan() {
+                                        155.
+                                    } else {
+                                        width.clamp(80., 155.)
+                                    }
+                                })
                                 .selected_text(names[model.min(2) as usize])
                                 .show_ui(ui, |ui| {
                                     for (i, name) in names.into_iter().enumerate() {
@@ -6734,53 +6899,97 @@ impl Workspace {
                 });
             });
         }
-        let native_available=raw&&!empty&&self.engines.alternate_id()==Some("local RGB16 worker")
-            && matches!(self.mode,Mode::Auto|Mode::AlternateRequired);
-        let native_present=raw&&!empty&&(native_available||nefkon_core::native_raw::active(&edit));
-        let native_view=self.native_capability_reader.refresh(ui.ctx(),&self.engines,selection.as_deref(),&edit,native_available);
-        let native_quick=native_present&&!searching;
+        let native_available = raw
+            && !empty
+            && self.engines.alternate_id() == Some("local RGB16 worker")
+            && matches!(self.mode, Mode::Auto | Mode::AlternateRequired);
+        let native_present =
+            raw && !empty && (native_available || nefkon_core::native_raw::active(&edit));
+        let native_view = self.native_capability_reader.refresh(
+            ui.ctx(),
+            &self.engines,
+            selection.as_deref(),
+            &edit,
+            native_available,
+        );
+        let native_quick = native_present && !searching;
         if native_present {
-            ui.horizontal_wrapped(|ui|{
-                ui.strong(actual_raw_caption(self.preview_state,self.shown_source.as_ref()));
-                if edit.effective().ai_denoise>0||edit.effective().raw_denoise>0||edit.effective().camera_fit.is_some(){ui.weak("独立传感器处理");}
-                if let Some(message)=native_view.message(){
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(actual_raw_caption(
+                    self.preview_state,
+                    self.shown_source.as_ref(),
+                ));
+                if edit.effective().ai_denoise > 0
+                    || edit.effective().raw_denoise > 0
+                    || edit.effective().camera_fit.is_some()
+                {
+                    ui.weak("独立传感器处理");
+                }
+                if let Some(message) = native_view.message() {
                     ui.weak(message);
-                    if native_available&&message=="当前参数能力不可用"&&ui.small_button("重试").clicked(){self.native_capability_reader.retry();}
+                    if native_available
+                        && message == "当前参数能力不可用"
+                        && ui.small_button("重试").clicked()
+                    {
+                        self.native_capability_reader.retry();
+                    }
                 }
             });
         }
         if native_quick {
-            let before=edit;
-            ui.add_enabled_ui(!self.embedded&&!self.ai_initial_busy()&&!edit.bypass,|ui|{
-                section(ui,Module::Exposure,|ui|exposure_slider(ui,"曝光补偿 (EV)",&mut edit));
-                section(ui,Module::WhiteBalance,|ui|native_controls::wb(ui,&mut edit,&native_view));
-            });
-            if let Err(e)=self.tool_habits.record(tool_order::Block::Basic,&before,&edit,self.preference_path.as_deref()){
-                self.status=format!("工具推荐保存失败：{e}");
+            let before = edit;
+            ui.add_enabled_ui(
+                !self.embedded && !self.ai_initial_busy() && !edit.bypass,
+                |ui| {
+                    section(ui, Module::Exposure, |ui| {
+                        exposure_slider(ui, "曝光补偿 (EV)", &mut edit)
+                    });
+                    section(ui, Module::WhiteBalance, |ui| {
+                        native_controls::wb(ui, &mut edit, &native_view)
+                    });
+                },
+            );
+            if let Err(e) = self.tool_habits.record(
+                tool_order::Block::Basic,
+                &before,
+                &edit,
+                self.preference_path.as_deref(),
+            ) {
+                self.status = format!("工具推荐保存失败：{e}");
             }
         }
         if raw && (!searching || components::visible(ui, Module::Detail) || self.ai_initial_busy())
         {
             let before_ai = edit;
             self.ai_denoise_controls(ui, &mut edit, raw, empty);
-            if !empty {
-                if let Err(e) = self.tool_habits.record(
+            if !empty
+                && let Err(e) = self.tool_habits.record(
                     tool_order::Block::Detail,
                     &before_ai,
                     &edit,
                     self.preference_path.as_deref(),
-                ) {
-                    self.status = format!("工具推荐保存失败：{e}");
-                }
+                )
+            {
+                self.status = format!("工具推荐保存失败：{e}");
             }
         }
         if native_quick {
-            let before=edit;
-            ui.add_enabled_ui(!self.embedded&&!self.ai_initial_busy()&&!edit.bypass,|ui|{
-                section(ui,Module::Picture,|ui|native_controls::picture(ui,&mut edit,&native_view,false,true));
-            });
-            if let Err(e)=self.tool_habits.record(tool_order::Block::Picture,&before,&edit,self.preference_path.as_deref()){
-                self.status=format!("工具推荐保存失败：{e}");
+            let before = edit;
+            ui.add_enabled_ui(
+                !self.embedded && !self.ai_initial_busy() && !edit.bypass,
+                |ui| {
+                    section(ui, Module::Picture, |ui| {
+                        native_controls::picture(ui, &mut edit, &native_view, false, true)
+                    });
+                },
+            );
+            if let Err(e) = self.tool_habits.record(
+                tool_order::Block::Picture,
+                &before,
+                &edit,
+                self.preference_path.as_deref(),
+            ) {
+                self.status = format!("工具推荐保存失败：{e}");
             }
         }
         if self.advanced_tools && !searching {
@@ -6811,7 +7020,7 @@ impl Workspace {
                     }
                 });
         }
-        if searching && ui.ctx().content_rect().height()>=620. {
+        if searching && ui.ctx().content_rect().height() >= 620. {
             ui.weak("匹配的调整工具");
         }
         ui.scope(|ui| {
@@ -7654,7 +7863,7 @@ if let Some(path)=selection.as_ref() && components::visible(ui,Module::Batch) {c
                 });}
 },
 });
-if !empty {if let Err(e)=self.tool_habits.record(block,&before_block,&edit,self.preference_path.as_deref()){self.status=format!("工具推荐保存失败：{e}");}}
+if !empty&& let Err(e)=self.tool_habits.record(block,&before_block,&edit,self.preference_path.as_deref()){self.status=format!("工具推荐保存失败：{e}");}
 }
             });
         });
@@ -7709,15 +7918,41 @@ if !empty {if let Err(e)=self.tool_habits.record(block,&before_block,&edit,self.
         if !held && let Some(h) = self.history.get_mut(&path) {
             h.gesture = false;
         }
-        if before.native_picture==edit.native_picture && before.style!=edit.style {edit.native_picture=0;edit.native_process=0;edit.native_pc_contrast=None;edit.native_pc_saturation=None;edit.native_pc_brightness=None;edit.native_pc_hue=None;edit.native_pc_sharpness=None;edit.native_pc_clarity=None;edit.native_pc_mid_sharp=None;nefkon_core::flexible_color::clear(&mut edit);}
-        if before.native_adl==edit.native_adl && before.dynamic_tone!=edit.dynamic_tone {edit.native_adl=0;}
-        if before.native_nr==edit.native_nr && before.denoise!=edit.denoise {edit.native_nr=0;}
-        if before.native_dehaze==edit.native_dehaze && before.dehaze!=edit.dehaze {edit.native_dehaze=None;}
-        if before.native_grain==edit.native_grain && before.grain!=edit.grain {edit.native_grain=None;}
+        if before.native_picture == edit.native_picture && before.style != edit.style {
+            edit.native_picture = 0;
+            edit.native_process = 0;
+            edit.native_pc_contrast = None;
+            edit.native_pc_saturation = None;
+            edit.native_pc_brightness = None;
+            edit.native_pc_hue = None;
+            edit.native_pc_sharpness = None;
+            edit.native_pc_clarity = None;
+            edit.native_pc_mid_sharp = None;
+            nefkon_core::flexible_color::clear(&mut edit);
+        }
+        if before.native_adl == edit.native_adl && before.dynamic_tone != edit.dynamic_tone {
+            edit.native_adl = 0;
+        }
+        if before.native_nr == edit.native_nr && before.denoise != edit.denoise {
+            edit.native_nr = 0;
+        }
+        if before.native_dehaze == edit.native_dehaze && before.dehaze != edit.dehaze {
+            edit.native_dehaze = None;
+        }
+        if before.native_grain == edit.native_grain && before.grain != edit.grain {
+            edit.native_grain = None;
+        }
 
-        if before.native_wb==edit.native_wb && before.native_kelvin==edit.native_kelvin &&
-            (before.wb_preset!=edit.wb_preset || before.wb_kelvin!=edit.wb_kelvin || before.warmth!=edit.warmth || before.tint!=edit.tint){
-            edit.native_wb=0;edit.native_kelvin=0;edit.native_tint=None;
+        if before.native_wb == edit.native_wb
+            && before.native_kelvin == edit.native_kelvin
+            && (before.wb_preset != edit.wb_preset
+                || before.wb_kelvin != edit.wb_kelvin
+                || before.warmth != edit.warmth
+                || before.tint != edit.tint)
+        {
+            edit.native_wb = 0;
+            edit.native_kelvin = 0;
+            edit.native_tint = None;
         }
         if before != edit {
             self.history
@@ -7756,9 +7991,9 @@ impl eframe::App for Workspace {
         startup_trace("update entered");
         // Only the first update has a real monitor scale. The creator's
         // placeholder 1.0 would otherwise make 720p become 900p at 125%.
-        if let Some((w,h))=self.requested_window_size.take(){
-            let dpi=ctx.pixels_per_point().max(0.5);
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(w/dpi,h/dpi)));
+        if let Some((w, h)) = self.requested_window_size.take() {
+            let dpi = ctx.pixels_per_point().max(0.5);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(w / dpi, h / dpi)));
         }
         #[cfg(windows)]
         updates::poll(ctx);
@@ -9496,7 +9731,7 @@ mod tests {
             target,
             id: 17,
             native_requested: false,
-            previous_ready:false,
+            previous_ready: false,
         };
         assert!(pending.matches_completed(17, Some(&path), before, &target));
         assert!(!pending.matches_completed(16, Some(&path), before, &target));
@@ -9796,20 +10031,36 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), hash);
     }
     #[test]
-    fn ai_cancel_retains_completed_native_source_not_an_approximation_label(){
-        let ctx=Context::default();let temp=tempfile::tempdir().unwrap();let path=temp.path().join("sample.NEF");
-        std::fs::write(&path,b"fixture").unwrap();
-        let mut ws=Workspace::new(&ctx,temp.path().to_owned(),Mode::Auto,None);
-        ws.selected=Some(path);
-        ws.canvas=Some(ctx.load_texture("before",egui::ColorImage::filled([2,2],Color32::RED),egui::TextureOptions::LINEAR));
-        ws.preview_state=PreviewState::Ready;
-        let native=nefkon_core::engine::Source{provider:"local RGB16 worker",fallback:None};
-        ws.shown_source=Some(native.clone());
-        ws.begin_ai(&ctx,Edits::default(),Edits{ai_denoise:50,..Default::default()});
-        assert_eq!(ws.shown_source,Some(native.clone()));
+    fn ai_cancel_retains_completed_native_source_not_an_approximation_label() {
+        let ctx = Context::default();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sample.NEF");
+        std::fs::write(&path, b"fixture").unwrap();
+        let mut ws = Workspace::new(&ctx, temp.path().to_owned(), Mode::Auto, None);
+        ws.selected = Some(path);
+        ws.canvas = Some(ctx.load_texture(
+            "before",
+            egui::ColorImage::filled([2, 2], Color32::RED),
+            egui::TextureOptions::LINEAR,
+        ));
+        ws.preview_state = PreviewState::Ready;
+        let native = nefkon_core::engine::Source {
+            provider: "local RGB16 worker",
+            fallback: None,
+        };
+        ws.shown_source = Some(native.clone());
+        ws.begin_ai(
+            &ctx,
+            Edits::default(),
+            Edits {
+                ai_denoise: 50,
+                ..Default::default()
+            },
+        );
+        assert_eq!(ws.shown_source, Some(native.clone()));
         ws.cancel_ai(&ctx);
-        assert_eq!(ws.preview_state,PreviewState::Ready);
-        assert_eq!(ws.shown_source,Some(native));
+        assert_eq!(ws.preview_state, PreviewState::Ready);
+        assert_eq!(ws.shown_source, Some(native));
     }
     #[test]
     fn delayed_embedded_preview_never_replaces_adjusted_pixels_or_masks_failure() {
@@ -9817,14 +10068,18 @@ mod tests {
         let mut ws = Workspace::new(&ctx, "missing-test-folder".into(), Mode::Independent, None);
         let (send, events) = std::sync::mpsc::channel();
         ws.jobs.events = events;
-        let fixture=tempfile::tempdir().unwrap();
-        let selected=fixture.path().join("selected-test.NEF");
-        std::fs::write(&selected,b"fixture").unwrap();
-        ws.selected=Some(selected.clone());
+        let fixture = tempfile::tempdir().unwrap();
+        let selected = fixture.path().join("selected-test.NEF");
+        std::fs::write(&selected, b"fixture").unwrap();
+        ws.selected = Some(selected.clone());
         let preview = |id, state, label: &str| {
             Event::Preview(
                 id,
-                if label=="same-id-wrong-file"{PathBuf::from("other-source.NEF")}else{selected.clone()},
+                if label == "same-id-wrong-file" {
+                    PathBuf::from("other-source.NEF")
+                } else {
+                    selected.clone()
+                },
                 jobs::Frame {
                     image: Arc::new(egui::ColorImage::filled([3, 2], Color32::WHITE)),
                     label: label.into(),
@@ -9844,7 +10099,8 @@ mod tests {
         send.send(preview(1, PreviewState::Ready, "old source"))
             .unwrap();
         send.send(preview(2, PreviewState::Ready, "RAW")).unwrap();
-        send.send(preview(2, PreviewState::Ready,"same-id-wrong-file")).unwrap();
+        send.send(preview(2, PreviewState::Ready, "same-id-wrong-file"))
+            .unwrap();
         send.send(preview(2, PreviewState::Loading, "late"))
             .unwrap();
         send.send(preview(1, PreviewState::Ready, "stale")).unwrap();

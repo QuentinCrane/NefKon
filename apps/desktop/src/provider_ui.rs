@@ -10,12 +10,13 @@ use std::{
     sync::mpsc,
 };
 
+type RegistrationResult = Result<(LocalProvider, Option<String>), String>;
 #[derive(Default)]
 pub(super) struct ProviderUi {
     pub(super) state: State,
     path: String,
     feedback: String,
-    pending: Option<mpsc::Receiver<Result<(LocalProvider, Option<String>), String>>>,
+    pending: Option<mpsc::Receiver<RegistrationResult>>,
     restart: bool,
     activate_on_restart: bool,
 }
@@ -89,22 +90,22 @@ impl ProviderUi {
                         })
                         .last()
                 });
-                if let Some(v) = requested {
-                    if v.len() <= 32768 && !v.contains('\0') {
-                        self.path = v;
-                    }
+                if let Some(v) = requested
+                    && v.len() <= 32768
+                    && !v.contains('\0')
+                {
+                    self.path = v;
                 }
                 ui.ctx().accesskit_node_builder(response.id, |builder| {
                     builder.set_label("本地适配器路径");
                     builder.add_action(Action::SetValue);
                 });
-                if ui.button("浏览适配器").clicked() {
-                    if let Some(p) = rfd::FileDialog::new()
+                if ui.button("浏览适配器").clicked()
+                    && let Some(p) = rfd::FileDialog::new()
                         .add_filter("Windows x64 适配器", &["exe"])
                         .pick_file()
-                    {
-                        self.path = p.display().to_string();
-                    }
+                {
+                    self.path = p.display().to_string();
                 }
             });
             if ui.button("验证并接入").clicked() {

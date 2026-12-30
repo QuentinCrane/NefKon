@@ -44,7 +44,7 @@ impl Workspace {
         ];
         let prior = edit.wb_preset;
         let width = if ui.layout().main_dir == egui::Direction::RightToLeft {
-            ui.available_width().min(115.).max(68.)
+            bounded_width(ui.available_width(), 68., 115.)
         } else {
             ui.available_width()
         };
@@ -317,7 +317,7 @@ fn divider(ui: &mut Ui, title: &str) {
 }
 
 impl Workspace {
-    pub(super) fn basic_sliders(&mut self, ui: &mut Ui, e: &mut Edits, native_quick:bool) {
+    pub(super) fn basic_sliders(&mut self, ui: &mut Ui, e: &mut Edits, native_quick: bool) {
         panel().inner_margin(6).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             studio::flat_controls(ui);
@@ -342,7 +342,7 @@ impl Workspace {
                             if look.id == 0 && matched { "机内基准" } else { look.name_zh }
                         };
                         let styles = egui::ComboBox::from_id_salt("develop-profile")
-                            .width(ui.available_width().min(115.).max(68.))
+                            .width(bounded_width(ui.available_width(),68.,115.))
                             .selected_text(name(nefkon_core::looks::get(e.style)))
                             .show_ui(ui, |ui| { super::motion::popup_entry(ui);
                                 for look in &nefkon_core::looks::LOOKS {
@@ -543,6 +543,14 @@ fn row(ui: &mut Ui, label: &str, value: &mut f32, rail: Rail) {
             slider.on_hover_text("方向键微调，双击复位");
         });
     });
+}
+
+fn bounded_width(value: f32, min: f32, max: f32) -> f32 {
+    if value.is_nan() {
+        max
+    } else {
+        value.clamp(min, max)
+    }
 }
 
 #[cfg(test)]

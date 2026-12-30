@@ -172,16 +172,23 @@ impl Progress {
             // For full output without resampling, ask the explicit provider
             // to render directly into the validated target ICC. Do not
             // convert again or change independent editing/resize semantics.
-            if resize.is_none() && let OutputColor::Custom(target) = output
-                && let Some(pixels)=prepared.render_target(edit,target)?
+            if resize.is_none()
+                && let OutputColor::Custom(target) = output
+                && let Some(pixels) = prepared.render_target(edit, target)?
             {
-                let label=prepared.actual_source().unwrap_or_else(||selected.source.clone()).label();
+                let label = prepared
+                    .actual_source()
+                    .unwrap_or_else(|| selected.source.clone())
+                    .label();
                 self.stage(Step::Edit, "正在准备输出文件");
-                return Ok((pixels,label));
+                return Ok((pixels, label));
             }
             (
                 prepared.render_with_progress(edit, &report)?,
-                prepared.actual_source().unwrap_or_else(|| selected.source.clone()).label(),
+                prepared
+                    .actual_source()
+                    .unwrap_or_else(|| selected.source.clone())
+                    .label(),
             )
         } else {
             self.stage(Step::Read, "正在读取照片");

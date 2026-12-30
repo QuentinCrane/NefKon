@@ -64,11 +64,7 @@ pub trait Prepared: Send {
     }
     /// Optional no-resampling display-only RGB8 path. Export and unsupported
     /// edits continue to use the normal 16-bit renderer.
-    fn render_display_rgb8(
-        &self,
-        _: &Edits,
-        _: u32,
-    ) -> Option<(u32, u32, Vec<[u8; 3]>, [[u32; 256]; 3])> {
+    fn render_display_rgb8(&self, _: &Edits, _: u32) -> Option<render::DisplayPreview> {
         None
     }
     /// Actual render coordinates and baseline, kept separate from the user's edit record.
@@ -77,19 +73,29 @@ pub trait Prepared: Send {
     }
     fn description(&self) -> &str;
     /// Actual source after an explicitly allowed automatic runtime fallback.
-    fn actual_source(&self) -> Option<Source> { None }
+    fn actual_source(&self) -> Option<Source> {
+        None
+    }
     fn render(&self, edits: &Edits) -> Result<Rgb16>;
     // Interactive work may cancel a superseded process before its full render.
     fn render_controlled(&self, edits: &Edits, cancelled: &dyn Fn() -> bool) -> Result<Rgb16> {
-        if cancelled() { return Err("render cancelled".into()); }
+        if cancelled() {
+            return Err("render cancelled".into());
+        }
         let result = self.render(edits)?;
-        if cancelled() { return Err("render cancelled".into()); }
+        if cancelled() {
+            return Err("render cancelled".into());
+        }
         Ok(result)
     }
     /// Optional direct, validated target-profile render for full-resolution
     /// output only. None preserves the normal sRGB working-space contract.
     /// The caller must not apply the target transform a second time.
-    fn render_target(&self, _edits: &Edits, _target: &crate::color::Target) -> Result<Option<Rgb16>> {
+    fn render_target(
+        &self,
+        _edits: &Edits,
+        _target: &crate::color::Target,
+    ) -> Result<Option<Rgb16>> {
         Ok(None)
     }
     fn render_with_progress(&self, edits: &Edits, _report: &render::Reporter<'_>) -> Result<Rgb16> {
@@ -108,11 +114,18 @@ pub trait Provider: Send + Sync + std::panic::RefUnwindSafe {
     fn supports_automatic(&self, path: &Path, edits: &Edits) -> bool {
         self.supports(path, edits)
     }
-    fn capabilities(&self, _: &Path, _: crate::native_capabilities::Selection, _: &dyn Fn()->bool) -> Result<crate::native_capabilities::Capabilities> {
+    fn capabilities(
+        &self,
+        _: &Path,
+        _: crate::native_capabilities::Selection,
+        _: &dyn Fn() -> bool,
+    ) -> Result<crate::native_capabilities::Capabilities> {
         Err("provider does not implement the optional capability protocol".into())
     }
     fn prepare(&self, path: &Path, quality: Quality) -> Result<Box<dyn Prepared>>;
-    fn prepare_automatic(&self, path: &Path, quality: Quality) -> Result<Box<dyn Prepared>> { self.prepare(path,quality) }
+    fn prepare_automatic(&self, path: &Path, quality: Quality) -> Result<Box<dyn Prepared>> {
+        self.prepare(path, quality)
+    }
 }
 pub struct Independent;
 struct RustPrepared {
@@ -135,11 +148,7 @@ impl Prepared for RustPrepared {
     fn display_input(&self, e: &Edits) -> Option<render::DisplayInput<'_>> {
         self.rgb.display_input(e)
     }
-    fn render_display_rgb8(
-        &self,
-        edits: &Edits,
-        max_edge: u32,
-    ) -> Option<(u32, u32, Vec<[u8; 3]>, [[u32; 256]; 3])> {
+    fn render_display_rgb8(&self, edits: &Edits, max_edge: u32) -> Option<render::DisplayPreview> {
         // Do not bypass prepared-input validation or silently render a stale
         // demosaiced/AI version. The normal renderer handles rejected cases.
         let e = edits.effective();
@@ -189,6 +198,13 @@ impl Provider for Independent {
         Ok(Box::new(RustPrepared::load(p, q, 0, 0, 0, 0)?))
     }
 }
+#[derive(Clone, Copy)]
+struct DenoiseParameters {
+    raw_denoise: u8,
+    ai_denoise: u8,
+    ai_model: u8,
+    ai_detail: u8,
+}
 impl RustPrepared {
     fn load(
         p: &Path,
@@ -201,10 +217,12 @@ impl RustPrepared {
         Self::load_controlled(
             p,
             q,
-            raw_denoise,
-            ai_denoise,
-            ai_model,
-            ai_detail,
+            DenoiseParameters {
+                raw_denoise,
+                ai_denoise,
+                ai_model,
+                ai_detail,
+            },
             None,
             None,
         )
@@ -213,13 +231,16 @@ impl RustPrepared {
     fn load_controlled(
         p: &Path,
         q: Quality,
-        raw_denoise: u8,
-        ai_denoise: u8,
-        ai_model: u8,
-        ai_detail: u8,
+        params: DenoiseParameters,
         control: Option<&AiControl<'_>>,
         ai_slot: Option<&AiPreviewSlot>,
     ) -> Result<Self> {
+        let DenoiseParameters {
+            raw_denoise,
+            ai_denoise,
+            ai_model,
+            ai_detail,
+        } = params;
         if ai_denoise > 0
             && let Some(control) = control
         {
@@ -466,7 +487,11 @@ impl Selection<'_> {
         {
             return Ok(Box::new(data));
         }
-        if self.automatic { self.provider.prepare_automatic(p,q) } else { self.provider.prepare(p,q) }
+        if self.automatic {
+            self.provider.prepare_automatic(p, q)
+        } else {
+            self.provider.prepare(p, q)
+        }
     }
 
     pub fn prepare_for_view_controlled(
@@ -484,10 +509,12 @@ impl Selection<'_> {
         let data = Box::new(RustPrepared::load_controlled(
             p,
             q,
-            self.raw_denoise,
-            self.ai_denoise,
-            self.ai_model,
-            self.ai_detail,
+            DenoiseParameters {
+                raw_denoise: self.raw_denoise,
+                ai_denoise: self.ai_denoise,
+                ai_model: self.ai_model,
+                ai_detail: self.ai_detail,
+            },
             Some(control),
             self.ai_preview,
         )?);
@@ -505,10 +532,12 @@ impl Selection<'_> {
             return Ok(Box::new(RustPrepared::load_controlled(
                 p,
                 q,
-                self.raw_denoise,
-                self.ai_denoise,
-                self.ai_model,
-                self.ai_detail,
+                DenoiseParameters {
+                    raw_denoise: self.raw_denoise,
+                    ai_denoise: self.ai_denoise,
+                    ai_model: self.ai_model,
+                    ai_detail: self.ai_detail,
+                },
                 None,
                 self.ai_preview,
             )?));
@@ -517,7 +546,11 @@ impl Selection<'_> {
             return self.prepare_plain(p, q);
         }
         let Some(slot) = self.native.filter(|_| q == Quality::Full) else {
-            return if self.automatic { self.provider.prepare_automatic(p,q) } else { self.provider.prepare(p,q) };
+            return if self.automatic {
+                self.provider.prepare_automatic(p, q)
+            } else {
+                self.provider.prepare(p, q)
+            };
         };
         let stamp = || {
             let meta = std::fs::metadata(p).ok()?;
@@ -565,10 +598,10 @@ impl Registry {
     /// other platforms remain independent with no lookup of SDK files.
     pub fn configured() -> Self {
         #[cfg(windows)]
-        if let Some(path)=std::env::var_os("NEFKON_EXTERNAL_RENDERER") {
-            if let Ok(worker)=external::ExternalWorker::explicit(PathBuf::from(path)) {
-                return Self::with_alternate(Arc::new(worker)).unwrap_or_default();
-            }
+        if let Some(path) = std::env::var_os("NEFKON_EXTERNAL_RENDERER")
+            && let Ok(worker) = external::ExternalWorker::explicit(PathBuf::from(path))
+        {
+            return Self::with_alternate(Arc::new(worker)).unwrap_or_default();
         }
         Self::default()
     }
@@ -576,8 +609,16 @@ impl Registry {
     /// validates the manifest/fingerprints before calling this method; CLI
     /// session overrides remain explicit.
     #[cfg(windows)]
-    pub fn with_external_path(path:&Path)->Result<Self>{
-        Self::with_alternate(Arc::new(external::ExternalWorker::explicit(path.to_owned())?))
+    pub fn with_external_path(path: &Path) -> Result<Self> {
+        Self::with_alternate(Arc::new(external::ExternalWorker::explicit(
+            path.to_owned(),
+        )?))
+    }
+    /// Enrolled provider retains its exact dependency information; subsequent
+    /// cached or cold renders revalidate if any registered file changes.
+    #[cfg(windows)]
+    pub fn with_local_provider(provider: crate::local_provider::LocalProvider) -> Result<Self> {
+        Self::with_alternate(Arc::new(external::ExternalWorker::registered(provider)?))
     }
     /// Explicit construction only. Do not ship unapproved SDKs or scan for private libraries.
     pub fn with_alternate(alternate: Arc<dyn Provider>) -> Result<Self> {
@@ -592,23 +633,38 @@ impl Registry {
     pub fn alternate_id(&self) -> Option<&'static str> {
         self.alternate.as_ref().map(|p| p.id())
     }
-    pub fn native_capabilities(&self, path: &Path, selected: crate::native_capabilities::Selection, cancelled: &dyn Fn()->bool) -> Result<crate::native_capabilities::Capabilities> {
-        self.alternate.as_ref().ok_or("no alternate provider")?.capabilities(path,selected,cancelled)
+    pub fn native_capabilities(
+        &self,
+        path: &Path,
+        selected: crate::native_capabilities::Selection,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<crate::native_capabilities::Capabilities> {
+        self.alternate
+            .as_ref()
+            .ok_or("no alternate provider")?
+            .capabilities(path, selected, cancelled)
     }
     pub fn select(&self, mode: Mode, p: &Path, e: &Edits) -> Result<Selection<'_>> {
         e.validate()?;
         let mut fallback = None;
-        let effective=e.effective();
-        let sensor_domain=effective.raw_denoise>0||effective.ai_denoise>0||effective.camera_fit.is_some();
+        let effective = e.effective();
+        let sensor_domain =
+            effective.raw_denoise > 0 || effective.ai_denoise > 0 || effective.camera_fit.is_some();
         // This is an explicit independent operation, not an external worker
         // failure. Native recipe approximations still retain their own notice.
-        if matches!(mode,Mode::Auto|Mode::AlternateRequired)&&!(mode==Mode::Auto&&sensor_domain) {
+        if matches!(mode, Mode::Auto | Mode::AlternateRequired)
+            && !(mode == Mode::Auto && sensor_domain)
+        {
             match &self.alternate {
                 Some(alt)
                     if (mode == Mode::AlternateRequired || alt.automatic())
                         && e.effective().raw_denoise == 0
                         && e.effective().ai_denoise == 0
-                        && (if mode == Mode::Auto { alt.supports_automatic(p, e) } else { alt.supports(p, e) }) =>
+                        && (if mode == Mode::Auto {
+                            alt.supports_automatic(p, e)
+                        } else {
+                            alt.supports(p, e)
+                        }) =>
                 {
                     return Ok(Selection {
                         source: Source {
@@ -616,7 +672,7 @@ impl Registry {
                             fallback: None,
                         },
                         provider: alt.as_ref(),
-                        automatic: mode==Mode::Auto,
+                        automatic: mode == Mode::Auto,
                         raw_denoise: 0,
                         ai_denoise: 0,
                         ai_model: 0,
@@ -637,7 +693,7 @@ impl Registry {
             }
         }
         if crate::native_raw::active(&e.effective()) {
-            fallback=Some("native controls approximated in Rust");
+            fallback = Some("native controls approximated in Rust");
         }
         if !self.primary.supports(p, e) {
             return Err("independent provider does not support this input or edit".into());
@@ -695,17 +751,37 @@ mod tests {
         };
         let q = Quality::Preview(2048);
         let started = Instant::now();
-        let cold =
-            RustPrepared::load_controlled(&path, q, 0, 50, 0, 15, Some(&control), Some(&slot))
-                .unwrap();
+        let cold = RustPrepared::load_controlled(
+            &path,
+            q,
+            DenoiseParameters {
+                raw_denoise: 0,
+                ai_denoise: 50,
+                ai_model: 0,
+                ai_detail: 15,
+            },
+            Some(&control),
+            Some(&slot),
+        )
+        .unwrap();
         let cold_seconds = started.elapsed().as_secs_f64();
         assert!(slot.lock().unwrap().is_some());
         let old = cold.rgb.render_edits(&Edits::default()).unwrap();
         events.borrow_mut().clear();
         let started = Instant::now();
-        let hot =
-            RustPrepared::load_controlled(&path, q, 0, 70, 0, 15, Some(&control), Some(&slot))
-                .unwrap();
+        let hot = RustPrepared::load_controlled(
+            &path,
+            q,
+            DenoiseParameters {
+                raw_denoise: 0,
+                ai_denoise: 70,
+                ai_model: 0,
+                ai_detail: 15,
+            },
+            Some(&control),
+            Some(&slot),
+        )
+        .unwrap();
         let hot_seconds = started.elapsed().as_secs_f64();
         let hot_display = hot.rgb.render_edits(&Edits::default()).unwrap();
         assert_ne!(hot_display.as_raw(), old.as_raw());
@@ -916,16 +992,35 @@ mod tests {
         );
     }
     #[test]
-    fn explicit_sensor_operation_in_auto_is_not_an_engine_failure(){
-        let registry=Registry::with_alternate(Arc::new(TestAlternate{supported:true,broken:false})).unwrap();
-        let path=Path::new("test.NEF");
-        let ai=Edits{ai_denoise:50,ai_model:1,..Default::default()};
-        let source=registry.select(Mode::Auto,path,&ai).unwrap().source;
-        assert_eq!(source.provider,"Greycard AI");
+    fn explicit_sensor_operation_in_auto_is_not_an_engine_failure() {
+        let registry = Registry::with_alternate(Arc::new(TestAlternate {
+            supported: true,
+            broken: false,
+        }))
+        .unwrap();
+        let path = Path::new("test.NEF");
+        let ai = Edits {
+            ai_denoise: 50,
+            ai_model: 1,
+            ..Default::default()
+        };
+        let source = registry.select(Mode::Auto, path, &ai).unwrap().source;
+        assert_eq!(source.provider, "Greycard AI");
         assert!(source.fallback.is_none());
-        assert!(registry.select(Mode::AlternateRequired,path,&ai).is_err());
-        let native=Edits{native_picture:3,..ai};
-        assert!(registry.select(Mode::Auto,path,&native).unwrap().source.fallback.unwrap().contains("approximated"));
+        assert!(registry.select(Mode::AlternateRequired, path, &ai).is_err());
+        let native = Edits {
+            native_picture: 3,
+            ..ai
+        };
+        assert!(
+            registry
+                .select(Mode::Auto, path, &native)
+                .unwrap()
+                .source
+                .fallback
+                .unwrap()
+                .contains("approximated")
+        );
     }
     #[test]
     fn alternate_is_selected_but_failure_is_not_hidden() {

@@ -14,6 +14,8 @@ pub struct Look {
     pub monochrome: bool,
 }
 
+// Stable, homogeneous const preset table; keep these exact numeric values explicit.
+#[allow(clippy::too_many_arguments)]
 const fn look(
     id: u8,
     name_zh: &'static str,

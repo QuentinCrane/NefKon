@@ -23,7 +23,7 @@ pub fn valid(e: &Edits) -> bool {
         && e.native_flex_mixer
             .is_none_or(|v| v.iter().all(|x| (-100..=100).contains(x)))
         && e.native_flex_grading.is_none_or(|v| {
-            v.chunks_exact(3).all(|r| {
+            v.as_chunks::<3>().0.iter().all(|r| {
                 (0..=359).contains(&r[0])
                     && (0..=100).contains(&r[1])
                     && (-100..=100).contains(&r[2])
@@ -32,6 +32,7 @@ pub fn valid(e: &Edits) -> bool {
         && e.native_flex_shared
             .is_none_or(|v| (0..=100).contains(&v[0]) && (-100..=100).contains(&v[1]))
 }
+#[cfg(any(windows, test))]
 pub(crate) fn request(e: &Edits, buf: &mut String) {
     fn field<const N: usize>(buf: &mut String, k: &str, value: Option<[i16; N]>) {
         use std::fmt::Write;

@@ -15,10 +15,14 @@ SHA256 = "5111f19a66a9377002e2ff4ca87de8e3303085b33e6dc11746e42ce811bf6cc1"
 ALLOWED_LAB_MODELS = {SHA256: "RawNIND UTNet2", "76077c2312cae19eb87aa7f5c6879d29324f556d4ba06ed36c50c1f021cc9c7c": "Okeinla NAFNet 1.0", "7ea8dc9e562eb554e11ad808f551bdc8989258e222bb3846c23d21ce8acf9543": "Okeinla NAFNet 1.1"}
 
 def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    sha = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(256 * 1024), b""):
+            sha.update(chunk)
+    return sha.hexdigest()
 
 
-def restore(session, path, overlap=384, allow_signed_gain=False, tile_gain=False):
+def restore(session, path, overlap=384, allow_signed_gain=False, tile_gain=False, report=None):
     if overlap not in (64, 128, 384, 448):
         raise ValueError("expected a tested RGGB-aligned overlap")
     center_only = overlap >= 384
@@ -48,6 +52,9 @@ def restore(session, path, overlap=384, allow_signed_gain=False, tile_gain=False
     key = session.get_inputs()[0].name
     elapsed = 0
     count = 0
+    total = ((h + stride - 1) // stride) * ((w + stride - 1) // stride)
+    if report is not None:
+        report(0, total)
     for y in range(0, h, stride):
         for x in range(0, w, stride):
             tile = np.ascontiguousarray(tiles[None, :, y//2:y//2+512, x//2:x//2+512])
@@ -69,6 +76,8 @@ def restore(session, path, overlap=384, allow_signed_gain=False, tile_gain=False
             else:
                 rgb[y:y+1024, x:x+1024] += out * window[:, :, None]
                 weight[y:y+1024, x:x+1024] += window
+            if report is not None:
+                report(count, total)
     if not center_only:
         roi = np.s_[halo:h+halo, halo:w+halo]
         rgb = rgb[roi]

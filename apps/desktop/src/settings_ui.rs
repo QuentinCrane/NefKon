@@ -127,15 +127,12 @@ impl Workspace {
             components::set_filter(ctx, "");
         }
         components::set_mode(ctx, appearance);
-        if !self.reference_layout {
-            if let Some(path) = self.preference_path.as_ref()
-                && let Err(e) = preferences::update_workspace_appearance(
-                    path,
-                    appearance_preference(appearance),
-                )
-            {
-                self.status = format!("工作区外观设置未保存：{e}");
-            }
+        if !self.reference_layout
+            && let Some(path) = self.preference_path.as_ref()
+            && let Err(e) =
+                preferences::update_workspace_appearance(path, appearance_preference(appearance))
+        {
+            self.status = format!("工作区外观设置未保存：{e}");
         }
     }
 
@@ -157,8 +154,14 @@ impl Workspace {
             histogram_open: self.histogram_open,
             thumb_size: self.thumb_size,
             automatic_engine: self.mode == Mode::Auto || {
-                #[cfg(windows)] {self.local_provider_ui.pending_auto()}
-                #[cfg(not(windows))] {false}
+                #[cfg(windows)]
+                {
+                    self.local_provider_ui.pending_auto()
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
             },
             camera_matched_engine: self.mode == Mode::CameraMatched,
             reduced_motion: motion::user_reduced_motion(ctx),
@@ -399,10 +402,10 @@ impl Workspace {
         let mut reduced = motion::user_reduced_motion(ui.ctx());
         if toggle(ui, "减少界面动态效果", &mut reduced) {
             motion::set_reduced_motion(ui.ctx(), reduced);
-            if let Some(path) = self.preference_path.as_ref() {
-                if let Err(e) = preferences::update_reduced_motion(path, reduced) {
-                    self.status = format!("动态效果设置未保存：{e}");
-                }
+            if let Some(path) = self.preference_path.as_ref()
+                && let Err(e) = preferences::update_reduced_motion(path, reduced)
+            {
+                self.status = format!("动态效果设置未保存：{e}");
             }
         }
         if motion::system_reduced_motion(ui.ctx()) {
@@ -502,15 +505,21 @@ impl Workspace {
             ui.radio_value(&mut self.mode, Mode::Independent, "独立色调 · Rust");
             ui.radio_value(&mut self.mode, Mode::Auto, "自动选择可用引擎");
             if self.mode != before {
-                #[cfg(windows)] self.local_provider_ui.mode_changed();
+                #[cfg(windows)]
+                self.local_provider_ui.mode_changed();
                 self.request();
             }
         }
         #[cfg(windows)]
         {
             ui.separator();
-            if self.local_provider_ui.controls(ui,self.preference_path.as_deref()){
-                self.mode=Mode::CameraMatched;self.canvas=None;self.request();
+            if self
+                .local_provider_ui
+                .controls(ui, self.preference_path.as_deref())
+            {
+                self.mode = Mode::CameraMatched;
+                self.canvas = None;
+                self.request();
             }
         }
         ui.weak("机内色调基准从本张 RAW 的预览估算，不改变曝光值或原片。");

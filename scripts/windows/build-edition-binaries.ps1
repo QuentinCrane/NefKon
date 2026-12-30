@@ -14,6 +14,21 @@ foreach($pair in @(@($repo,'/src/nefkon'),@($env:USERPROFILE,'/home/build'),@([I
 $env:CARGO_ENCODED_RUSTFLAGS=$flags -join [char]31
 Push-Location $repo
 try{
+    $paths=@('Cargo.toml','Cargo.lock','crates','apps/desktop','assets/icons','packaging/windows/VERSION','packaging/windows/nefkon.ico','scripts/z30_denoise.py','scripts/ai_ort_backend.py')
+    $dirty=@(git status --porcelain -- $paths)
+    if($LASTEXITCODE -or $dirty.Count){throw 'Commit all build inputs before building a corresponding-source release candidate'}
+    $revision=(git rev-parse HEAD).Trim()
+    $records=@(git ls-files -- $paths | Sort-Object | ForEach-Object {
+        $file=Join-Path $repo $_
+        [pscustomobject]@{name=$_;sha256=(Get-FileHash -LiteralPath $file).Hash;bytes=(Get-Item -LiteralPath $file).Length}
+    })
     cargo build --release --offline --locked --bin nefkon --bin nefkon-lab
     if($LASTEXITCODE){throw 'SDK-free Windows build failed'}
+    if((git rev-parse HEAD).Trim()-ne$revision){throw 'Git revision changed while building'}
+    foreach($record in $records){
+        if((Get-FileHash -LiteralPath (Join-Path $repo $record.name)).Hash-ne$record.sha256){throw "Build input changed: $($record.name)"}
+    }
+    $release=Join-Path $env:CARGO_TARGET_DIR 'release'
+    [pscustomobject]@{schema=1;revision=$revision;inputs=$records;app_sha256=(Get-FileHash (Join-Path $release 'nefkon.exe')).Hash;lab_sha256=(Get-FileHash (Join-Path $release 'nefkon-lab.exe')).Hash;rustc=(& rustc --version);cargo=(& cargo --version)}|ConvertTo-Json -Depth 5|Set-Content -LiteralPath (Join-Path $release 'build-provenance.json') -Encoding utf8
+    Write-Host "Recorded exact build-input and binary hashes for $revision"
 }finally{Pop-Location}

@@ -42,7 +42,11 @@ pub fn pe_file_version(path: &Path) -> io::Result<String> {
         .checked_sub(bytes.as_ptr() as usize)
         .ok_or_else(|| io::Error::other("invalid version pointer"))?;
     let data = bytes
-        .get(off..off.checked_add(52).ok_or_else(||io::Error::other("version offset overflow"))?)
+        .get(
+            off..off
+                .checked_add(52)
+                .ok_or_else(|| io::Error::other("version offset overflow"))?,
+        )
         .ok_or_else(|| io::Error::other("invalid version size"))?;
     let word = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
     if word(0) != 0xfeef04bd {

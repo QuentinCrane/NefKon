@@ -23,6 +23,15 @@ $previousOffline=$env:CARGO_NET_OFFLINE;$env:CARGO_NET_OFFLINE='true'
 Push-Location $repo
 try{
     $exe=Join-Path $build 'nefkon.exe';$lab=Join-Path $build 'nefkon-lab.exe'
+    $provenancePath=Join-Path $build 'build-provenance.json'
+    if(!(Test-Path -LiteralPath $provenancePath)){throw 'Build provenance missing; run build-edition-binaries.ps1'}
+    $p=Get-Content -LiteralPath $provenancePath -Raw|ConvertFrom-Json
+    if($p.schema-ne1 -or $p.revision-ne(git rev-parse HEAD).Trim() -or $p.app_sha256-ne(Get-FileHash $exe).Hash -or $p.lab_sha256-ne(Get-FileHash $lab).Hash){throw 'Binaries do not match current committed build provenance'}
+    foreach($record in $p.inputs){
+        $file=Join-Path $repo $record.name
+        if(!(Test-Path -LiteralPath $file -PathType Leaf) -or (Get-FileHash -LiteralPath $file).Hash-ne$record.sha256){throw "Build inputs changed: $($record.name)"}
+    }
+
     if((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne $tag){throw 'App version resource mismatch'}
     & $lab provider-check $private
     if($LASTEXITCODE){throw 'Private manifest must point to a current validated user-owned adapter'}

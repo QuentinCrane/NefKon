@@ -3,6 +3,13 @@ import json, os, hashlib, platform
 from pathlib import Path
 import onnxruntime as ort
 
+def digest_file(path):
+    sha = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(256 * 1024), b""):
+            sha.update(chunk)
+    return sha.hexdigest()
+
 def open_ai_session(model, provider, nonlocal_graph=False):
     available=ort.get_available_providers()
     if provider not in available:
@@ -23,7 +30,7 @@ def open_ai_session(model, provider, nonlocal_graph=False):
         # Use only a user-selected cache root; isolate every model/ORT/OS/EP setting combination.
         base=os.environ.get("NEFKON_AI_COREML_CACHE")
         if base:
-            key=hashlib.sha256((hashlib.sha256(Path(model).read_bytes()).hexdigest()+ort.__version__+platform.platform()+json.dumps(options,sort_keys=True)).encode()).hexdigest()
+            key=hashlib.sha256((digest_file(model)+ort.__version__+platform.platform()+json.dumps(options,sort_keys=True)).encode()).hexdigest()
             cache=Path(base)/key;cache.mkdir(parents=True,exist_ok=True);options["ModelCacheDirectory"]=str(cache)
         settings.enable_profiling=True
     elif provider!="CPUExecutionProvider":

@@ -201,7 +201,7 @@ ai_denoise = 50
     assert_eq!(edit.native_pc_contrast, Some(0.0));
     assert_eq!(edit.native_dehaze, Some(0));
     assert_eq!(edit.ai_denoise, 50);
-    let roundtrip = decode_toml(&encode_toml(edit.clone()).unwrap()).unwrap();
+    let roundtrip = decode_toml(&encode_toml(edit).unwrap()).unwrap();
     assert_eq!(edit, roundtrip);
     for invalid in [
         recipe.replace("359,10,-3", "360,10,-3"),

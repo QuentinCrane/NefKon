@@ -11,13 +11,13 @@ pub(super) struct CameraMatchCache(Mutex<VecDeque<Entry>>);
 impl CameraMatchCache {
     pub(super) fn resolve(&self, path: &Path) -> Option<CameraFit> {
         let hash = decode::file_digest(path).ok()?;
-        if let Ok(mut cache) = self.0.lock() {
-            if let Some(i) = cache.iter().position(|(key, _)| *key == hash) {
-                let entry = cache.remove(i)?;
-                let fit = entry.1;
-                cache.push_front(entry);
-                return fit;
-            }
+        if let Ok(mut cache) = self.0.lock()
+            && let Some(i) = cache.iter().position(|(key, _)| *key == hash)
+        {
+            let entry = cache.remove(i)?;
+            let fit = entry.1;
+            cache.push_front(entry);
+            return fit;
         }
         // Do not hold a shared cache lock during RAW decode. An obsolete view may
         // finish measurement, but cannot publish a result from changing file bytes.

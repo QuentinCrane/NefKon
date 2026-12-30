@@ -119,7 +119,7 @@ fn command_rating_history_save_and_native_quit_before_autosave() {
         4
     );
     s.command(Key::Num2, false);
-    s.ws.on_exit(None);
+    s.ws.on_exit();
     assert_eq!(
         nefkon_core::recipe::load(&path).unwrap().1.unwrap().rating,
         2
