@@ -40,5 +40,7 @@ fn card_previews() {
         );
         count += 1;
     }
-    assert_eq!(count, 10);
+    // Additional Z30 samples may be added to the local fixture directory.
+    // Every discovered RAW is checked above; retain the original minimum set.
+    assert!(count >= 10);
 }
