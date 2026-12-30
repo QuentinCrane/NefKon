@@ -245,6 +245,8 @@ data class PasteFields(
                 skinTone = source.skinTone,
                 dynamicTone = source.dynamicTone,
                 nativeAdl = source.nativeAdl,
+                nativeDehaze = source.nativeDehaze,
+                nativePortrait = source.nativePortrait,
                 negative = source.negative
             )
         }
@@ -264,6 +266,8 @@ data class PasteFields(
                 nativeFlexMixer = source.nativeFlexMixer,
                 nativeFlexGrading = source.nativeFlexGrading,
                 nativeFlexShared = source.nativeFlexShared,
+                nativeNr = source.nativeNr,
+                nativeGrain = source.nativeGrain,
 
 
                 quickSharp = source.quickSharp,
@@ -353,6 +357,10 @@ data class Recipe(
     val nativeFlexMixer: List<Int>? = null,
     val nativeFlexGrading: List<Int>? = null,
     val nativeFlexShared: List<Int>? = null,
+    val nativeNr:Int = 0,
+    val nativeDehaze:Int? = null,
+    val nativePortrait:List<Float>? = null,
+    val nativeGrain:List<Int>? = null,
 
 
     val brightness: Float = 0f,
@@ -517,6 +525,10 @@ data class Recipe(
             nativeFlexMixer = nativeFlexMixer?.takeIf { it.size == 24 },
             nativeFlexGrading = nativeFlexGrading?.takeIf { it.size == 9 },
             nativeFlexShared = nativeFlexShared?.takeIf { it.size == 2 },
+            nativeNr = nativeNr.coerceIn(0,4),
+            nativeDehaze = nativeDehaze?.coerceIn(0,9),
+            nativePortrait = nativePortrait?.takeIf { it.size==2 && it.all { v -> v.isFinite() && v >= -3f && v <= 3f } },
+            nativeGrain = nativeGrain?.takeIf { it.size==2 && it[0] in 0..6 && it[1] in 0..2 },
 
 
             nativeAdl = nativeAdl.coerceIn(0, 6),
@@ -600,6 +612,11 @@ data class Recipe(
             r.nativeFlexMixer?.let { appendLine("native_flex_mixer = ${it.joinToString(", ", "[", "]")}") }
             r.nativeFlexGrading?.let { appendLine("native_flex_grading = ${it.joinToString(", ", "[", "]")}") }
             r.nativeFlexShared?.let { appendLine("native_flex_shared = ${it.joinToString(", ", "[", "]")}") }
+            if(r.nativeNr!=0) appendLine("native_nr = ${r.nativeNr}")
+            r.nativeDehaze?.let { appendLine("native_dehaze = $it") }
+            r.nativePortrait?.let { appendLine("native_portrait = ${it.joinToString(", ", "[", "]") { v -> f(v) }}") }
+            r.nativeGrain?.let { appendLine("native_grain = ${it.joinToString(", ", "[", "]")}") }
+
 
 
             appendLine("brightness = ${f(r.brightness)}")
@@ -731,6 +748,7 @@ data class Recipe(
             var nativeFlexMixer: List<Int>? = null
             var nativeFlexGrading: List<Int>? = null
             var nativeFlexShared: List<Int>? = null
+            var nativeNr=0; var nativeDehaze:Int?=null; var nativePortrait:List<Float>?=null; var nativeGrain:List<Int>?=null
 
 
             var brightness = 0f; var dehaze = 0f; var hue = 0f; var colorBoost = 0f
@@ -874,6 +892,11 @@ data class Recipe(
                         "native_flex_mixer" -> nativeFlexMixer = value.removeSurrounding("[","]").split(",").mapNotNull { it.trim().toIntOrNull() }.takeIf { it.size == 24 }
                         "native_flex_grading" -> nativeFlexGrading = value.removeSurrounding("[","]").split(",").mapNotNull { it.trim().toIntOrNull() }.takeIf { it.size == 9 }
                         "native_flex_shared" -> nativeFlexShared = value.removeSurrounding("[","]").split(",").mapNotNull { it.trim().toIntOrNull() }.takeIf { it.size == 2 }
+                        "native_nr" -> nativeNr = value.toIntOrNull() ?: 0
+                        "native_dehaze" -> nativeDehaze = value.toIntOrNull()
+                        "native_portrait" -> nativePortrait = parseFloatList(value).takeIf { it.size==2 }
+                        "native_grain" -> nativeGrain = value.removeSurrounding("[","]").split(",").mapNotNull { it.trim().toIntOrNull() }.takeIf { it.size==2 }
+
 
 
                         "brightness" -> brightness = value.toFloatOrNull() ?: 0f
@@ -967,6 +990,10 @@ data class Recipe(
                 nativeFlexMixer = nativeFlexMixer,
                 nativeFlexGrading = nativeFlexGrading,
                 nativeFlexShared = nativeFlexShared,
+                nativeNr = nativeNr,
+                nativeDehaze = nativeDehaze,
+                nativePortrait = nativePortrait,
+                nativeGrain = nativeGrain,
 
 
                 brightness = brightness, dehaze = dehaze, hue = hue, colorBoost = colorBoost,

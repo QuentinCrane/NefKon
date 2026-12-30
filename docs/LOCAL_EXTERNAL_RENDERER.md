@@ -300,3 +300,65 @@ runtime supplied by the user; no SDK files, sample RAWs or binary artifacts
 are included in the source checkpoint or redistributed.
 
 Additional UIA case: red chroma -22, blue hue +17, middle-grade hue 205 and chroma 24 persisted. Switching shadow, highlight, three-way and back to middle preserved the shared 65/-20 pair. Two isolated UI copies (48,038,960 bytes) were safely removed; saved evidence and rollback hashes remain.
+
+## r23: native camera detail, dehaze, portrait balance and film grain
+
+The local v2 provider now accepts nr=off|low|normal|high, dehaze=0..9,
+portrait=hue,brightness (-3..3 step 0.25), and grain=intensity,size
+(0..6, small|medium|large). These controls are persistent and distinct from
+AI RAW denoise and independent processing. Camera NR is traditional
+camera/SDK noise reduction, not an AI denoising model. Missing controls retain
+the native/as-shot value; explicit zero is preserved for numeric fields.
+The private worker verifies actual capability and setter/readback before
+rendering. Independent fallback has approximate NR/dehaze/grain intensity;
+no exact native grain size or portrait-balance analogue is claimed.
+
+Capability survey of 15 local Nikon RAW examples (Z30, older NEF and NRW):
+14/15 offered camera NR, 11/15 dehaze, 15/15 film grain, 10/15 portrait
+impression balance. None allowed native skin softening or pixel-shift NR,
+so these are not exposed as verified application controls. Private probes
+strictly rejected them without output on Z30. The supplied SDK public
+interface has no verified writable lens distortion, vignette or chromatic
+aberration controls; lens metadata getters are not correction setters.
+Existing independent lens corrections remain independent. Four separate
+SDR samples tested for HDR switching (Z30, two public NEF and NRW) all
+returned NotSupported (3) and remained SDR on readback. No HDR TIFF or
+transfer-function claim follows from 16-bit SDR output. Native HDR, native
+geometry and arbitrary native curve node editing remain to verify.
+
+Preview readback tests: camera NR four modes produce distinct RGB16 hashes;
+dehaze 0 and 9 differ; portrait 1.25/-0.75 and combined controls read back;
+film grain 0 vs 6 differs, while repeated grain 6 produces differing pixels
+by design. Thus deterministic cases use exact equality against independent
+invocations of the local SDK bridge; grain acceptance compares independent
+repeat and host-versus-bridge pixel errors statistically, not exact hashes.
+Full-size high ISO tests include sampled gradient statistics (texture and
+noise jointly contribute, not a calibrated denoising-quality benchmark).
+
+Windows release workspace tests: 389 passed, 0 failed, 45 ignored. Actual
+hidden UIA selected camera NR High, dehaze 7, portrait hue 1.25/brightness
+-0.75 and grain intensity 4/size Large. Recipe saved and reopened unchanged;
+original/isolated RAW hashes unchanged; actual native preview screenshot.
+Android recipe parser retains these native parameters; no Android native
+provider or Android build/test is claimed. All outputs are local; the SDK
+runtime remains user-provided and private, not part of source distribution.
+
+Full-resolution acceptance: scripts/windows/check-native-detail.py, 11/11
+cases. Six new deterministic SDR renders (four NR modes on 5568x3712 high
+ISO Z30, dehaze on 4608x3456 NRW, portrait/dehaze/NR on 3712x5568) and two
+r22 legacy reference renders were pixel-identical to bridge RGB16 with
+exact target ICC. Native grain ran three full-size renders: native-vs-native
+MAE 4291.88 code values and host-vs-worker MAE 4256.16, ratio 0.9917, showing
+similar stochastic variability rather than exact equality. Two unsupported
+cases (NR on NRW, dehaze on older NEF) strict failed in 0.39/0.35 s with no
+output; Auto fallback completed 2.07/1.53 s and matched explicit Rust pixel-
+for-pixel. High ISO central region luma/chroma absolute gradients: NR off
+2057.28/427.44, low 1789.43/213.12, normal 1319.88/165.30, high
+1055.81/121.54 (includes texture; not a clean-reference quality metric).
+Original and recipe hashes unchanged in every case. Deterministic native
+host full export 7.58–10.09 seconds in this run. r22 Flexible Color recipe
+pixel hash and default output unchanged; legacy default NX TIFF MAE
+0.88355/65535. No separate NX matching reference for new controls.
+Evidence target/Open-Denoise-Benchmark/LocalNativeDetail-20261230-r23.
+One isolated UI trial (24,165,648 bytes) cleaned after hashes verified;
+versioned r22 application and bridge preserved.

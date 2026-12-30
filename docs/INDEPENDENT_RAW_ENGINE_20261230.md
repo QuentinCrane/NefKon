@@ -132,3 +132,12 @@ local Rust bridge and persistent desktop recipe/UI. Actual sample ranges,
 readback, pixel evidence and fallback are documented in LOCAL_EXTERNAL_RENDERER.md.
 Custom curve boolean reads/writes but no exposed arbitrary curve point setter
 was demonstrated; native curves, detail/lens corrections and HDR remain gaps.
+
+### r23 native camera and detail integration
+
+Added actual native traditional camera NR (not AI), dehaze, portrait balance,
+and film grain. Fifteen local capability probes and four SDR HDR-switch
+probes reveal model/format restrictions; skin, pixel shift, lens correction,
+HDR/geometry and custom native curve nodes are not presented as finished.
+See LOCAL_EXTERNAL_RENDERER.md for readback, deterministic and stochastic
+acceptance and remaining gaps.

@@ -1,5 +1,6 @@
 //! Explicit native controls are separate from independent look/tonal sliders.
 use eframe::egui;
+mod detail;
 mod flexible;
 use nefkon_core::{
     catalog::Edits,
@@ -158,6 +159,7 @@ pub(super) fn controls(ui: &mut egui::Ui, edit: &mut Edits, available: bool) {
                 if edit.native_picture == 12 {
                     flexible::controls(ui, edit);
                 }
+                detail::controls(ui, edit);
                 let names = ADL.map(|x| x.0);
                 if combo(
                     ui,

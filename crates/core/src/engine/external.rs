@@ -63,6 +63,10 @@ fn supports_edits(e: &Edits) -> bool {
         native_flex_mixer: e.native_flex_mixer,
         native_flex_grading: e.native_flex_grading,
         native_flex_shared: e.native_flex_shared,
+        native_nr: e.native_nr,
+        native_dehaze: e.native_dehaze,
+        native_portrait: e.native_portrait,
+        native_grain: e.native_grain,
         ..Default::default()
     }
 }
