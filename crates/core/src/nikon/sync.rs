@@ -470,7 +470,11 @@ fn patch(
     if let Some(curves) = values.curves
         && old.is_none_or(|v| v.curves != Some(curves))
     {
-        copy.xml = copy.with_curves(curves)?;
+        copy.xml = if old.is_none() {
+            copy.neutral_curves()?
+        } else {
+            copy.with_curves(curves)?
+        };
     }
     Ok(copy.xml)
 }

@@ -1,4 +1,4 @@
-//! Exchange the four point lists of an enabled NX Studio LevelsCurves filter.
+//! Exchange the four point lists of an NX Studio LevelsCurves filter.
 //! Distinguish active curves, inactive default curves (`active=false`), and
 //! inactive filters with stored nodes. Accept only observed neutral level
 //! settings and fixed endpoints. Never reserialize surrounding XML, never forge
@@ -27,7 +27,7 @@ pub enum CurveState {
     Active,
     /// `<active>false</active>` with neutral levels, fixed endpoints, and no internal nodes
     /// (observed on macOS NX Studio 1.10.1 Z30 sidecars before enabling Levels & Tone Curve).
-    /// Readable as straight; first-time activation is refused until verified with live NX samples.
+    /// Only the observed Mac packet layout permits first-time activation.
     InactiveStraight,
     /// `<active>false</active>` with stored internal nodes; read-only to avoid clobbering disabled edits.
     InactiveWithNodes,
@@ -38,11 +38,13 @@ pub struct CurveInspection {
     pub state: CurveState,
     pub curves: CurveSet,
     pub app_version: &'static str,
+    can_activate: bool,
 }
 
 impl CurveInspection {
     pub fn writable(&self) -> bool {
         self.state == CurveState::Active
+            || (self.state == CurveState::InactiveStraight && self.can_activate)
     }
 }
 
@@ -151,6 +153,7 @@ struct Payload {
     variant: exchange::SidecarVariant,
     curves: CurveSet,
     filter_range: Range<usize>,
+    mac_subject: Option<Range<usize>>,
     ranges: [Range<usize>; 4],
 }
 
@@ -158,6 +161,25 @@ impl Payload {
     fn parse(xml: &str) -> Result<Self> {
         let doc = Document::parse(xml)?;
         let (container, variant) = exchange::verified_container(&doc, xml)?;
+        // NX Studio 1.10.1 clears this exact outer subject on first activation.
+        // Only accept the observed literal prefix, never a nested XMP description.
+        const PREFIX: &str = "<rdf:Description rdf:about=\"";
+        let mac_subject = if variant == exchange::SidecarVariant::Mac110
+            && xml[container.range()].starts_with(PREFIX)
+        {
+            let start = container.range().start + PREFIX.len();
+            container
+                .attribute((RDF, "about"))
+                .filter(|s| matches!(*s, "" | "core-sidear-tags/1.0"))
+                .filter(|s| {
+                    xml[start..]
+                        .strip_prefix(*s)
+                        .is_some_and(|tail| tail.starts_with('"'))
+                })
+                .map(|s| start..start + s.len())
+        } else {
+            None
+        };
         let edits = unique(
             container
                 .children()
@@ -251,6 +273,7 @@ impl Payload {
             variant,
             curves,
             filter_range,
+            mac_subject,
             ranges,
         })
     }
@@ -264,18 +287,31 @@ impl Snapshot {
             state: payload.state,
             curves: payload.curves,
             app_version: payload.variant.app_version(),
+            can_activate: payload.mac_subject.is_some(),
         })
     }
 
-    /// Return writable active four-channel curves. Refuses inactive (`active=false`)
-    /// filters with an explicit diagnostic explaining why first-time activation is blocked.
     pub fn curves(&self) -> Result<CurveSet> {
-        let payload = Payload::parse(&self.xml)?;
-        match payload.state {
-            CurveState::Active => Ok(payload.curves),
-            CurveState::InactiveStraight => Err(INACTIVE_DEFAULT_ERR.into()),
-            CurveState::InactiveWithNodes => Err(INACTIVE_WITH_NODES_ERR.into()),
+        let info = self.inspect_curves()?;
+        if info.writable() {
+            return Ok(info.curves);
         }
+        Err(if info.state == CurveState::InactiveWithNodes {
+            INACTIVE_WITH_NODES_ERR
+        } else {
+            INACTIVE_DEFAULT_ERR
+        }
+        .into())
+    }
+
+    // For a curve-scoped agreement only, neutralize the known Mac subject
+    // transition too. The real packet stays untouched on a straight-line no-op.
+    pub(super) fn neutral_curves(&self) -> Result<String> {
+        let mut xml = self.with_curves(CurveSet::default())?;
+        if let Some(range) = Payload::parse(&xml)?.mac_subject {
+            xml.replace_range(range, "");
+        }
+        Ok(xml)
     }
 
     pub(super) fn with_curves(&self, target: CurveSet) -> Result<String> {
@@ -290,8 +326,9 @@ impl Snapshot {
                     // Resetting an already-inactive straight curve is an exact byte-for-byte no-op.
                     return Ok(self.xml.clone());
                 }
-                // Never flip `active=false` -> `true` without verified live NX Studio transition samples.
-                return Err(INACTIVE_DEFAULT_ERR.into());
+                if prior.mac_subject.is_none() {
+                    return Err(INACTIVE_DEFAULT_ERR.into());
+                }
             }
             CurveState::Active => {}
         }
@@ -303,22 +340,53 @@ impl Snapshot {
             }
             let mut body = String::new();
             for &[x, y] in &channel.nodes[..usize::from(channel.count)] {
+                // Match NX's 17 significant digits for Mac control points.
+                let coord = |v: f32| {
+                    let n = f64::from(v);
+                    if prior.mac_subject.is_none() || n == 0. {
+                        return n.to_string();
+                    }
+                    let places = (16. - n.log10().floor()) as usize;
+                    format!("{n:.places$}")
+                        .trim_end_matches('0')
+                        .trim_end_matches('.')
+                        .to_owned()
+                };
                 body.push_str(&format!(
                     r#"<pointOfPoints x="{}" y="{}"/>"#,
-                    f64::from(x),
-                    f64::from(y)
+                    coord(x),
+                    coord(y)
                 ));
             }
             xml.replace_range(range, &encode(&body));
         }
+        let mut expected_state = prior.state;
+        let mut expected_prefix = self.xml[..prior.filter_range.start].to_owned();
+        if let Some(subject) = prior.mac_subject {
+            let start = prior.filter_range.start;
+            if prior.state == CurveState::InactiveStraight {
+                xml.replace_range(
+                    start..start + encode(HEADER_INACTIVE).len(),
+                    &encode(HEADER_ACTIVE),
+                );
+                xml.replace_range(subject.clone(), "");
+                expected_prefix.replace_range(subject, "");
+                expected_state = CurveState::Active;
+            } else if target.is_straight() && !prior.curves.is_straight() {
+                xml.replace_range(
+                    start..start + encode(HEADER_ACTIVE).len(),
+                    &encode(HEADER_INACTIVE),
+                );
+                expected_state = CurveState::InactiveStraight;
+            }
+        }
         let verified = Payload::parse(&xml)?;
-        let outer_prefix_same =
-            self.xml[..prior.filter_range.start] == xml[..verified.filter_range.start];
+        let outer_prefix_same = expected_prefix == xml[..verified.filter_range.start];
         let outer_suffix_same =
             self.xml[prior.filter_range.end..] == xml[verified.filter_range.end..];
         let lf_preserved = prior.variant != exchange::SidecarVariant::Mac110 || !xml.contains('\r');
         if xml.len() as u64 > LIMIT
-            || verified.state != prior.state
+            || verified.state != expected_state
             || verified.variant != prior.variant
             || verified.curves != target
             || parse(&xml)? != self.fields
@@ -467,6 +535,25 @@ mod tests {
                 assert!(!reset.contains('\r'));
             }
         }
+    }
+
+    #[test]
+    fn mac_activation_and_reset_match_observed_subject_and_filter() {
+        let base = sample_mac().replace("<rdf:Description ", "<rdf:Description rdf:about=\"\" ");
+        let first = base.replace("rdf:about=\"\"", "rdf:about=\"core-sidear-tags/1.0\"");
+        let a = example_four(first, false, [""; 4]);
+        let b = example_four(base.clone(), true, [MASTER, "", "", ""]);
+        let d = example_four(base, false, [""; 4]);
+        let active = snapshot(b.clone()).curves().unwrap();
+        for input in [&a, &d] {
+            let snap = snapshot(input.clone());
+            assert!(snap.inspect_curves().unwrap().writable());
+            assert_eq!(snap.with_curves(active).unwrap(), b);
+            assert_eq!(snap.neutral_curves().unwrap(), d);
+        }
+        assert_eq!(snapshot(b).with_curves(CurveSet::default()).unwrap(), d);
+        let unknown = a.replace("core-sidear-tags/1.0", "custom");
+        assert!(snapshot(unknown).with_curves(active).is_err());
     }
 
     #[test]

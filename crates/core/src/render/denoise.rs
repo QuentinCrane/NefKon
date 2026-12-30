@@ -1,6 +1,7 @@
 //! Band-parallel edge-preserving bilateral luminance and chroma noise reduction.
 //! Works in 128-row bands with two-row overlap so memory overhead stays ~4 MiB
-//! even on 45 MP sensors, while preserving crisp high-contrast edges.
+//! even on 45 MP sensors, while adapting range tolerances to sRGB shadow noise
+//! amplification and suppressing false-color chroma zipper along crisp edges.
 use crate::Rgb16;
 use rayon::prelude::*;
 
@@ -31,8 +32,135 @@ const NEIGHBOURS: [(isize, isize, f32); 20] = [
 const ROWS: usize = 128;
 const BLOCK: usize = 128;
 
+#[inline(always)]
+fn sort2(a: &mut f32, b: &mut f32) {
+    let lo = a.min(*b);
+    let hi = a.max(*b);
+    *a = lo;
+    *b = hi;
+}
+
+/// Branchless 9-element median network (19 compare-swaps).
+#[inline(always)]
+fn median9(v: [f32; 9]) -> f32 {
+    let [
+        mut v0,
+        mut v1,
+        mut v2,
+        mut v3,
+        mut v4,
+        mut v5,
+        mut v6,
+        mut v7,
+        mut v8,
+    ] = v;
+    sort2(&mut v1, &mut v2);
+    sort2(&mut v4, &mut v5);
+    sort2(&mut v7, &mut v8);
+    sort2(&mut v0, &mut v1);
+    sort2(&mut v3, &mut v4);
+    sort2(&mut v6, &mut v7);
+    sort2(&mut v1, &mut v2);
+    sort2(&mut v4, &mut v5);
+    sort2(&mut v7, &mut v8);
+    sort2(&mut v0, &mut v3);
+    sort2(&mut v5, &mut v8);
+    sort2(&mut v4, &mut v7);
+    sort2(&mut v3, &mut v6);
+    sort2(&mut v1, &mut v4);
+    sort2(&mut v2, &mut v5);
+    sort2(&mut v4, &mut v7);
+    sort2(&mut v4, &mut v2);
+    sort2(&mut v6, &mut v4);
+    sort2(&mut v4, &mut v2);
+    v4
+}
+
+/// Shadow-adaptive range variance scaling. In encoded sRGB, the steeper transfer
+/// slope near black amplifies CMOS read and shot noise in dark shadows.
+#[inline(always)]
+fn shadow_inv_sigmas(l0: f32, inv_l2: f32, inv_c2: f32) -> (f32, f32, f32) {
+    let shadow = (1.0 - l0 * (2.5 / 65535.0)).clamp(0.0, 1.0);
+    let s2 = shadow * shadow;
+    let l_scale = 1.0 + 0.65 * s2;
+    let c_scale = 1.0 + 1.35 * s2;
+    (
+        inv_l2 / (l_scale * l_scale),
+        inv_c2 / (c_scale * c_scale),
+        s2,
+    )
+}
+
+/// Compute 3x3 opponent-chroma median `(r - g, b - g)` and local luminance range
+/// using replicated image borders (matches identically across 128-row bands).
+#[inline(always)]
+fn local_chroma_median_and_contrast(
+    source: &[[u16; 3]],
+    w: usize,
+    src_rows: usize,
+    px: usize,
+    sy: usize,
+) -> (f32, f32, f32) {
+    let ym = sy.saturating_sub(1);
+    let yp = (sy + 1).min(src_rows - 1);
+    let xm = px.saturating_sub(1);
+    let xp = (px + 1).min(w - 1);
+    let ys = [ym, sy, yp];
+    let xs = [xm, px, xp];
+    let mut rgs = [0.0f32; 9];
+    let mut bgs = [0.0f32; 9];
+    let mut l_min = f32::MAX;
+    let mut l_max = 0.0f32;
+    let mut idx = 0;
+    for &ry in &ys {
+        let row = &source[ry * w..(ry + 1) * w];
+        for &rx in &xs {
+            let [r, g, b] = row[rx].map(f32::from);
+            let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            l_min = l_min.min(l);
+            l_max = l_max.max(l);
+            rgs[idx] = r - g;
+            bgs[idx] = b - g;
+            idx += 1;
+        }
+    }
+    (median9(rgs), median9(bgs), l_max - l_min)
+}
+
+/// Combine bilateral chroma update with false-color / chroma-zipper suppression
+/// on high-contrast luminance edges and isolated high-ISO chroma speckles.
+#[inline(always)]
+fn fuse_chroma_delta(
+    chroma: [f32; 2],
+    bilat: [f32; 2],
+    w_c: f32,
+    median: [f32; 2],
+    luma_contrast: f32,
+    chroma_mix: f32,
+) -> [f32; 2] {
+    let [rg0, bg0] = chroma;
+    let [bilat_dr, bilat_db] = bilat;
+    let [med_rg, med_bg] = median;
+    let edge_w = (luma_contrast * (1.0 / 65535.0) - 0.06).clamp(0.0, 0.16) * (1.0 / 0.16);
+    let c0_sq = rg0 * rg0 + bg0 * bg0;
+    let cm_sq = med_rg * med_rg + med_bg * med_bg;
+    let excess_w = if c0_sq > cm_sq {
+        ((c0_sq - cm_sq) / (c0_sq + 400.0 * 400.0)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let iso = 1.0 / (1.0 + 0.5 * (w_c - 1.0).max(0.0));
+    let zipper_w = (edge_w * excess_w).max(iso * iso * excess_w);
+    let dr_med = (med_rg - rg0) * chroma_mix;
+    let db_med = (med_bg - bg0) * chroma_mix;
+    [
+        bilat_dr * (1.0 - zipper_w) + dr_med * zipper_w,
+        bilat_db * (1.0 - zipper_w) + db_med * zipper_w,
+    ]
+}
+
 /// Edge-preserving bilateral filter with separate luminance and chroma range
-/// thresholds (stronger chroma smoothing, gentler edge-locked luma smoothing).
+/// thresholds, shadow-adaptive noise resilience, and edge false-color suppression.
 pub(super) fn reduce(img: &mut Rgb16, amount: f32) {
     if !amount.is_finite() || amount <= 0.0 {
         return;
@@ -73,11 +201,26 @@ pub(super) fn reduce(img: &mut Rgb16, amount: f32) {
                 let centre = &source[sy * w..(sy + 1) * w];
                 for (block, dst) in row.chunks_mut(BLOCK).enumerate() {
                     let x = block * BLOCK;
+                    let len = dst.len();
                     let mut sum_l = [0.0f32; BLOCK];
                     let mut w_l = [1.0f32; BLOCK];
                     let mut sum_dr = [0.0f32; BLOCK];
                     let mut sum_db = [0.0f32; BLOCK];
                     let mut w_c = [1.0f32; BLOCK];
+                    let mut l0_blk = [0.0f32; BLOCK];
+                    let mut inv_l2_blk = [0.0f32; BLOCK];
+                    let mut inv_c2_blk = [0.0f32; BLOCK];
+                    let mut shadow_blk = [0.0f32; BLOCK];
+
+                    for i in 0..len {
+                        let [r, g, b] = centre[x + i].map(f32::from);
+                        let l0 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                        l0_blk[i] = l0;
+                        let (il, ic, s2) = shadow_inv_sigmas(l0, inv_l2, inv_c2);
+                        inv_l2_blk[i] = il;
+                        inv_c2_blk[i] = ic;
+                        shadow_blk[i] = s2;
+                    }
 
                     for (dx, dy, spatial) in NEIGHBOURS {
                         let v = sy.wrapping_add_signed(dy);
@@ -85,7 +228,7 @@ pub(super) fn reduce(img: &mut Rgb16, amount: f32) {
                             continue;
                         }
                         let left = x.max((-dx).max(0) as usize);
-                        let right = (x + dst.len()).min(w.saturating_sub(dx.max(0) as usize));
+                        let right = (x + len).min(w.saturating_sub(dx.max(0) as usize));
                         if left >= right {
                             continue;
                         }
@@ -98,18 +241,20 @@ pub(super) fn reduce(img: &mut Rgb16, amount: f32) {
                         let wl = &mut w_l[span.clone()];
                         let sdr = &mut sum_dr[span.clone()];
                         let sdb = &mut sum_db[span.clone()];
-                        let wc = &mut w_c[span];
+                        let wc = &mut w_c[span.clone()];
+                        let l0s = &l0_blk[span.clone()];
+                        let il2s = &inv_l2_blk[span.clone()];
+                        let ic2s = &inv_c2_blk[span];
 
                         for i in 0..n {
                             let [r, g, b] = original[i].map(f32::from);
                             let [r1, g1, b1] = neighbours[i].map(f32::from);
-                            let l0 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
                             let l1 = 0.2126 * r1 + 0.7152 * g1 + 0.0722 * b1;
-                            let dl = l1 - l0;
+                            let dl = l1 - l0s[i];
                             let dr = (r1 - g1) - (r - g);
                             let db = (b1 - g1) - (b - g);
-                            let l_term = dl * dl * inv_l2;
-                            let c_term = (dr * dr + db * db) * inv_c2;
+                            let l_term = dl * dl * il2s[i];
+                            let c_term = (dr * dr + db * db) * ic2s[i];
                             // Fast rational bilateral kernel (1 / (1 + d^2)^2), avoids exp().
                             let kl = spatial / ((1.0 + l_term + 0.25 * c_term).powi(2));
                             let kc = spatial / ((1.0 + 0.35 * l_term + c_term).powi(2));
@@ -124,8 +269,19 @@ pub(super) fn reduce(img: &mut Rgb16, amount: f32) {
                     for (i, pixel) in dst.iter_mut().enumerate() {
                         let [r, g, b] = centre[x + i].map(f32::from);
                         let dl = (sum_l[i] / w_l[i]) * luma_mix;
-                        let dr = (sum_dr[i] / w_c[i]) * chroma_mix;
-                        let db = (sum_db[i] / w_c[i]) * chroma_mix;
+                        let c_mix = (chroma_mix + 0.18 * shadow_blk[i] * strength).min(1.0);
+                        let bilat_dr = (sum_dr[i] / w_c[i]) * c_mix;
+                        let bilat_db = (sum_db[i] / w_c[i]) * c_mix;
+                        let (med_rg, med_bg, contrast) =
+                            local_chroma_median_and_contrast(source, w, src_rows, x + i, sy);
+                        let [dr, db] = fuse_chroma_delta(
+                            [r - g, b - g],
+                            [bilat_dr, bilat_db],
+                            w_c[i],
+                            [med_rg, med_bg],
+                            contrast,
+                            c_mix,
+                        );
                         // Keep luminance change strictly driven by `dl`.
                         let dg = dl - 0.2126 * dr - 0.0722 * db;
                         *pixel = [r + dr + dg, g + dg, b + db + dg]
@@ -139,6 +295,18 @@ pub(super) fn reduce(img: &mut Rgb16, amount: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn median9_matches_sorted_median_for_all_binary_inputs() {
+        // By Knuth's 0-1 principle, correctness on all 2^9 binary vectors
+        // proves exactness for arbitrary ordered values.
+        for mask in 0u16..512 {
+            let input = std::array::from_fn(|i| if (mask >> i) & 1 != 0 { 1.0 } else { 0.0 });
+            let mut sorted = input;
+            sorted.sort_by(f32::total_cmp);
+            assert_eq!(median9(input), sorted[4], "mask={mask:#011b}");
+        }
+    }
 
     #[test]
     fn bilateral_denoise_smooths_flat_noise_while_preserving_sharp_edges() {
@@ -164,6 +332,105 @@ mod tests {
         assert!(
             after_step > before_step * 9 / 10,
             "edge blurred excessively: {before_step} -> {after_step}"
+        );
+    }
+
+    #[test]
+    fn dark_shadow_noise_gets_stronger_resilience_without_smearing_shadow_edges() {
+        // High-ISO shadow patch (base ~4000) with strong read/chroma noise
+        // adjacent to a dark-to-midtone edge (4000 -> 26000). Compare against
+        // identical noise amplitude in midtones (38000) to verify shadow adaptation.
+        let noise_at = |x: u32, y: u32| -> (i32, i32, i32) {
+            let mut h = x.wrapping_mul(0x9e3779b9) ^ y.wrapping_mul(0x85ebca6b);
+            h ^= h >> 16;
+            h = h.wrapping_mul(0x7feb352d);
+            h ^= h >> 15;
+            let s0 = if (h & 1) == 0 { 1 } else { -1 };
+            let s1 = if ((h >> 1) & 1) == 0 { 1 } else { -1 };
+            (s0 * 2200, s1 * 800, -s0 * 2400)
+        };
+        let mut shadow_img = Rgb16::from_fn(64, 32, |x, y| {
+            if x < 32 {
+                let (nr, ng, nb) = noise_at(x, y);
+                image::Rgb([
+                    (4000 + nr).clamp(0, 65535) as u16,
+                    (4000 + ng).clamp(0, 65535) as u16,
+                    (4000 + nb).clamp(0, 65535) as u16,
+                ])
+            } else {
+                image::Rgb([26000, 26000, 26000])
+            }
+        });
+        let mut mid_img = Rgb16::from_fn(64, 32, |x, y| {
+            let (nr, ng, nb) = noise_at(x, y);
+            image::Rgb([
+                (38000 + nr).clamp(0, 65535) as u16,
+                (38000 + ng).clamp(0, 65535) as u16,
+                (38000 + nb).clamp(0, 65535) as u16,
+            ])
+        });
+        let mean_chroma = |im: &Rgb16| -> f32 {
+            let mut sum = 0.0f32;
+            let mut n = 0;
+            for y in 4..28 {
+                for x in 4..28 {
+                    let p = im[(x, y)];
+                    sum += f32::from(p[0].abs_diff(p[2]));
+                    n += 1;
+                }
+            }
+            sum / n as f32
+        };
+        let before_shadow = mean_chroma(&shadow_img);
+        let before_edge = shadow_img[(32, 16)][1].abs_diff(shadow_img[(31, 16)][1]);
+        reduce(&mut shadow_img, 0.7);
+        reduce(&mut mid_img, 0.7);
+        let after_shadow = mean_chroma(&shadow_img);
+        let after_mid = mean_chroma(&mid_img);
+        let after_edge = shadow_img[(32, 16)][1].abs_diff(shadow_img[(31, 16)][1]);
+        assert!(
+            after_shadow * 2.0 < before_shadow,
+            "shadow chroma noise not strongly suppressed: {before_shadow:.1} -> {after_shadow:.1}"
+        );
+        assert!(
+            after_shadow < after_mid * 0.85,
+            "shadow adaptation should suppress deep-shadow chroma more strongly than midtones: shadow={after_shadow:.1} mid={after_mid:.1}"
+        );
+        assert!(
+            after_edge > before_edge * 85 / 100,
+            "shadow edge contrast blurred: {before_edge} -> {after_edge}"
+        );
+    }
+
+    #[test]
+    fn suppresses_false_color_zipper_on_high_contrast_edge_while_keeping_edge_crisp() {
+        // Sharp vertical black-to-white edge with alternating orange/cyan Bayer zipper
+        // on column x == 32.
+        let mut img = Rgb16::from_fn(64, 32, |x, y| {
+            if x < 32 {
+                image::Rgb([4000, 4000, 4000])
+            } else if x == 32 {
+                if y % 2 == 0 {
+                    image::Rgb([42000, 35000, 26000])
+                } else {
+                    image::Rgb([28000, 35000, 44000])
+                }
+            } else {
+                image::Rgb([60000, 60000, 60000])
+            }
+        });
+        let before_zipper = img[(32, 16)][0].abs_diff(img[(32, 16)][2]);
+        let before_step = img[(33, 16)][1].abs_diff(img[(31, 16)][1]);
+        reduce(&mut img, 0.75);
+        let after_zipper = img[(32, 16)][0].abs_diff(img[(32, 16)][2]);
+        let after_step = img[(33, 16)][1].abs_diff(img[(31, 16)][1]);
+        assert!(
+            after_zipper * 3 < before_zipper,
+            "false-color edge zipper not suppressed: {before_zipper} -> {after_zipper}"
+        );
+        assert!(
+            after_step > before_step * 95 / 100,
+            "high-contrast edge blurred: {before_step} -> {after_step}"
         );
     }
 
@@ -195,6 +462,7 @@ mod tests {
             for (x, pixel) in row.iter_mut().enumerate() {
                 let [r, g, b] = src[y * wu + x].map(f32::from);
                 let l0 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                let (il2, ic2, s2) = shadow_inv_sigmas(l0, inv_l2, inv_c2);
                 let (mut sl, mut wl, mut sdr, mut sdb, mut wc) =
                     (0.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32);
                 for (dx, dy, spatial) in NEIGHBOURS {
@@ -208,8 +476,8 @@ mod tests {
                     let dl = l1 - l0;
                     let dr = (r1 - g1) - (r - g);
                     let db = (b1 - g1) - (b - g);
-                    let l_term = dl * dl * inv_l2;
-                    let c_term = (dr * dr + db * db) * inv_c2;
+                    let l_term = dl * dl * il2;
+                    let c_term = (dr * dr + db * db) * ic2;
                     let kl = spatial / (1.0 + l_term + 0.25 * c_term).powi(2);
                     let kc = spatial / (1.0 + 0.35 * l_term + c_term).powi(2);
                     sl += dl * kl;
@@ -219,8 +487,19 @@ mod tests {
                     wc += kc;
                 }
                 let dl = (sl / wl) * luma_mix;
-                let dr = (sdr / wc) * chroma_mix;
-                let db = (sdb / wc) * chroma_mix;
+                let c_mix = (chroma_mix + 0.18 * s2 * strength).min(1.0);
+                let bilat_dr = (sdr / wc) * c_mix;
+                let bilat_db = (sdb / wc) * c_mix;
+                let (med_rg, med_bg, contrast) =
+                    local_chroma_median_and_contrast(src, wu, hu, x, y);
+                let [dr, db] = fuse_chroma_delta(
+                    [r - g, b - g],
+                    [bilat_dr, bilat_db],
+                    wc,
+                    [med_rg, med_bg],
+                    contrast,
+                    c_mix,
+                );
                 let dg = dl - 0.2126 * dr - 0.0722 * db;
                 *pixel = [r + dr + dg, g + dg, b + db + dg]
                     .map(|v| v.clamp(0.0, 65535.0).round() as u16);

@@ -121,8 +121,6 @@ fn mac_110_observed_z30_sidecars_round_trip_without_forging_version() -> Result<
     fs::copy(&source_nef, &photo)?;
 
     // 1. All four real Mac 1.10 M sidecars have nik::LevelsCurves active=false with neutral defaults.
-    // Confirm they are recognized as InactiveStraight, refuse first-time activation without forging
-    // active=true or sdc:appversion, and leave original sidecar and NEF untouched.
     let mut curved_edit = Edits::default();
     curved_edit.free_curves[0].active = true;
     curved_edit.free_curves[0].insert([0.5, 0.625]).unwrap();
@@ -137,18 +135,16 @@ fn mac_110_observed_z30_sidecars_round_trip_without_forging_version() -> Result<
         let curve_info = snap.inspect_curves()?;
         assert_eq!(curve_info.state, CurveState::InactiveStraight, "{name}");
         assert_eq!(curve_info.app_version, "1.10 M", "{name}");
-        assert!(!curve_info.writable(), "{name}");
+        assert!(curve_info.writable(), "{name}");
         assert!(curve_info.curves.is_straight(), "{name}");
-        let err = snap
-            .copy_with_curves(
-                &photo,
-                &curved_edit,
-                &work.path().join(format!("curve-refused-{name}")),
-            )
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("active=false"), "{name}: {err}");
-        assert!(!work.path().join(format!("curve-refused-{name}")).exists());
+        let photo_copy = snap.copy_with_curves(
+            &photo,
+            &curved_edit,
+            &work.path().join(format!("curve-{name}")),
+        )?;
+        let written = Snapshot::open(&sidecar_for(&photo_copy).unwrap())?;
+        assert_eq!(written.curves()?, CurveSet::from_edits(&curved_edit)?);
+        assert_eq!(written.fields, snap.fields);
         assert_eq!(fs::read_to_string(&sidecar)?, *raw_xml);
     }
 
@@ -501,5 +497,39 @@ fn replay_round_trips(scope: Scope, exchange: Exchange) -> Result<()> {
         assert!(Plan::inspect(&root, &photo, saved.edits, &packet)?.unchanged());
         assert_eq!(identity(&photo)?, before);
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires NX Studio 1.10.1 Z30 A/B/C/D captures"]
+fn mac_curve_capture_roundtrip() -> Result<()> {
+    let dir = PathBuf::from(std::env::var_os("NEFKON_MAC_CURVES").ok_or("missing captures")?);
+    let tmp = tempfile::tempdir()?;
+    let photo = tmp.path().join("Z30.NEF");
+    fs::copy(dir.join("photos/Z30.NEF"), &photo)?;
+    let sidecar = sidecar_for(&photo).unwrap();
+    fs::create_dir_all(sidecar.parent().unwrap())?;
+    let root = tmp.path().join("settings");
+    fs::copy(dir.join("curves/A.nksc"), &sidecar)?;
+    let mut recipe = recipe::Snapshot::default();
+    for name in ["B", "C", "D", "B"] {
+        let target = Snapshot::open(&dir.join(format!("curves/{name}.nksc")))?;
+        let edit = target.curves()?.apply(Edits::default())?;
+        recipe = recipe::save(&photo, &recipe, edit)?;
+        let before = Snapshot::open(&sidecar)?;
+        let plan = Plan::inspect_scope(&root, &photo, edit, &before, Some(Scope::Curves))?;
+        let saved = plan.commit(&before, &recipe, Direction::SendLocal, false)?;
+        assert_eq!(fs::read_to_string(saved.backup.unwrap())?, before.xml);
+        let after = Snapshot::open(&sidecar)?;
+        assert!(
+            after.xml == target.xml,
+            "sidecar differs from capture {name}"
+        );
+        assert_eq!(
+            Plan::inspect(&root, &photo, edit, &after)?.state(),
+            State::Equal
+        );
+    }
+    assert_eq!(identity(&photo)?, identity(&dir.join("photos/Z30.NEF"))?);
     Ok(())
 }

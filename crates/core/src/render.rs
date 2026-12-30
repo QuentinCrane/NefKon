@@ -1,5 +1,6 @@
 use crate::{Result, Rgb16, catalog::Edits};
 mod apple_detail;
+pub mod awb;
 mod bayer;
 mod chroma;
 mod denoise;
@@ -13,12 +14,127 @@ use rawler::{
     imgop::develop::{Intermediate, ProcessingStep, RawDevelop},
 };
 
+const MAX_RECYCLED_PREVIEW_PIXELS: usize = 4_500_000;
+
+fn preview_buf_pool() -> &'static std::sync::Mutex<Option<Vec<[f32; 3]>>> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<Option<Vec<[f32; 3]>>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+pub(crate) enum PreviewBuf {
+    Vec(Vec<[f32; 3]>),
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Aligned(nefkon_apple::AlignedRgb),
+}
+
+impl std::ops::Deref for PreviewBuf {
+    type Target = [[f32; 3]];
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Vec(v) => v,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Aligned(a) => a,
+        }
+    }
+}
+
+impl std::ops::DerefMut for PreviewBuf {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Vec(v) => v,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Aligned(a) => a,
+        }
+    }
+}
+
+impl PreviewBuf {
+    pub(crate) fn into_linear_pixels(self) -> LinearPixels {
+        match self {
+            Self::Vec(v) => LinearPixels::Vec(v),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Aligned(a) => LinearPixels::Aligned(std::sync::Arc::new(a)),
+        }
+    }
+}
+
+pub(crate) enum LinearPixels {
+    Vec(Vec<[f32; 3]>),
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Aligned(std::sync::Arc<nefkon_apple::AlignedRgb>),
+}
+
+impl std::ops::Deref for LinearPixels {
+    type Target = [[f32; 3]];
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Vec(v) => v,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Aligned(a) => a,
+        }
+    }
+}
+
+impl From<Vec<[f32; 3]>> for LinearPixels {
+    fn from(v: Vec<[f32; 3]>) -> Self {
+        Self::Vec(v)
+    }
+}
+
+impl FromIterator<[f32; 3]> for LinearPixels {
+    fn from_iter<T: IntoIterator<Item = [f32; 3]>>(iter: T) -> Self {
+        Self::Vec(iter.into_iter().collect())
+    }
+}
+
+/// Acquire a preview-sized linear RGB buffer. On Apple Silicon this allocates/recycles
+/// a unified-memory `MTLBuffer` directly so Metal previews require zero pixel copying;
+/// on other targets it recycles the previous preview's `Vec` to avoid page-fault overhead.
+pub(crate) fn take_preview_buf(len: usize) -> Result<PreviewBuf> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if len <= MAX_RECYCLED_PREVIEW_PIXELS
+        && let Some(aligned) = nefkon_apple::AlignedRgb::try_new(len)
+    {
+        return Ok(PreviewBuf::Aligned(aligned));
+    }
+    if len <= MAX_RECYCLED_PREVIEW_PIXELS
+        && let Ok(mut slot) = preview_buf_pool().lock()
+        && let Some(mut buf) = slot.take()
+    {
+        if buf.len() == len {
+            return Ok(PreviewBuf::Vec(buf));
+        }
+        if buf.capacity() >= len && buf.capacity() <= len.saturating_mul(2) {
+            buf.resize(len, [0.0; 3]);
+            return Ok(PreviewBuf::Vec(buf));
+        }
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| "insufficient memory for preview buffer")?;
+    buf.resize(len, [0.0; 3]);
+    Ok(PreviewBuf::Vec(buf))
+}
+
 /// Floating point, after demosaicing and camera calibration, before display transfer.
 pub struct LinearRgb {
     orientation: image::metadata::Orientation,
     width: u32,
     height: u32,
-    pixels: Vec<[f32; 3]>,
+    pixels: LinearPixels,
+}
+
+impl Drop for LinearRgb {
+    fn drop(&mut self) {
+        if let LinearPixels::Vec(v) = &mut self.pixels
+            && (65_536..=MAX_RECYCLED_PREVIEW_PIXELS).contains(&v.capacity())
+            && let Ok(mut slot) = preview_buf_pool().try_lock()
+            && slot.is_none()
+        {
+            *slot = Some(std::mem::take(v));
+        }
+    }
 }
 
 pub fn develop(raw: &RawImage) -> Result<LinearRgb> {
@@ -33,7 +149,7 @@ pub fn develop(raw: &RawImage) -> Result<LinearRgb> {
             .unwrap_or(image::metadata::Orientation::NoTransforms),
         width: size.w.try_into()?,
         height: size.h.try_into()?,
-        pixels: rgb.data,
+        pixels: LinearPixels::Vec(rgb.data),
     })
 }
 
@@ -476,7 +592,11 @@ fn detail(mut img: Rgb16, e: &Edits, report: &Reporter<'_>) -> Rgb16 {
         }
         report(step);
         if img.len() >= 3 * 65536 && img.width() >= 32 && img.height() >= 32 {
-            img = apple_detail::filter(&img, sigma, Some(amount));
+            img = if amount > 0. {
+                apple_detail::filter_edge_protected(&img, sigma, amount)
+            } else {
+                apple_detail::filter(&img, sigma, Some(amount))
+            };
             continue;
         }
         let blur = image::imageops::blur(&img, sigma);
@@ -786,6 +906,11 @@ impl LinearRgb {
         (self.width, self.height)
     }
 
+    /// Estimate physically grounded Auto White Balance (AWB) from linear scene pixels.
+    pub fn estimate_awb(&self) -> Option<awb::AwbEstimate> {
+        awb::estimate(&self.pixels)
+    }
+
     pub fn preview(&self, long_edge: u32) -> Self {
         let step = self
             .width
@@ -804,7 +929,7 @@ impl LinearRgb {
             orientation: self.orientation,
             width,
             height,
-            pixels,
+            pixels: LinearPixels::Vec(pixels),
         }
     }
 
@@ -1087,6 +1212,7 @@ fn linear_gains(e: &Edits) -> [f32; 3] {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub struct DisplayInput<'a> {
     pub linear: &'a [[f32; 3]],
+    pub aligned: Option<std::sync::Arc<nefkon_apple::AlignedRgb>>,
     pub size: [u32; 2],
     pub orientation: u8,
     pub gains: [f32; 3],
@@ -1111,8 +1237,13 @@ impl LinearRgb {
         if e != allowed {
             return None;
         }
+        let aligned = match &self.pixels {
+            LinearPixels::Aligned(a) => Some(std::sync::Arc::clone(a)),
+            LinearPixels::Vec(_) => None,
+        };
         Some(DisplayInput {
             linear: &self.pixels,
+            aligned,
             size: [self.width, self.height],
             orientation: self.orientation.to_exif(),
             gains: linear_gains(&e),
@@ -1341,10 +1472,11 @@ mod tests {
             width: src.width(),
             height: src.height(),
             orientation: image::metadata::Orientation::NoTransforms,
-            pixels: src
-                .pixels()
-                .map(|p| p.0.map(|v| table[usize::from(v)]))
-                .collect(),
+            pixels: LinearPixels::Vec(
+                src.pixels()
+                    .map(|p| p.0.map(|v| table[usize::from(v)]))
+                    .collect(),
+            ),
         };
         let basic = Edits {
             ev: 0.65,
@@ -1551,7 +1683,7 @@ mod tests {
             orientation: image::metadata::Orientation::NoTransforms,
             width: 4,
             height: 2,
-            pixels: vec![[0.5; 3]; 8],
+            pixels: vec![[0.5; 3]; 8].into(),
         };
         let raw = l.render(0.).unwrap();
         let changed = l
@@ -1621,7 +1753,7 @@ mod tests {
             orientation: image::metadata::Orientation::NoTransforms,
             width: 1,
             height: 1,
-            pixels: vec![[0.25, 0.5, 0.0]],
+            pixels: vec![[0.25, 0.5, 0.0]].into(),
         };
         assert_eq!(linear.render(1.).unwrap().as_raw(), &[48192, 65535, 0]);
         assert_eq!(linear.render(0.).unwrap().as_raw(), &[35199, 48192, 0]);
@@ -1634,7 +1766,7 @@ mod tests {
             orientation: image::metadata::Orientation::Rotate90,
             width: 4,
             height: 2,
-            pixels: vec![[0.1; 3]; 8],
+            pixels: vec![[0.1; 3]; 8].into(),
         };
         let e = Edits {
             warmth: 0.5,
@@ -1663,7 +1795,7 @@ mod tests {
             orientation: image::metadata::Orientation::Rotate270,
             width: 2,
             height: 1,
-            pixels: vec![[1., 0., 0.], [0., 1., 0.]],
+            pixels: vec![[1., 0., 0.], [0., 1., 0.]].into(),
         };
         let full = linear.render(0.).unwrap();
         assert_eq!(full.dimensions(), (1, 2));

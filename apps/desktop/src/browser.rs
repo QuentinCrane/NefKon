@@ -129,8 +129,21 @@ impl Photos {
             );
         }
         if !self.errors.is_empty() {
-            workspace.status =
-                format!("部分独立记录无法读取，禁止覆盖：{}", self.errors.join("；"));
+            let preview = self
+                .errors
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("；");
+            workspace.status = if self.errors.len() > 3 {
+                format!(
+                    "部分独立记录无法读取，禁止覆盖：{preview} 等 {} 项",
+                    self.errors.len()
+                )
+            } else {
+                format!("部分独立记录无法读取，禁止覆盖：{preview}")
+            };
         }
         if workspace.files.is_empty() {
             workspace.edits = self.edits;
@@ -314,10 +327,9 @@ impl Workspace {
             let cancelled = || weak.strong_count() == 0;
             let result = nefkon_core::ingest::inventory_until(&root, true, cancelled)
                 .map_err(|error| {
-                    let missing = error
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-                        || !root.exists();
+                    // Only treat the folder as offline when the root itself disappeared,
+                    // not when a single transient child directory vanished mid-scan.
+                    let missing = !root.exists();
                     (error.to_string(), missing)
                 })
                 .and_then(|paths| {
@@ -379,7 +391,7 @@ impl Workspace {
                 }
             }
             Err((e, missing)) => {
-                if reload_at.is_some() && missing {
+                if missing && !self.current_dir.as_os_str().is_empty() {
                     self.clear_offline_folder(&e);
                 } else {
                     self.status = format!("无法读取子文件夹，保留当前图库：{e}");
@@ -404,6 +416,7 @@ impl Workspace {
         self.edits.retain(|p, _| p.parent() == Some(root));
         self.snapshots.retain(|p, _| p.parent() == Some(root));
         self.history.retain(|p, _| p.parent() == Some(root));
+        self.thumbs.retain(|p| p.parent() == Some(root));
         self.reference = None;
         self.compare_view = None;
         self.refresh();
@@ -695,10 +708,12 @@ impl Workspace {
         if let Some(forward) = task.history {
             self.browser.cancel();
             if forward {
-                self.browser.forward.pop();
-                self.browser.back.push(self.current_dir.clone());
-            } else {
-                self.browser.back.pop();
+                if self.browser.forward.pop().is_some() && !self.current_dir.as_os_str().is_empty()
+                {
+                    self.browser.back.push(self.current_dir.clone());
+                }
+            } else if self.browser.back.pop().is_some() && !self.current_dir.as_os_str().is_empty()
+            {
                 self.browser.forward.push(self.current_dir.clone());
             }
         } else {
@@ -871,5 +886,53 @@ fn ejected_media_clears_stale_thumbnails_reports_offline_and_recovers_on_same_na
         ws.info.contains("不存在") && ws.info.contains("拔出") && !ws.info.contains("损坏"),
         "unexpected offline info: {}",
         ws.info
+    );
+}
+
+#[test]
+fn stopping_subfolders_evicts_child_thumbnails_while_keeping_root_thumbnails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("gallery");
+    let child = root.join("sub");
+    std::fs::create_dir_all(&child).unwrap();
+    let root_img = root.join("root.jpg");
+    let child_img = child.join("child.jpg");
+    let sample = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        32,
+        24,
+        image::Rgb([100, 150, 200]),
+    ));
+    sample.save(&root_img).unwrap();
+    sample.save(&child_img).unwrap();
+
+    let ctx = Context::default();
+    let mut ws = Workspace::new(&ctx, root.clone(), Mode::Independent, None);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ws.browser.opening() {
+        ws.poll_open(&ctx);
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    ws.start_subfolders(&ctx, false);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ws.browser.scanning() {
+        ws.poll_subfolders();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(ws.visible.len(), 2);
+    ws.thumbs
+        .plan(&ws.visible, 0..ws.visible.len(), ws.selected.as_deref());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ws.thumbs.get(&root_img).is_none() || ws.thumbs.get(&child_img).is_none() {
+        assert!(std::time::Instant::now() < deadline);
+        ws.thumbs.receive(&ctx);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    ws.stop_subfolders();
+    assert!(ws.thumbs.get(&root_img).is_some());
+    assert!(
+        ws.thumbs.get(&child_img).is_none(),
+        "subfolder thumbnail must be released when leaving recursive view"
     );
 }

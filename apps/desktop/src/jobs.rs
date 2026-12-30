@@ -431,14 +431,23 @@ fn metal_preview(
         return None;
     }
     if !*metal_ready {
-        match cache.as_mut() {
-            Some(existing) => {
+        match (cache.as_mut(), input.aligned) {
+            (Some(existing), Some(aligned)) => {
+                if !existing.update_aligned(aligned, input.size) {
+                    *cache = None;
+                    return None;
+                }
+            }
+            (None, Some(aligned)) => {
+                *cache = nefkon_apple::MetalPreview::new_aligned(aligned, input.size);
+            }
+            (Some(existing), None) => {
                 if !existing.update(input.linear, input.size) {
                     *cache = None;
                     return None;
                 }
             }
-            None => {
+            (None, None) => {
                 *cache = nefkon_apple::MetalPreview::new(input.linear, input.size);
             }
         }
@@ -455,18 +464,19 @@ fn metal_preview(
         [w, h]
     };
     let size = size.map(|n| n as usize);
-    // Recycle only an evicted frame that no texture, reference or UI still
-    // owns. A copy is necessary because the GPU rewrites its buffer next frame.
-    let mut image = if ready.len() == 4
+    // Recycle an evicted frame that no texture, reference or UI still owns,
+    // or copy directly into a fresh ColorImage without a redundant zero-fill pass.
+    let image = if ready.len() == 4
         && ready
             .back()
             .is_some_and(|(_, f)| f.image.size == size && Arc::strong_count(&f.image) == 1)
     {
-        Arc::try_unwrap(ready.pop_back()?.1.image).ok()?
+        let mut recycled = Arc::try_unwrap(ready.pop_back()?.1.image).ok()?;
+        bytemuck::cast_slice_mut(&mut recycled.pixels).copy_from_slice(rgba);
+        recycled
     } else {
-        ColorImage::filled(size, eframe::egui::Color32::TRANSPARENT)
+        ColorImage::from_rgba_premultiplied(size, rgba)
     };
-    bytemuck::cast_slice_mut(&mut image.pixels).copy_from_slice(rgba);
     Some((image, counts))
 }
 
@@ -853,9 +863,10 @@ impl Jobs {
                 if !needed() {
                     continue;
                 }
-                // Wait past fast RAW preview prepares (~35-45 ms) so embedded JPEG decode
-                // only fires for large/slow RAWs and never competes with fast RAW switching.
-                thread::sleep(std::time::Duration::from_millis(45));
+                // Wait past fast RAW preview prepares (~40-70 ms) so embedded JPEG decode
+                // only fires for slower/larger RAWs (e.g. Z8 HE / 45 MP) and never competes
+                // with fast interactive RAW switching.
+                thread::sleep(std::time::Duration::from_millis(85));
                 if !needed() {
                     continue;
                 }

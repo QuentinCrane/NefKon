@@ -6,7 +6,13 @@ use nefkon_core::{
     nikon, output, render,
     verify::{self, Reference},
 };
-use std::{env, fs, path::Path, time::Instant};
+use std::{
+    env,
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 /// Isolate a single tool. Use two NX exports of the same image with exactly
 /// the same remaining settings. This tests neither camera development nor
@@ -112,6 +118,202 @@ fn measure_reference(
         expected.compression == actual.compression,
     );
     Ok(())
+}
+
+#[derive(Default)]
+struct QaOutputPaths {
+    heatmap: Option<PathBuf>,
+    json: Option<PathBuf>,
+    csv: Option<PathBuf>,
+}
+
+fn write_qa_outputs(
+    report: &verify::QaReport,
+    expected_aligned: &nefkon_core::Rgb16,
+    actual_aligned: &nefkon_core::Rgb16,
+    outputs: &QaOutputPaths,
+) -> Result<()> {
+    if let Some(path) = &outputs.heatmap {
+        verify::write_de00_heatmap(expected_aligned, actual_aligned, path)?;
+        println!("wrote_heatmap={}", path.display());
+    }
+    if let Some(path) = &outputs.json {
+        report.write_json(path)?;
+        println!("wrote_json={}", path.display());
+    }
+    if let Some(path) = &outputs.csv {
+        report.write_csv(path)?;
+        println!("wrote_csv={}", path.display());
+    }
+    Ok(())
+}
+
+fn run_qa_report(args: &[OsString]) -> Result<()> {
+    let mut positional: Vec<PathBuf> = Vec::new();
+    let mut outputs = QaOutputPaths::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--heatmap") => {
+                i += 1;
+                let value = args.get(i).ok_or("missing path after --heatmap")?;
+                outputs.heatmap = Some(PathBuf::from(value));
+            }
+            Some("--json") => {
+                i += 1;
+                let value = args.get(i).ok_or("missing path after --json")?;
+                outputs.json = Some(PathBuf::from(value));
+            }
+            Some("--csv") => {
+                i += 1;
+                let value = args.get(i).ok_or("missing path after --csv")?;
+                outputs.csv = Some(PathBuf::from(value));
+            }
+            Some(flag) if flag.starts_with('-') => {
+                return Err(format!("unknown option for qa-report: {flag}").into());
+            }
+            _ => positional.push(PathBuf::from(&args[i])),
+        }
+        i += 1;
+    }
+    if positional.len() != 2 {
+        return Err(
+            "usage: nefkon-lab qa-report EXPECTED.tif ACTUAL.tif [--heatmap OUT.png] [--json OUT.json] [--csv OUT.csv]"
+                .into(),
+        );
+    }
+    let expected_path = &positional[0];
+    let actual_path = &positional[1];
+    let expected = Reference::open(expected_path)?;
+    let actual = Reference::open(actual_path)?;
+    let (alignment, exp_aligned, act_aligned) = verify::align_references(&expected, &actual)?;
+    let report = verify::evaluate_aligned(
+        alignment,
+        &exp_aligned,
+        &act_aligned,
+        expected_path.display().to_string(),
+        actual_path.display().to_string(),
+    )?;
+    print!("{}", report.format_summary());
+    if report.alignment.orientation_normalized {
+        println!(
+            "note: orientation differed (expected={:?}, actual={:?}); aligned upright before computing pixel metrics",
+            report.alignment.expected_orientation, report.alignment.actual_orientation
+        );
+    }
+    if !report.alignment.icc_match {
+        println!(
+            "note: ICC mismatch or missing ICC (expected={} bytes, actual={} bytes)",
+            report.alignment.expected_icc_bytes, report.alignment.actual_icc_bytes
+        );
+    }
+    write_qa_outputs(&report, &exp_aligned, &act_aligned, &outputs)
+}
+
+fn run_qa_raw_vs_ref(engines: &Registry, args: &[OsString]) -> Result<()> {
+    let mut positional: Vec<PathBuf> = Vec::new();
+    let mut outputs = QaOutputPaths::default();
+    let mut ev: f32 = 0.0;
+    let mut camera_fit = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--ev") => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .and_then(|v| v.to_str())
+                    .ok_or("missing EV value after --ev")?;
+                ev = value.parse::<f32>().map_err(|_| "invalid --ev value")?;
+            }
+            Some("--camera-fit") => {
+                camera_fit = true;
+            }
+            Some("--heatmap") => {
+                i += 1;
+                let value = args.get(i).ok_or("missing path after --heatmap")?;
+                outputs.heatmap = Some(PathBuf::from(value));
+            }
+            Some("--json") => {
+                i += 1;
+                let value = args.get(i).ok_or("missing path after --json")?;
+                outputs.json = Some(PathBuf::from(value));
+            }
+            Some("--csv") => {
+                i += 1;
+                let value = args.get(i).ok_or("missing path after --csv")?;
+                outputs.csv = Some(PathBuf::from(value));
+            }
+            Some(flag) if flag.starts_with('-') => {
+                return Err(format!("unknown option for qa-raw-vs-ref: {flag}").into());
+            }
+            _ => positional.push(PathBuf::from(&args[i])),
+        }
+        i += 1;
+    }
+    if positional.len() != 2 {
+        return Err(
+            "usage: nefkon-lab qa-raw-vs-ref PHOTO.NEF REF.tif [--ev EV] [--camera-fit] [--heatmap OUT.png] [--json OUT.json] [--csv OUT.csv]"
+                .into(),
+        );
+    }
+    let photo_path = &positional[0];
+    let ref_path = &positional[1];
+    let fit = if camera_fit {
+        Some(nefkon_core::calibration::estimate(photo_path)?.fit)
+    } else {
+        None
+    };
+    let edits = Edits {
+        ev,
+        camera_fit: fit,
+        ..Default::default()
+    };
+    edits.validate()?;
+
+    // Render exclusively from the RAW with NefKon's independent engine before opening
+    // the external reference, so the reference cannot influence image formation.
+    let start = Instant::now();
+    let selected = engines.select(Mode::Independent, photo_path, &edits)?;
+    let prepared = selected.prepare(photo_path, Quality::Full)?;
+    let source_desc = prepared.description().to_owned();
+    let rendered = prepared.render(&edits)?;
+    drop(prepared);
+    let render_ms = start.elapsed().as_millis();
+
+    let expected = Reference::open(ref_path)?;
+    let actual = Reference::from_rgb16(rendered, None);
+    let (alignment, exp_aligned, act_aligned) = verify::align_references(&expected, &actual)?;
+    let actual_label = format!("nefkon:rust({})", photo_path.display());
+    let report = verify::evaluate_aligned(
+        alignment,
+        &exp_aligned,
+        &act_aligned,
+        ref_path.display().to_string(),
+        actual_label,
+    )?;
+
+    println!(
+        "raw_render: photo={} engine={} ev={ev:+.3} camera_fit={camera_fit} render_ms={render_ms} source={source_desc}",
+        photo_path.display(),
+        selected.source.provider,
+    );
+    print!("{}", report.format_summary());
+    if report.alignment.orientation_normalized {
+        println!(
+            "note: reference orientation ({:?}) differed from NefKon upright render ({:?}); normalized reference to upright before computing pixel metrics",
+            report.alignment.expected_orientation, report.alignment.actual_orientation
+        );
+    }
+    if let Some(sha) = &report.alignment.expected_icc_sha256 {
+        println!(
+            "note: reference carries embedded ICC ({} bytes, sha256={sha}); NefKon independent render is in-memory sRGB RGB16 (verify reference was exported in sRGB)",
+            report.alignment.expected_icc_bytes
+        );
+    } else {
+        println!("note: reference TIFF has no embedded ICC profile (icc_match=false)");
+    }
+    write_qa_outputs(&report, &exp_aligned, &act_aligned, &outputs)
 }
 
 fn main() -> Result<()> {
@@ -498,6 +700,8 @@ fn main() -> Result<()> {
                 );
             }
         }
+        (Some("qa-report"), _) => run_qa_report(&args[1..])?,
+        (Some("qa-raw-vs-ref"), _) => run_qa_raw_vs_ref(&engines, &args[1..])?,
         (Some("compare"), 3) => {
             let a = Reference::open(Path::new(&args[1]))?;
             let b = Reference::open(Path::new(&args[2]))?;
@@ -515,7 +719,7 @@ fn main() -> Result<()> {
         }
         _ => return Err(concat!(
             "nefkon-lab embedded-xmp JPEG_OR_TIFF | estimate-camera RAW [NEW_DIR] | probe RAW | profile RAW | compare-preview RAW | verify-consistency RAW | diagnose-color REF.tif TEST.tif | inspect-curves FILE.nksc | diff-sidecars BEFORE.nksc AFTER.nksc | exchange-curves PHOTO.NEF NEW_DIR | exchange-marks PHOTO.NEF RATING LABEL NEW_DIR | exchange-copy PHOTO.NEF EV NEW_DIR | sidecar FILE.nksc | render RAW EV OUT.tif|OUT.jpg [sRGB.icm] ",
-            "| bench RAW [ITERATIONS] | engines | render-with rust|auto|alternate RAW EV OUT [sRGB.icm] | focus PHOTO [recipe] | metadata PHOTO | video-info MP4|MOV | recipe PHOTO | render-recipe PHOTO OUT [sRGB.icm [MAX_EDGE]] | inspect REF.tif | compare REF.tif TEST.tif | diagnose REF.tif TEST.tif | measure-reference RAW REF.tif sRGB.icm PT|VI 0|1 | measure-reference-icc RAW REF.tif TARGET.icc PT|VI 0|1 | verify-icc SRGB.tif TARGET.icc RESULT.tif | verify-curves STRAIGHT.tif CURVES.nksc CURVED.tif"
+            "| bench RAW [ITERATIONS] | engines | render-with rust|auto|alternate RAW EV OUT [sRGB.icm] | focus PHOTO [recipe] | metadata PHOTO | video-info MP4|MOV | recipe PHOTO | render-recipe PHOTO OUT [sRGB.icm [MAX_EDGE]] | inspect REF.tif | compare REF.tif TEST.tif | diagnose REF.tif TEST.tif | qa-report EXPECTED.tif ACTUAL.tif [--heatmap OUT.png] [--json OUT.json] [--csv OUT.csv] | qa-raw-vs-ref PHOTO.NEF REF.tif [--ev EV] [--camera-fit] [--heatmap OUT.png] [--json OUT.json] [--csv OUT.csv] | measure-reference RAW REF.tif sRGB.icm PT|VI 0|1 | measure-reference-icc RAW REF.tif TARGET.icc PT|VI 0|1 | verify-icc SRGB.tif TARGET.icc RESULT.tif | verify-curves STRAIGHT.tif CURVES.nksc CURVED.tif"
         )
         .into()),
     }

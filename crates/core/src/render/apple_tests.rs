@@ -22,7 +22,7 @@ fn metal_eligibility_excludes_spatial_and_cross_channel_edits() {
         orientation: Orientation::NoTransforms,
         width: 1,
         height: 1,
-        pixels: vec![[0.; 3]],
+        pixels: vec![[0.; 3]].into(),
     };
     for edit in [
         Edits {

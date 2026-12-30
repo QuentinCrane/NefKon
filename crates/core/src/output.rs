@@ -100,7 +100,7 @@ pub fn export_with_progress(
 
 // Publish only after the encoder, buffered writes and final sync all succeed.
 fn publish(path: &Path, write: impl FnOnce(&mut std::fs::File) -> Result<()>) -> Result<()> {
-    if path.exists() {
+    if std::fs::symlink_metadata(path).is_ok() {
         return Err("target already exists".into());
     }
     let parent = path
@@ -110,7 +110,7 @@ fn publish(path: &Path, write: impl FnOnce(&mut std::fs::File) -> Result<()>) ->
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     write(temp.as_file_mut())?;
     temp.as_file().sync_all()?;
-    temp.persist_noclobber(path)?;
+    temp.persist_noclobber(path).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -230,15 +230,38 @@ fn encode(
     Ok(())
 }
 
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
 fn rational(x: f64) -> Option<Rational> {
     if !x.is_finite() || !(0.0..=1_000_000.).contains(&x) {
         return None;
+    }
+    if x == 0.0 {
+        return Some(Rational { n: 0, d: 1 });
+    }
+    // Represent common photography unit shutter speeds (e.g. 1/125, 1/8000, 1/32000, 1/3)
+    // as exact 1/N rationals rather than truncating at 1e-6 precision.
+    if x < 1.0 {
+        let inv = (1.0 / x).round();
+        if inv >= 1.0 && inv <= f64::from(u32::MAX) && (x - 1.0 / inv).abs() <= 1e-9 * x {
+            return Some(Rational {
+                n: 1,
+                d: inv as u32,
+            });
+        }
     }
     let d = (1_000_000u32)
         .min((f64::from(u32::MAX) / x.max(1.)).floor() as u32)
         .max(1);
     let n = (x * f64::from(d)).round() as u32;
-    Some(Rational { n, d })
+    let g = gcd(n, d);
+    Some(Rational { n: n / g, d: d / g })
 }
 fn ascii_text(s: &str) -> bool {
     !s.is_empty() && s.is_ascii() && !s.contains('\0')
@@ -537,5 +560,160 @@ mod tests {
         assert_eq!(check.pixels, pixels);
         assert!(check.icc.is_none());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn exif_xmp_and_multichunk_icc_survive_jpeg_tiff16_and_tiff8_with_fast_shutter() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("DSC_9000.NEF");
+        std::fs::write(&src, b"raw").unwrap();
+        let mut xmp_values = crate::xmp::Packet::empty().values;
+        for (i, slot) in xmp_values.iter_mut().enumerate() {
+            *slot = match i {
+                2 => "Alice & Bob\n摄影师".into(),
+                3 => "飞鸟\nZ 8 <测试>".into(),
+                _ => format!("字段-{i} & \"值\""),
+            };
+        }
+        let (mut local, blank) = crate::xmp::preset::Local::load(&src).unwrap();
+        local.save(&blank, &xmp_values).unwrap();
+        let fields = crate::xmp::delivery::Fields::snapshot(&src)
+            .unwrap()
+            .unwrap();
+        let meta = Photo {
+            make: "NIKON CORPORATION".into(),
+            model: "NIKON Z 8".into(),
+            lens: "NIKKOR Z 180-600mm f/5.6-6.3 VR".into(),
+            time: "2026:12:30 10:15:30".into(),
+            subsecond: "99".into(),
+            iso: Some(6400),
+            shutter: Some(1. / 32000.),
+            aperture: Some(5.6),
+            focal: Some(600.),
+            orientation: 6,
+            exposure_bias: Some(0.33),
+            ..Default::default()
+        };
+        let pixels = Rgb16::from_fn(96, 64, |x, y| {
+            image::Rgb([(x * 650) as u16, (y * 900) as u16, ((x ^ y) * 513) as u16])
+        });
+        // Exceeds a single JPEG APP2 64 KiB segment to exercise multi-chunk ICC alongside EXIF + XMP.
+        let large_icc: Vec<u8> = (0..72_000).map(|i| ((i * 37) % 251) as u8).collect();
+
+        for (name, ext, opts) in [
+            (
+                "jpeg",
+                "jpg",
+                Options {
+                    jpeg_quality: 92,
+                    tiff8: false,
+                    lzw: false,
+                },
+            ),
+            (
+                "tiff16-lzw",
+                "tif",
+                Options {
+                    jpeg_quality: 95,
+                    tiff8: false,
+                    lzw: true,
+                },
+            ),
+            (
+                "tiff8-lzw",
+                "tif",
+                Options {
+                    jpeg_quality: 95,
+                    tiff8: true,
+                    lzw: true,
+                },
+            ),
+        ] {
+            let target = dir.path().join(format!("{name}.{ext}"));
+            export_with_records(
+                &target,
+                pixels.clone(),
+                Some(large_icc.clone()),
+                opts,
+                Some(&meta),
+                Some(&fields),
+            )
+            .unwrap();
+            let got_meta = crate::photo::read(&target).unwrap();
+            assert_eq!(got_meta.make, meta.make, "{name}");
+            assert_eq!(got_meta.model, meta.model, "{name}");
+            assert_eq!(got_meta.lens, meta.lens, "{name}");
+            assert_eq!(got_meta.time, meta.time, "{name}");
+            assert_eq!(got_meta.iso, meta.iso, "{name}");
+            assert_eq!(got_meta.shutter, meta.shutter, "{name}");
+            assert_eq!(got_meta.aperture, meta.aperture, "{name}");
+            assert_eq!(got_meta.focal, meta.focal, "{name}");
+            assert_eq!(got_meta.orientation, 1, "{name}");
+            assert!(got_meta.subsecond.is_empty(), "{name}");
+            assert!(got_meta.exposure_bias.is_none(), "{name}");
+
+            let got_xmp = crate::xmp::delivery::read_embedded(&target)
+                .unwrap()
+                .unwrap();
+            assert_eq!(got_xmp.values, xmp_values, "{name}");
+
+            let got_icc = if ext == "jpg" {
+                use image::ImageDecoder;
+                image::ImageReader::open(&target)
+                    .unwrap()
+                    .into_decoder()
+                    .unwrap()
+                    .icc_profile()
+                    .unwrap()
+            } else {
+                let mut dec =
+                    tiff::decoder::Decoder::new(std::fs::File::open(&target).unwrap()).unwrap();
+                Some(dec.get_tag_u8_vec(Tag::IccProfile).unwrap())
+            };
+            assert_eq!(got_icc.as_ref(), Some(&large_icc), "{name}");
+        }
+    }
+
+    #[test]
+    fn failed_jpeg_with_xmp_cleans_up_temp_files_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.NEF");
+        std::fs::write(&src, b"raw").unwrap();
+        let mut vals = crate::xmp::Packet::empty().values;
+        vals[0] = "Title".into();
+        let (mut local, blank) = crate::xmp::preset::Local::load(&src).unwrap();
+        local.save(&blank, &vals).unwrap();
+        let fields = crate::xmp::delivery::Fields::snapshot(&src)
+            .unwrap()
+            .unwrap();
+        let packet = fields.packet(true).unwrap();
+        let image = Rgb16::from_pixel(64, 48, image::Rgb([12000, 24000, 36000]));
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let target = out_dir.path().join("cancel.jpg");
+        let mut failed = false;
+        let err = publish(&target, |file| {
+            let sink = Limited {
+                file,
+                remaining: 64,
+                kind: std::io::ErrorKind::StorageFull,
+                failed: &mut failed,
+            };
+            encode(
+                sink,
+                "jpg",
+                image.clone(),
+                None,
+                Options::default(),
+                (None, Some(packet.as_slice())),
+                &|_| {},
+            )
+        })
+        .unwrap_err();
+        assert!(failed);
+        assert!(!target.exists());
+        // Temp file must already be cleaned up even while the error value is still held.
+        assert_eq!(std::fs::read_dir(out_dir.path()).unwrap().count(), 0);
+        drop(err);
     }
 }

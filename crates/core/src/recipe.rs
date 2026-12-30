@@ -24,17 +24,31 @@ pub fn path_for(photo: &Path) -> Result<PathBuf> {
         .join(n))
 }
 fn bytes(p: &Path) -> Result<Option<Vec<u8>>> {
-    let f = match File::open(p) {
-        Ok(f) => f,
+    match fs::symlink_metadata(p) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
-    };
+        Ok(m) if !m.is_file() => return Err("recipe path is not a regular file".into()),
+        _ => {}
+    }
+    let f = File::open(p)?;
     let mut b = Vec::new();
     f.take(65537).read_to_end(&mut b)?;
     if b.len() > 65536 {
         return Err("oversized recipe".into());
     }
     Ok(Some(b))
+}
+fn verify_folder(photo: &Path, dir: &Path) -> Result<()> {
+    if dir.try_exists()? {
+        let photo_dir = photo
+            .parent()
+            .ok_or("missing photo directory")?
+            .canonicalize()?;
+        if !fs::symlink_metadata(dir)?.is_dir() || !dir.canonicalize()?.starts_with(&photo_dir) {
+            return Err("recipe folder redirected outside photo library".into());
+        }
+    }
+    Ok(())
 }
 const VERSION: u32 = 2;
 
@@ -67,13 +81,21 @@ fn decode(b: &[u8]) -> Result<Edits> {
     Ok(doc.edits)
 }
 pub fn load(photo: &Path) -> Result<(Snapshot, Option<Edits>)> {
-    let b = bytes(&path_for(photo)?)?;
+    let path = path_for(photo)?;
+    if let Some(dir) = path.parent() {
+        verify_folder(photo, dir)?;
+    }
+    let b = bytes(&path)?;
     let e = b.as_deref().map(decode).transpose()?;
     Ok((Snapshot(b), e))
 }
 impl Snapshot {
     pub fn verify(&self, photo: &Path) -> Result<()> {
-        if bytes(&path_for(photo)?)? != self.0 {
+        let path = path_for(photo)?;
+        if let Some(dir) = path.parent() {
+            verify_folder(photo, dir)?;
+        }
+        if bytes(&path)? != self.0 {
             return Err("本地配方已变化，请重新打开照片".into());
         }
         Ok(())
@@ -92,6 +114,7 @@ pub fn save(photo: &Path, old: &Snapshot, e: Edits) -> Result<Snapshot> {
     let target = path_for(photo)?;
     let dir = target.parent().ok_or("invalid recipe path")?;
     fs::create_dir_all(dir)?;
+    verify_folder(photo, dir)?;
     // Keep the lock inode; the OS releases the advisory lock when a process exits.
     let lock = OpenOptions::new()
         .read(true)
@@ -108,9 +131,9 @@ pub fn save(photo: &Path, old: &Snapshot, e: Edits) -> Result<Snapshot> {
     f.write_all(&b)?;
     f.as_file().sync_all()?;
     if old.0.is_some() {
-        f.persist(&target)?;
+        f.persist(&target).map_err(|e| e.error)?;
     } else {
-        f.persist_noclobber(&target)?;
+        f.persist_noclobber(&target).map_err(|e| e.error)?;
     }
     Ok(Snapshot(Some(b)))
 }
@@ -131,6 +154,7 @@ fn version_path(photo: &Path, name: &str) -> Result<PathBuf> {
 }
 pub fn versions(photo: &Path) -> Result<Vec<String>> {
     let dir = versions_folder(photo)?;
+    verify_folder(photo, &dir)?;
     let it = match fs::read_dir(dir) {
         Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -154,22 +178,23 @@ pub fn save_version(photo: &Path, name: &str, edits: Edits) -> Result<()> {
     let path = version_path(photo, name)?;
     let parent = path.parent().ok_or("missing version folder")?;
     fs::create_dir_all(parent)?;
-    let photo_dir = photo
-        .parent()
-        .ok_or("missing photo directory")?
-        .canonicalize()?;
-    if !parent.canonicalize()?.starts_with(photo_dir) {
-        return Err("version folder redirected outside photo library".into());
+    verify_folder(photo, parent)?;
+    if let Some(root) = parent.parent() {
+        verify_folder(photo, root)?;
     }
     let data = encoded(edits)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     tmp.write_all(&data)?;
     tmp.as_file().sync_all()?;
-    tmp.persist_noclobber(path)?;
+    tmp.persist_noclobber(path).map_err(|e| e.error)?;
     Ok(())
 }
 pub fn load_version(photo: &Path, name: &str) -> Result<Edits> {
-    let b = bytes(&version_path(photo, name)?)?.ok_or("version missing")?;
+    let path = version_path(photo, name)?;
+    if let Some(parent) = path.parent() {
+        verify_folder(photo, parent)?;
+    }
+    let b = bytes(&path)?.ok_or("version missing")?;
     decode(&b)
 }
 #[cfg(test)]
@@ -271,5 +296,100 @@ mod tests {
         assert!(save(&p, &b, e).is_err());
         assert_eq!(fs::read(t).unwrap(), b"version=77");
         assert_eq!(fs::read(p).unwrap(), b"source");
+    }
+
+    #[test]
+    fn full_recipe_and_version_roundtrip_without_dropping_fields_or_leaving_temps() {
+        use crate::catalog::{ClonePatch, FreeCurve, LocalPoint};
+        let d = tempfile::tempdir().unwrap();
+        let photo = d.path().join("full.NEF");
+        fs::write(&photo, b"source").unwrap();
+        let mut curve = FreeCurve {
+            active: true,
+            ..Default::default()
+        };
+        curve.insert([0.2, 0.25]).unwrap();
+        curve.insert([0.8, 0.9]).unwrap();
+        let mut edits = Edits {
+            rating: 4,
+            label: 6,
+            protected: true,
+            ev: 0.75,
+            warmth: -0.25,
+            wb_preset: 3,
+            wb_kelvin: 4800,
+            tint: 0.15,
+            mid: 0.1,
+            shadows: 0.3,
+            highlights: -0.2,
+            contrast: 0.2,
+            saturation: 0.15,
+            bypass: false,
+            disabled_groups: 0b001010,
+            style: 2,
+            brightness: 0.05,
+            dehaze: 0.25,
+            hue: -12.5,
+            color_boost: 0.2,
+            lch: [0.05, -0.1, 0.15],
+            skin_softness: 0.3,
+            skin_tone: -0.1,
+            denoise: 0.4,
+            sharpness: 1.2,
+            quick_sharp: 0.15,
+            mid_sharp: -0.05,
+            clarity: 0.2,
+            dynamic_tone: 0.45,
+            grain: 0.3,
+            grain_seed: 12345,
+            negative: true,
+            turns: 2,
+            straighten: -3.25,
+            perspective: [0.1, -0.05],
+            distortion: 0.15,
+            vignette: -0.2,
+            levels: [0.04, 0.06],
+            tone_ends: [-0.35, 0.4],
+            curves: [[0.02, -0.03, 0.04]; 4],
+            smooth_curves: true,
+            crop: [0.05, 0.06, 0.07, 0.08],
+            ..Default::default()
+        };
+        edits.local[0] = LocalPoint {
+            active: true,
+            position: [0.3, 0.7],
+            radius: 0.18,
+            ev: -0.5,
+            saturation: 0.2,
+        };
+        edits.patches[0] = ClonePatch {
+            active: true,
+            source: [0.2, 0.2],
+            target: [0.5, 0.5],
+            radius: 0.05,
+        };
+        edits.free_curves[0] = curve;
+
+        let (snap, none) = load(&photo).unwrap();
+        assert!(none.is_none());
+        let saved = save(&photo, &snap, edits).unwrap();
+        assert_eq!(load(&photo).unwrap().1, Some(edits));
+        save_version(&photo, "完整参数", edits).unwrap();
+        assert_eq!(load_version(&photo, "完整参数").unwrap(), edits);
+
+        // Collision on save_version must immediately clean up its temp file.
+        let err = save_version(&photo, "完整参数", edits).unwrap_err();
+        let ver_dir = versions_folder(&photo).unwrap();
+        let entries: Vec<_> = fs::read_dir(&ver_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["完整参数.toml"]);
+        drop(err);
+
+        // Conflicting save must keep the previous recipe intact and leave no temp files.
+        assert!(save(&photo, &snap, Edits::default()).is_err());
+        assert_eq!(load(&photo).unwrap().1, Some(edits));
+        let _ = saved;
     }
 }

@@ -577,7 +577,7 @@ pub(crate) fn develop_owned(raw: RawImage, edge: Option<u32>) -> Result<(LinearR
 
     let pixels = if step > 1 {
         // Sparse on-the-fly PPG: zero full-frame float or RGB allocation.
-        let mut small = vec![[0.0f32; 3]; width * height];
+        let mut small = super::take_preview_buf(width * height)?;
         if let (Samples::U16(u16_data), Some(lut)) = (sensor.samples, sensor.uniform_lut) {
             let b0 = sensor.black[0][0];
             let r0 = sensor.range[0][0];
@@ -795,7 +795,7 @@ pub(crate) fn develop_owned(raw: RawImage, edge: Option<u32>) -> Result<(LinearR
                     }
                 });
         }
-        small
+        small.into_linear_pixels()
     } else {
         // Band-tiled L2-resident PPG fused with u16->f32 scaling and calibration.
         const BAND: usize = 16;
@@ -893,7 +893,7 @@ pub(crate) fn develop_owned(raw: RawImage, edge: Option<u32>) -> Result<(LinearR
                 }
             },
         );
-        full
+        super::LinearPixels::Vec(full)
     };
 
     let output = LinearRgb {
@@ -1393,13 +1393,13 @@ impl StreamingPreview {
         }
     }
 
-    pub(crate) fn finish(self, pixels: Vec<[f32; 3]>) -> Result<(LinearRgb, [u32; 2])> {
+    pub(crate) fn finish(self, pixels: super::PreviewBuf) -> Result<(LinearRgb, [u32; 2])> {
         Ok((
             LinearRgb {
                 orientation: self.orientation,
                 width: self.out_w.try_into()?,
                 height: self.out_h.try_into()?,
-                pixels,
+                pixels: pixels.into_linear_pixels(),
             },
             [self.crop_w.try_into()?, self.crop_h.try_into()?],
         ))
@@ -1456,7 +1456,7 @@ mod tests {
                 let diff = got
                     .pixels
                     .iter()
-                    .zip(&want.pixels)
+                    .zip(want.pixels.iter())
                     .position(|(a, b)| a != b);
                 assert_eq!(diff, None, "{path:?} {edge:?}");
             }

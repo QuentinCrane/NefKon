@@ -91,7 +91,7 @@ impl Progress {
     }
 
     fn update(&self, change: impl FnOnce(&mut Snapshot)) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         change(&mut s);
         s.updated = Instant::now();
     }
@@ -255,7 +255,7 @@ impl Snapshot {
         }
         let estimate = self
             .last_done
-            .duration_since(start)
+            .saturating_duration_since(start)
             .mul_f64(total as f64 / self.saved as f64);
         estimate
             .checked_sub(now.saturating_duration_since(start))
@@ -267,7 +267,9 @@ impl Snapshot {
         if quiet >= QUIET {
             format!("已有 {} 秒未更新", quiet.as_secs())
         } else if self.step == Step::Edit && self.total_pixels > 0 {
-            format!("色彩处理 {}%", self.pixels * 100 / self.total_pixels)
+            let pct = ((self.pixels.min(self.total_pixels) as u128) * 100
+                / (self.total_pixels as u128)) as usize;
+            format!("色彩处理 {pct}%")
         } else if self.step == Step::Encode && self.bytes > 0 {
             format!("已编码 {:.1} MB", self.bytes as f64 / 1_000_000.)
         } else {
@@ -278,7 +280,7 @@ impl Snapshot {
 
 impl Progress {
     fn line(&self, ui: &mut Ui, advanced: bool, width: f32) -> Option<PathBuf> {
-        let s = self.state.lock().unwrap().clone();
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((end, message, folder)) = &self.result {
             if let Some(dir) = folder
                 && ui.small_button("浏览导出目标").clicked()
@@ -289,7 +291,7 @@ impl Progress {
                 format!(
                     "已导出 {} 张  ·  {:.1} 秒",
                     s.saved,
-                    end.duration_since(self.start).as_secs_f32()
+                    end.saturating_duration_since(self.start).as_secs_f32()
                 )
             } else if self
                 .stop
@@ -308,14 +310,14 @@ impl Progress {
             r.on_hover_text(format!(
                 "{}\n用时 {:.1} 秒",
                 message,
-                end.duration_since(self.start).as_secs_f32()
+                end.saturating_duration_since(self.start).as_secs_f32()
             ));
             return None;
         }
 
         let now = Instant::now();
-        let elapsed = now.duration_since(self.start);
-        let quiet = now.duration_since(s.updated) >= QUIET;
+        let elapsed = now.saturating_duration_since(self.start);
+        let quiet = now.saturating_duration_since(s.updated) >= QUIET;
         let stopping = self
             .stop
             .as_ref()
@@ -396,9 +398,9 @@ impl Progress {
             painter.rect_filled(bar, 2., Color32::from_gray(77));
             // Completed images in a batch, or completed phases for one photo.
             let fraction = if self.total > 1 {
-                (s.saved + s.failed) as f32 / self.total as f32
+                ((s.saved + s.failed) as f32 / self.total as f32).clamp(0., 1.)
             } else {
-                s.step as usize as f32 / 4.
+                (s.step as usize as f32 / 4.).clamp(0., 1.)
             };
             let w = fraction * bar.width();
             if w > 0. {
@@ -537,6 +539,31 @@ mod tests {
         assert_eq!(s.remaining(4, start, time(8)), Some(Duration::from_secs(4)));
         assert_eq!(s.remaining(4, start, time(15)), None);
         assert_eq!(clock(Duration::from_secs(3661)), "1:01:01");
+    }
+
+    #[test]
+    fn cancellation_status_and_percent_clamping_handle_edge_cases() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut job = Progress::new(5, false, Some(stop.clone()));
+        job.file(Path::new("01.NEF"));
+        job.stage(Step::Edit, "正在调整色彩");
+        // Even if color progress exceeds total_pixels, display clamps safely to 100%.
+        job.rendering(render::Progress::ColorBlock {
+            pixels: 150,
+            total: 100,
+        });
+        let s = job.state.lock().unwrap().clone();
+        assert_eq!(s.metric(s.updated), "色彩处理 100%");
+        job.processed(true);
+        stop.store(true, Ordering::Release);
+        job.finish("高级导出已停止：成功 1 张，失败 0 张，未执行 4 张", None);
+        assert!(!job.running());
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::TopBottomPanel::bottom("cancel-test").show(ctx, |ui| {
+                assert!(job.line(ui, true, 400.).is_none());
+            });
+        });
     }
 
     #[test]

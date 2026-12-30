@@ -1,6 +1,8 @@
+use crate::AlignedRgb;
 use std::{
     ffi::{c_char, c_void},
     ptr::NonNull,
+    sync::Arc,
 };
 
 const SOURCE: &str = concat!(include_str!("preview.metal"), "\0");
@@ -8,7 +10,13 @@ const SOURCE: &str = concat!(include_str!("preview.metal"), "\0");
 unsafe extern "C" {
     fn nk_preview_warm(shader: *const c_char);
     fn nk_preview_new(shader: *const c_char, linear: *const f32, pixels: usize) -> *mut c_void;
+    fn nk_preview_new_shared(
+        shader: *const c_char,
+        mtl_buf: *mut c_void,
+        pixels: usize,
+    ) -> *mut c_void;
     fn nk_preview_update(handle: *mut c_void, linear: *const f32, pixels: usize) -> bool;
+    fn nk_preview_update_shared(handle: *mut c_void, mtl_buf: *mut c_void, pixels: usize) -> bool;
     fn nk_preview_render(
         handle: *mut c_void,
         table: *const u32,
@@ -19,11 +27,14 @@ unsafe extern "C" {
     fn nk_preview_drop(handle: *mut c_void);
 }
 
-/// Lives on the single viewer worker. Buffers can be reused across photos via `update`.
+/// Lives on the single viewer worker. Buffers can be reused across photos via `update`
+/// or zero-copy page-aligned `update_aligned`.
 pub struct MetalPreview {
     handle: NonNull<c_void>,
     size: [u32; 2],
     cached_cuts: Option<[f32; 256]>,
+    // Pins any active `newBufferWithBytesNoCopy` backing allocation until Metal releases it.
+    pinned: Option<Arc<AlignedRgb>>,
 }
 
 impl MetalPreview {
@@ -48,6 +59,28 @@ impl MetalPreview {
             handle: NonNull::new(raw)?,
             size,
             cached_cuts: None,
+            pinned: None,
+        })
+    }
+
+    /// Zero-copy creation directly binding an `MTLBuffer`-backed `AlignedRgb`.
+    /// Validates finiteness across every SIMD lane and scalar tail before dispatch.
+    pub fn new_aligned(linear: Arc<AlignedRgb>, size: [u32; 2]) -> Option<Self> {
+        let [w, h] = size;
+        if w == 0 || h == 0 || w.max(h) > 2048 || linear.len() != (w * h) as usize {
+            return None;
+        }
+        let mtl_buf = linear.mtl_buf();
+        if mtl_buf.is_null() {
+            return Self::new(&linear, size);
+        }
+        // SAFETY: `mtl_buf` is a live `MTLBuffer` owned by `linear` and pinned by `self.pinned`.
+        let raw = unsafe { nk_preview_new_shared(SOURCE.as_ptr().cast(), mtl_buf, linear.len()) };
+        Some(Self {
+            handle: NonNull::new(raw)?,
+            size,
+            cached_cuts: None,
+            pinned: Some(linear),
         })
     }
 
@@ -64,6 +97,27 @@ impl MetalPreview {
         };
         if ok {
             self.size = size;
+            self.pinned = None;
+        }
+        ok
+    }
+
+    /// Zero-copy source switch binding an `MTLBuffer`-backed `AlignedRgb` directly
+    /// (zero pixel copy, zero per-switch page-table remap) while reusing output/LUT/bins.
+    pub fn update_aligned(&mut self, linear: Arc<AlignedRgb>, size: [u32; 2]) -> bool {
+        let [w, h] = size;
+        if w == 0 || h == 0 || w.max(h) > 2048 || linear.len() != (w * h) as usize {
+            return false;
+        }
+        let mtl_buf = linear.mtl_buf();
+        if mtl_buf.is_null() {
+            return self.update(&linear, size);
+        }
+        // SAFETY: native side validates finiteness and swaps `p.linear` before dropping old `pinned`.
+        let ok = unsafe { nk_preview_update_shared(self.handle.as_ptr(), mtl_buf, linear.len()) };
+        if ok {
+            self.size = size;
+            self.pinned = Some(linear);
         }
         ok
     }
@@ -134,10 +188,11 @@ impl MetalPreview {
 }
 impl Drop for MetalPreview {
     fn drop(&mut self) {
-        // SAFETY: this handle has one retained reference and no outstanding command.
+        // SAFETY: release Metal's `MTLBuffer` wrapper BEFORE dropping `self.pinned`.
         unsafe {
             nk_preview_drop(self.handle.as_ptr());
         }
+        self.pinned = None;
     }
 }
 
@@ -153,15 +208,30 @@ fn metal_validates_vector_lanes_and_tail_before_dispatch() {
         let original = *sample;
         *sample = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY][i % 3];
         assert!(MetalPreview::new(&linear, size).is_none(), "sample {i}");
+        let mut aligned = AlignedRgb::try_new(linear.len()).unwrap();
+        aligned.copy_from_slice(&linear);
+        let aligned = Arc::new(aligned);
+        assert!(
+            MetalPreview::new_aligned(Arc::clone(&aligned), size).is_none(),
+            "aligned new sample {i}"
+        );
+        assert!(
+            !first.update_aligned(aligned, size),
+            "aligned update sample {i}"
+        );
         linear.as_flattened_mut()[i] = original;
     }
     // The two previews share a queue but must own independent source buffers.
     linear.fill([1.0, 0.0, 0.0]);
     let mut second = MetalPreview::new(&linear, size).unwrap();
+    let mut aligned_ok = AlignedRgb::try_new(linear.len()).unwrap();
+    aligned_ok.copy_from_slice(&linear);
+    let mut third = MetalPreview::new_aligned(Arc::new(aligned_ok), size).unwrap();
     let cuts = std::array::from_fn(|v| v as f32 / 256.);
     for (preview, pixel) in [
         (&mut first, [0, 0, 255, 255]),
         (&mut second, [255, 0, 0, 255]),
+        (&mut third, [255, 0, 0, 255]),
     ] {
         let out = preview.render(&cuts, [1.; 3], 1).unwrap();
         assert_eq!(out, pixel.repeat(linear.len()));
@@ -210,11 +280,40 @@ fn metal_source_setup_latency() {
             reuse_frame.push(elapsed);
         }
     }
+    let mut aligned_a = AlignedRgb::try_new(linear.len()).unwrap();
+    aligned_a.copy_from_slice(&linear);
+    let aligned_a = Arc::new(aligned_a);
+    let mut aligned_b = AlignedRgb::try_new(linear.len()).unwrap();
+    aligned_b.copy_from_slice(&linear);
+    let aligned_b = Arc::new(aligned_b);
+    let mut nocopy_setup = Vec::new();
+    let mut nocopy_frame = Vec::new();
+    let mut reused_nc = MetalPreview::new_aligned(Arc::clone(&aligned_a), size).unwrap();
+    let _ = reused_nc.render(&cuts, [1.; 3], 8).unwrap();
+    for trial in 0..32 {
+        let src = if trial % 2 == 0 {
+            Arc::clone(&aligned_b)
+        } else {
+            Arc::clone(&aligned_a)
+        };
+        let start = Instant::now();
+        assert!(reused_nc.update_aligned(src, size));
+        let ready = start.elapsed();
+        let bytes = reused_nc.render(&cuts, [1.; 3], 8).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(bytes.len(), linear.len() * 4);
+        if trial >= 2 {
+            nocopy_setup.push(ready);
+            nocopy_frame.push(elapsed);
+        }
+    }
     for (name, mut samples) in [
         ("source", setup),
         ("source + first render", first_frame),
         ("reused update", reuse_setup),
         ("reused update + render", reuse_frame),
+        ("zero-copy aligned update", nocopy_setup),
+        ("zero-copy aligned update + render", nocopy_frame),
     ] {
         samples.sort_unstable();
         println!(

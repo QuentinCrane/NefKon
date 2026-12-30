@@ -42,7 +42,7 @@ impl Panel {
         };
         self.placement = None;
         self.check = None;
-        if actual.iter().zip(target).all(|(a, b)| a.abs_diff(b) <= 2) {
+        if actual.iter().zip(target).all(|(a, b)| a.abs_diff(b) <= 4) {
             return true;
         }
         if attempts >= 3 {
@@ -100,36 +100,87 @@ fn caption(role: Role) -> &'static str {
         Role::Compare => "双屏第二张照片",
     }
 }
-fn clamp_to(rect: [i32; 4], screen: Screen) -> [i32; 4] {
-    let [x, y, w, h] = screen.work;
-    let rw = rect[2].clamp(200, w.max(200));
-    let rh = rect[3].clamp(150, h.max(150));
-    [
-        rect[0].clamp(x, x + (w - rw).max(0)),
-        rect[1].clamp(y, y + (h - rh).max(0)),
-        rw,
-        rh,
-    ]
+fn valid_screen(screen: Screen) -> bool {
+    screen.work[2] > 0 && screen.work[3] > 0
 }
+fn overlap_dims(a: [i32; 4], b: [i32; 4]) -> (i64, i64) {
+    let [ax, ay, aw, ah] = a.map(i64::from);
+    let [bx, by, bw, bh] = b.map(i64::from);
+    if aw <= 0 || ah <= 0 || bw <= 0 || bh <= 0 {
+        return (0, 0);
+    }
+    let dx = ((ax + aw).min(bx + bw) - ax.max(bx)).max(0);
+    let dy = ((ay + ah).min(by + bh) - ay.max(by)).max(0);
+    (dx, dy)
+}
+fn distance_sq_to_screen(rect: [i32; 4], screen: Screen) -> i128 {
+    let [rx, ry, rw, rh] = rect.map(i64::from);
+    let [sx, sy, sw, sh] = screen.work.map(i64::from);
+    let cx = rx + rw.max(0) / 2;
+    let cy = ry + rh.max(0) / 2;
+    let nx = cx.clamp(sx, sx + sw.max(0));
+    let ny = cy.clamp(sy, sy + sh.max(0));
+    let dx = i128::from(cx - nx);
+    let dy = i128::from(cy - ny);
+    dx * dx + dy * dy
+}
+fn clamp_to(rect: [i32; 4], screen: Screen) -> [i32; 4] {
+    let [x, y, w, h] = screen.work.map(i64::from);
+    if w <= 0 || h <= 0 {
+        return rect;
+    }
+    let min_w = 200_i64.min(w);
+    let min_h = 150_i64.min(h);
+    let rw = i64::from(rect[2]).clamp(min_w, w);
+    let rh = i64::from(rect[3]).clamp(min_h, h);
+    let rx = i64::from(rect[0]).clamp(x, x + w - rw);
+    let ry = i64::from(rect[1]).clamp(y, y + h - rh);
+    [rx as i32, ry as i32, rw as i32, rh as i32]
+}
+#[cfg(test)]
 fn intersects(a: [i32; 4], b: [i32; 4]) -> bool {
-    a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1]
+    let (dx, dy) = overlap_dims(a, b);
+    dx > 0 && dy > 0
 }
 fn display_for(rect: [i32; 4], screens: &[Screen]) -> Option<usize> {
-    let [x, y, w, h] = rect;
     screens
         .iter()
         .enumerate()
+        .filter(|(_, s)| valid_screen(**s))
         .max_by_key(|(_, s)| {
-            let [left, top, width, height] = s.work;
-            let dx = ((x + w).min(left + width) - x.max(left)).max(0);
-            let dy = ((y + h).min(top + height) - y.max(top)).max(0);
-            (i64::from(dx) * i64::from(dy), s.primary)
+            let (dx, dy) = overlap_dims(rect, s.work);
+            (
+                dx * dy,
+                s.primary,
+                std::cmp::Reverse(distance_sq_to_screen(rect, **s)),
+            )
         })
         .map(|(i, _)| i)
 }
 
 fn safe_position(rect: [i32; 4], screens: &[Screen]) -> Option<[i32; 4]> {
     Some(clamp_to(rect, screens[display_for(rect, screens)?]))
+}
+
+// Detect windows left off-screen, with unreachable title bars (e.g. only a 1px DWM
+// shadow border overlapping), or oversized after a monitor disconnect or DPI shrink.
+fn needs_recovery(rect: [i32; 4], screens: &[Screen]) -> bool {
+    // Windows reports minimized windows around (-32000, -32000, 160, 28); do not unminimize them.
+    if rect[2] < 100 || rect[3] < 100 || !screens.iter().any(|s| valid_screen(*s)) {
+        return false;
+    }
+    let titlebar = [rect[0], rect[1], rect[2], rect[3].min(32)];
+    let usable = screens.iter().filter(|s| valid_screen(**s)).any(|s| {
+        let (tb_dx, tb_dy) = overlap_dims(titlebar, s.work);
+        let (dx, dy) = overlap_dims(rect, s.work);
+        tb_dx >= i64::from(rect[2]).min(120)
+            && tb_dy >= 16
+            && dx >= i64::from(rect[2]).min(160)
+            && dy >= i64::from(rect[3]).min(100)
+            && rect[2] <= s.work[2]
+            && rect[3] <= s.work[3]
+    });
+    !usable
 }
 
 // Keep the root available for the photo. Group satellite windows on the remaining
@@ -141,7 +192,7 @@ fn arrange(screens: &[Screen], root: [i32; 4], roles: &[Role]) -> Vec<(Role, [i3
     let mut displays: Vec<_> = screens
         .iter()
         .enumerate()
-        .filter(|(i, _)| *i != main)
+        .filter(|(i, s)| *i != main && valid_screen(**s))
         .map(|(_, s)| *s)
         .collect();
     if displays.is_empty() {
@@ -309,10 +360,11 @@ impl Workspace {
                             .clicked()
                         {
                             let [x, y, w, h] = screen.work;
-                            native::move_window(
-                                "NefKon   /   影像工作区",
-                                [x + 12, y + 12, w - 24, h - 24],
+                            let target = clamp_to(
+                                [x + 12, y + 12, (w - 24).max(200), (h - 24).max(150)],
+                                screen,
                             );
+                            native::move_window("NefKon   /   影像工作区", target);
                             ui.close();
                         }
                     }
@@ -327,6 +379,8 @@ impl Workspace {
                     if self.monitors.open(r)
                         && self.monitors.panels[index(r)].rendered
                         && let Some(rect) = native::rect(title(r))
+                        && rect[2] >= 100
+                        && rect[3] >= 100
                     {
                         panels.push(MonitorPanel { role: r, rect });
                     }
@@ -336,7 +390,7 @@ impl Workspace {
                         .iter()
                         .any(|r| self.monitors.panels[index(*r)].moving())
                 {
-                    self.status = "窗口尚未就绪，未覆盖已保存布局".into();
+                    self.status = "窗口尚未就绪或已最小化，未覆盖已保存布局".into();
                 } else if let Some(p) = &self.preference_path {
                     self.status = match nefkon_core::preferences::update_monitors(p, panels) {
                         Ok(()) => "多屏布局已保存".into(),
@@ -368,28 +422,44 @@ impl Workspace {
         {
             return;
         }
-        self.monitors.checked = Some(now);
+        self.refresh_screens_now();
+    }
+    fn refresh_screens_now(&mut self) {
+        self.monitors.checked = Some(std::time::Instant::now());
         let screens = native::screens();
         if screens != self.monitors.screens {
             self.monitors.screens = screens;
-            // If the OS did not relocate a disconnected window, move it onto a surviving display.
+            // If the OS did not relocate a disconnected or oversized window, move it onto a surviving display.
             for r in ROLES {
-                if self.monitors.open(r)
-                    && let Some(rect) = native::rect(title(r))
-                    && !self
-                        .monitors
-                        .screens
-                        .iter()
-                        .any(|s| intersects([rect[0], rect[1], rect[2], 24], s.work))
-                {
-                    self.monitors.panels[index(r)].placement =
-                        safe_position(rect, &self.monitors.screens);
+                if !self.monitors.open(r) {
+                    continue;
                 }
+                let panel = &mut self.monitors.panels[index(r)];
+                if let Some(target) = panel.placement {
+                    panel.placement = safe_position(target, &self.monitors.screens);
+                } else if let Some((target, _, _)) = panel.check {
+                    panel.check = None;
+                    panel.placement = safe_position(target, &self.monitors.screens);
+                } else if let Some(rect) = native::rect(title(r))
+                    && needs_recovery(rect, &self.monitors.screens)
+                {
+                    panel.placement = safe_position(rect, &self.monitors.screens);
+                }
+            }
+            if let Some(root) = native::rect("NefKon   /   影像工作区")
+                && needs_recovery(root, &self.monitors.screens)
+                && let Some(target) = safe_position(root, &self.monitors.screens)
+            {
+                native::move_window("NefKon   /   影像工作区", target);
             }
         }
     }
     fn open_monitor_panel(&mut self, role: Role, restore: Option<[i32; 4]>) {
-        self.refresh_screens();
+        if restore.is_some() {
+            self.refresh_screens_now();
+        } else {
+            self.refresh_screens();
+        }
         if role == Role::Compare {
             if self.visible.len() < 2 {
                 self.status = "需要至少两张照片才能双屏比较".into();
@@ -658,5 +728,77 @@ mod tests {
         assert_eq!(safe_position(rect, &[primary, left]), Some(rect));
         let recovered = safe_position(rect, &[primary]).unwrap();
         assert!(recovered[0] >= 0 && recovered[1] >= 30);
+    }
+
+    #[test]
+    fn mixed_dpi_shrink_and_partial_offscreen_recover_inside_visible_work_area() {
+        // 4K 100% display shrank to 200% DPI (1920x1040 logical) and secondary at right disconnected.
+        let primary = Screen {
+            work: [0, 30, 1440, 870],
+            primary: true,
+        };
+        let secondary_hi_dpi = Screen {
+            work: [1440, 0, 1920, 1040],
+            primary: false,
+        };
+
+        // Window saved at 4K 100% size on secondary, now exceeds shrunken work area.
+        let oversized = [2400, 200, 2200, 1300];
+        assert!(needs_recovery(oversized, &[primary, secondary_hi_dpi]));
+        let clamped = safe_position(oversized, &[primary, secondary_hi_dpi]).unwrap();
+        assert_eq!(clamped, [1440, 0, 1920, 1040]);
+        assert!(!needs_recovery(clamped, &[primary, secondary_hi_dpi]));
+
+        // External display disconnected, leaving only a 2px DWM border overlapping primary's right edge.
+        let bare_edge = [1438, 120, 620, 500];
+        assert!(needs_recovery(bare_edge, &[primary]));
+        let recovered = safe_position(bare_edge, &[primary]).unwrap();
+        assert!(recovered[0] >= primary.work[0]);
+        assert!(recovered[1] >= primary.work[1]);
+        assert!(recovered[0] + recovered[2] <= primary.work[0] + primary.work[2]);
+        assert!(recovered[1] + recovered[3] <= primary.work[1] + primary.work[3]);
+        assert!(!needs_recovery(recovered, &[primary]));
+
+        // Titlebar pushed above menu bar / top edge of primary (negative Y).
+        let above_top = [100, -18, 600, 500];
+        assert!(needs_recovery(above_top, &[primary]));
+        let dropped_in = safe_position(above_top, &[primary]).unwrap();
+        assert_eq!(dropped_in, [100, 30, 600, 500]);
+
+        // Disconnected monitor positioned above and to the left (both coordinates negative).
+        let upper_left = [-2560, -1440, 1600, 1000];
+        let recovered_ul = safe_position(upper_left, &[primary]).unwrap();
+        assert_eq!(recovered_ul, [0, 30, 1440, 870]);
+
+        // Minimized Windows coordinates must not trigger recovery, while safe_position handles
+        // extreme saved values without integer overflow.
+        let minimized = [-32000, -32000, 160, 28];
+        assert!(!needs_recovery(minimized, &[primary]));
+        let extreme =
+            safe_position([i32::MAX - 10, i32::MIN + 10, 5000, 5000], &[primary]).unwrap();
+        assert_eq!(extreme, [0, 30, 1440, 870]);
+    }
+
+    #[test]
+    fn degenerate_screens_and_missing_primary_flag_fallback_safely() {
+        let bogus = Screen {
+            work: [0, 0, 0, 0],
+            primary: true,
+        };
+        let left = Screen {
+            work: [-1280, 0, 1280, 720],
+            primary: false,
+        };
+        let right = Screen {
+            work: [1280, 0, 1920, 1080],
+            primary: false,
+        };
+        assert_eq!(safe_position([100, 100, 600, 400], &[]), None);
+        assert_eq!(safe_position([100, 100, 600, 400], &[bogus]), None);
+        // Closest surviving screen when no valid screen has primary=true.
+        let near_left = safe_position([-2400, 100, 600, 400], &[bogus, left, right]).unwrap();
+        assert_eq!(near_left, [-1280, 100, 600, 400]);
+        let near_right = safe_position([4000, 100, 600, 400], &[bogus, left, right]).unwrap();
+        assert_eq!(near_right, [2600, 100, 600, 400]);
     }
 }

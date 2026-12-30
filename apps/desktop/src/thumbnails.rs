@@ -10,6 +10,7 @@ use std::{
 
 const CACHE_SIZE: usize = 384;
 const UPLOADS: usize = 8;
+const MAX_DRAIN: usize = UPLOADS * 8;
 const AHEAD: usize = 24;
 
 #[derive(Default)]
@@ -18,11 +19,14 @@ struct Queue {
     pending: VecDeque<PathBuf>,
     // Includes completed images until the UI acknowledges them.
     active: HashSet<PathBuf>,
+    // Per-path invalidation counter bumped when an active decode is evicted or replaced.
+    revisions: HashMap<PathBuf, u64>,
     closed: bool,
 }
 
 struct ResultImage {
     generation: u64,
+    revision: u64,
     path: PathBuf,
     stamp: Option<crate::jobs::FileStamp>,
     image: Option<egui::ColorImage>,
@@ -50,17 +54,21 @@ fn gallery_image(path: &Path) -> Option<egui::ColorImage> {
 
 fn worker(pool: Pool, send: mpsc::SyncSender<ResultImage>, ctx: Context) {
     loop {
-        let (generation, path) = {
+        let (generation, revision, path) = {
             let mut q = pool.0.lock().unwrap();
-            while q.pending.is_empty() && !q.closed {
-                q = pool.1.wait(q).unwrap();
+            loop {
+                while q.pending.is_empty() && !q.closed {
+                    q = pool.1.wait(q).unwrap();
+                }
+                if q.closed {
+                    return;
+                }
+                let path = q.pending.pop_front().unwrap();
+                if q.active.insert(path.clone()) {
+                    let revision = q.revisions.get(&path).copied().unwrap_or(0);
+                    break (q.generation, revision, path);
+                }
             }
-            if q.closed {
-                return;
-            }
-            let path = q.pending.pop_front().unwrap();
-            q.active.insert(path.clone());
-            (q.generation, path)
         };
         let stamp = crate::jobs::FileStamp::read(&path);
         let image = if stamp.is_some() {
@@ -73,6 +81,7 @@ fn worker(pool: Pool, send: mpsc::SyncSender<ResultImage>, ctx: Context) {
         if send
             .send(ResultImage {
                 generation,
+                revision,
                 path,
                 stamp,
                 image,
@@ -91,6 +100,8 @@ pub(super) struct Thumbnails {
     // A failed decode is cached as well, so corrupt files cannot cause a retry loop.
     // FileStamp tracks device/inode/size/mtime so same-name remounted cards never reuse stale art.
     cache: HashMap<PathBuf, (u64, Option<crate::jobs::FileStamp>, Option<TextureHandle>)>,
+    // Expected stamps for paths whose sync_stamp arrived while a worker was already decoding them.
+    expected_stamps: HashMap<PathBuf, crate::jobs::FileStamp>,
     wanted: HashSet<PathBuf>,
     epoch: u64,
     last: Option<(Range<usize>, Option<PathBuf>)>,
@@ -117,6 +128,7 @@ impl Thumbnails {
             pool,
             ready,
             cache: HashMap::new(),
+            expected_stamps: HashMap::new(),
             wanted: HashSet::new(),
             epoch: 0,
             last: None,
@@ -128,7 +140,9 @@ impl Thumbnails {
         q.generation += 1;
         q.pending.clear();
         q.active.clear();
+        q.revisions.clear();
         self.cache.clear();
+        self.expected_stamps.clear();
         self.wanted.clear();
         self.last = None;
     }
@@ -137,28 +151,70 @@ impl Thumbnails {
         self.last = None;
     }
 
+    pub fn retain(&mut self, mut keep: impl FnMut(&Path) -> bool) {
+        self.cache.retain(|p, _| keep(p));
+        self.expected_stamps.retain(|p, _| keep(p));
+        self.wanted.retain(|p| keep(p));
+        self.last = None;
+        let mut q = self.pool.0.lock().unwrap();
+        q.pending.retain(|p| keep(p));
+        let dropped: Vec<PathBuf> = q.active.iter().filter(|p| !keep(p)).cloned().collect();
+        for p in dropped {
+            q.active.remove(&p);
+            *q.revisions.entry(p).or_insert(0) += 1;
+        }
+    }
+
     pub fn evict(&mut self, path: &Path) {
         self.cache.remove(path);
+        self.expected_stamps.remove(path);
         self.wanted.remove(path);
         self.last = None;
+        let mut q = self.pool.0.lock().unwrap();
+        q.pending.retain(|p| p != path);
+        if q.active.remove(path) {
+            *q.revisions.entry(path.to_owned()).or_insert(0) += 1;
+        }
     }
 
     pub fn sync_stamp(&mut self, path: &Path, current: crate::jobs::FileStamp) {
-        let stale = self
-            .cache
-            .get(path)
-            .is_some_and(|(_, cached, _)| *cached != Some(current));
-        if !stale {
-            return;
-        }
-        self.cache.remove(path);
-        self.last = None;
-        let mut q = self.pool.0.lock().unwrap();
-        if !q.active.contains(path) {
+        if let Some((_, cached, _)) = self.cache.get(path) {
+            if *cached == Some(current) {
+                return;
+            }
+            self.cache.remove(path);
+            self.last = None;
+            self.expected_stamps.insert(path.to_owned(), current);
+            let mut q = self.pool.0.lock().unwrap();
+            q.pending.retain(|p| p != path);
+            if q.active.remove(path) {
+                *q.revisions.entry(path.to_owned()).or_insert(0) += 1;
+            }
             q.pending.push_front(path.to_owned());
             self.wanted.insert(path.to_owned());
             drop(q);
             self.pool.1.notify_all();
+            return;
+        }
+        let q = self.pool.0.lock().unwrap();
+        if q.active.contains(path) {
+            self.expected_stamps.insert(path.to_owned(), current);
+        }
+    }
+
+    fn evict_lru(&mut self) {
+        let limit = CACHE_SIZE.max(self.wanted.len());
+        while self.cache.len() > limit {
+            let Some(old) = self
+                .cache
+                .iter()
+                .filter(|(_, (age, _, _))| *age != self.epoch)
+                .min_by_key(|(_, (age, _, _))| *age)
+                .map(|(p, _)| p.clone())
+            else {
+                break;
+            };
+            self.cache.remove(&old);
         }
     }
 
@@ -181,6 +237,9 @@ impl Thumbnails {
     }
 
     pub fn plan(&mut self, items: &[Item], range: Range<usize>, selected: Option<&Path>) {
+        let start = range.start.min(items.len());
+        let end = range.end.clamp(start, items.len());
+        let range = start..end;
         if self
             .last
             .as_ref()
@@ -220,25 +279,41 @@ impl Thumbnails {
         }
         let wake = !q.pending.is_empty();
         drop(q);
-        if self.cache.len() > CACHE_SIZE {
-            self.cache.retain(|_, (age, _, _)| *age == self.epoch);
-        }
+        self.evict_lru();
         if wake {
             self.pool.1.notify_all();
         }
     }
 
     pub fn receive(&mut self, ctx: &Context) {
-        for _ in 0..UPLOADS {
+        let mut uploaded = 0;
+        let mut drained = 0;
+        while uploaded < UPLOADS && drained < MAX_DRAIN {
             let Ok(result) = self.ready.try_recv() else {
                 return;
             };
+            drained += 1;
             {
                 let mut q = self.pool.0.lock().unwrap();
-                if q.generation != result.generation {
+                let expected_rev = q.revisions.get(&result.path).copied().unwrap_or(0);
+                if q.generation != result.generation || expected_rev != result.revision {
                     continue;
                 }
                 q.active.remove(&result.path);
+            }
+            if let Some(expected) = self.expected_stamps.remove(&result.path)
+                && result.stamp != Some(expected)
+            {
+                if self.wanted.contains(&result.path) {
+                    let mut q = self.pool.0.lock().unwrap();
+                    q.pending.retain(|p| p != &result.path);
+                    if !q.active.contains(&result.path) {
+                        q.pending.push_front(result.path);
+                        drop(q);
+                        self.pool.1.notify_all();
+                    }
+                }
+                continue;
             }
             if !self.wanted.contains(&result.path) {
                 continue;
@@ -246,19 +321,12 @@ impl Thumbnails {
             let texture = result
                 .image
                 .map(|img| ctx.load_texture("thumb", img, egui::TextureOptions::LINEAR));
+            if texture.is_some() {
+                uploaded += 1;
+            }
             self.cache
                 .insert(result.path, (self.epoch, result.stamp, texture));
-            let limit = CACHE_SIZE.max(self.wanted.len());
-            if self.cache.len() > limit
-                && let Some(old) = self
-                    .cache
-                    .iter()
-                    .filter(|(_, (age, _, _))| *age != self.epoch)
-                    .min_by_key(|(_, (age, _, _))| *age)
-                    .map(|(p, _)| p.clone())
-            {
-                self.cache.remove(&old);
-            }
+            self.evict_lru();
         }
         ctx.request_repaint();
     }
@@ -284,6 +352,7 @@ mod tests {
             pool: Pool::default(),
             ready,
             cache: HashMap::new(),
+            expected_stamps: HashMap::new(),
             wanted: HashSet::new(),
             epoch: 0,
             last: None,
@@ -303,6 +372,7 @@ mod tests {
         for (generation, i) in [(0, 0), (1, 9000), (1, 2)] {
             tx.send(ResultImage {
                 generation,
+                revision: 0,
                 path: items[i].path.clone(),
                 stamp: None,
                 image: None,
@@ -313,6 +383,160 @@ mod tests {
         assert_eq!(t.cache.len(), 1);
         assert!(!t.viewport_ready(&items));
         assert!(t.cache.contains_key(&items[2].path));
+    }
+
+    #[test]
+    fn stale_channel_backlog_does_not_starve_uploads_and_evict_invalidates_inflight() {
+        let (tx, ready) = mpsc::sync_channel(UPLOADS * 2);
+        let mut t = Thumbnails {
+            pool: Pool::default(),
+            ready,
+            cache: HashMap::new(),
+            expected_stamps: HashMap::new(),
+            wanted: HashSet::new(),
+            epoch: 0,
+            last: None,
+        };
+        let items = files(600);
+        let ctx = Context::default();
+        t.plan(&items, 500..504, None);
+        // Simulate 12 stale decodes from rapid scrolling ahead of 4 visible images.
+        for item in &items[..12] {
+            tx.send(ResultImage {
+                generation: 0,
+                revision: 0,
+                path: item.path.clone(),
+                stamp: None,
+                image: Some(egui::ColorImage::filled([8, 8], egui::Color32::RED)),
+            })
+            .unwrap();
+        }
+        for item in &items[500..504] {
+            tx.send(ResultImage {
+                generation: 0,
+                revision: 0,
+                path: item.path.clone(),
+                stamp: None,
+                image: Some(egui::ColorImage::filled([8, 8], egui::Color32::GREEN)),
+            })
+            .unwrap();
+        }
+        // A single receive() call must drain stale items and upload all 4 visible thumbnails.
+        t.receive(&ctx);
+        for item in &items[500..504] {
+            assert!(
+                t.get(&item.path).is_some(),
+                "visible {:?} starved",
+                item.path
+            );
+        }
+        assert_eq!(t.cache.len(), 4);
+
+        // Simulate an active in-flight decode whose path gets evicted before completion.
+        {
+            let mut q = t.pool.0.lock().unwrap();
+            q.active.insert(items[500].path.clone());
+        }
+        t.evict(&items[500].path);
+        t.plan(&items, 500..501, None);
+        tx.send(ResultImage {
+            generation: 0,
+            revision: 0,
+            path: items[500].path.clone(),
+            stamp: None,
+            image: Some(egui::ColorImage::filled([8, 8], egui::Color32::BLUE)),
+        })
+        .unwrap();
+        t.receive(&ctx);
+        assert!(
+            t.get(&items[500].path).is_none(),
+            "superseded in-flight decode must be rejected after evict()"
+        );
+    }
+
+    #[test]
+    fn lru_eviction_preserves_warm_recent_entries_when_shrinking_from_large_viewport() {
+        let (_tx, ready) = mpsc::sync_channel(4);
+        let mut t = Thumbnails {
+            pool: Pool::default(),
+            ready,
+            cache: HashMap::new(),
+            expected_stamps: HashMap::new(),
+            wanted: HashSet::new(),
+            epoch: 0,
+            last: None,
+        };
+        let items = files(500);
+        // Populate 420 cached entries across epochs 1..=420 (higher epoch = more recent).
+        for (i, item) in items.iter().take(420).enumerate() {
+            t.cache
+                .insert(item.path.clone(), (i as u64 + 1, None, None));
+        }
+        t.epoch = 420;
+        // Shrink viewport to 20 items at the end: LRU should trim only oldest 36 entries down to CACHE_SIZE,
+        // NOT wipe all 364 warm entries.
+        t.plan(&items, 400..420, None);
+        assert_eq!(t.cache.len(), CACHE_SIZE);
+        // The oldest 36 items (0..36) must be evicted, while warm recent items (e.g. 200..400) survive!
+        for item in &items[..36] {
+            assert!(!t.cache.contains_key(&item.path));
+        }
+        for item in &items[200..420] {
+            assert!(t.cache.contains_key(&item.path));
+        }
+        // Out-of-bounds plan range must clamp safely instead of panicking.
+        t.plan(&items, 490..600, None);
+        assert!(t.cache.len() <= CACHE_SIZE);
+    }
+
+    #[test]
+    fn inflight_same_name_card_swap_rejects_stale_stamp_and_requeues() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("A.jpg");
+        let b = tmp.path().join("B.jpg");
+        std::fs::write(&a, b"card-a").unwrap();
+        std::fs::write(&b, b"card-b-longer").unwrap();
+        let stamp_a = crate::jobs::FileStamp::read(&a).unwrap();
+        let stamp_b = crate::jobs::FileStamp::read(&b).unwrap();
+        assert_ne!(stamp_a, stamp_b);
+
+        let (tx, ready) = mpsc::sync_channel(4);
+        let mut t = Thumbnails {
+            pool: Pool::default(),
+            ready,
+            cache: HashMap::new(),
+            expected_stamps: HashMap::new(),
+            wanted: HashSet::new(),
+            epoch: 0,
+            last: None,
+        };
+        let items = vec![Item {
+            path: a.clone(),
+            jpeg: None,
+        }];
+        t.plan(&items, 0..1, Some(&a));
+        {
+            let mut q = t.pool.0.lock().unwrap();
+            q.pending.clear();
+            q.active.insert(a.clone());
+        }
+        // Viewer already decoded card B's newer stamp while thumbnail worker was still decoding card A.
+        t.sync_stamp(&a, stamp_b);
+        tx.send(ResultImage {
+            generation: 0,
+            revision: 0,
+            path: a.clone(),
+            stamp: Some(stamp_a),
+            image: Some(egui::ColorImage::filled([8, 8], egui::Color32::RED)),
+        })
+        .unwrap();
+        t.receive(&Context::default());
+        assert!(
+            t.get(&a).is_none(),
+            "stale card A decode must not enter cache"
+        );
+        let q = t.pool.0.lock().unwrap();
+        assert_eq!(q.pending.front(), Some(&a));
     }
 
     #[test]

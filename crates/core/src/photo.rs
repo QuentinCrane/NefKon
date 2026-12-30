@@ -542,6 +542,40 @@ fn parse(b: &[u8]) -> Option<Photo> {
     }
     Some(p)
 }
+fn parse_head_complete(b: &[u8]) -> bool {
+    let Some(pkt) = packet(b) else {
+        return false;
+    };
+    let Some(s) = Tif::new(pkt) else {
+        return false;
+    };
+    let Some(d) = s.root() else {
+        return false;
+    };
+    if let Some(ex) = s
+        .tag(d, 0x8769, 4)
+        .and_then(|v| s.long(v))
+        .map(|i| i as usize)
+    {
+        // Confirm the Exif IFD header fits inside the prefix and, if a MakerNote
+        // entry exists, its full payload is already inside the prefix.
+        let Some(count) = s.u16(ex).map(usize::from) else {
+            return false;
+        };
+        if count > 4096 || ex + 2 + count * 12 > pkt.len() {
+            return false;
+        }
+        for i in 0..count {
+            let j = ex + 2 + i * 12;
+            let e = &pkt[j..j + 12];
+            if s.short(e) == Some(0x927c) {
+                return s.tag(ex, 0x927c, 7).is_some();
+            }
+        }
+    }
+    true
+}
+
 pub fn read(path: &Path) -> Result<Photo> {
     let file = File::open(path)?;
     let file_bytes = file.metadata().ok().map(|meta| meta.len());
@@ -551,8 +585,15 @@ pub fn read(path: &Path) -> Result<Photo> {
     {
         read_tiff(file)?
     } else {
-        let mut v = Vec::new();
-        file.take(2 * 1024 * 1024).read_to_end(&mut v)?;
+        // EXIF + Nikon MakerNote sit inside the first 128 KiB on almost every NEF/JPEG.
+        // Only read up to 2 MiB when ExifIFD or MakerNote extends beyond 128 KiB.
+        const HEAD: usize = 128 * 1024;
+        let mut reader = file.take(2 * 1024 * 1024);
+        let mut v = Vec::with_capacity(HEAD);
+        (&mut reader).take(HEAD as u64).read_to_end(&mut v)?;
+        if v.len() == HEAD && !parse_head_complete(&v) {
+            reader.read_to_end(&mut v)?;
+        }
         parse(&v).ok_or("unsupported or missing EXIF header")?
     };
     p.file_bytes = file_bytes;

@@ -26,9 +26,11 @@ impl FreeCurve {
             return false;
         }
         let n = &self.nodes[..self.count as usize];
+        let rest = &self.nodes[self.count as usize..];
         n.iter()
             .all(|[x, y]| (0.005..=0.995).contains(x) && (0.0..=1.).contains(y))
             && n.windows(2).all(|w| w[1][0] - w[0][0] >= 0.0049)
+            && rest.iter().flatten().all(|v| v.is_finite())
     }
     pub fn insert(&mut self, node: [f32; 2]) -> Option<usize> {
         if self.count >= 8 || !(0.005..=0.995).contains(&node[0]) || !(0.0..=1.).contains(&node[1])
@@ -48,7 +50,7 @@ impl FreeCurve {
         Some(i)
     }
     pub fn move_node(&mut self, i: usize, node: [f32; 2]) {
-        if i >= self.count as usize {
+        if i >= self.count as usize || !node[0].is_finite() || !node[1].is_finite() {
             return;
         }
         let lo = if i == 0 {
@@ -155,6 +157,17 @@ pub struct PasteFields {
     pub style: bool,
 }
 impl PasteFields {
+    pub const fn all() -> Self {
+        Self {
+            exposure: true,
+            white_balance: true,
+            curves: true,
+            geometry: true,
+            local: true,
+            color: true,
+            style: true,
+        }
+    }
     pub fn any(self) -> bool {
         self.exposure
             || self.white_balance
@@ -295,23 +308,32 @@ impl Edits {
             || !(0.0..=1.).contains(&self.dynamic_tone)
             || !(0.0..=1.).contains(&self.grain)
             || self.local.iter().any(|p| {
-                p.active
-                    && (!p.position.iter().all(|v| (0.0..=1.).contains(v))
-                        || !(0.01..=0.5).contains(&p.radius)
-                        || !(-3.0..=3.).contains(&p.ev)
-                        || !(-1.0..=1.).contains(&p.saturation))
+                !p.position.iter().all(|v| v.is_finite())
+                    || !p.radius.is_finite()
+                    || !p.ev.is_finite()
+                    || !p.saturation.is_finite()
+                    || (p.active
+                        && (!p.position.iter().all(|v| (0.0..=1.).contains(v))
+                            || !(0.01..=0.5).contains(&p.radius)
+                            || !(-3.0..=3.).contains(&p.ev)
+                            || !(-1.0..=1.).contains(&p.saturation)))
             })
             || self.lch.iter().any(|v| !(-1.0..=1.).contains(v))
             || !(0.0..=1.).contains(&self.skin_softness)
             || !(-1.0..=1.).contains(&self.skin_tone)
             || self.patches.iter().any(|p| {
-                p.active
-                    && (!p
-                        .source
-                        .iter()
-                        .chain(p.target.iter())
-                        .all(|v| (0.0..=1.).contains(v))
-                        || !(0.01..=0.25).contains(&p.radius))
+                !p.source
+                    .iter()
+                    .chain(p.target.iter())
+                    .all(|v| v.is_finite())
+                    || !p.radius.is_finite()
+                    || (p.active
+                        && (!p
+                            .source
+                            .iter()
+                            .chain(p.target.iter())
+                            .all(|v| (0.0..=1.).contains(v))
+                            || !(0.01..=0.25).contains(&p.radius)))
             })
             || self.wb_preset > 7
             || (self.wb_kelvin != 0 && !(2500..=10000).contains(&self.wb_kelvin))
@@ -846,6 +868,324 @@ mod tests {
             .len(),
             4
         );
+    }
+
+    #[test]
+    fn paste_fields_all_transfers_every_adjustment_and_preserves_review_bypass_and_camera_fit() {
+        let mut src_curve = FreeCurve {
+            active: true,
+            ..Default::default()
+        };
+        src_curve.insert([0.25, 0.35]).unwrap();
+        src_curve.insert([0.75, 0.85]).unwrap();
+        let mut dst_curve = FreeCurve {
+            active: true,
+            ..Default::default()
+        };
+        dst_curve.insert([0.5, 0.4]).unwrap();
+
+        let source = Edits {
+            rating: 5,
+            label: 7,
+            protected: true,
+            ev: 1.25,
+            warmth: 0.3,
+            wb_preset: 4,
+            wb_kelvin: 5200,
+            tint: -0.2,
+            mid: 0.15,
+            shadows: 0.4,
+            highlights: -0.35,
+            contrast: 0.25,
+            saturation: 0.2,
+            bypass: true,
+            disabled_groups: 0b010101,
+            style: 2,
+            brightness: 0.1,
+            dehaze: 0.3,
+            hue: 15.0,
+            color_boost: 0.45,
+            lch: [0.1, -0.2, 0.3],
+            skin_softness: 0.4,
+            skin_tone: -0.15,
+            patches: [
+                ClonePatch {
+                    active: true,
+                    source: [0.2, 0.3],
+                    target: [0.6, 0.7],
+                    radius: 0.08,
+                },
+                ClonePatch::default(),
+                ClonePatch::default(),
+                ClonePatch::default(),
+                ClonePatch::default(),
+                ClonePatch::default(),
+                ClonePatch::default(),
+                ClonePatch::default(),
+            ],
+            denoise: 0.5,
+            sharpness: 1.5,
+            quick_sharp: 0.2,
+            mid_sharp: -0.1,
+            clarity: 0.35,
+            dynamic_tone: 0.6,
+            grain: 0.25,
+            grain_seed: 42,
+            negative: true,
+            local: [
+                LocalPoint {
+                    active: true,
+                    position: [0.4, 0.6],
+                    radius: 0.2,
+                    ev: 0.75,
+                    saturation: -0.25,
+                },
+                LocalPoint::default(),
+                LocalPoint::default(),
+                LocalPoint::default(),
+                LocalPoint::default(),
+                LocalPoint::default(),
+                LocalPoint::default(),
+                LocalPoint::default(),
+            ],
+            turns: 1,
+            straighten: 2.5,
+            perspective: [0.1, -0.2],
+            camera_fit: None,
+            distortion: -0.3,
+            vignette: 0.25,
+            levels: [0.05, 0.08],
+            tone_ends: [-0.2, 0.3],
+            curves: [[0.05, -0.05, 0.1]; 4],
+            free_curves: [
+                src_curve,
+                FreeCurve::default(),
+                FreeCurve::default(),
+                FreeCurve::default(),
+            ],
+            smooth_curves: true,
+            crop: [0.05, 0.1, 0.15, 0.2],
+        };
+        let target = Edits {
+            rating: -1,
+            label: 2,
+            protected: false,
+            ev: -0.5,
+            warmth: -0.4,
+            wb_preset: 1,
+            wb_kelvin: 3200,
+            tint: 0.3,
+            mid: -0.2,
+            shadows: -0.1,
+            highlights: 0.2,
+            contrast: -0.3,
+            saturation: -0.25,
+            bypass: false,
+            disabled_groups: 0b101010,
+            style: 1,
+            brightness: -0.15,
+            dehaze: -0.2,
+            hue: -30.0,
+            color_boost: -0.1,
+            lch: [-0.3, 0.2, -0.1],
+            skin_softness: 0.1,
+            skin_tone: 0.2,
+            patches: [ClonePatch::default(); 8],
+            denoise: 0.1,
+            sharpness: 0.2,
+            quick_sharp: -0.3,
+            mid_sharp: 0.4,
+            clarity: -0.15,
+            dynamic_tone: 0.1,
+            grain: 0.05,
+            grain_seed: 99,
+            negative: false,
+            local: [LocalPoint::default(); 8],
+            turns: 3,
+            straighten: -1.5,
+            perspective: [-0.2, 0.15],
+            camera_fit: None,
+            distortion: 0.2,
+            vignette: -0.15,
+            levels: [0.02, 0.03],
+            tone_ends: [0.1, -0.1],
+            curves: [[-0.02, 0.03, -0.04]; 4],
+            free_curves: [
+                dst_curve,
+                FreeCurve::default(),
+                FreeCurve::default(),
+                FreeCurve::default(),
+            ],
+            smooth_curves: false,
+            crop: [0.01, 0.02, 0.03, 0.04],
+        };
+        source.validate().unwrap();
+        target.validate().unwrap();
+
+        let all = PasteFields::all().apply(target, source);
+        all.validate().unwrap();
+
+        // Exhaustive destructuring ensures any new Edits field fails to compile until covered.
+        let Edits {
+            rating,
+            label,
+            protected,
+            bypass,
+            camera_fit,
+            ev,
+            warmth,
+            wb_preset,
+            wb_kelvin,
+            tint,
+            mid,
+            shadows,
+            highlights,
+            contrast,
+            saturation,
+            disabled_groups,
+            style,
+            brightness,
+            dehaze,
+            hue,
+            color_boost,
+            lch,
+            skin_softness,
+            skin_tone,
+            patches,
+            denoise,
+            sharpness,
+            quick_sharp,
+            mid_sharp,
+            clarity,
+            dynamic_tone,
+            grain,
+            grain_seed,
+            negative,
+            local,
+            turns,
+            straighten,
+            perspective,
+            distortion,
+            vignette,
+            levels,
+            tone_ends,
+            curves,
+            free_curves,
+            smooth_curves,
+            crop,
+        } = all;
+
+        assert_eq!(rating, target.rating);
+        assert_eq!(label, target.label);
+        assert_eq!(protected, target.protected);
+        assert_eq!(bypass, target.bypass);
+        assert_eq!(camera_fit, target.camera_fit);
+
+        assert_eq!(ev, source.ev);
+        assert_eq!(warmth, source.warmth);
+        assert_eq!(wb_preset, source.wb_preset);
+        assert_eq!(wb_kelvin, source.wb_kelvin);
+        assert_eq!(tint, source.tint);
+        assert_eq!(mid, source.mid);
+        assert_eq!(shadows, source.shadows);
+        assert_eq!(highlights, source.highlights);
+        assert_eq!(contrast, source.contrast);
+        assert_eq!(saturation, source.saturation);
+        assert_eq!(disabled_groups, source.disabled_groups);
+        assert_eq!(style, source.style);
+        assert_eq!(brightness, source.brightness);
+        assert_eq!(dehaze, source.dehaze);
+        assert_eq!(hue, source.hue);
+        assert_eq!(color_boost, source.color_boost);
+        assert_eq!(lch, source.lch);
+        assert_eq!(skin_softness, source.skin_softness);
+        assert_eq!(skin_tone, source.skin_tone);
+        assert_eq!(patches, source.patches);
+        assert_eq!(denoise, source.denoise);
+        assert_eq!(sharpness, source.sharpness);
+        assert_eq!(quick_sharp, source.quick_sharp);
+        assert_eq!(mid_sharp, source.mid_sharp);
+        assert_eq!(clarity, source.clarity);
+        assert_eq!(dynamic_tone, source.dynamic_tone);
+        assert_eq!(grain, source.grain);
+        assert_eq!(grain_seed, source.grain_seed);
+        assert_eq!(negative, source.negative);
+        assert_eq!(local, source.local);
+        assert_eq!(turns, source.turns);
+        assert_eq!(straighten, source.straighten);
+        assert_eq!(perspective, source.perspective);
+        assert_eq!(distortion, source.distortion);
+        assert_eq!(vignette, source.vignette);
+        assert_eq!(levels, source.levels);
+        assert_eq!(tone_ends, source.tone_ends);
+        assert_eq!(curves, source.curves);
+        assert_eq!(free_curves, source.free_curves);
+        assert_eq!(smooth_curves, source.smooth_curves);
+        assert_eq!(crop, source.crop);
+
+        // Sequential application of the 7 disjoint groups must equal PasteFields::all().
+        let groups = [
+            PasteFields {
+                exposure: true,
+                ..Default::default()
+            },
+            PasteFields {
+                white_balance: true,
+                ..Default::default()
+            },
+            PasteFields {
+                curves: true,
+                ..Default::default()
+            },
+            PasteFields {
+                geometry: true,
+                ..Default::default()
+            },
+            PasteFields {
+                local: true,
+                ..Default::default()
+            },
+            PasteFields {
+                color: true,
+                ..Default::default()
+            },
+            PasteFields {
+                style: true,
+                ..Default::default()
+            },
+        ];
+        let mut combined = target;
+        for group in groups {
+            assert!(group.any());
+            combined = group.apply(combined, source);
+        }
+        assert_eq!(combined, all);
+    }
+
+    #[test]
+    fn non_finite_inactive_slots_and_nan_curve_moves_are_rejected() {
+        let mut bad_local = Edits::default();
+        bad_local.local[0].position[0] = f32::NAN;
+        assert!(bad_local.validate().is_err());
+
+        let mut bad_patch = Edits::default();
+        bad_patch.patches[1].radius = f32::INFINITY;
+        assert!(bad_patch.validate().is_err());
+
+        let mut bad_curve = Edits::default();
+        bad_curve.free_curves[0].nodes[3][1] = f32::NEG_INFINITY;
+        assert!(bad_curve.validate().is_err());
+
+        let mut curve = FreeCurve {
+            active: true,
+            ..Default::default()
+        };
+        curve.insert([0.5, 0.5]).unwrap();
+        assert!(curve.insert([f32::NAN, 0.5]).is_none());
+        curve.move_node(0, [f32::NAN, 0.2]);
+        curve.move_node(0, [0.4, f32::INFINITY]);
+        assert_eq!(curve.nodes[0], [0.5, 0.5]);
+        assert!(curve.valid());
     }
 }
 

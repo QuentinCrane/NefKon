@@ -449,6 +449,149 @@ fn tails_and_partial_bands_preserve_all_channels() {
 mod metal;
 pub use metal::MetalPreview;
 
+const APPLE_PAGE_SIZE: usize = 16_384;
+const MAX_RECYCLED_ALIGNED_PIXELS: usize = 4_500_000;
+
+fn aligned_pool() -> &'static std::sync::Mutex<Option<AlignedRgb>> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<Option<AlignedRgb>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Unified-memory `MTLBuffer`-backed linear RGB buffer (with page-aligned fallback
+/// when no Metal device is present). CPU demosaic writes directly into shared GPU memory,
+/// eliminating both the 26+ MiB copy and per-switch GPU page-table mapping.
+pub struct AlignedRgb {
+    ptr: std::ptr::NonNull<[f32; 3]>,
+    len: usize,
+    cap_bytes: usize,
+    mtl_buf: *mut std::ffi::c_void,
+}
+
+// SAFETY: `AlignedRgb` uniquely owns its buffer (or shares it immutably via `Arc`).
+unsafe impl Send for AlignedRgb {}
+// SAFETY: Shared references only allow reading `&[[f32; 3]]` (Sync) and Metal reads immutably.
+unsafe impl Sync for AlignedRgb {}
+
+impl AlignedRgb {
+    /// Allocate or recycle a unified-memory buffer of `len` initialized RGB triples.
+    pub fn try_new(len: usize) -> Option<Self> {
+        let raw_bytes = len.checked_mul(std::mem::size_of::<[f32; 3]>())?;
+        let needed_bytes = raw_bytes.max(1).checked_next_multiple_of(APPLE_PAGE_SIZE)?;
+        let layout = std::alloc::Layout::from_size_align(needed_bytes, APPLE_PAGE_SIZE).ok()?;
+        if len <= MAX_RECYCLED_ALIGNED_PIXELS
+            && let Ok(mut slot) = aligned_pool().lock()
+            && let Some(mut recycled) = slot.take()
+        {
+            if recycled.cap_bytes == needed_bytes {
+                recycled.len = len;
+                return Some(recycled);
+            }
+            drop(recycled);
+        }
+        unsafe extern "C" {
+            fn nk_shared_buf_new(
+                bytes: usize,
+                out_ptr: *mut *mut std::ffi::c_void,
+            ) -> *mut std::ffi::c_void;
+        }
+        let mut contents: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: allocates a zeroed MTLResourceStorageModeShared buffer >= needed_bytes.
+        let mtl_buf = unsafe { nk_shared_buf_new(needed_bytes, &mut contents) };
+        if !mtl_buf.is_null()
+            && let Some(ptr) = std::ptr::NonNull::new(contents.cast::<[f32; 3]>())
+        {
+            return Some(Self {
+                ptr,
+                len,
+                cap_bytes: needed_bytes,
+                mtl_buf,
+            });
+        }
+        // SAFETY: `needed_bytes` is non-zero and a multiple of `APPLE_PAGE_SIZE`.
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        let ptr = std::ptr::NonNull::new(raw.cast::<[f32; 3]>())?;
+        Some(Self {
+            ptr,
+            len,
+            cap_bytes: needed_bytes,
+            mtl_buf: std::ptr::null_mut(),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn mtl_buf(&self) -> *mut std::ffi::c_void {
+        self.mtl_buf
+    }
+}
+
+impl std::ops::Deref for AlignedRgb {
+    type Target = [[f32; 3]];
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: `ptr` is valid, aligned, and initialized for `cap_bytes >= len * 12`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl std::ops::DerefMut for AlignedRgb {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: unique `&mut self` access to initialized `len` elements.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl Drop for AlignedRgb {
+    fn drop(&mut self) {
+        if self.cap_bytes == 0 {
+            return;
+        }
+        let max_recycled_bytes = (MAX_RECYCLED_ALIGNED_PIXELS * std::mem::size_of::<[f32; 3]>())
+            .next_multiple_of(APPLE_PAGE_SIZE);
+        if self.cap_bytes >= 65_536 * std::mem::size_of::<[f32; 3]>()
+            && self.cap_bytes <= max_recycled_bytes
+            && let Ok(mut slot) = aligned_pool().try_lock()
+            && slot.is_none()
+        {
+            let recycled = Self {
+                ptr: self.ptr,
+                len: self.len,
+                cap_bytes: self.cap_bytes,
+                mtl_buf: self.mtl_buf,
+            };
+            self.cap_bytes = 0;
+            self.mtl_buf = std::ptr::null_mut();
+            *slot = Some(recycled);
+            return;
+        }
+        if !self.mtl_buf.is_null() {
+            unsafe extern "C" {
+                fn nk_shared_buf_drop(mtl_buf: *mut std::ffi::c_void);
+            }
+            // SAFETY: balances `__bridge_retained` in `nk_shared_buf_new`.
+            unsafe {
+                nk_shared_buf_drop(self.mtl_buf);
+            }
+            self.mtl_buf = std::ptr::null_mut();
+        } else if let Ok(layout) =
+            std::alloc::Layout::from_size_align(self.cap_bytes, APPLE_PAGE_SIZE)
+        {
+            // SAFETY: matches the exact layout used in `alloc_zeroed`.
+            unsafe {
+                std::alloc::dealloc(self.ptr.as_ptr().cast::<u8>(), layout);
+            }
+        }
+        self.cap_bytes = 0;
+    }
+}
+
 /// Call once on a dedicated thread serving the currently selected image.
 pub fn user_initiated_worker() {
     unsafe extern "C" {
@@ -469,4 +612,97 @@ pub fn utility_worker() {
     unsafe {
         nk_utility();
     }
+}
+
+/// FFI-compatible direct Huffman fallback entry for Apple Silicon NEF row decoding.
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+pub struct NefDirectEntry {
+    pub meta: u32,
+    pub mask: u32,
+    pub add_bias: i32,
+    pub neg_bias: i32,
+}
+
+/// Apple Silicon native C row decoder for 14-bit prefix-pair Nikon Huffman tables.
+/// Validates all slice lengths and masks upfront before entering the unchecked inner loop.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_nef_row_pair_prefix(
+    src: &[u8],
+    pos: &mut usize,
+    consumed: &mut u32,
+    bits: &mut u64,
+    pair_table: &[u32; 1 << 14],
+    direct: &[NefDirectEntry],
+    direct_mask: usize,
+    prefix_shift: u32,
+    pred_up1: &mut i32,
+    pred_up2: &mut i32,
+    random: &mut u32,
+    max_i32: i32,
+    dither_pairs: Option<&[[u16; 2]]>,
+    dst: &mut [u16],
+) -> bool {
+    if dst.len() < 2
+        || !dst.len().is_multiple_of(2)
+        || direct.is_empty()
+        || !direct.len().is_power_of_two()
+        || direct_mask != direct.len() - 1
+        || prefix_shift >= 64
+        || max_i32 < 0
+    {
+        return false;
+    }
+    let dither_ptr = match dither_pairs {
+        Some(entries) => {
+            if entries.len() <= max_i32 as usize {
+                return false;
+            }
+            entries.as_ptr().cast::<u16>()
+        }
+        None => std::ptr::null(),
+    };
+    unsafe extern "C" {
+        fn nk_decode_nef_row_pair_prefix(
+            src: *const u8,
+            src_len: usize,
+            pos_io: *mut usize,
+            consumed_io: *mut u32,
+            bits_io: *mut u64,
+            pair_table: *const u32,
+            direct: *const NefDirectEntry,
+            direct_mask: usize,
+            prefix_shift: u32,
+            pred_up1: *mut i32,
+            pred_up2: *mut i32,
+            rand_io: *mut u32,
+            max_i32: i32,
+            dither_pairs: *const u16,
+            dst: *mut u16,
+            width: usize,
+        );
+    }
+    // SAFETY: all slice bounds, power-of-two direct_mask, prefix_shift, and
+    // dither curve length (> max_i32) were validated above.
+    unsafe {
+        nk_decode_nef_row_pair_prefix(
+            src.as_ptr(),
+            src.len(),
+            pos,
+            consumed,
+            bits,
+            pair_table.as_ptr(),
+            direct.as_ptr(),
+            direct_mask,
+            prefix_shift,
+            pred_up1,
+            pred_up2,
+            random,
+            max_i32,
+            dither_ptr,
+            dst.as_mut_ptr(),
+            dst.len(),
+        );
+    }
+    true
 }

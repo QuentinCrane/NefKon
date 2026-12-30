@@ -160,7 +160,10 @@ fn store(path: &Path, expected: Option<&str>, value: &str) -> Result<()> {
     if value.len() > LIMIT {
         return Err("保存内容超过 4 MiB".into());
     }
-    let dir = path.parent().ok_or("缺少存储目录")?;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let lock = OpenOptions::new()
         .read(true)
@@ -177,9 +180,9 @@ fn store(path: &Path, expected: Option<&str>, value: &str) -> Result<()> {
     tmp.write_all(value.as_bytes())?;
     tmp.as_file().sync_all()?;
     if expected.is_some() {
-        tmp.persist(path)?;
+        tmp.persist(path).map_err(|e| e.error)?;
     } else {
-        tmp.persist_noclobber(path)?;
+        tmp.persist_noclobber(path).map_err(|e| e.error)?;
     }
     Ok(())
 }

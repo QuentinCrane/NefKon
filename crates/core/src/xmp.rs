@@ -76,6 +76,16 @@ fn descriptions<'a, 'i>(d: &'a Document<'i>) -> Vec<Node<'a, 'i>> {
 fn plain(n: Node) -> bool {
     n.children().all(|c| c.is_text())
 }
+fn text_of(n: Node) -> String {
+    if plain(n) {
+        n.children()
+            .filter(|c| c.is_text())
+            .map(|c| c.text().unwrap_or(""))
+            .collect()
+    } else {
+        n.text().unwrap_or("").into()
+    }
+}
 fn container(k: Kind) -> &'static str {
     match k {
         Kind::Alt => "Alt",
@@ -139,7 +149,7 @@ fn read_field(nodes: &[Node], f: Field) -> Result<String> {
         return Ok(n.attribute((f.uri, f.key)).unwrap_or("").into());
     }
     if f.kind == Kind::Scalar || plain(n) {
-        return Ok(n.text().unwrap_or("").into());
+        return Ok(text_of(n));
     }
     let c = n
         .children()
@@ -149,13 +159,13 @@ fn read_field(nodes: &[Node], f: Field) -> Result<String> {
         return Ok(c
             .children()
             .find(|n| is(*n, RDF, "li") && n.attribute((XML, "lang")) == Some("x-default"))
-            .and_then(|n| n.text())
-            .unwrap_or("")
-            .into());
+            .map(text_of)
+            .unwrap_or_default());
     }
     Ok(c.children()
         .filter(|n| is(*n, RDF, "li"))
-        .filter_map(|n| n.text())
+        .map(text_of)
+        .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("\n"))
 }
@@ -408,13 +418,19 @@ impl Packet {
         {
             return Err("choose an independent .xmp destination".into());
         }
+        if std::fs::symlink_metadata(destination).is_ok() {
+            return Err("destination .xmp already exists".into());
+        }
         let result = self.render(values)?;
-        let parent = destination.parent().ok_or("missing destination folder")?;
+        let parent = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         std::fs::create_dir_all(parent)?;
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         temp.write_all(result.as_bytes())?;
         temp.as_file().sync_all()?;
-        temp.persist_noclobber(destination)?;
+        temp.persist_noclobber(destination).map_err(|e| e.error)?;
         Ok(())
     }
 }
@@ -454,5 +470,21 @@ mod tests {
         v[2] = "Alice\nBob".into();
         v[4] = "©2026".into();
         assert_eq!(Packet::parse(p.render(&v).unwrap()).unwrap().values, v);
+    }
+
+    #[test]
+    fn cdata_and_split_text_nodes_are_read_completely_without_truncation() {
+        let xml = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF}" xmlns:dc="{DC}" xmlns:ps="{PS}"><rdf:Description><ps:Headline>Hello <![CDATA[&]]> World</ps:Headline><dc:title><rdf:Alt><rdf:li xml:lang="x-default">A<![CDATA[<]]>B</rdf:li></rdf:Alt></dc:title></rdf:Description></rdf:RDF>"#
+        );
+        let p = Packet::parse(xml).unwrap();
+        assert_eq!(p.values[5], "Hello & World");
+        assert_eq!(p.values[0], "A<B");
+        let mut next = p.values.clone();
+        next[5] = "Updated & Clean".into();
+        let rendered = p.render(&next).unwrap();
+        let reparsed = Packet::parse(rendered).unwrap();
+        assert_eq!(reparsed.values[5], "Updated & Clean");
+        assert_eq!(reparsed.values[0], "A<B");
     }
 }

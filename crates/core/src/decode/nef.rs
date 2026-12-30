@@ -17,11 +17,45 @@ const PAIR_BITS: u32 = 14;
 const PAIR_SIZE: usize = 1 << PAIR_BITS;
 const SINGLE_BITS: u32 = 14;
 const SINGLE_SIZE: usize = 1 << SINGLE_BITS;
-const SMALL_SINGLE_BITS: u32 = 12;
-const SMALL_SINGLE_SIZE: usize = 1 << SMALL_SINGLE_BITS;
 const MAX_DIM: usize = 65_536;
 const MAX_PIXELS: usize = 256_000_000;
 const MAX_EOF_PAD_BITS: usize = 64;
+const MAX_SLAB_POOL: usize = 8;
+const MAX_POOLED_SLAB_LEN: usize = 2 * 1024 * 1024;
+
+fn slab_pool() -> &'static std::sync::Mutex<Vec<Vec<u16>>> {
+    static POOL: OnceLock<std::sync::Mutex<Vec<Vec<u16>>>> = OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn take_slab(slab_len: usize) -> Result<Vec<u16>> {
+    if slab_len <= MAX_POOLED_SLAB_LEN
+        && let Ok(mut pool) = slab_pool().lock()
+        && let Some(mut slab) = pool.pop()
+    {
+        if slab.len() < slab_len {
+            slab.try_reserve_exact(slab_len - slab.len())
+                .map_err(|_| "insufficient memory for NEF preview slab")?;
+            slab.resize(slab_len, 0);
+        }
+        return Ok(slab);
+    }
+    let mut slab = Vec::new();
+    slab.try_reserve_exact(slab_len)
+        .map_err(|_| "insufficient memory for NEF preview slab")?;
+    slab.resize(slab_len, 0);
+    Ok(slab)
+}
+
+fn return_slab(slab: Vec<u16>) {
+    if slab.capacity() <= MAX_POOLED_SLAB_LEN
+        && !slab.is_empty()
+        && let Ok(mut pool) = slab_pool().lock()
+        && pool.len() < MAX_SLAB_POOL
+    {
+        pool.push(slab);
+    }
+}
 
 // Extracted Nikon Huffman tables (12/14-bit lossy, lossy-split, and lossless).
 const NIKON_TREE: [[[u8; 16]; 3]; 6] = [
@@ -63,6 +97,10 @@ const NIKON_TREE: [[[u8; 16]; 3]; 6] = [
     ],
 ];
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use nefkon_apple::NefDirectEntry as DirectEntry;
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 #[derive(Clone, Copy)]
 #[repr(C, align(16))]
 struct DirectEntry {
@@ -77,14 +115,19 @@ struct DirectEntry {
 }
 
 enum FastLookup {
-    /// For 12-bit trees (0, 2): 64 KiB 2-symbol pair table + 16 KiB 12-bit single table
-    /// (80 KiB total — fits cleanly inside 128 KiB L1D and decodes 2 pixels per lookup on 75–85% of pairs).
-    Pair {
-        pair_cache: Box<[u32; PAIR_SIZE]>,
-        single_cache: Box<[i32; SMALL_SINGLE_SIZE]>,
-    },
-    /// For 14-bit & split-lossy trees (1, 3, 4, 5): 64 KiB 14-bit single table
-    /// (98–99.9% hit rate with near-zero branch mispredictions).
+    /// For all zero-shift trees (0, 2, 3, 5 — 12/14-bit lossless & lossy):
+    /// 64 KiB 14-bit prefix-pair table indexing `(total0 + cb1 <= 14)` so pixel 0's
+    /// full value + pixel 1's Huffman code prefix resolve in ONE L1D lookup (~97–99%
+    /// hit rate on both 12-bit and 14-bit NEFs), while pixel 1's extra bits (`dl1`)
+    /// are extracted branchlessly off the critical path.
+    ///
+    /// Packed `u32` layout (0 = miss -> cold `decode_direct` fallback):
+    /// - bits 0..6:   `total_both = total0 + total1` (1..=28)
+    /// - bits 6..10:  `dl1` (0..=14)
+    /// - bits 10..14: `off1 = total0 + cb1` (4..=14)
+    /// - bits 17..32: signed 15-bit `d0` (`-16384..=16383`)
+    PairPrefix(Box<[u32; PAIR_SIZE]>),
+    /// For split-lossy trees (1, 4, where `shiftval != 0`): 64 KiB 14-bit single table.
     Single(Box<[i32; SINGLE_SIZE]>),
 }
 
@@ -163,42 +206,26 @@ impl FastHuffTable {
             (total, val + (e.neg_bias & is_neg))
         };
 
-        let lookup = if matches!(num, 0 | 2) {
-            let mut pair_cache = Box::new([0u32; PAIR_SIZE]);
-            for (i, slot) in pair_cache.iter_mut().enumerate() {
+        let lookup = if shiftval.iter().all(|&s| s == 0) {
+            let mut pair_prefix = Box::new([0u32; PAIR_SIZE]);
+            for (i, slot) in pair_prefix.iter_mut().enumerate() {
                 let w0 = (i as u64) << (64 - PAIR_BITS);
                 let (t0, d0) = decode_direct(w0);
-                if t0 == 0 || t0 > PAIR_BITS {
+                if t0 == 0 || t0 >= PAIR_BITS || !(-16384..=16383).contains(&d0) {
                     continue;
                 }
-                if t0 < PAIR_BITS {
-                    let (t1, d1) = decode_direct(w0 << t0);
-                    if t1 > 0
-                        && t0 + t1 <= PAIR_BITS
-                        && (-4096..=4095).contains(&d0)
-                        && (-4096..=4095).contains(&d1)
-                    {
-                        let total = t0 + t1;
-                        let u0 = ((d0 as u32) & 0x1fff) << 6;
-                        let u1 = ((d1 as u32) & 0x1fff) << 19;
-                        *slot = u1 | u0 | (total << 1) | 1;
-                        continue;
-                    }
-                }
-                *slot = ((d0 as u32) << 6) | (t0 << 1);
-            }
-            let mut single_cache = Box::new([0i32; SMALL_SINGLE_SIZE]);
-            for (i, slot) in single_cache.iter_mut().enumerate() {
-                let w0 = (i as u64) << (64 - SMALL_SINGLE_BITS);
-                let (t0, d0) = decode_direct(w0);
-                if t0 > 0 && t0 <= SMALL_SINGLE_BITS {
-                    *slot = (d0 << 8) | (t0 as i32);
+                let w1 = w0 << t0;
+                let e1 = direct[((w1 >> prefix_shift) as usize) & direct_mask];
+                let cb1 = e1.meta & 0xff;
+                let t1 = (e1.meta >> 8) & 0xff;
+                let dl1 = t1.saturating_sub(cb1);
+                let off1 = t0 + cb1;
+                let total_both = t0 + t1;
+                if cb1 > 0 && off1 <= PAIR_BITS && dl1 <= 14 && total_both <= 28 {
+                    *slot = ((d0 as u32) << 17) | (off1 << 10) | (dl1 << 6) | total_both;
                 }
             }
-            FastLookup::Pair {
-                pair_cache,
-                single_cache,
-            }
+            FastLookup::PairPrefix(pair_prefix)
         } else {
             let mut single_cache = Box::new([0i32; SINGLE_SIZE]);
             for (i, slot) in single_cache.iter_mut().enumerate() {
@@ -277,6 +304,8 @@ fn refill57(src: &[u8], pos: &mut usize, consumed: &mut u32, bits: &mut u64) {
 trait PixelCurve {
     fn map(&self, val: i32, rand: &mut u32) -> u16;
     fn max_output(&self) -> u16;
+    fn max_i32(&self) -> i32;
+    fn dither_pairs(&self) -> Option<&[[u16; 2]]>;
 }
 
 /// Zero-lookup branchless exact dither for lossless NEF (identity linearization curve).
@@ -307,10 +336,18 @@ impl PixelCurve for IdentityCurve {
     fn max_output(&self) -> u16 {
         self.max_u16
     }
+
+    fn max_i32(&self) -> i32 {
+        self.max_i32
+    }
+
+    fn dither_pairs(&self) -> Option<&[[u16; 2]]> {
+        None
+    }
 }
 
 struct DitherCurve {
-    entries: Vec<(u16, u16)>,
+    entries: Vec<[u16; 2]>,
     max_i32: i32,
     max_out: u16,
 }
@@ -350,7 +387,7 @@ impl DitherCurve {
             if i <= max_i32 as usize && hi > max_out {
                 max_out = hi;
             }
-            entries.push((base, delta as u16));
+            entries.push([base, delta as u16]);
         }
         Ok(Self {
             entries,
@@ -363,7 +400,7 @@ impl DitherCurve {
 impl PixelCurve for DitherCurve {
     #[inline(always)]
     fn map(&self, val: i32, rand: &mut u32) -> u16 {
-        let (base, delta) = self.entries[val.clamp(0, self.max_i32) as usize];
+        let [base, delta] = self.entries[val.clamp(0, self.max_i32) as usize];
         let r = *rand;
         let pixel = u32::from(base) + ((u32::from(delta) * (r & 2047) + 1024) >> 12);
         *rand = 15700u32.wrapping_mul(r & 65535).wrapping_add(r >> 16);
@@ -373,6 +410,48 @@ impl PixelCurve for DitherCurve {
     fn max_output(&self) -> u16 {
         self.max_out
     }
+
+    fn max_i32(&self) -> i32 {
+        self.max_i32
+    }
+
+    fn dither_pairs(&self) -> Option<&[[u16; 2]]> {
+        Some(&self.entries)
+    }
+}
+
+#[inline(always)]
+fn unpack_pair_prefix(w: u64, entry: u32) -> (i32, i32) {
+    let d0 = (entry as i32) >> 17;
+    let off1 = (entry >> 10) & 0xf;
+    let dl1 = (entry >> 6) & 0xf;
+    let shifted1 = w << off1;
+    let raw1 = ((shifted1 >> 1) >> (63 - dl1)) as i32;
+    let is_neg1 = !((shifted1 as i64) >> 63) as i32;
+    let d1 = raw1 + ((1i32 - (1i32 << dl1)) & is_neg1);
+    (d0, d1)
+}
+
+#[cold]
+#[inline(never)]
+fn decode_pair_direct_cold(
+    src: &[u8],
+    p: &mut usize,
+    c: &mut u32,
+    b: &mut u64,
+    htable: &FastHuffTable,
+) -> (i32, i32) {
+    refill57(src, p, c, b);
+    let (t0, d0) = htable.decode_direct(*b);
+    *b <<= t0;
+    *c += t0;
+    if *c >= 36 {
+        refill57(src, p, c, b);
+    }
+    let (t1, d1) = htable.decode_direct(*b);
+    *b <<= t1;
+    *c += t1;
+    (d0, d1)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -394,51 +473,45 @@ fn decode_one_row<C: PixelCurve>(
     let mut rand = *random;
 
     match &htable.lookup {
-        FastLookup::Pair {
-            pair_cache,
-            single_cache,
-        } => {
-            let decode_pair = |p: &mut usize, c: &mut u32, b: &mut u64| -> (i32, i32) {
-                if *c >= 36 {
-                    refill57(src, p, c, b);
-                }
-                let entry = pair_cache[(*b >> (64 - PAIR_BITS)) as usize];
-                if (entry & 1) != 0 {
-                    let total = (entry >> 1) & 0x1f;
-                    *b <<= total;
+        FastLookup::PairPrefix(table) => {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if nefkon_apple::decode_nef_row_pair_prefix(
+                src,
+                &mut p,
+                &mut c,
+                &mut b,
+                table,
+                &htable.direct,
+                htable.direct_mask,
+                htable.prefix_shift,
+                &mut pred_up1[parity],
+                &mut pred_up2[parity],
+                &mut rand,
+                curve.max_i32(),
+                curve.dither_pairs(),
+                dst,
+            ) {
+                *pos = p;
+                *consumed = c;
+                *bits = b;
+                *random = rand;
+                return;
+            }
+            let decode_one_pair = |p: &mut usize, c: &mut u32, b: &mut u64| -> (i32, i32) {
+                refill57(src, p, c, b);
+                let w = *b;
+                let entry = table[(w >> (64 - PAIR_BITS)) as usize];
+                let total = entry & 0x3f;
+                if total != 0 {
+                    *b = w << total;
                     *c += total;
-                    return (((entry as i32) << 13) >> 19, (entry as i32) >> 19);
+                    unpack_pair_prefix(w, entry)
+                } else {
+                    decode_pair_direct_cold(src, p, c, b, htable)
                 }
-                let t0 = (entry >> 1) & 0x1f;
-                let d0 = if t0 != 0 {
-                    *b <<= t0;
-                    *c += t0;
-                    (entry as i32) >> 6
-                } else {
-                    refill57(src, p, c, b);
-                    let (t, d) = htable.decode_direct_cold(*b);
-                    *b <<= t;
-                    *c += t;
-                    d
-                };
-                // `c <= 35 + 14 = 49` => >= 15 valid bits remain (>= SMALL_SINGLE_BITS = 12).
-                let s1 = single_cache[(*b >> (64 - SMALL_SINGLE_BITS)) as usize];
-                let t1 = (s1 & 0xff) as u32;
-                let d1 = if t1 != 0 {
-                    *b <<= t1;
-                    *c += t1;
-                    s1 >> 8
-                } else {
-                    refill57(src, p, c, b);
-                    let (t, d) = htable.decode_direct_cold(*b);
-                    *b <<= t;
-                    *c += t;
-                    d
-                };
-                (d0, d1)
             };
 
-            let (d0, d1) = decode_pair(&mut p, &mut c, &mut b);
+            let (d0, d1) = decode_one_pair(&mut p, &mut c, &mut b);
             pred_up1[parity] = pred_up1[parity].wrapping_add(d0);
             pred_up2[parity] = pred_up2[parity].wrapping_add(d1);
             let mut pred_left1 = pred_up1[parity];
@@ -446,12 +519,51 @@ fn decode_one_row<C: PixelCurve>(
             dst[0] = curve.map(pred_left1, &mut rand);
             dst[1] = curve.map(pred_left2, &mut rand);
 
-            for pair in dst[2..].as_chunks_mut::<2>().0 {
-                let (d0, d1) = decode_pair(&mut p, &mut c, &mut b);
+            // Process 4 pixels (2 pairs) per unconditional branchless refill:
+            // max 2 * 28 = 56 bits <= 57 guaranteed valid bits after refill57.
+            let (quads, rem) = dst[2..].as_chunks_mut::<4>();
+            for quad in quads {
+                refill57(src, &mut p, &mut c, &mut b);
+                let wa = b;
+                let ea = table[(wa >> (64 - PAIR_BITS)) as usize];
+                let ta = ea & 0x3f;
+                let (d0, d1, d2, d3) = if ta != 0 {
+                    let wb = wa << ta;
+                    let eb = table[(wb >> (64 - PAIR_BITS)) as usize];
+                    let tb = eb & 0x3f;
+                    if tb != 0 {
+                        b = wb << tb;
+                        c += ta + tb;
+                        let (a0, a1) = unpack_pair_prefix(wa, ea);
+                        let (b0, b1) = unpack_pair_prefix(wb, eb);
+                        (a0, a1, b0, b1)
+                    } else {
+                        b = wb;
+                        c += ta;
+                        let (a0, a1) = unpack_pair_prefix(wa, ea);
+                        let (b0, b1) = decode_pair_direct_cold(src, &mut p, &mut c, &mut b, htable);
+                        (a0, a1, b0, b1)
+                    }
+                } else {
+                    let (a0, a1) = decode_pair_direct_cold(src, &mut p, &mut c, &mut b, htable);
+                    let (b0, b1) = decode_one_pair(&mut p, &mut c, &mut b);
+                    (a0, a1, b0, b1)
+                };
                 pred_left1 = pred_left1.wrapping_add(d0);
                 pred_left2 = pred_left2.wrapping_add(d1);
-                pair[0] = curve.map(pred_left1, &mut rand);
-                pair[1] = curve.map(pred_left2, &mut rand);
+                quad[0] = curve.map(pred_left1, &mut rand);
+                quad[1] = curve.map(pred_left2, &mut rand);
+                pred_left1 = pred_left1.wrapping_add(d2);
+                pred_left2 = pred_left2.wrapping_add(d3);
+                quad[2] = curve.map(pred_left1, &mut rand);
+                quad[3] = curve.map(pred_left2, &mut rand);
+            }
+            if rem.len() == 2 {
+                let (d0, d1) = decode_one_pair(&mut p, &mut c, &mut b);
+                pred_left1 = pred_left1.wrapping_add(d0);
+                pred_left2 = pred_left2.wrapping_add(d1);
+                rem[0] = curve.map(pred_left1, &mut rand);
+                rem[1] = curve.map(pred_left2, &mut rand);
             }
         }
         FastLookup::Single(single) => {
@@ -599,18 +711,15 @@ fn decode_rows_streaming_preview<C: PixelCurve>(
     let total_out = out_w
         .checked_mul(out_h)
         .ok_or("oversized NEF preview dimensions")?;
-    let mut preview = vec![[0.0f32; 3]; total_out];
+    let mut preview = crate::render::take_preview_buf(total_out)?;
 
-    const BAND_OUT: usize = 32;
-    const SLABS: usize = 6;
+    const BAND_OUT: usize = 16;
+    const SLABS: usize = 8;
     let max_band_rows = BAND_OUT * pipeline.step + 8;
     let slab_len = max_band_rows * width;
     let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u16>>(SLABS);
     for _ in 0..SLABS {
-        let mut slab = Vec::new();
-        slab.try_reserve_exact(slab_len)
-            .map_err(|_| "insufficient memory for NEF preview slab")?;
-        slab.resize(slab_len, 0);
+        let slab = take_slab(slab_len)?;
         let _ = free_tx.send(slab);
     }
 
@@ -723,6 +832,11 @@ fn decode_rows_streaming_preview<C: PixelCurve>(
             }
         }
     });
+    return_slab(cur_slab);
+    drop(free_tx);
+    while let Ok(slab) = free_rx.recv() {
+        return_slab(slab);
+    }
 
     if truncated {
         return Err("truncated compressed NEF bitstream".into());
@@ -1233,17 +1347,10 @@ mod tests {
                 "tree {idx} has incomplete code slot"
             );
             match &t.lookup {
-                FastLookup::Pair {
-                    pair_cache,
-                    single_cache,
-                } => {
+                FastLookup::PairPrefix(pair_prefix) => {
                     assert!(
-                        pair_cache.iter().any(|&v| (v & 1) != 0),
-                        "tree {idx} expected pair hits"
-                    );
-                    assert!(
-                        single_cache.iter().any(|&v| v != 0),
-                        "tree {idx} expected single hits"
+                        pair_prefix.iter().any(|&v| (v & 0x3f) != 0),
+                        "tree {idx} expected prefix-pair hits"
                     );
                 }
                 FastLookup::Single(single_cache) => {

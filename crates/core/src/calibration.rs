@@ -444,8 +444,42 @@ fn fit_tone(pairs: &[Pair], mut model: CameraFit, ev: f32) -> CameraFit {
         .collect();
     model.corner_ev = ev;
     model.curve = fit_curve(&samples);
-    model.matrix = fit_color(&samples, &model);
+    model.matrix = fit_color(&samples, &model, IDENTITY);
     model
+}
+
+/// Smooth perceptual sample weight emphasizing regions where CIEDE2000 and
+/// human vision are most sensitive per sRGB code unit: dark shadows, near-neutral
+/// grays, and skin tones.
+#[inline]
+pub(super) fn perceptual_weight(target: [u16; 3]) -> f32 {
+    let [r, g, b] = target.map(|v| f32::from(v) * (1. / 65535.));
+    let yv = 0.299 * r + 0.587 * g + 0.114 * b;
+    let cb = 0.5 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+    let cr = 0.5 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+    let shadow = (1. - yv * 2.5).clamp(0., 1.);
+    let chroma = r.max(g).max(b) - r.min(g).min(b);
+    let neutral = (1. - chroma * 5.0).clamp(0., 1.);
+    let smooth = |e0: f32, e1: f32, x: f32| {
+        let t = ((x - e0) / (e1 - e0)).clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    };
+    let skin = smooth(0.08, 0.18, yv)
+        * (1. - smooth(0.82, 0.94, yv))
+        * smooth(0.0, 0.05, r - g)
+        * smooth(0.28, 0.38, cb)
+        * (1. - smooth(0.50, 0.60, cb))
+        * smooth(0.49, 0.55, cr)
+        * (1. - smooth(0.64, 0.72, cr));
+    1.0 + 0.28 * shadow * shadow + 0.18 * neutral + 0.45 * skin
+}
+
+/// True when a channel prediction has already saturated past a clipped preview
+/// highlight (`>= 254/255`) or crushed pure black (`0`), so clamping to
+/// `[0, 65535]` produces negligible actual error.
+#[inline]
+pub(super) fn is_censored_match(target: u16, predicted: f32) -> bool {
+    (target >= 65278 && predicted >= f32::from(target)) || (target == 0 && predicted <= 0.)
 }
 
 // A channel median treats a colour shift as a change in brightness. Refine the
@@ -459,9 +493,12 @@ fn refine_tone(pairs: &[Pair], mut model: CameraFit) -> CameraFit {
     let prior = model.curve;
     for clip in [1800., 900., 600., 450.] {
         let mut equations = [[0f64; 32]; 31];
+        let mut total_w = 0f64;
         // The black and white endpoints are fixed. Each input contributes
         // to at most two neighbouring knots, even after colour mixing.
         for &(p, q, _) in &samples {
+            let p_weight = perceptual_weight(q);
+            total_w += f64::from(p_weight);
             let x = p.map(|v| model.scalar(v));
             let basis = p.map(|v| {
                 let u = f32::from(v) * (32. / 65535.);
@@ -470,8 +507,12 @@ fn refine_tone(pairs: &[Pair], mut model: CameraFit) -> CameraFit {
                 [(i, 1. - frac), (i + 1, frac)]
             });
             for (row, target) in model.matrix.iter().zip(q) {
-                let error = f32::from(target) - dot(*row, x);
-                let weight = f64::from(clip / error.abs().max(clip));
+                let predicted = dot(*row, x);
+                if is_censored_match(target, predicted) {
+                    continue;
+                }
+                let error = f32::from(target) - predicted;
+                let weight = f64::from(p_weight * (clip / error.abs().max(clip)));
                 let mut terms = [(0usize, 0f64); 6];
                 let mut n = 0;
                 for (channel, gain) in basis.iter().zip(row) {
@@ -490,7 +531,7 @@ fn refine_tone(pairs: &[Pair], mut model: CameraFit) -> CameraFit {
                 }
             }
         }
-        let strength = samples.len() as f64 * 0.0002;
+        let strength = total_w * 0.0002;
         for i in 0..31 {
             equations[i][i] += strength;
             equations[i][31] +=
@@ -533,7 +574,7 @@ fn refine_tone(pairs: &[Pair], mut model: CameraFit) -> CameraFit {
             model.curve[i] =
                 (y.round() as u16).clamp(model.curve[i - 1] + 64, 65535 - 64 * (32 - i) as u16);
         }
-        model.matrix = fit_color(&samples, &model);
+        model.matrix = fit_color(&samples, &model, IDENTITY);
     }
     model
 }
@@ -666,25 +707,31 @@ fn fit_curve(pairs: &[Pair]) -> [u16; 32] {
     result
 }
 const IDENTITY: [[f32; 3]; 3] = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
-fn fit_color(pairs: &[Pair], fit: &CameraFit) -> [[f32; 3]; 3] {
-    let mut mat = IDENTITY;
+fn fit_color(pairs: &[Pair], fit: &CameraFit, initial: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    let mut mat = initial;
     for _ in 0..3 {
         let mut ls: [System; 3] = Default::default();
+        let mut total_w = 0.0f32;
         for (p, q, _) in pairs {
+            let p_weight = perceptual_weight(*q);
+            total_w += p_weight;
             let x = p.map(|v| fit.scalar(v) / 65535.);
             for c in 0..3 {
+                let pred = dot(mat[c], x);
+                if is_censored_match(q[c], pred * 65535.) {
+                    continue;
+                }
                 let y = q[c] as f32 / 65535.;
-                let err = (dot(mat[c], x) - y).abs();
-                ls[c].add(x, y, 0.025 / err.max(0.025));
+                let err = (pred - y).abs();
+                ls[c].add(x, y, p_weight * (0.025 / err.max(0.025)));
             }
         }
         for (c, mut system) in ls.into_iter().enumerate() {
-            let n = pairs.len() as f32;
             // Penalize large hue shifts when only a few colours are observable.
             for axis in IDENTITY {
-                system.add(axis, axis[c], n * 0.0007);
+                system.add(axis, axis[c], total_w * 0.0007);
             }
-            system.add([1.; 3], 1., n * 0.001);
+            system.add([1.; 3], 1., total_w * 0.001);
             mat[c] = system.solve().unwrap_or(IDENTITY[c]);
         }
     }
@@ -748,8 +795,8 @@ fn measure(a: &Rgb16, b: &RgbImage) -> Result<Measurement> {
             fit = refined;
         }
     }
-    if color::worth_using(selected, &tune, &check) {
-        fit.color_refinement = color::estimate(&fit, &train);
+    if let Some(ridge) = color::select_regularization(selected, &tune, &check) {
+        fit.color_refinement = color::estimate_with_ridge(&fit, &train, ridge);
     }
     if !fit.valid() {
         return Err("颜色或几何估计超出范围".into());
@@ -1118,6 +1165,25 @@ mod tests {
         }
         assert_eq!(estimate_warp(&a, &a).0, [0.; 3]);
     }
+    #[test]
+    fn perceptual_weight_and_censored_highlight_guard_behave_consistently() {
+        let shadow = perceptual_weight([4000, 4200, 4500]);
+        let neutral = perceptual_weight([32000, 32000, 32000]);
+        let skin = perceptual_weight([46000, 32000, 24000]);
+        let bright_sat = perceptual_weight([60000, 5000, 60000]);
+        for w in [shadow, neutral, skin, bright_sat] {
+            assert!(w.is_finite() && (1.0..=2.0).contains(&w), "weight={w}");
+        }
+        assert!(shadow > bright_sat);
+        assert!(neutral > bright_sat);
+        assert!(skin > bright_sat);
+        assert!(is_censored_match(65535, 68000.0));
+        assert!(is_censored_match(65278, 66000.0));
+        assert!(!is_censored_match(65535, 62000.0));
+        assert!(is_censored_match(0, -100.0));
+        assert!(!is_censored_match(257, -10.0));
+    }
+
     #[test]
     fn internal_validation_split_covers_both_vertical_halves() {
         let fit = CameraFit {

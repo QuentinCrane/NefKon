@@ -1,4 +1,6 @@
 //! Range-weighted chroma filtering for per-shot camera estimates.
+//! Adapts chroma range tolerance in encoded dark shadows and suppresses
+//! false-color edge zipper while preserving luminance and colour boundaries.
 use crate::{Rgb16, calibration::ChromaNoise};
 use rayon::prelude::*;
 
@@ -20,6 +22,93 @@ const ROWS: usize = 128;
 const BLOCK: usize = 128;
 type Pixel = [u16; 3];
 
+#[inline(always)]
+fn sort2(a: &mut f32, b: &mut f32) {
+    let lo = a.min(*b);
+    let hi = a.max(*b);
+    *a = lo;
+    *b = hi;
+}
+
+#[inline(always)]
+fn median9(v: [f32; 9]) -> f32 {
+    let [
+        mut v0,
+        mut v1,
+        mut v2,
+        mut v3,
+        mut v4,
+        mut v5,
+        mut v6,
+        mut v7,
+        mut v8,
+    ] = v;
+    sort2(&mut v1, &mut v2);
+    sort2(&mut v4, &mut v5);
+    sort2(&mut v7, &mut v8);
+    sort2(&mut v0, &mut v1);
+    sort2(&mut v3, &mut v4);
+    sort2(&mut v6, &mut v7);
+    sort2(&mut v1, &mut v2);
+    sort2(&mut v4, &mut v5);
+    sort2(&mut v7, &mut v8);
+    sort2(&mut v0, &mut v3);
+    sort2(&mut v5, &mut v8);
+    sort2(&mut v4, &mut v7);
+    sort2(&mut v3, &mut v6);
+    sort2(&mut v1, &mut v4);
+    sort2(&mut v2, &mut v5);
+    sort2(&mut v4, &mut v7);
+    sort2(&mut v4, &mut v2);
+    sort2(&mut v6, &mut v4);
+    sort2(&mut v4, &mut v2);
+    v4
+}
+
+/// Shadow-adaptive chroma range limit. Encoded sRGB amplifies shadow read/shot
+/// chroma noise below ~28% luma; midtones and highlights stay at `base_limit`.
+#[inline(always)]
+fn shadow_limit(r: f32, g: f32, b: f32, base_limit: f32) -> f32 {
+    let l0 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let shadow = (1.0 - l0 * (3.5 / 65535.0)).clamp(0.0, 1.0);
+    let scale = 1.0 + 0.85 * shadow * shadow;
+    base_limit / (scale * scale)
+}
+
+#[inline(always)]
+fn local_chroma_median_and_contrast(
+    src: &[Pixel],
+    w: usize,
+    src_rows: usize,
+    px: usize,
+    sy: usize,
+) -> (f32, f32, f32) {
+    let ym = sy.saturating_sub(1);
+    let yp = (sy + 1).min(src_rows - 1);
+    let xm = px.saturating_sub(1);
+    let xp = (px + 1).min(w - 1);
+    let ys = [ym, sy, yp];
+    let xs = [xm, px, xp];
+    let mut rgs = [0.0f32; 9];
+    let mut bgs = [0.0f32; 9];
+    let mut l_min = f32::MAX;
+    let mut l_max = 0.0f32;
+    let mut idx = 0;
+    for &ry in &ys {
+        let row = &src[ry * w..(ry + 1) * w];
+        for &rx in &xs {
+            let [r, g, b] = row[rx].map(f32::from);
+            let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            l_min = l_min.min(l);
+            l_max = l_max.max(l);
+            rgs[idx] = r - g;
+            bgs[idx] = b - g;
+            idx += 1;
+        }
+    }
+    (median9(rgs), median9(bgs), l_max - l_min)
+}
+
 /// Keep two unmodified rows on each side of a band. The input to the next
 /// band must never include pixels that have already been denoised.
 pub(super) fn reduce(img: &mut Rgb16, noise: ChromaNoise) {
@@ -31,6 +120,7 @@ pub(super) fn reduce(img: &mut Rgb16, noise: ChromaNoise) {
     let variance = f32::from(noise.sigma).powi(2);
     let filter = Filter {
         scale,
+        variance,
         limit: 1. / (25. * variance),
         green: 1. / (36. * variance + 1024f32.powi(2)),
     };
@@ -57,29 +147,60 @@ pub(super) fn reduce(img: &mut Rgb16, noise: ChromaNoise) {
 
 struct Filter {
     scale: f32,
+    variance: f32,
     limit: f32,
     green: f32,
 }
 
 impl Filter {
+    #[inline(always)]
+    fn blend_edge_zipper(
+        &self,
+        chroma: [f32; 2],
+        bilat: [f32; 2],
+        median: [f32; 2],
+        luma_contrast: f32,
+    ) -> [f32; 2] {
+        let [rg0, bg0] = chroma;
+        let [bilat_dr, bilat_db] = bilat;
+        let [med_rg, med_bg] = median;
+        let edge_w = (luma_contrast * (1.0 / 65535.0) - 0.08).clamp(0.0, 0.18) * (1.0 / 0.18);
+        let c0_sq = rg0 * rg0 + bg0 * bg0;
+        let cm_sq = med_rg * med_rg + med_bg * med_bg;
+        let excess_sq = (c0_sq - cm_sq).max(0.0);
+        let excess_w = excess_sq / (excess_sq + 4.0 * self.variance + 600.0 * 600.0);
+        let zipper_w = (edge_w * excess_w * self.scale).min(0.85);
+        [
+            bilat_dr * (1.0 - zipper_w) + (med_rg - rg0) * zipper_w,
+            bilat_db * (1.0 - zipper_w) + (med_bg - bg0) * zipper_w,
+        ]
+    }
+
     fn row(&self, src: &[Pixel], y: usize, row: &mut [Pixel]) {
         let w = row.len();
+        let src_rows = src.len() / w;
         let centre = &src[y * w..(y + 1) * w];
         // Accumulate one offset at a time across contiguous spans. This
         // keeps the boundary checks out of the inner loop and preserves
         // the same summation order for every pixel, including the borders.
         for (block, dst) in row.chunks_mut(BLOCK).enumerate() {
             let x = block * BLOCK;
+            let len = dst.len();
             let mut dr = [0.; BLOCK];
             let mut db = [0.; BLOCK];
             let mut norm = [1.; BLOCK];
+            let mut limit_blk = [0.; BLOCK];
+            for i in 0..len {
+                let [r, g, b] = centre[x + i].map(f32::from);
+                limit_blk[i] = shadow_limit(r, g, b, self.limit);
+            }
             for (dx, dy, spatial) in NEIGHBOURS {
                 let v = y.wrapping_add_signed(dy);
-                if v >= src.len() / w {
+                if v >= src_rows {
                     continue;
                 }
                 let left = x.max((-dx).max(0) as usize);
-                let right = (x + dst.len()).min(w.saturating_sub(dx.max(0) as usize));
+                let right = (x + len).min(w.saturating_sub(dx.max(0) as usize));
                 if left >= right {
                     continue;
                 }
@@ -90,7 +211,8 @@ impl Filter {
                 let span = left - x..right - x;
                 let reds = &mut dr[span.clone()];
                 let blues = &mut db[span.clone()];
-                let weights = &mut norm[span];
+                let weights = &mut norm[span.clone()];
+                let limits = &limit_blk[span];
                 let distance = spatial * self.scale;
                 for i in 0..n {
                     let [r, g, b] = original[i].map(f32::from);
@@ -98,7 +220,7 @@ impl Filter {
                     let dg = g1 - g;
                     let a = r1 - r - dg;
                     let c = b1 - b - dg;
-                    let range = (a * a + c * c) * self.limit + dg * dg * self.green;
+                    let range = (a * a + c * c) * limits[i] + dg * dg * self.green;
                     let weight = distance / (1. + range * range);
                     reds[i] += a * weight;
                     blues[i] += c * weight;
@@ -107,10 +229,19 @@ impl Filter {
             }
             for (i, pixel) in dst.iter_mut().enumerate() {
                 let [r, g, b] = centre[x + i].map(f32::from);
-                let dr = dr[i] / norm[i];
-                let db = db[i] / norm[i];
+                let bilat_dr = dr[i] / norm[i];
+                let bilat_db = db[i] / norm[i];
+                let (med_rg, med_bg, contrast) =
+                    local_chroma_median_and_contrast(src, w, src_rows, x + i, y);
+                let [dr, db] = self.blend_edge_zipper(
+                    [r - g, b - g],
+                    [bilat_dr, bilat_db],
+                    [med_rg, med_bg],
+                    contrast,
+                );
                 let dg = -0.2126 * dr - 0.0722 * db;
-                *pixel = [r + dr + dg, g + dg, b + db + dg].map(|v| v.round() as u16);
+                *pixel = [r + dr + dg, g + dg, b + db + dg]
+                    .map(|v| v.clamp(0.0, 65535.0).round() as u16);
             }
         }
     }
@@ -163,7 +294,81 @@ mod tests {
         assert_eq!(reduce_chroma(&flat, noise), reduced);
     }
 
-    // Original full-frame implementation, independent of band or span boundaries.
+    #[test]
+    fn suppresses_dark_shadow_chroma_and_edge_zipper_without_luma_drift() {
+        let noise = ChromaNoise {
+            enabled: true,
+            sigma: 900,
+            edge: 64,
+        };
+        let luma = |rgb: [u16; 3]| {
+            let [r, g, b] = rgb.map(f32::from);
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+
+        // Dark shadow with strong pseudo-random high-ISO chroma noise vs identical midtone noise.
+        let noise_j = |x: u32, y: u32| -> i32 {
+            let mut h = x.wrapping_mul(0x9e3779b9) ^ y.wrapping_mul(0x85ebca6b);
+            h ^= h >> 16;
+            h = h.wrapping_mul(0x7feb352d);
+            h ^= h >> 15;
+            if (h & 1) == 0 { 2200 } else { -2200 }
+        };
+        let shadow = Rgb16::from_fn(64, 32, |x, y| {
+            let j = noise_j(x, y);
+            image::Rgb([(4200 + j) as u16, 4200, (4200 - j) as u16])
+        });
+        let mid = Rgb16::from_fn(64, 32, |x, y| {
+            let j = noise_j(x, y);
+            image::Rgb([(36000 + j) as u16, 36000, (36000 - j) as u16])
+        });
+        let shadow_out = reduce_chroma(&shadow, noise);
+        let mid_out = reduce_chroma(&mid, noise);
+        let mean_diff = |im: &Rgb16| -> f32 {
+            let mut sum = 0.0f32;
+            let mut n = 0;
+            for y in 4..28 {
+                for x in 4..60 {
+                    sum += f32::from(im[(x, y)][0].abs_diff(im[(x, y)][2]));
+                    n += 1;
+                }
+            }
+            sum / n as f32
+        };
+        let before_s = mean_diff(&shadow);
+        let after_s = mean_diff(&shadow_out);
+        let after_m = mean_diff(&mid_out);
+        assert!(
+            after_s * 2.5 < before_s && after_s < after_m * 0.65,
+            "dark shadow chroma noise not preferentially suppressed: before={before_s:.1} shadow={after_s:.1} mid={after_m:.1}"
+        );
+        assert!((luma(shadow[(32, 16)].0) - luma(shadow_out[(32, 16)].0)).abs() < 0.6);
+
+        // High-contrast vertical edge with alternating chroma zipper on x == 32.
+        let zipper = Rgb16::from_fn(64, 32, |x, y| {
+            if x < 32 {
+                image::Rgb([4000, 4000, 4000])
+            } else if x == 32 {
+                if y % 2 == 0 {
+                    image::Rgb([42000, 35000, 26000])
+                } else {
+                    image::Rgb([28000, 35000, 44000])
+                }
+            } else {
+                image::Rgb([60000, 60000, 60000])
+            }
+        });
+        let zipper_out = reduce_chroma(&zipper, noise);
+        let before_z = zipper[(32, 16)][0].abs_diff(zipper[(32, 16)][2]);
+        let after_z = zipper_out[(32, 16)][0].abs_diff(zipper_out[(32, 16)][2]);
+        assert!(
+            after_z * 4 < before_z,
+            "edge chroma zipper not suppressed: {before_z} -> {after_z}"
+        );
+        assert!((luma(zipper[(32, 16)].0) - luma(zipper_out[(32, 16)].0)).abs() < 0.6);
+    }
+
+    // Full-frame reference implementation, independent of band or span boundaries.
     fn reference(img: &Rgb16, noise: crate::calibration::ChromaNoise) -> Rgb16 {
         use rayon::prelude::*;
         let (w, h) = img.dimensions();
@@ -173,9 +378,14 @@ mod tests {
         let mut out = Rgb16::new(w, h);
         let scale = (w.max(h) as f32 / noise.edge as f32).min(1.);
         let variance = f32::from(noise.sigma).powi(2);
-        let limit = 1. / (25. * variance);
-        let green = 1. / (36. * variance + 1024f32.powi(2));
+        let filter = Filter {
+            scale,
+            variance,
+            limit: 1. / (25. * variance),
+            green: 1. / (36. * variance + 1024f32.powi(2)),
+        };
         let stride = w as usize;
+        let hu = h as usize;
         let source = img.as_raw().as_chunks::<3>().0;
         out.as_mut()
             .par_chunks_mut(stride * 3)
@@ -183,27 +393,37 @@ mod tests {
             .for_each(|(y, row)| {
                 for (x, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                     let [r, g, b] = source[y * stride + x].map(f32::from);
+                    let px_limit = shadow_limit(r, g, b, filter.limit);
                     let (mut dr, mut db, mut norm) = (0., 0., 1.);
                     for (dx, dy, distance) in NEIGHBOURS {
                         let u = x.wrapping_add_signed(dx);
                         let v = y.wrapping_add_signed(dy);
-                        if u >= stride || v >= h as usize {
+                        if u >= stride || v >= hu {
                             continue;
                         }
                         let [r1, g1, b1] = source[v * stride + u].map(f32::from);
                         let dg = g1 - g;
                         let a = r1 - r - dg;
                         let c = b1 - b - dg;
-                        let range = (a * a + c * c) * limit + dg * dg * green;
+                        let range = (a * a + c * c) * px_limit + dg * dg * filter.green;
                         let weight = distance * scale / (1. + range * range);
                         dr += a * weight;
                         db += c * weight;
                         norm += weight;
                     }
-                    dr /= norm;
-                    db /= norm;
+                    let bilat_dr = dr / norm;
+                    let bilat_db = db / norm;
+                    let (med_rg, med_bg, contrast) =
+                        local_chroma_median_and_contrast(source, stride, hu, x, y);
+                    let [dr, db] = filter.blend_edge_zipper(
+                        [r - g, b - g],
+                        [bilat_dr, bilat_db],
+                        [med_rg, med_bg],
+                        contrast,
+                    );
                     let dg = -0.2126 * dr - 0.0722 * db;
-                    *pixel = [r + dr + dg, g + dg, b + db + dg].map(|v| v.round() as u16);
+                    *pixel = [r + dr + dg, g + dg, b + db + dg]
+                        .map(|v| v.clamp(0.0, 65535.0).round() as u16);
                 }
             });
         out
