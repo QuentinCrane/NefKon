@@ -10,10 +10,10 @@
 
 | 下载 | 使用方式 | SHA-256 |
 | --- | --- | --- |
-| [PKG 安装包](../../artifacts/macos/NefKon-0.1.0-preview.17-arm64.pkg) | 双击并按提示授权，安装到「应用程序」 | `6b40bfed7a4731eafa1e3a933e082d22d32d6a48330acf52997d51cd74fa3380` |
-| [APP ZIP 便携版](../../artifacts/macos/NefKon-0.1.0-preview.17-arm64.app.zip) | 在访达里解压，打开 `NefKon.app` | `35c2b12faf3477d53d44ea922745c8c67c06911f70a7cf379a1b39a2f6bbf9a2` |
+| [PKG 安装包](../../artifacts/macos/NefKon-0.1.0-preview.17-arm64.pkg) | 双击并按提示授权，安装到「应用程序」 | `30336fc2edcba50663a3308fc02cf45f08c451ad2bf428aa7e5310b4ff51e9e3` |
+| [APP ZIP 便携版](../../artifacts/macos/NefKon-0.1.0-preview.17-arm64.app.zip) | 在访达里解压，打开 `NefKon.app` | `03903e81b70e54c88dc13f07aa68ab077903ff90b5c9a5e81c86e6b68c902f5a` |
 
-2026-12-29 根据源码 `3dfe82b` 重新打包，版本号仍为 preview.17。两种格式包含同一份应用。预览版使用本地临时签名，PKG 未签名，尚未通过 Apple 公证。macOS 可能限制打开下载的副本。
+2026-12-30 根据源码 `fe4850c` 重新打包，版本号仍为 preview.17。两种格式包含同一份应用。预览版使用本地临时签名，PKG 未签名，尚未通过 Apple 公证。macOS 可能限制打开下载的副本。
 
 - **升级**前保存编辑并退出 NefKon。安装器只更新 `/Applications/NefKon.app`。便携版可直接替换原来的应用。
 - **卸载**时退出并将应用移到废纸篓。个人配置与照片旁的调整记录会保留。
