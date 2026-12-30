@@ -6,7 +6,7 @@ $platform=if($Android){'aarch64-linux-android'}else{'x86_64-pc-windows-msvc'}
 $json=cargo metadata --manifest-path (Join-Path $root 'Cargo.toml') --format-version 1 --locked --filter-platform $platform
 if($LASTEXITCODE){throw 'Cargo metadata failed'}
 $metadata=$json|ConvertFrom-Json -AsHashtable
-$packages=$metadata.packages | Where-Object source | Sort-Object { $_.name }, { $_.version }
+$packages=$metadata.packages | Where-Object { $_.source -or $_.name -eq "rawler" } | Sort-Object { $_.name }, { $_.version }
 if($Android){
  $nodes=@{}
  foreach($node in $metadata.resolve.nodes){$nodes[$node.id]=$node.dependencies}

@@ -411,7 +411,9 @@ impl ExternalPrepared {
                     (*raster).clone()
                 } else {
                     let image = self.execute(&base, profile, &source_hash, cancelled)?;
-                    pending = Some((key, Arc::new(image.clone())));
+                    if Cache::fits(&image) {
+                        pending = Some((key, Arc::new(image.clone())));
+                    }
                     image
                 }
             } else {

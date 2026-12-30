@@ -29,6 +29,9 @@ impl Default for Cache {
     }
 }
 impl Cache {
+    pub(super) fn fits(raster: &Rgb16) -> bool {
+        raster.as_raw().len().saturating_mul(2) <= LIMIT_BYTES
+    }
     fn new(max_bytes: usize, max_entries: usize) -> Self {
         Self {
             entries: VecDeque::new(),

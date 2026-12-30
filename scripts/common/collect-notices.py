@@ -18,7 +18,7 @@ def visit(i):
     seen.add(i)
     for dep in nodes[i]: visit(dep)
 visit(roots[0])
-items=sorted((p for p in packages if p["source"] and p["id"] in seen),key=lambda p:(p["name"],p["version"]))
+items=sorted((p for p in packages if (p["source"] or p["name"]=="rawler") and p["id"] in seen),key=lambda p:(p["name"],p["version"]))
 notices={}
 lines=["NefKon | Third-party notices | "+args.target,
        "Includes build dependencies. NefKon's own license is undecided.",
