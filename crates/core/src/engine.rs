@@ -609,6 +609,9 @@ impl Registry {
                 return Err(fallback.unwrap_or("alternate unavailable").into());
             }
         }
+        if crate::native_raw::active(&e.effective()) {
+            fallback=Some("native controls approximated in Rust");
+        }
         if !self.primary.supports(p, e) {
             return Err("independent provider does not support this input or edit".into());
         }

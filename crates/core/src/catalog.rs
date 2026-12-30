@@ -107,6 +107,15 @@ pub struct Edits {
     pub disabled_groups: u8,
     /// Stable independent style ID; see looks::LOOKS. Existing 0..=3 never change.
     pub style: u8,
+    /// Explicit native RAW controls; distinct from independent effects.
+    #[serde(default, skip_serializing_if = "crate::native_raw::zero_u8")]
+    pub native_wb: u8,
+    #[serde(default, skip_serializing_if = "crate::native_raw::zero_u16")]
+    pub native_kelvin: u16,
+    #[serde(default, skip_serializing_if = "crate::native_raw::zero_u8")]
+    pub native_picture: u8,
+    #[serde(default, skip_serializing_if = "crate::native_raw::zero_u8")]
+    pub native_adl: u8,
     pub brightness: f32,
     pub dehaze: f32,
     pub hue: f32,
@@ -197,7 +206,7 @@ impl PasteFields {
             }
         }
         transfer!(self.exposure, 4, ev);
-        transfer!(self.white_balance, 2, wb_preset, wb_kelvin, warmth, tint);
+        transfer!(self.white_balance, 2, wb_preset, wb_kelvin, warmth, tint, native_wb, native_kelvin);
         transfer!(self.curves, 8, levels, curves, free_curves, smooth_curves);
         transfer!(
             self.geometry,
@@ -223,12 +232,14 @@ impl PasteFields {
             skin_softness,
             skin_tone,
             dynamic_tone,
+            native_adl,
             negative
         );
         transfer!(
             self.style,
             1,
             style,
+            native_picture,
             quick_sharp,
             sharpness,
             mid_sharp,
@@ -360,6 +371,7 @@ impl Edits {
             || (self.wb_kelvin != 0 && !(2500..=10000).contains(&self.wb_kelvin))
             || self.free_curves.iter().any(|c| !c.valid())
             || self.style > crate::looks::MAX_STYLE
+            || !crate::native_raw::valid(self)
             || self.turns > 3
             || !(-180.0..=180.).contains(&self.hue)
             || !(-15.0..=15.).contains(&self.straighten)
@@ -392,6 +404,7 @@ impl Edits {
             let mut e = *self;
             if e.disabled_groups & 1 != 0 {
                 e.style = 0;
+                e.native_picture = 0;
                 e.quick_sharp = 0.;
                 e.sharpness = 0.;
                 e.mid_sharp = 0.;
@@ -406,6 +419,8 @@ impl Edits {
                 e.tint = 0.;
                 e.wb_kelvin = 0;
                 e.wb_preset = 0;
+                e.native_wb = 0;
+                e.native_kelvin = 0;
             }
             if e.disabled_groups & 4 != 0 {
                 e.ev = 0.;
@@ -425,6 +440,7 @@ impl Edits {
             e
         }
     }
+    pub fn independent_effective(&self) -> Self { crate::native_raw::approximate(self.effective()) }
     pub fn appearance(&self) -> Self {
         Self {
             rating: 0,
@@ -924,6 +940,7 @@ mod tests {
             bypass: true,
             disabled_groups: 0b010101,
             style: 2,
+            native_wb:3,native_kelvin:6000,native_picture:3,native_adl:4,
             brightness: 0.1,
             dehaze: 0.3,
             hue: 15.0,
@@ -1011,6 +1028,7 @@ mod tests {
             bypass: false,
             disabled_groups: 0b101010,
             style: 1,
+            native_wb:1,native_kelvin:4500,native_picture:5,native_adl:2,
             brightness: -0.15,
             dehaze: -0.2,
             hue: -30.0,
@@ -1077,6 +1095,7 @@ mod tests {
             saturation,
             disabled_groups,
             style,
+            native_wb,native_kelvin,native_picture,native_adl,
             brightness,
             dehaze,
             hue,
@@ -1131,6 +1150,10 @@ mod tests {
         assert_eq!(saturation, source.saturation);
         assert_eq!(disabled_groups, source.disabled_groups);
         assert_eq!(style, source.style);
+        assert_eq!(native_wb,source.native_wb);
+        assert_eq!(native_kelvin,source.native_kelvin);
+        assert_eq!(native_picture,source.native_picture);
+        assert_eq!(native_adl,source.native_adl);
         assert_eq!(brightness, source.brightness);
         assert_eq!(dehaze, source.dehaze);
         assert_eq!(hue, source.hue);

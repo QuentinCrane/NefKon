@@ -20,6 +20,7 @@ mod loupe;
 #[cfg(all(test, target_os = "macos"))]
 mod mac_tests;
 mod menu_style;
+mod native_controls;
 mod menus;
 mod monitors;
 mod motion;
@@ -2013,6 +2014,7 @@ fn actual_raw_caption(state: PreviewState, source: Option<&nefkon_core::engine::
     if state==PreviewState::Loading {return "正在显影";}
     if state==PreviewState::Failed {return "载入失败";}
     match source {
+        Some(s) if s.fallback.is_some_and(|reason|reason.contains("approximated"))=>"Rust 近似",
         Some(s) if s.fallback.is_some()=>"Rust 回退",
         Some(s) if s.provider=="local RGB16 worker"=>"本地外部显影",
         Some(s) if s.provider!="rust"=>s.provider,
@@ -6654,6 +6656,11 @@ impl Workspace {
                 });
             });
         }
+        if raw && !empty && !searching && (self.engines.alternate_id()==Some("local RGB16 worker")
+            || nefkon_core::native_raw::active(&edit)) {
+            native_controls::controls(ui,&mut edit,self.engines.alternate_id()==Some("local RGB16 worker")
+                && matches!(self.mode,Mode::Auto|Mode::AlternateRequired));
+        }
         if raw && (!searching || components::visible(ui, Module::Detail) || self.ai_initial_busy())
         {
             let before_ai = edit;
@@ -7582,6 +7589,12 @@ if !empty {if let Err(e)=self.tool_habits.record(block,&before_block,&edit,self.
         let held = ui.input(|i| i.pointer.primary_down());
         if !held && let Some(h) = self.history.get_mut(&path) {
             h.gesture = false;
+        }
+        if before.native_picture==edit.native_picture && before.style!=edit.style {edit.native_picture=0;}
+        if before.native_adl==edit.native_adl && before.dynamic_tone!=edit.dynamic_tone {edit.native_adl=0;}
+        if before.native_wb==edit.native_wb && before.native_kelvin==edit.native_kelvin &&
+            (before.wb_preset!=edit.wb_preset || before.wb_kelvin!=edit.wb_kelvin || before.warmth!=edit.warmth || before.tint!=edit.tint){
+            edit.native_wb=0;edit.native_kelvin=0;
         }
         if before != edit {
             self.history

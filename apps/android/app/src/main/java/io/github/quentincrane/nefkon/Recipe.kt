@@ -200,6 +200,8 @@ data class PasteFields(
             r = r.copy(
                 wbPreset = source.wbPreset,
                 wbKelvin = source.wbKelvin,
+                nativeWb = source.nativeWb,
+                nativeKelvin = source.nativeKelvin,
                 warmth = source.warmth,
                 tint = source.tint
             )
@@ -241,12 +243,14 @@ data class PasteFields(
                 skinSoftness = source.skinSoftness,
                 skinTone = source.skinTone,
                 dynamicTone = source.dynamicTone,
+                nativeAdl = source.nativeAdl,
                 negative = source.negative
             )
         }
         if (style) {
             r = r.copy(
                 style = source.style,
+                nativePicture = source.nativePicture,
                 quickSharp = source.quickSharp,
                 sharpness = source.sharpness,
                 midSharp = source.midSharp,
@@ -317,6 +321,10 @@ data class Recipe(
     val bypass: Boolean = false,
     val disabledGroups: Int = 0,
     val style: Int = 0,
+    val nativeWb: Int = 0,
+    val nativeKelvin: Int = 0,
+    val nativePicture: Int = 0,
+    val nativeAdl: Int = 0,
     val brightness: Float = 0f,
     val dehaze: Float = 0f,
     val hue: Float = 0f,
@@ -463,6 +471,10 @@ data class Recipe(
             saturation = clean(saturation, -1f, 1f),
             disabledGroups = disabledGroups and 63,
             style = style.coerceIn(0, looks.lastIndex),
+            nativeWb = nativeWb.coerceIn(0, 7),
+            nativeKelvin = if (nativeWb == 0 || nativeKelvin == 0) 0 else nativeKelvin.coerceIn(2500, 10000),
+            nativePicture = nativePicture.coerceIn(0, 11),
+            nativeAdl = nativeAdl.coerceIn(0, 6),
             brightness = clean(brightness, -1f, 1f),
             dehaze = clean(dehaze, -1f, 1f),
             hue = clean(hue, -180f, 180f),
@@ -526,6 +538,10 @@ data class Recipe(
             appendLine("bypass = ${r.bypass}")
             appendLine("disabled_groups = ${r.disabledGroups}")
             appendLine("style = ${r.style}")
+            if (r.nativeWb != 0) appendLine("native_wb = ${r.nativeWb}")
+            if (r.nativeKelvin != 0) appendLine("native_kelvin = ${r.nativeKelvin}")
+            if (r.nativePicture != 0) appendLine("native_picture = ${r.nativePicture}")
+            if (r.nativeAdl != 0) appendLine("native_adl = ${r.nativeAdl}")
             appendLine("brightness = ${f(r.brightness)}")
             appendLine("dehaze = ${f(r.dehaze)}")
             appendLine("hue = ${f(r.hue)}")
@@ -642,6 +658,7 @@ data class Recipe(
             var ev = 0f; var warmth = 0f; var wbPreset = 0; var wbKelvin = 0; var tint = 0f
             var mid = 0f; var shadows = 0f; var highlights = 0f; var contrast = 0f; var saturation = 0f
             var bypass = false; var disabledGroups = 0; var style = 0
+            var nativeWb = 0; var nativeKelvin = 0; var nativePicture = 0; var nativeAdl = 0
             var brightness = 0f; var dehaze = 0f; var hue = 0f; var colorBoost = 0f
             var lch = listOf(0f, 0f, 0f)
             var skinSoftness = 0f; var skinTone = 0f
@@ -766,6 +783,10 @@ data class Recipe(
                         "bypass" -> bypass = value == "true"
                         "disabled_groups" -> disabledGroups = value.toIntOrNull() ?: 0
                         "style" -> style = value.toIntOrNull() ?: 0
+                        "native_wb" -> nativeWb = value.toIntOrNull() ?: 0
+                        "native_kelvin" -> nativeKelvin = value.toIntOrNull() ?: 0
+                        "native_picture" -> nativePicture = value.toIntOrNull() ?: 0
+                        "native_adl" -> nativeAdl = value.toIntOrNull() ?: 0
                         "brightness" -> brightness = value.toFloatOrNull() ?: 0f
                         "dehaze" -> dehaze = value.toFloatOrNull() ?: 0f
                         "hue" -> hue = value.toFloatOrNull() ?: 0f
@@ -844,6 +865,7 @@ data class Recipe(
                 ev = ev, warmth = warmth, wbPreset = wbPreset, wbKelvin = wbKelvin, tint = tint,
                 mid = mid, shadows = shadows, highlights = highlights, contrast = contrast, saturation = saturation,
                 bypass = bypass, disabledGroups = disabledGroups, style = style,
+                nativeWb = nativeWb, nativeKelvin = nativeKelvin, nativePicture = nativePicture, nativeAdl = nativeAdl,
                 brightness = brightness, dehaze = dehaze, hue = hue, colorBoost = colorBoost,
                 lch = lch, skinSoftness = skinSoftness, skinTone = skinTone,
                 rawDenoise = rawDenoise, aiDenoise = aiDenoise, aiModel = aiModel,

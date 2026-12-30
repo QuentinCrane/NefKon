@@ -187,7 +187,7 @@ pub fn adjust_rgb_with_progress(
     // Validate the original record even when bypass/disabled groups would
     // hide malformed fields. RAW and raster paths must reject the same data.
     edit.validate()?;
-    let e = edit.effective();
+    let e = edit.independent_effective();
     if e.appearance() == Edits::default() {
         return Ok(img);
     }
@@ -729,7 +729,7 @@ pub fn local_position(
     display_aspect: f32,
     inverse: bool,
 ) -> Option<[f32; 2]> {
-    let e = edits.effective();
+    let e = edits.independent_effective();
     if !display_aspect.is_finite() || display_aspect <= 0. {
         return None;
     }
@@ -1141,7 +1141,7 @@ impl LinearRgb {
         use image::metadata::Orientation as O;
         use rayon::prelude::*;
         e.validate().ok()?;
-        let e = e.effective().appearance();
+        let e = e.independent_effective().appearance();
         let allowed = Edits {
             ev: e.ev,
             warmth: e.warmth,
@@ -1260,7 +1260,7 @@ impl LinearRgb {
     }
     pub(crate) fn render_with_progress(&self, e: &Edits, report: &Reporter<'_>) -> Result<Rgb16> {
         e.validate()?;
-        let effective = e.effective();
+        let effective = e.independent_effective();
         let simple_only = effective.camera_fit.is_none_or(|c| {
             !c.tone && c.chroma.is_none_or(|n| !n.enabled) && !(c.geometry && c.has_radial())
         }) && curve_tables(&effective).is_none()
@@ -1543,7 +1543,7 @@ impl LinearRgb {
     /// Conservatively exclude every other field, including future edits.
     pub fn display_input(&self, e: &Edits) -> Option<DisplayInput<'_>> {
         e.validate().ok()?;
-        let e = e.effective().appearance();
+        let e = e.independent_effective().appearance();
         let allowed = Edits {
             ev: e.ev,
             warmth: e.warmth,
@@ -1601,7 +1601,7 @@ fn render_into(
 ) -> Result<Rgb16> {
     e.validate()?;
     let (width, height) = pixels.dimensions();
-    let mut effective = e.effective();
+    let mut effective = e.independent_effective();
     let portrait_vivid = effective.style == 2
         && effective
             .camera_fit

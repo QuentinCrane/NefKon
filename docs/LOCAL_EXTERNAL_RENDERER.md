@@ -13,9 +13,7 @@ executable, then run `nefkon.exe --engine=auto` or `nefkon-lab engines`.
 The normal independent defaults do not change without this explicit setup.
 Use `--engine=alternate` for strict validation, `--engine=rust` for the
 unmatched independent engine, or `--engine=camera` for the independent
-camera baseline. The local worker currently accepts as-shot NEF/NRW and EV;
-all other effective editing parameters are routed to independent Rust in Auto
-mode, and rejected in strict mode.
+camera baseline. The v1 worker accepts as-shot SDR NEF/NRW and EV; a v2-capable worker also accepts explicit named native white-balance, Picture Control and Active D-Lighting requests. Other effective editing parameters are routed to independent Rust in Auto mode, and rejected in strict mode. File-specific support is verified by the worker.
 
 ## Protocol v1
 
@@ -105,3 +103,101 @@ EXE is 30,383,104 bytes; SHA256
 ACB2ED88F3B91762135AA6DCBA5EFCAEEE994341A53A087EE1241327EE6C9202.
 The qualified r17 CLI remains byte-identical after the r18 UI-only change
 (SHA256 C7F57B40095E9D9CC5B6783B1CA2CD76814FEFDBC7A4A5B193F36D2EC931A63C).
+
+## Native control extension v2
+
+An explicitly opted-in process can also accept:
+```
+worker --nefkon-render-v2 RAW EV MAX_EDGE ICC OUTPUT OPTIONS
+```
+OPTIONS is a bounded UTF-8 line file. Only named semantic parameters are
+transferred (no vendor ABI or numeric vendor IDs). Examples:
+```
+wb=daylight
+kelvin=0
+picture=vivid
+adl=high
+```
+The worker must actually apply each requested parameter, verify the file's
+supported list/range and read back the resulting values before producing the
+same RGB16 + ICC envelope as v1. An unavailable control, out-of-range
+temperature, unsupported profile, or failed readback must be an error, not
+a successful default image. Old v1 programs continue to work for neutral
+recipes; a v2 failure in Auto mode falls back explicitly.
+
+The desktop stores native fields separately: `native_wb`, `native_kelvin`,
+`native_picture`, `native_adl` (stable NefKon IDs, zero is unset; older
+recipes omit these fields). Native settings are separate from independent
+look IDs and dynamic-tone sliders, with independent controls retained for
+use on other platforms. Where needed, independent approximate equivalents
+are used in Rust, and status explicitly reads "Rust 近似" rather than
+pretending the original setting was applied. Explicit user edits are
+preserved. Strict mode refuses unsupported combinations. No proprietary
+code or runtime is included.
+
+### Actual local validation, r19
+
+Five Z30/older NEF/NRW samples were queried from the user-configured local
+worker. The three Z30 files list 28 compatible Picture Control IDs while
+older NEF/NRW list seven. The chosen camera-compatible color process is not
+the same as the latest Picture Control system. Current Z30 compatible lists
+do not include Flexible Color or the more recent monochrome modes; an
+unsupported selection is rejected. ADL and WB capability are distinct;
+an SDK may report a control but still fail at rendering a particular format.
+There is no claim of all camera/format controls, Flexible Color, custom
+profiles, independent sliders, HDR or full SDK implementation.
+
+The worker directly tested Auto with explicit 6500 K, native daylight
+(default 5200 K, observed range 2500–7042 K), native Vivid, monochrome,
+ADL High and combined controls. Daylight 10000 K and Flat on older NEF
+were rejected. Older NEF portrait was accepted. An initial NRW ADL test read back Low but a redundant High quality setter failed. After checking the already effective quality before setting it, actual NRW Low rendered successfully at 4608×3456; the final integrated original-size output equals the direct worker pixel-for-pixel. Native Vivid initially inherited the photographed
+Portrait contrast −3/saturation −1 and differed markedly from the reference;
+explicit style switching now resets those offsets and uses the native
+quick-sharpening baseline. In this Z30 case Vivid readback contrast 0,
+saturation 0 and sharpness 4 gave NX reference MAE 1.0614 at 0EV and
+1.0103 at +1EV.
+
+All seven full-integration cases passed
+(`scripts/windows/check-native-controls.py`): five native rendered outputs
+(Vivid 0/+1, WB, ADL, and combined), each original-size RGB16, identical
+target ICC and pixel-for-pixel equal to direct worker output; two
+unsupported/out-of-range cases generated no strict output, and Auto
+fallback was pixel-identical to explicitly independent approximate output.
+All original, isolated RAW and saved recipe hashes remain unchanged.
+Workspace r19 release regression: 386 passed; 0 failed; 45 not executed.
+Outputs are local research evidence, not included in Git or distributable.
+
+### Final r20 desktop/UI and cross-camera regression
+
+The native choices on both layouts are compact expandable rows, not
+ambiguous independent preset controls. Using the actual Windows
+accessibility UI on a segregated test copy, selected native daylight,
+Vivid, and ADL High. The app saved `native_wb=3`,
+`native_picture=3`, `native_adl=4`, and restarted without changing the
+recipe hash; the reopened screenshot and actual provider label confirm
+all three selected settings. See `scripts/windows/check-native-controls-ui.ps1`.
+The older r19 popup-based accessibility trial failed; the r20
+keyboard-accessible expandable rows were actually tested and passed.
+
+Additional full-size cases: older 1017.NEF Portrait (3872×2592), 4337.NRW
+ADL Low (4608×3456) and neutral 4405 default reproduced by the prior
+r18 worker all matched direct worker output exactly, with identical ICC,
+source RAW and recipe bytes. The default 4405 NX reference MAE remains
+0.8835. These are functional cross-camera comparisons, not universal
+camera validation.
+
+The final desktop r20 release is 30,389,760 bytes, SHA256
+226913AF72D37DEB557A41F6ED56F9D8F08126C8C730FD077C2DEEE1602002D8;
+workspace regression 386 pass / 0 fail / 45 not executed. The CLI SHA
+5208F23CA4ADED2209BAE6CEB90048FBC74C4CF2DCBAF6026A777CD938D551E0
+is identical to the tested r19 CLI. Older r18 can continue to serve as
+a rollback for legacy recipes without the new native keys; use r20
+independent mode to approximate a new native recipe while preserving the
+requested settings. Android recipe parsing/serialization preserves the
+new fields; Android build and native rendering were not performed.
+
+Remaining work: advanced Picture Control parameter mapping (contrast,
+saturation, clarity, sharpness, tone curves), native tint, latest color
+process selection/metadata, Flexible Color, AI RAW denoise and RAW
+geometry compatibility still require independent capability and
+reference tests. The new UI does not claim all native SDK features.

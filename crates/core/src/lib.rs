@@ -10,6 +10,7 @@ pub mod engine;
 pub mod file_ops;
 pub mod ingest;
 pub mod looks;
+pub mod native_raw;
 pub mod nikon;
 pub mod output;
 pub mod photo;

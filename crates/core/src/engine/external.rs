@@ -46,6 +46,10 @@ fn supports_edits(e: &Edits) -> bool {
     }
     e == Edits {
         ev: e.ev,
+        native_wb: e.native_wb,
+        native_kelvin: e.native_kelvin,
+        native_picture: e.native_picture,
+        native_adl: e.native_adl,
         ..Default::default()
     }
 }
@@ -97,7 +101,7 @@ impl ExternalPrepared {
     }
     fn execute(&self, e: &Edits, profile: &[u8]) -> Result<Rgb16> {
         if !supports_edits(e) {
-            return Err("worker supports only as-shot RAW and exposure".into());
+            return Err("worker does not support this effective edit".into());
         }
         let scratch = tempfile::Builder::new()
             .prefix("nefkon-external-")
@@ -118,13 +122,25 @@ impl ExternalPrepared {
             Quality::Preview(edge) => edge,
         };
         let mut cmd = Command::new(&self.executable);
-        cmd.arg("--nefkon-render-v1")
+        let effective = e.effective();
+        let request = crate::native_raw::request(&effective)?;
+        let options = scratch.path().join("controls.txt");
+        let protocol = if request.is_empty() {
+            "--nefkon-render-v1"
+        } else {
+            fs::write(&options, &request)?;
+            "--nefkon-render-v2"
+        };
+        cmd.arg(protocol)
             .arg(&path)
             .arg(e.effective().ev.to_string())
             .arg(edge.to_string())
             .arg(&icc)
-            .arg(&output)
-            .current_dir(scratch.path())
+            .arg(&output);
+        if !request.is_empty() {
+            cmd.arg(&options);
+        }
+        cmd.current_dir(scratch.path())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -197,7 +213,11 @@ impl ExternalPrepared {
                 })?;
                 *self.actual.lock().map_err(|_| "external result lock")? = Some(Source {
                     provider: "rust",
-                    fallback: Some("external worker failed"),
+                    fallback: Some(if crate::native_raw::active(&e.effective()) {
+                        "native controls approximated in Rust after worker failure"
+                    } else {
+                        "external worker failed"
+                    }),
                 });
                 *self.dimensions.lock().map_err(|_| "external result lock")? =
                     data.source_dimensions();
@@ -276,6 +296,13 @@ mod tests {
         assert!(supports_edits(&Edits {
             ev: 1.,
             disabled_groups: 4,
+            ..Default::default()
+        }));
+        assert!(supports_edits(&Edits {
+            native_wb: 3,
+            native_kelvin: 5500,
+            native_picture: 3,
+            native_adl: 4,
             ..Default::default()
         }));
         assert!(!supports_edits(&Edits {
