@@ -202,6 +202,7 @@ data class PasteFields(
                 wbKelvin = source.wbKelvin,
                 nativeWb = source.nativeWb,
                 nativeKelvin = source.nativeKelvin,
+                nativeTint = source.nativeTint,
                 warmth = source.warmth,
                 tint = source.tint
             )
@@ -251,6 +252,15 @@ data class PasteFields(
             r = r.copy(
                 style = source.style,
                 nativePicture = source.nativePicture,
+                nativeProcess = source.nativeProcess,
+                nativePcContrast = source.nativePcContrast,
+                nativePcSaturation = source.nativePcSaturation,
+                nativePcBrightness = source.nativePcBrightness,
+                nativePcHue = source.nativePcHue,
+                nativePcSharpness = source.nativePcSharpness,
+                nativePcClarity = source.nativePcClarity,
+                nativePcMidSharp = source.nativePcMidSharp,
+
                 quickSharp = source.quickSharp,
                 sharpness = source.sharpness,
                 midSharp = source.midSharp,
@@ -325,6 +335,16 @@ data class Recipe(
     val nativeKelvin: Int = 0,
     val nativePicture: Int = 0,
     val nativeAdl: Int = 0,
+    val nativeProcess: Int = 0,
+    val nativeTint: Float? = null,
+    val nativePcContrast: Float? = null,
+    val nativePcSaturation: Float? = null,
+    val nativePcBrightness: Float? = null,
+    val nativePcHue: Float? = null,
+    val nativePcSharpness: Float? = null,
+    val nativePcClarity: Float? = null,
+    val nativePcMidSharp: Float? = null,
+
     val brightness: Float = 0f,
     val dehaze: Float = 0f,
     val hue: Float = 0f,
@@ -473,7 +493,17 @@ data class Recipe(
             style = style.coerceIn(0, looks.lastIndex),
             nativeWb = nativeWb.coerceIn(0, 7),
             nativeKelvin = if (nativeWb == 0 || nativeKelvin == 0) 0 else nativeKelvin.coerceIn(2500, 10000),
-            nativePicture = nativePicture.coerceIn(0, 11),
+            nativePicture = nativePicture.coerceIn(0, 12),
+            nativeProcess = nativeProcess.coerceIn(0, 2),
+            nativeTint = nativeTint?.takeIf { it.isFinite() }?.coerceIn(-12.0f,12.0f)?.takeIf { nativeWb != 0 },
+            nativePcContrast = nativePcContrast?.takeIf { it.isFinite() }?.coerceIn(-3.0f,3.0f),
+            nativePcSaturation = nativePcSaturation?.takeIf { it.isFinite() }?.coerceIn(-3.0f,3.0f),
+            nativePcBrightness = nativePcBrightness?.takeIf { it.isFinite() }?.coerceIn(-1.5f,1.5f),
+            nativePcHue = nativePcHue?.takeIf { it.isFinite() }?.coerceIn(-3.0f,3.0f),
+            nativePcSharpness = nativePcSharpness?.takeIf { it.isFinite() }?.coerceIn(-3.0f,9.0f),
+            nativePcClarity = nativePcClarity?.takeIf { it.isFinite() }?.coerceIn(-5.0f,5.0f),
+            nativePcMidSharp = nativePcMidSharp?.takeIf { it.isFinite() }?.coerceIn(-5.0f,5.0f),
+
             nativeAdl = nativeAdl.coerceIn(0, 6),
             brightness = clean(brightness, -1f, 1f),
             dehaze = clean(dehaze, -1f, 1f),
@@ -542,6 +572,16 @@ data class Recipe(
             if (r.nativeKelvin != 0) appendLine("native_kelvin = ${r.nativeKelvin}")
             if (r.nativePicture != 0) appendLine("native_picture = ${r.nativePicture}")
             if (r.nativeAdl != 0) appendLine("native_adl = ${r.nativeAdl}")
+            if (r.nativeProcess != 0) appendLine("native_process = ${r.nativeProcess}")
+            r.nativeTint?.let { appendLine("native_tint = ${f(it)}") }
+            r.nativePcContrast?.let { appendLine("native_pc_contrast = ${f(it)}") }
+            r.nativePcSaturation?.let { appendLine("native_pc_saturation = ${f(it)}") }
+            r.nativePcBrightness?.let { appendLine("native_pc_brightness = ${f(it)}") }
+            r.nativePcHue?.let { appendLine("native_pc_hue = ${f(it)}") }
+            r.nativePcSharpness?.let { appendLine("native_pc_sharpness = ${f(it)}") }
+            r.nativePcClarity?.let { appendLine("native_pc_clarity = ${f(it)}") }
+            r.nativePcMidSharp?.let { appendLine("native_pc_mid_sharp = ${f(it)}") }
+
             appendLine("brightness = ${f(r.brightness)}")
             appendLine("dehaze = ${f(r.dehaze)}")
             appendLine("hue = ${f(r.hue)}")
@@ -658,7 +698,16 @@ data class Recipe(
             var ev = 0f; var warmth = 0f; var wbPreset = 0; var wbKelvin = 0; var tint = 0f
             var mid = 0f; var shadows = 0f; var highlights = 0f; var contrast = 0f; var saturation = 0f
             var bypass = false; var disabledGroups = 0; var style = 0
-            var nativeWb = 0; var nativeKelvin = 0; var nativePicture = 0; var nativeAdl = 0
+            var nativeWb = 0; var nativeKelvin = 0; var nativePicture = 0; var nativeAdl = 0; var nativeProcess = 0
+            var nativeTint: Float? = null
+            var nativePcContrast: Float? = null
+            var nativePcSaturation: Float? = null
+            var nativePcBrightness: Float? = null
+            var nativePcHue: Float? = null
+            var nativePcSharpness: Float? = null
+            var nativePcClarity: Float? = null
+            var nativePcMidSharp: Float? = null
+
             var brightness = 0f; var dehaze = 0f; var hue = 0f; var colorBoost = 0f
             var lch = listOf(0f, 0f, 0f)
             var skinSoftness = 0f; var skinTone = 0f
@@ -787,6 +836,16 @@ data class Recipe(
                         "native_kelvin" -> nativeKelvin = value.toIntOrNull() ?: 0
                         "native_picture" -> nativePicture = value.toIntOrNull() ?: 0
                         "native_adl" -> nativeAdl = value.toIntOrNull() ?: 0
+                        "native_process" -> nativeProcess = value.toIntOrNull() ?: 0
+                        "native_tint" -> nativeTint = value.toFloatOrNull()
+                        "native_pc_contrast" -> nativePcContrast = value.toFloatOrNull()
+                        "native_pc_saturation" -> nativePcSaturation = value.toFloatOrNull()
+                        "native_pc_brightness" -> nativePcBrightness = value.toFloatOrNull()
+                        "native_pc_hue" -> nativePcHue = value.toFloatOrNull()
+                        "native_pc_sharpness" -> nativePcSharpness = value.toFloatOrNull()
+                        "native_pc_clarity" -> nativePcClarity = value.toFloatOrNull()
+                        "native_pc_mid_sharp" -> nativePcMidSharp = value.toFloatOrNull()
+
                         "brightness" -> brightness = value.toFloatOrNull() ?: 0f
                         "dehaze" -> dehaze = value.toFloatOrNull() ?: 0f
                         "hue" -> hue = value.toFloatOrNull() ?: 0f
@@ -865,7 +924,16 @@ data class Recipe(
                 ev = ev, warmth = warmth, wbPreset = wbPreset, wbKelvin = wbKelvin, tint = tint,
                 mid = mid, shadows = shadows, highlights = highlights, contrast = contrast, saturation = saturation,
                 bypass = bypass, disabledGroups = disabledGroups, style = style,
-                nativeWb = nativeWb, nativeKelvin = nativeKelvin, nativePicture = nativePicture, nativeAdl = nativeAdl,
+                nativeWb = nativeWb, nativeKelvin = nativeKelvin, nativePicture = nativePicture, nativeAdl = nativeAdl, nativeProcess = nativeProcess,
+                nativeTint = nativeTint,
+                nativePcContrast = nativePcContrast,
+                nativePcSaturation = nativePcSaturation,
+                nativePcBrightness = nativePcBrightness,
+                nativePcHue = nativePcHue,
+                nativePcSharpness = nativePcSharpness,
+                nativePcClarity = nativePcClarity,
+                nativePcMidSharp = nativePcMidSharp,
+
                 brightness = brightness, dehaze = dehaze, hue = hue, colorBoost = colorBoost,
                 lch = lch, skinSoftness = skinSoftness, skinTone = skinTone,
                 rawDenoise = rawDenoise, aiDenoise = aiDenoise, aiModel = aiModel,

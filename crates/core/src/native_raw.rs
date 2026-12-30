@@ -12,7 +12,7 @@ pub const WB: [(&str, &str, u16); 8] = [
     ("闪光灯", "flash", 5600),
     ("荧光灯", "fluorescent", 4000),
 ];
-pub const PICTURE: [(&str, &str, u8); 12] = [
+pub const PICTURE: [(&str, &str, u8); 13] = [
     ("拍摄时设定", "", 0),
     ("标准", "standard", 0),
     ("自然", "neutral", 4),
@@ -25,6 +25,7 @@ pub const PICTURE: [(&str, &str, u8); 12] = [
     ("丰富色调人像", "rich-portrait", 8),
     ("平坦单色", "flat-mono", 9),
     ("深色调单色", "deep-mono", 10),
+    ("灵活颜色", "flexible", 0),
 ];
 pub const ADL: [(&str, &str, f32); 7] = [
     ("拍摄时设定", "", 0.),
@@ -42,13 +43,40 @@ pub(crate) fn zero_u16(x: &u16) -> bool {
     *x == 0
 }
 pub fn valid(e: &Edits) -> bool {
-    (e.native_wb as usize) < WB.len()
+    e.native_process <= 2
+        && (e.native_tint.is_none() || e.native_wb != 0)
+        && e.native_tint.is_none_or(|v| (-12.0..=12.0).contains(&v))
+        && e.native_pc_contrast
+            .is_none_or(|v| (-3.0..=3.0).contains(&v))
+        && e.native_pc_saturation
+            .is_none_or(|v| (-3.0..=3.0).contains(&v))
+        && e.native_pc_brightness
+            .is_none_or(|v| (-1.5..=1.5).contains(&v))
+        && e.native_pc_hue.is_none_or(|v| (-3.0..=3.0).contains(&v))
+        && e.native_pc_sharpness
+            .is_none_or(|v| (-3.0..=9.0).contains(&v))
+        && e.native_pc_clarity
+            .is_none_or(|v| (-5.0..=5.0).contains(&v))
+        && e.native_pc_mid_sharp
+            .is_none_or(|v| (-5.0..=5.0).contains(&v))
+        && (e.native_wb as usize) < WB.len()
         && (e.native_picture as usize) < PICTURE.len()
         && (e.native_adl as usize) < ADL.len()
         && (e.native_kelvin == 0 || (e.native_wb != 0 && (2500..=10000).contains(&e.native_kelvin)))
 }
 pub fn active(e: &Edits) -> bool {
-    e.native_wb != 0 || e.native_picture != 0 || e.native_adl != 0
+    e.native_wb != 0
+        || e.native_picture != 0
+        || e.native_adl != 0
+        || e.native_process != 0
+        || e.native_tint.is_some()
+        || e.native_pc_contrast.is_some()
+        || e.native_pc_saturation.is_some()
+        || e.native_pc_brightness.is_some()
+        || e.native_pc_hue.is_some()
+        || e.native_pc_sharpness.is_some()
+        || e.native_pc_clarity.is_some()
+        || e.native_pc_mid_sharp.is_some()
 }
 pub(crate) fn request(e: &Edits) -> crate::Result<String> {
     if !valid(e) {
@@ -70,6 +98,37 @@ pub(crate) fn request(e: &Edits) -> crate::Result<String> {
     if e.native_adl != 0 {
         req.push_str(&format!("adl={}\n", ADL[e.native_adl as usize].1));
     }
+    if e.native_process != 0 {
+        req.push_str(if e.native_process == 1 {
+            "process=latest\n"
+        } else {
+            "process=camera\n"
+        });
+    }
+    if let Some(v) = e.native_tint {
+        req.push_str(&format!("tint={v}\n"));
+    }
+    if let Some(v) = e.native_pc_contrast {
+        req.push_str(&format!("pc-contrast={v}\n"));
+    }
+    if let Some(v) = e.native_pc_saturation {
+        req.push_str(&format!("pc-saturation={v}\n"));
+    }
+    if let Some(v) = e.native_pc_brightness {
+        req.push_str(&format!("pc-brightness={v}\n"));
+    }
+    if let Some(v) = e.native_pc_hue {
+        req.push_str(&format!("pc-hue={v}\n"));
+    }
+    if let Some(v) = e.native_pc_sharpness {
+        req.push_str(&format!("pc-sharpness={v}\n"));
+    }
+    if let Some(v) = e.native_pc_clarity {
+        req.push_str(&format!("pc-clarity={v}\n"));
+    }
+    if let Some(v) = e.native_pc_mid_sharp {
+        req.push_str(&format!("pc-mid-sharp={v}\n"));
+    }
     Ok(req)
 }
 /// Preserve explicit independent edits on a mixed recipe rather than silently
@@ -89,6 +148,55 @@ pub(crate) fn approximate(mut e: Edits) -> Edits {
     if e.native_adl != 0 && e.dynamic_tone == 0. {
         e.dynamic_tone = ADL.get(e.native_adl as usize).map_or(0., |x| x.2);
     }
+    if let Some(v) = e.native_tint {
+        if e.tint == 0. {
+            e.tint = v / 12.0;
+        }
+    }
+    if let Some(v) = e.native_pc_contrast {
+        if e.contrast == 0. {
+            e.contrast = v / 3.0;
+        }
+    }
+    if let Some(v) = e.native_pc_saturation {
+        if e.saturation == 0. {
+            e.saturation = v / 3.0;
+        }
+    }
+    if let Some(v) = e.native_pc_brightness {
+        if e.brightness == 0. {
+            e.brightness = v / 1.5;
+        }
+    }
+    if let Some(v) = e.native_pc_hue {
+        if e.hue == 0. {
+            e.hue = v / 0.1;
+        }
+    }
+    if let Some(v) = e.native_pc_sharpness {
+        if e.sharpness == 0. {
+            e.sharpness = v / 3.0;
+        }
+    }
+    if let Some(v) = e.native_pc_clarity {
+        if e.clarity == 0. {
+            e.clarity = v / 5.0;
+        }
+    }
+    if let Some(v) = e.native_pc_mid_sharp {
+        if e.mid_sharp == 0. {
+            e.mid_sharp = v / 5.0;
+        }
+    }
+    e.native_process = 0;
+    e.native_tint = None;
+    e.native_pc_contrast = None;
+    e.native_pc_saturation = None;
+    e.native_pc_brightness = None;
+    e.native_pc_hue = None;
+    e.native_pc_sharpness = None;
+    e.native_pc_clarity = None;
+    e.native_pc_mid_sharp = None;
     e.native_wb = 0;
     e.native_kelvin = 0;
     e.native_picture = 0;
@@ -98,6 +206,40 @@ pub(crate) fn approximate(mut e: Edits) -> Edits {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_advanced_preserves_explicit_zero_and_rejects_invalid_values() {
+        let e = Edits {
+            native_process: 1,
+            native_wb: 3,
+            native_tint: Some(0.0),
+            native_pc_contrast: Some(1.25),
+            native_pc_sharpness: Some(5.5),
+            ..Default::default()
+        };
+        assert!(valid(&e));
+        assert!(active(&e));
+        let req = request(&e).unwrap();
+        assert!(req.contains("process=latest\n"));
+        assert!(req.contains("tint=0\n"));
+        assert!(req.contains("pc-contrast=1.25\n"));
+        assert!(!req.contains("pc-saturation"));
+        assert_eq!(approximate(e).native_pc_contrast, None);
+        assert!(!active(&approximate(e)));
+        assert!(!valid(&Edits {
+            native_tint: Some(0.),
+            ..Default::default()
+        }));
+        assert!(!valid(&Edits {
+            native_pc_sharpness: Some(f32::NAN),
+            ..Default::default()
+        }));
+        let disabled = Edits {
+            disabled_groups: 3,
+            ..e
+        }
+        .effective();
+        assert!(!active(&disabled));
+    }
     #[test]
     fn native_parameters_are_not_confused_with_independent_ids() {
         let e = Edits {

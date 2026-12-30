@@ -201,3 +201,46 @@ saturation, clarity, sharpness, tone curves), native tint, latest color
 process selection/metadata, Flexible Color, AI RAW denoise and RAW
 geometry compatibility still require independent capability and
 reference tests. The new UI does not claim all native SDK features.
+
+## r21: native processing system, tint and advanced Picture Control (Windows)
+
+The optional local provider accepts process=latest|camera, tint (only with
+explicit WB), and pc-contrast, pc-saturation, pc-brightness, pc-hue,
+pc-sharpness, pc-clarity, pc-mid-sharp in the existing v2 option file.
+picture=flexible selects the Flexible Color base preset only. Missing keys
+keep the current native setting; explicit zero is distinct from absence.
+The host validates finite values and stable IDs; the worker checks per-file
+capabilities, ranges, steps and readback. Auto fallback is labelled Rust;
+latest processing and Flexible Color themselves have no exact independent
+equivalent. Strict failure does not publish output.
+
+The isolated Z30 sample reported 28 camera-compatible PC modes and 32 latest
+modes, including rich portrait, flat/deep mono and Flexible Color. Observed
+Standard ranges: contrast/saturation/hue -3..3, brightness -1.5..1.5,
+sharpening -3..9, clarity/mid-sharp -5..5, increments 0.25. Not universal.
+Tint setter initially did not roundtrip as-shot WB despite success; explicit
+daylight/auto WB roundtripped +2/-2. Highlight/shadow -0.75/+0.75 did not
+roundtrip in Standard even with latest system; not exposed as native tools.
+Flexible Color mixer and grading ranges were populated only under latest
+processing; mixer, grading and curve implementation remain unverified.
+
+Acceptance: scripts/windows/check-native-advanced.py produced 7/7 cases.
+Four new supported full-size cases (seven advanced PC controls, portrait
+orientation 3712x5568 with WB/tint, latest Flat Mono, latest Flexible Color
+base) plus legacy default were pixel-identical to private worker RGB16 at
+exactly the same target ICC. Legacy default matched r20 worker pixel-for-pixel
+and NX TIFF mean code error 0.88355/65535. Rejected off-grid contrast and
+monochrome saturation produced no strict output; Auto fallback matched
+explicit Rust pixel-for-pixel. Original and isolated RAW and recipe hashes
+remained unchanged. The new parameters lack same-settings independent NX
+TIFF truth, so this is SDK worker agreement, not a new NX parity claim.
+
+Hidden Windows UIA test scripts/windows/check-native-advanced-ui.ps1 selected
+Daylight, Tint explicit zero, latest system, Standard, contrast explicit zero;
+saved and reopened recipe SHA unchanged with actual local external preview.
+Evidence: target/Open-Denoise-Benchmark/LocalNativeAdvanced-20261230-r21.
+Release workspace 386 passed, 0 failed, 45 ignored + additional targeted test
+passed for explicit zero, invalid values and bypass. Android parser/transfer
+retains native fields, but native provider is not implemented there and this
+round did not build or test Android. Local SDK helper/runtime is not packaged,
+published or included in Git. r20 executable and worker remain rollback.

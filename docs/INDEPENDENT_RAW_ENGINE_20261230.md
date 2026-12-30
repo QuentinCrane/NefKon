@@ -113,3 +113,13 @@ r14 新版已编译与回归通过，实际曝光 UIA 证明原配方 `ev=0.10, 
 ## r19 原厂控制的明确接入
 
 通用协议v2新增可选命名WB、原厂Picture Control与ADL，配方中的原厂字段与独立风格/连续动态范围分开。外部实际读取当前RAW支持列表和范围、设置后读回，若不支持严格拒绝；Auto回退至明确标识的Rust近似。实际真实Z30 Vivid 0/+1EV与同ICC NX参考误差1.0614/1.0103，主项目导出与外部直接输出逐像素完全一致；WB、ADL、组合以及2项不支持/越界的自动回退均实测。不同机型、最新色彩系统、Flexible Color和其余高级原厂参数仍未完整验收；详见 [本地外部显影协议](LOCAL_EXTERNAL_RENDERER.md)。用户本地研发的桥接仍使用其原厂DLL/资源，本项目不随包发布及不保证第三方授权。
+
+### r21 native advanced integration
+
+Local optional worker now supports explicit latest/camera processing system,
+Tint after explicit WB, seven ordinary Picture Control numeric parameters,
+and Flexible Color base preset. See LOCAL_EXTERNAL_RENDERER.md for actual
+range/readback, full-resolution 7-case matrix, Windows UI persistence and
+remaining limitations. No independent algorithm equivalence claimed. Next:
+actual Flexible Color mixer, grading and tone curve support; verified native
+lens/detail correction, HDR and other RAW operations remain incomplete.

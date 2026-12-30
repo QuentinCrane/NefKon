@@ -23,6 +23,25 @@ fn combo(ui: &mut egui::Ui, id: &str, label: &str, value: &mut u8, names: &[&str
         });
     *value != prior
 }
+fn optional(ui: &mut egui::Ui, label: &str, v: &mut Option<f32>, lo: f32, hi: f32, step: f64) {
+    ui.horizontal(|ui| {
+        let mut active = v.is_some();
+        if ui.checkbox(&mut active, label).changed() {
+            *v = if active { Some(0.) } else { None };
+        }
+        if let Some(x) = v {
+            let response = ui.add(
+                egui::DragValue::new(x)
+                    .range(lo..=hi)
+                    .speed(step)
+                    .fixed_decimals(2),
+            );
+            if response.changed() {
+                *x = ((*x - lo) / step as f32).round() * step as f32 + lo;
+            }
+        }
+    });
+}
 pub(super) fn controls(ui: &mut egui::Ui, edit: &mut Edits, available: bool) {
     egui::CollapsingHeader::new("原厂 RAW 调整")
         .default_open(available)
@@ -35,6 +54,7 @@ pub(super) fn controls(ui: &mut egui::Ui, edit: &mut Edits, available: bool) {
                 let names = WB.map(|x| x.0);
                 if combo(ui, "native-wb", "原厂白平衡", &mut edit.native_wb, &names) {
                     edit.native_kelvin = 0;
+                    edit.native_tint = None;
                     edit.wb_preset = 0;
                     edit.wb_kelvin = 0;
                     edit.warmth = 0.;
@@ -71,6 +91,19 @@ pub(super) fn controls(ui: &mut egui::Ui, edit: &mut Edits, available: bool) {
                         }
                     });
                 }
+                if edit.native_wb != 0 {
+                    optional(ui, "原厂色调", &mut edit.native_tint, -12., 12., 0.01);
+                    if edit.native_tint.is_some() {
+                        edit.tint = 0.;
+                    }
+                }
+                combo(
+                    ui,
+                    "native-process",
+                    "原厂处理系统",
+                    &mut edit.native_process,
+                    &["拍摄时设定", "最新系统", "相机兼容"],
+                );
                 let names = PICTURE.map(|x| x.0);
                 if combo(
                     ui,
@@ -80,7 +113,42 @@ pub(super) fn controls(ui: &mut egui::Ui, edit: &mut Edits, available: bool) {
                     &names,
                 ) {
                     edit.style = 0;
+                    edit.native_pc_contrast = None;
+                    edit.native_pc_saturation = None;
+                    edit.native_pc_brightness = None;
+                    edit.native_pc_hue = None;
+                    edit.native_pc_sharpness = None;
+                    edit.native_pc_clarity = None;
+                    edit.native_pc_mid_sharp = None;
                     edit.disabled_groups &= !1;
+                }
+                if edit.native_picture != 12 {
+                    egui::CollapsingHeader::new("原厂优化校准高级参数")
+                        .id_salt("native-pc-advanced")
+                        .show(ui, |ui| {
+                            ui.weak("未勾选沿用当前原厂值；实际范围受机型和模式影响");
+                            optional(ui, "对比度", &mut edit.native_pc_contrast, -3.0, 3.0, 0.25);
+                            optional(
+                                ui,
+                                "饱和度",
+                                &mut edit.native_pc_saturation,
+                                -3.0,
+                                3.0,
+                                0.25,
+                            );
+                            optional(ui, "亮度", &mut edit.native_pc_brightness, -1.5, 1.5, 0.25);
+                            optional(ui, "色相", &mut edit.native_pc_hue, -3.0, 3.0, 0.25);
+                            optional(ui, "锐化", &mut edit.native_pc_sharpness, -3.0, 9.0, 0.25);
+                            optional(ui, "清晰度", &mut edit.native_pc_clarity, -5.0, 5.0, 0.25);
+                            optional(
+                                ui,
+                                "中间锐化",
+                                &mut edit.native_pc_mid_sharp,
+                                -5.0,
+                                5.0,
+                                0.25,
+                            );
+                        });
                 }
                 let names = ADL.map(|x| x.0);
                 if combo(

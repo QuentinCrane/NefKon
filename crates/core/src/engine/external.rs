@@ -50,6 +50,15 @@ fn supports_edits(e: &Edits) -> bool {
         native_kelvin: e.native_kelvin,
         native_picture: e.native_picture,
         native_adl: e.native_adl,
+        native_process: e.native_process,
+        native_tint: e.native_tint,
+        native_pc_contrast: e.native_pc_contrast,
+        native_pc_saturation: e.native_pc_saturation,
+        native_pc_brightness: e.native_pc_brightness,
+        native_pc_hue: e.native_pc_hue,
+        native_pc_sharpness: e.native_pc_sharpness,
+        native_pc_clarity: e.native_pc_clarity,
+        native_pc_mid_sharp: e.native_pc_mid_sharp,
         ..Default::default()
     }
 }
