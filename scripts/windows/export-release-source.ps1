@@ -15,12 +15,16 @@ try{
     $files=@($files|Sort-Object -Unique)
     foreach($name in $files){
         if($name -match '(^research/|^artifacts/|(^|/)target/|\.NEF$|\.NRW$|\.onnx$|\.pth$|\.dll$|\.lib$|\.exe$|\.nlf$|prm\.bin$)'){throw "Forbidden source candidate path $name"}
-        $source=Join-Path $repo $name
-        if(!(Test-Path -LiteralPath $source -PathType Leaf)){throw "Missing required build input $name"}
-        $dest=Join-Path $root $name
-        [IO.Directory]::CreateDirectory((Split-Path $dest -Parent))|Out-Null
-        Copy-Item -LiteralPath $source -Destination $dest
+        git cat-file -e "HEAD:$name" 2>$null
+        if($LASTEXITCODE){throw "Source is not committed: $name"}
     }
+    # Export the exact committed revision, not unrelated local dirty files
+    # or one platform's in-flight worktree. git preserves binary content.
+    $committed=Join-Path $stage 'committed.zip'
+    git archive --format=zip --output=$committed HEAD -- $files
+    if($LASTEXITCODE){throw 'Source archive failed'}
+    Expand-Archive -LiteralPath $committed -DestinationPath $root
+    foreach($name in $files){if(!(Test-Path -LiteralPath (Join-Path $root $name) -PathType Leaf)){throw "Missing committed input $name"}}
     $meta=cargo metadata --offline --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc
     if($LASTEXITCODE){throw 'Cannot produce dependency license metadata'}
     $m=$meta|ConvertFrom-Json
