@@ -628,12 +628,68 @@ fn free_curve_value(x: f32, c: &crate::catalog::FreeCurve) -> f32 {
     }
     1.
 }
-fn curve_tables(e: &Edits) -> Option<[Vec<u16>; 3]> {
-    if e.levels == [0.; 2]
-        && e.tone_ends == [0.; 2]
-        && e.curves == [[0.; 3]; 4]
-        && !e.free_curves.iter().any(|c| c.active)
-    {
+fn has_curve_tables(e: &Edits) -> bool {
+    e.levels != [0.; 2]
+        || e.tone_ends != [0.; 2]
+        || e.curves != [[0.; 3]; 4]
+        || e.free_curves.iter().any(|c| c.active)
+}
+
+type CurveTables = [Vec<u16>; 3];
+#[derive(PartialEq, Eq)]
+struct CurveKey {
+    levels: [u32; 2],
+    tone_ends: [u32; 2],
+    curves: [[u32; 3]; 4],
+    // Include every value read by either interpolation branch, including signed
+    // zero. No other edit or source-image field affects a curve table.
+    free_curves: [(bool, u8, [[u32; 2]; 8]); 4],
+    smooth: bool,
+}
+impl CurveKey {
+    fn new(e: &Edits) -> Self {
+        Self {
+            levels: e.levels.map(f32::to_bits),
+            tone_ends: e.tone_ends.map(f32::to_bits),
+            curves: e.curves.map(|c| c.map(f32::to_bits)),
+            free_curves: e
+                .free_curves
+                .map(|c| (c.active, c.count, c.nodes.map(|p| p.map(f32::to_bits)))),
+            smooth: e.smooth_curves,
+        }
+    }
+}
+
+#[derive(Default)]
+struct CurveCache {
+    slot: std::sync::Mutex<Option<(CurveKey, std::sync::Arc<CurveTables>)>>,
+}
+impl CurveCache {
+    fn get(&self, e: &Edits) -> Option<std::sync::Arc<CurveTables>> {
+        if !has_curve_tables(e) {
+            return None;
+        }
+        let key = CurveKey::new(e);
+        if let Some((cached, tables)) = self.slot.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
+            && *cached == key
+        {
+            return Some(tables.clone());
+        }
+        // Build outside the lock: preview/export may run concurrently. Only the
+        // most recently built table is retained (~384 KiB); an in-flight render
+        // holds its own Arc and can never observe another recipe's table.
+        let tables = std::sync::Arc::new(build_curve_tables(e)?);
+        *self.slot.lock().unwrap_or_else(|p| p.into_inner()) = Some((key, tables.clone()));
+        Some(tables)
+    }
+}
+fn curve_tables(e: &Edits) -> Option<std::sync::Arc<CurveTables>> {
+    static CACHE: std::sync::OnceLock<CurveCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(CurveCache::default).get(e)
+}
+
+fn build_curve_tables(e: &Edits) -> Option<CurveTables> {
+    if !has_curve_tables(e) {
         return None;
     }
     let levels = |x: f32| {
@@ -1259,7 +1315,7 @@ impl LinearRgb {
         let effective = e.independent_effective();
         let simple_only = effective.camera_fit.is_none_or(|c| {
             !c.tone && c.chroma.is_none_or(|n| !n.enabled) && !(c.geometry && c.has_radial())
-        }) && curve_tables(&effective).is_none()
+        }) && !has_curve_tables(&effective)
             && effective.mid == 0.
             && effective.lch == [0.; 3]
             && neutral_tone(&effective)
@@ -1940,6 +1996,65 @@ mod tests {
         assert_eq!(shown.warmth, -0.4);
         assert_eq!(e.ev, 1.);
         assert_eq!(e.tone_ends, [0.5, -0.5]);
+    }
+    #[test]
+    fn curve_cache_is_exact_and_bounded_by_recipe_not_exposure() {
+        let cache = CurveCache::default();
+        let mut e = Edits::default();
+        assert!(cache.get(&e).is_none());
+        e.free_curves[0].active = true;
+        e.free_curves[0].insert([0.35, 0.60]).unwrap();
+        e.free_curves[1].active = true;
+        e.free_curves[1].insert([0.6, 0.42]).unwrap();
+        let linear = cache.get(&e).unwrap();
+        assert_eq!(&*linear, &build_curve_tables(&e).unwrap());
+        e.ev = 2.;
+        e.warmth = -0.3;
+        assert!(std::sync::Arc::ptr_eq(&linear, &cache.get(&e).unwrap()));
+        e.smooth_curves = true;
+        let smooth = cache.get(&e).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&linear, &smooth));
+        assert_eq!(&*smooth, &build_curve_tables(&e).unwrap());
+        for field in 0..4 {
+            let mut changed = e;
+            match field {
+                0 => changed.levels[0] = 0.1,
+                1 => changed.tone_ends[1] = -0.1,
+                2 => changed.curves[3][1] = 0.05,
+                _ => changed.free_curves[0].nodes[0][1] = 0.3,
+            }
+            assert_eq!(
+                &*cache.get(&changed).unwrap(),
+                &build_curve_tables(&changed).unwrap()
+            );
+            assert_eq!(&*smooth, &build_curve_tables(&e).unwrap());
+        }
+        assert!(!std::sync::Arc::ptr_eq(&smooth, &cache.get(&e).unwrap()));
+        assert!(cache.get(&Edits::default()).is_none());
+    }
+
+    #[test]
+    fn concurrent_curve_renderers_cannot_receive_another_recipe_table() {
+        let cache = CurveCache::default();
+        std::thread::scope(|scope| {
+            for i in 0..4 {
+                let cache = &cache;
+                scope.spawn(move || {
+                    let mut e = Edits {
+                        smooth_curves: i % 2 == 0,
+                        ..Default::default()
+                    };
+                    e.free_curves[0].active = true;
+                    e.free_curves[0]
+                        .insert([0.5, 0.2 + 0.15 * i as f32])
+                        .unwrap();
+                    let expected = build_curve_tables(&e).unwrap();
+                    for _ in 0..4 {
+                        assert_eq!(&*cache.get(&e).unwrap(), &expected);
+                    }
+                });
+            }
+        });
     }
     #[test]
     fn legacy_curve_order_and_rounding_survive_partial_transfer() {

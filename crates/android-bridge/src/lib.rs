@@ -218,29 +218,51 @@ fn blit(env: Handle, bitmap: Handle, mut image: DynamicImage) -> i32 {
     if image.width() > info.width || image.height() > info.height {
         image = image.thumbnail(info.width, info.height);
     }
-    let rgba = image.into_rgba8();
-    let (width, height) = rgba.dimensions();
-    if width == 0 || height == 0 {
-        return 0;
+    let (width, height) = (image.width(), image.height());
+    // JPEG/NEF embedded previews and sRGB RGB16 images can write directly to
+    // the JVM-owned bitmap. Preserve the color-aware converter for other CICP
+    // spaces and formats; only opaque RGB can bypass its RGBA allocation.
+    let copied = match image {
+        DynamicImage::ImageRgb8(rgb) if rgb.color_space() == image::metadata::Cicp::SRGB => {
+            copy_bitmap_rows(
+                env,
+                bitmap,
+                &info,
+                width,
+                height,
+                rgb.as_raw().as_chunks::<3>().0,
+                preview_pixels::rgba8,
+            )
+        }
+        DynamicImage::ImageRgb16(rgb) if rgb.color_space() == image::metadata::Cicp::SRGB => {
+            copy_bitmap_rows(
+                env,
+                bitmap,
+                &info,
+                width,
+                height,
+                rgb.as_raw().as_chunks::<3>().0,
+                preview_pixels::rgba16,
+            )
+        }
+        other => {
+            let rgba = other.into_rgba8();
+            copy_bitmap_rows(
+                env,
+                bitmap,
+                &info,
+                width,
+                height,
+                rgba.as_raw().as_chunks::<4>().0,
+                |p| *p,
+            )
+        }
+    };
+    if copied {
+        ((width << 16) | height) as i32
+    } else {
+        0
     }
-    let mut pixels = ptr::null_mut();
-    // All fallible work happens before locking. Copy only the valid rectangle by stride.
-    unsafe {
-        if AndroidBitmap_lockPixels(env, bitmap, &mut pixels) != 0 {
-            return 0;
-        }
-        for (y, row) in rgba.as_raw().chunks_exact(width as usize * 4).enumerate() {
-            ptr::copy_nonoverlapping(
-                row.as_ptr(),
-                pixels.cast::<u8>().add(y * info.stride as usize),
-                row.len(),
-            );
-        }
-        if AndroidBitmap_unlockPixels(env, bitmap) != 0 {
-            return 0;
-        }
-    }
-    ((width << 16) | height) as i32
 }
 
 enum Source {
@@ -435,22 +457,39 @@ fn blit_preview_rows<T>(
         Ok(info) => info,
         Err(report) => return report,
     };
-    if rgb.len() != w as usize * h as usize {
-        return 0;
+    if copy_bitmap_rows(env, bitmap, &info, w, h, rgb, convert) {
+        pack_preview(((w << 16) | h) as i32, status)
+    } else {
+        0
+    }
+}
+
+fn copy_bitmap_rows<T>(
+    env: Handle,
+    bitmap: Handle,
+    info: &Info,
+    w: u32,
+    h: u32,
+    rgb: &[T],
+    convert: impl Fn(&T) -> [u8; 4],
+) -> bool {
+    if w == 0 || h == 0 || w > info.width || h > info.height || rgb.len() != w as usize * h as usize
+    {
+        return false;
     }
     let Some(length) = (info.stride as usize).checked_mul(h as usize) else {
-        return 0;
+        return false;
     };
     let mut pixels = ptr::null_mut();
     // SAFETY: JNI owns this mutable software bitmap. Dimensions and stride
     // are checked, and only the valid rows are borrowed during the lock.
     unsafe {
         if AndroidBitmap_lockPixels(env, bitmap, &mut pixels) != 0 {
-            return 0;
+            return false;
         }
         if pixels.is_null() {
             let _ = AndroidBitmap_unlockPixels(env, bitmap);
-            return 0;
+            return false;
         }
         let dst = std::slice::from_raw_parts_mut(pixels.cast::<u8>(), length);
         let copied = preview_pixels::copy_rows(
@@ -461,12 +500,10 @@ fn blit_preview_rows<T>(
             dst,
             convert,
         );
-        if AndroidBitmap_unlockPixels(env, bitmap) != 0 || !copied {
-            return 0;
-        }
+        AndroidBitmap_unlockPixels(env, bitmap) == 0 && copied
     }
-    pack_preview(((w << 16) | h) as i32, status)
 }
+
 fn pack_preview(rect: i32, status: u32) -> i64 {
     if rect <= 0 {
         0
