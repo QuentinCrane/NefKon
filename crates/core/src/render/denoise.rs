@@ -1,5 +1,5 @@
 //! Band-parallel edge-preserving bilateral luminance and chroma noise reduction.
-//! Works in 128-row bands with two-row overlap so memory overhead stays ~4 MiB
+//! Works in bounded row bands with two-row overlap so memory overhead stays comparable
 //! even on 45 MP sensors, while adapting range tolerances to sRGB shadow noise
 //! amplification and suppressing false-color chroma zipper along crisp edges.
 use crate::Rgb16;
@@ -29,7 +29,8 @@ const NEIGHBOURS: [(isize, isize, f32); 20] = [
     (-1, 2, 0.25),
     (1, 2, 0.25),
 ];
-const ROWS: usize = 128;
+// 64 feature rows take approximately the same storage as 128 RGB16 rows.
+const ROWS: usize = 64;
 const BLOCK: usize = 128;
 
 #[inline(always)]
@@ -92,9 +93,42 @@ fn shadow_inv_sigmas(l0: f32, inv_l2: f32, inv_c2: f32) -> (f32, f32, f32) {
 }
 
 /// Compute 3x3 opponent-chroma median `(r - g, b - g)` and local luminance range
-/// using replicated image borders (matches identically across 128-row bands).
+/// using replicated image borders (matches identically across band boundaries).
 #[inline(always)]
 fn local_chroma_median_and_contrast(
+    source: &[[f32; 3]],
+    w: usize,
+    src_rows: usize,
+    px: usize,
+    sy: usize,
+) -> (f32, f32, f32) {
+    let ym = sy.saturating_sub(1);
+    let yp = (sy + 1).min(src_rows - 1);
+    let xm = px.saturating_sub(1);
+    let xp = (px + 1).min(w - 1);
+    let ys = [ym, sy, yp];
+    let xs = [xm, px, xp];
+    let mut rgs = [0.0f32; 9];
+    let mut bgs = [0.0f32; 9];
+    let mut l_min = f32::MAX;
+    let mut l_max = 0.0f32;
+    let mut idx = 0;
+    for &ry in &ys {
+        let row = &source[ry * w..(ry + 1) * w];
+        for &rx in &xs {
+            let [l, rg, bg] = row[rx];
+            l_min = l_min.min(l);
+            l_max = l_max.max(l);
+            rgs[idx] = rg;
+            bgs[idx] = bg;
+            idx += 1;
+        }
+    }
+    (median9(rgs), median9(bgs), l_max - l_min)
+}
+
+#[cfg(test)]
+fn reference_local_chroma_median_and_contrast(
     source: &[[u16; 3]],
     w: usize,
     src_rows: usize,
@@ -180,7 +214,12 @@ pub(super) fn reduce(img: &mut Rgb16, amount: f32) {
 
     let (w, h) = (w as usize, h as usize);
     let pixels = img.as_mut().as_chunks_mut::<3>().0;
-    let mut buf = vec![[0u16; 3]; (ROWS.min(h) + 4) * w];
+    // Compute each source sample's luminance and opponent chroma once per
+    // band, not again for every one of its 20 bilateral neighbours and nine
+    // median neighbours. Keep the same arithmetic order and 2-row overlap.
+    // RGB itself is still read directly from each original destination pixel
+    // before it is modified. No full-frame feature buffer is allocated.
+    let mut buf = vec![[0.0f32; 3]; (ROWS.min(h) + 4) * w];
 
     for base in (0..h).step_by(ROWS) {
         let end = (base + ROWS).min(h);
@@ -188,7 +227,15 @@ pub(super) fn reduce(img: &mut Rgb16, amount: f32) {
         if base != 0 {
             buf.copy_within(ROWS * w..(ROWS + 2) * w, 0);
         }
-        buf[2 * w..2 * w + count].copy_from_slice(&pixels[base * w..base * w + count]);
+        buf[2 * w..2 * w + count]
+            .par_chunks_mut(w)
+            .zip(pixels[base * w..base * w + count].par_chunks(w))
+            .for_each(|(dst, src)| {
+                for (d, &pixel) in dst.iter_mut().zip(src) {
+                    let [r, g, b] = pixel.map(f32::from);
+                    *d = [0.2126 * r + 0.7152 * g + 0.0722 * b, r - g, b - g];
+                }
+            });
         let top = base.min(2);
         let source = &buf[(2 - top) * w..2 * w + count];
         let src_rows = source.len() / w;
@@ -213,8 +260,7 @@ pub(super) fn reduce(img: &mut Rgb16, amount: f32) {
                     let mut shadow_blk = [0.0f32; BLOCK];
 
                     for i in 0..len {
-                        let [r, g, b] = centre[x + i].map(f32::from);
-                        let l0 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                        let l0 = centre[x + i][0];
                         l0_blk[i] = l0;
                         let (il, ic, s2) = shadow_inv_sigmas(l0, inv_l2, inv_c2);
                         inv_l2_blk[i] = il;
@@ -247,12 +293,11 @@ pub(super) fn reduce(img: &mut Rgb16, amount: f32) {
                         let ic2s = &inv_c2_blk[span];
 
                         for i in 0..n {
-                            let [r, g, b] = original[i].map(f32::from);
-                            let [r1, g1, b1] = neighbours[i].map(f32::from);
-                            let l1 = 0.2126 * r1 + 0.7152 * g1 + 0.0722 * b1;
+                            let [_, rg, bg] = original[i];
+                            let [l1, rg1, bg1] = neighbours[i];
                             let dl = l1 - l0s[i];
-                            let dr = (r1 - g1) - (r - g);
-                            let db = (b1 - g1) - (b - g);
+                            let dr = rg1 - rg;
+                            let db = bg1 - bg;
                             let l_term = dl * dl * il2s[i];
                             let c_term = (dr * dr + db * db) * ic2s[i];
                             // Fast rational bilateral kernel (1 / (1 + d^2)^2), avoids exp().
@@ -267,7 +312,7 @@ pub(super) fn reduce(img: &mut Rgb16, amount: f32) {
                     }
 
                     for (i, pixel) in dst.iter_mut().enumerate() {
-                        let [r, g, b] = centre[x + i].map(f32::from);
+                        let [r, g, b] = pixel.map(f32::from);
                         let dl = (sum_l[i] / w_l[i]) * luma_mix;
                         let c_mix = (chroma_mix + 0.18 * shadow_blk[i] * strength).min(1.0);
                         let bilat_dr = (sum_dr[i] / w_c[i]) * c_mix;
@@ -491,7 +536,7 @@ mod tests {
                 let bilat_dr = (sdr / wc) * c_mix;
                 let bilat_db = (sdb / wc) * c_mix;
                 let (med_rg, med_bg, contrast) =
-                    local_chroma_median_and_contrast(src, wu, hu, x, y);
+                    reference_local_chroma_median_and_contrast(src, wu, hu, x, y);
                 let [dr, db] = fuse_chroma_delta(
                     [r - g, b - g],
                     [bilat_dr, bilat_db],
@@ -514,6 +559,10 @@ mod tests {
             (0, 0),
             (1, 1),
             (1, 130),
+            (63, 63),
+            (64, 64),
+            (65, 65),
+            (129, 66),
             (2, 129),
             (129, 1),
             (127, 128),
