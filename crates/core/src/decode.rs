@@ -6,12 +6,18 @@ use std::path::Path;
 
 /// A content key for operations that must also detect same-size replacements.
 pub(crate) fn file_digest(path: &Path) -> Result<String> {
+    file_digest_controlled(path, &|| false)
+}
+pub(crate) fn file_digest_controlled(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
     let mut input = std::fs::File::open(path)?;
     let mut h = Sha256::new();
     let mut buf = vec![0; 128 * 1024];
     loop {
+        if cancelled() {
+            return Err("file verification cancelled".into());
+        }
         let n = input.read(&mut buf)?;
         if n == 0 {
             break;

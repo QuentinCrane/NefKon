@@ -664,7 +664,15 @@ impl Cache {
         if raw || r.path != self.file || fingerprint.is_none() || fingerprint != self.source_info {
             self.raster = None;
         }
-        let key = FrameKey::for_request(r, ctx, provider, fingerprint);
+        // Native provider cache hits still need current runtime/dependency verification.
+        let key = if choice
+            .as_ref()
+            .is_some_and(|c| c.requires_verified_render())
+        {
+            None
+        } else {
+            FrameKey::for_request(r, ctx, provider, fingerprint)
+        };
         if let Some(key) = key.as_ref()
             && let Some(i) = self.ready.iter().position(|(k, _)| k == key)
         {
@@ -1165,11 +1173,23 @@ impl Jobs {
                     } else {
                         Quality::Preview(2048)
                     };
-                    let prepared = choice.prepare(&r.path, quality)?;
-                    if ticket.strong_count() == 0 {
+                    let cancelled = || ticket.strong_count() == 0;
+                    let prepared = if r.edit.effective().ai_denoise > 0 {
+                        choice.prepare_for_view_controlled(
+                            &r.path,
+                            quality,
+                            &engine::AiControl {
+                                cancelled: &cancelled,
+                                progress: &|_| {},
+                            },
+                        )?
+                    } else {
+                        choice.prepare(&r.path, quality)?
+                    };
+                    if cancelled() {
                         return Err("已取消".into());
                     }
-                    let rendered = prepared.render(&r.edit)?;
+                    let rendered = prepared.render_controlled(&r.edit, &cancelled)?;
                     let actual = prepared
                         .actual_source()
                         .unwrap_or_else(|| choice.source.clone());

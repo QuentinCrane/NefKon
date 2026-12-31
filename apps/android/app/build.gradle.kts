@@ -43,8 +43,8 @@ android {
         minSdk = 30
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         targetSdk = 37
-        versionCode = 9
-        versionName = "1.3.1"
+        versionCode = 10
+        versionName = "1.3.2"
     }
     buildFeatures { compose = true }
     if (credentials.isFile) {

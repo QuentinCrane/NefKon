@@ -15,6 +15,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlin.math.pow
 
@@ -134,6 +135,7 @@ class Library(app: Application) : AndroidViewModel(app) {
     private var scan: Job? = null
     private val storage = Dispatchers.IO.limitedParallelism(1)
     private val previews = Semaphore(1)
+    private val proofGate=kotlinx.coroutines.sync.Mutex()
     private val thumbnails = Semaphore(2)
     @Volatile private var paused = false
 
@@ -460,9 +462,15 @@ class Library(app: Application) : AndroidViewModel(app) {
         val bitmap=cache[key]
         val status=proofStatus[key]
         if (sourceHash.isNotEmpty() && bitmap!=null && status!=null) return DevelopedFrame(bitmap,status,sourceHash)
-        return studio.previewFrame(p,recipe,mode=mode).also {
-            val resolvedKey=proofKey(p.key,recipe,mode,generation,it.sourceHash)
-            if (state.value.generation==generation) {cache.put(resolvedKey,it.bitmap);proofStatus.put(resolvedKey,it.status)}
+        return proofGate.withLock {
+            val currentHash=withContext(storage){db.hash(p)}
+            val currentKey=proofKey(p.key,recipe,mode,generation,currentHash)
+            val ready=cache[currentKey];val available=proofStatus[currentKey]
+            if(currentHash.isNotEmpty()&&ready!=null&&available!=null)return@withLock DevelopedFrame(ready,available,currentHash)
+            studio.previewFrame(p,recipe,mode=mode).also {
+                val resolvedKey=proofKey(p.key,recipe,mode,generation,it.sourceHash)
+                if (state.value.generation==generation) {cache.put(resolvedKey,it.bitmap);proofStatus.put(resolvedKey,it.status)}
+            }
         }
     }
 
@@ -766,6 +774,7 @@ class Library(app: Application) : AndroidViewModel(app) {
 
     suspend fun load(p: Photo, mode: Int): Bitmap? = withContext(Dispatchers.IO) {
         val key = "${p.key}:$mode"
+        cache[key]?.let{return@withContext it}
         (if (mode == 0) thumbnails else previews).withPermit {
             cache[key]?.let { return@withPermit it }
             try {

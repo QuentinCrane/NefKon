@@ -104,6 +104,10 @@ pub trait Prepared: Send {
 }
 pub trait Provider: Send + Sync + std::panic::RefUnwindSafe {
     fn id(&self) -> &'static str;
+    /// A provider whose runtime can change must verify it for every rendered frame.
+    fn requires_verified_render(&self) -> bool {
+        false
+    }
     /// Manual-only providers must not change existing automatic export queues.
     fn automatic(&self) -> bool {
         true
@@ -263,19 +267,30 @@ impl RustPrepared {
             });
         }
         // The viewer owns a bounded immutable sampled pair from the cold run.
-        // Verify the actual file bytes and current model/backend before reuse;
-        // mtime, length and the desktop preview stamp alone are insufficient.
+        // Every cold pair hashes the actual bytes before and after. Only an exact
+        // verified local NTFS file identity can reuse that source hash; model and
+        // helper code checksums are still read in full on every cache hit.
         let candidate = ai_slot.filter(|_| ai_denoise > 0 && matches!(q, Quality::Preview(_)));
         let source_hash = if let Some(slot) = candidate {
             if std::env::var_os("NEFKON_AI_CACHE").is_some_and(|v| v == "0") {
                 *slot.lock().map_err(|_| "AI preview cache lock poisoned")? = None;
                 None
             } else {
-                let hash = source_digest(p, control)?;
+                let stamp = preview_source_stamp(p);
                 let old = slot
                     .lock()
                     .map_err(|_| "AI preview cache lock poisoned")?
                     .clone();
+                let hash = if let Some(entry) = old.as_ref()
+                    && entry.path == p
+                    && stamp.is_some()
+                    && entry.stamp == stamp
+                    && preview_source_stamp(p) == stamp
+                {
+                    entry.hash
+                } else {
+                    source_digest(p, control)?
+                };
                 if let Some(entry) = old {
                     if entry.matches(p, hash, q, raw_denoise, ai_model)
                         && entry.pair.runtime_key
@@ -287,6 +302,12 @@ impl RustPrepared {
                         }
                         let (rgb, dimensions) =
                             entry.pair.blended(ai_denoise, ai_detail, control)?;
+                        if stamp.is_some()
+                            && preview_source_stamp(p) != stamp
+                            && source_digest(p, control)? != hash
+                        {
+                            return Err("RAW changed during cached AI processing".into());
+                        }
                         return Ok(Self {
                             raw_denoise,
                             ai_denoise,
@@ -301,7 +322,7 @@ impl RustPrepared {
                     // next full-frame cold analysis.
                     *slot.lock().map_err(|_| "AI preview cache lock poisoned")? = None;
                 }
-                Some(hash)
+                Some((hash, stamp))
             }
         } else {
             None
@@ -320,7 +341,7 @@ impl RustPrepared {
         let (rgb, dimensions) = if ai_denoise > 0 {
             let (rgb, dimensions, pair) =
                 render::develop_ai(raw, ai_denoise, ai_model, ai_detail, edge, control)?;
-            if let (Some(slot), Some(hash), Some(pair)) = (candidate, source_hash, pair) {
+            if let (Some(slot), Some((hash, stamp)), Some(pair)) = (candidate, source_hash, pair) {
                 // A file changed during the cold read is not a stable cache
                 // identity. Fail rather than silently binding stale pixels.
                 if source_digest(p, control)? != hash {
@@ -333,6 +354,7 @@ impl RustPrepared {
                     Some(AiPreviewSource {
                         path: p.to_owned(),
                         hash,
+                        stamp: stamp.filter(|_| preview_source_stamp(p) == stamp),
                         quality: q,
                         raw_denoise,
                         ai_model,
@@ -362,6 +384,7 @@ impl RustPrepared {
 struct AiPreviewSource {
     path: PathBuf,
     hash: [u8; 32],
+    stamp: Option<PreviewSourceStamp>,
     quality: Quality,
     raw_denoise: u8,
     ai_model: u8,
@@ -383,6 +406,22 @@ impl AiPreviewSource {
             && self.quality == quality
             && self.raw_denoise == raw_denoise
             && self.ai_model == ai_model
+    }
+}
+#[cfg(windows)]
+type PreviewSourceStamp = nefkon_windows_file_ops::FileStamp;
+#[cfg(not(windows))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PreviewSourceStamp;
+fn preview_source_stamp(path: &Path) -> Option<PreviewSourceStamp> {
+    #[cfg(windows)]
+    {
+        nefkon_windows_file_ops::local_preview_stamp(path).ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
     }
 }
 fn source_digest(path: &Path, control: Option<&AiControl<'_>>) -> Result<[u8; 32]> {
@@ -464,6 +503,10 @@ pub struct Selection<'a> {
     camera_match: Option<&'a CameraMatchCache>,
 }
 impl Selection<'_> {
+    pub fn requires_verified_render(&self) -> bool {
+        self.provider.requires_verified_render()
+    }
+
     pub fn prepare(&self, p: &Path, q: Quality) -> Result<Box<dyn Prepared>> {
         let fit = self.camera_match.map(|cache| cache.resolve(p));
         let data = self.prepare_plain(p, q)?;

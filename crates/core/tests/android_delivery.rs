@@ -211,3 +211,53 @@ ai_denoise = 50
         assert!(decode_toml(invalid.as_bytes()).is_err());
     }
 }
+
+#[test]
+#[ignore = "requires NEFKON_BENCH_NEF; benchmarks Android-sized preview on the host"]
+fn android_sized_fast_preview_matches_previous_rgb16_path() {
+    use nefkon_core::engine::{Mode, Registry};
+    use std::time::Instant;
+    let path = std::path::PathBuf::from(std::env::var_os("NEFKON_BENCH_NEF").unwrap());
+    let registry = Registry::default();
+    let prepared = registry
+        .select(Mode::Independent, &path, &Edits::default())
+        .unwrap()
+        .prepare(&path, Quality::Preview(1280))
+        .unwrap();
+    let mut old = Vec::new();
+    let mut new = Vec::new();
+    for i in 0..20 {
+        let e = Edits {
+            ev: (i as f32 - 10.) / 5.,
+            warmth: 0.1,
+            tint: -0.1,
+            turns: (i % 4) as u8,
+            ..Default::default()
+        };
+        let time = Instant::now();
+        let expected = DynamicImage::ImageRgb16(prepared.render(&e).unwrap()).into_rgb8();
+        old.push(time.elapsed().as_secs_f64() * 1000.);
+        let time = Instant::now();
+        let (w, h, rgb, _) = prepared.render_display_rgb8(&e, 1280).unwrap();
+        new.push(time.elapsed().as_secs_f64() * 1000.);
+        assert_eq!((w, h), expected.dimensions());
+        assert_eq!(rgb.as_flattened(), expected.as_raw());
+    }
+    old.sort_by(f64::total_cmp);
+    new.sort_by(f64::total_cmp);
+    println!(
+        "Android-sized 1280 preview host only, 20 exact renders incl rotation: old RGB16+RGB8 p50={:.3}ms p95={:.3}ms; new RGB8+hist p50={:.3}ms p95={:.3}ms",
+        old[9], old[18], new[9], new[18]
+    );
+    assert!(
+        prepared
+            .render_display_rgb8(
+                &Edits {
+                    contrast: 0.2,
+                    ..Default::default()
+                },
+                1280
+            )
+            .is_none()
+    );
+}

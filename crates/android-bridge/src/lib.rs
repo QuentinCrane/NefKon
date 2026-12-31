@@ -1,5 +1,8 @@
 //! Android's JVM owns the descriptors and bitmaps for the duration of each call.
 #![cfg(target_os = "android")]
+mod preview_lru;
+mod preview_pixels;
+use preview_lru::PreviewLru;
 
 use image::{DynamicImage, ImageReader};
 use nefkon_core::{
@@ -338,7 +341,7 @@ struct PreviewKey {
     mode: Mode,
     raw_dn: u8,
 }
-static PREVIEW: Mutex<Option<(PreviewKey, Source)>> = Mutex::new(None);
+static PREVIEW: Mutex<PreviewLru<PreviewKey, Source>> = Mutex::new(PreviewLru::new());
 fn local_mode(wire: i32) -> Result<Mode> {
     match wire {
         0 => Ok(Mode::Independent),
@@ -354,6 +357,115 @@ unsafe fn source_key(env: Handle, hash: Handle, mode: Mode, raw_dn: u8) -> Resul
         mode,
         raw_dn,
     })
+}
+const PREVIEW_NEEDS_RESIZE: u32 = 0x8000;
+fn preview_info(
+    env: Handle,
+    bitmap: Handle,
+    w: u32,
+    h: u32,
+    status: u32,
+) -> std::result::Result<Info, i64> {
+    let mut info = Info::default();
+    if !(1..=1280).contains(&w)
+        || !(1..=1280).contains(&h)
+        || bitmap.is_null()
+        || unsafe { AndroidBitmap_getInfo(env, bitmap, &mut info) } != 0
+        || info.format != 1
+        || !(1..=1280).contains(&info.width)
+        || !(1..=1280).contains(&info.height)
+        || info.stride < info.width * 4
+    {
+        return Err(0);
+    }
+    if w > info.width || h > info.height {
+        return Err(pack_preview(
+            ((w << 16) | h) as i32,
+            status | PREVIEW_NEEDS_RESIZE,
+        ));
+    }
+    Ok(info)
+}
+fn blit_preview_image(env: Handle, bitmap: Handle, mut image: DynamicImage, status: u32) -> i64 {
+    // Preserve the original 1280 long-edge contract even if a geometry edit expands the raster.
+    if image.width().max(image.height()) > 1280 {
+        image = image.thumbnail(1280, 1280);
+    }
+    let (w, h) = (image.width(), image.height());
+    if let Err(report) = preview_info(env, bitmap, w, h, status) {
+        return report;
+    }
+    if let DynamicImage::ImageRgb16(rgb) = &image
+        && rgb.color_space() == image::metadata::Cicp::SRGB
+        && rgb.as_raw().len() == w as usize * h as usize * 3
+    {
+        return blit_preview_rows(
+            env,
+            bitmap,
+            w,
+            h,
+            rgb.as_raw().as_chunks::<3>().0,
+            status,
+            preview_pixels::rgba16,
+        );
+    }
+    // Existing color-aware path remains for non-sRGB or other representations.
+    pack_preview(blit(env, bitmap, image), status)
+}
+fn blit_preview_rgb8(
+    env: Handle,
+    bitmap: Handle,
+    w: u32,
+    h: u32,
+    rgb: &[[u8; 3]],
+    status: u32,
+) -> i64 {
+    blit_preview_rows(env, bitmap, w, h, rgb, status, preview_pixels::rgba8)
+}
+fn blit_preview_rows<T>(
+    env: Handle,
+    bitmap: Handle,
+    w: u32,
+    h: u32,
+    rgb: &[T],
+    status: u32,
+    convert: impl Fn(&T) -> [u8; 4],
+) -> i64 {
+    let info = match preview_info(env, bitmap, w, h, status) {
+        Ok(info) => info,
+        Err(report) => return report,
+    };
+    if rgb.len() != w as usize * h as usize {
+        return 0;
+    }
+    let Some(length) = (info.stride as usize).checked_mul(h as usize) else {
+        return 0;
+    };
+    let mut pixels = ptr::null_mut();
+    // SAFETY: JNI owns this mutable software bitmap. Dimensions and stride
+    // are checked, and only the valid rows are borrowed during the lock.
+    unsafe {
+        if AndroidBitmap_lockPixels(env, bitmap, &mut pixels) != 0 {
+            return 0;
+        }
+        if pixels.is_null() {
+            let _ = AndroidBitmap_unlockPixels(env, bitmap);
+            return 0;
+        }
+        let dst = std::slice::from_raw_parts_mut(pixels.cast::<u8>(), length);
+        let copied = preview_pixels::copy_rows(
+            rgb,
+            w as usize,
+            h as usize,
+            info.stride as usize,
+            dst,
+            convert,
+        );
+        if AndroidBitmap_unlockPixels(env, bitmap) != 0 || !copied {
+            return 0;
+        }
+    }
+    pack_preview(((w << 16) | h) as i32, status)
 }
 fn pack_preview(rect: i32, status: u32) -> i64 {
     if rect <= 0 {
@@ -378,7 +490,7 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_developToml(
     std::panic::catch_unwind(|| -> Result<i64> {
         let mut slot = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
         if fd < 0 || mode == -3 {
-            *slot = None;
+            slot.clear();
             return Ok(0);
         }
         let raw_bytes = unsafe { jni_read_bytes(env, recipe_bytes, 1024 * 1024) }
@@ -390,7 +502,7 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_developToml(
             if bitmap.is_null() {
                 return Ok(0);
             }
-            *slot = None;
+            slot.clear();
             let source = Source::open(&path, &edit, false, engine)?;
             let image = DynamicImage::ImageRgb16(source.render_rgb16(&edit)?);
             let status = source.status(&edit, engine);
@@ -411,16 +523,20 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_developToml(
                 return Ok(0);
             }
             let key = unsafe { source_key(env, hash, engine, edit.effective().raw_denoise) }?;
-            if slot.as_ref().is_none_or(|(k, _)| *k != key) {
-                *slot = None;
-                *slot = Some((key, Source::open(&path, &edit, true, engine)?));
+            // Kotlin supplies 1 on low-RAM phones, 2 on other devices.
+            let source = slot.get_or_load(key, if arg == 2 { 2 } else { 1 }, || {
+                Source::open(&path, &edit, true, engine)
+            })?;
+            let status = source.status(&edit, engine);
+            // Same pixel quantization as RGB16 -> RGB8, but no full RGB16 or RGBA
+            // intermediate for compatible sensor preview controls.
+            if let Source::Sensor(prepared) = source
+                && let Some((w, h, rgb, _)) = prepared.render_display_rgb8(&edit, 1280)
+            {
+                return Ok(blit_preview_rgb8(env, bitmap, w, h, &rgb, status));
             }
-            let source = &slot.as_ref().unwrap().1;
             let rendered = DynamicImage::ImageRgb16(source.render_rgb16(&edit)?);
-            return Ok(pack_preview(
-                blit(env, bitmap, rendered),
-                source.status(&edit, engine),
-            ));
+            return Ok(blit_preview_image(env, bitmap, rendered, status));
         }
         Ok(0)
     })
@@ -450,7 +566,7 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_exportToml(
         }
         {
             let mut slot = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
-            *slot = None;
+            slot.clear();
         }
         let raw_bytes = unsafe { jni_read_bytes(env, recipe_bytes, 1024 * 1024) }
             .ok_or("missing recipe bytes")?;
@@ -698,13 +814,12 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_estimateAwb(
         let mut slot = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
         let engine = local_mode(engine_mode)?;
         let key = unsafe { source_key(env, hash, engine, 0) }?;
-        let estimate = if let Some((_, src)) = slot.as_ref().filter(|(k, _)| *k == key) {
+        let estimate = if let Some(src) = slot.get(&key) {
             src.estimate_awb()
         } else {
-            let src = Source::open(&path, &Edits::default(), true, engine)?;
-            let est = src.estimate_awb();
-            *slot = Some((key, src));
-            est
+            // Free prepared buffers before a separate neutral decode, keeping low-RAM peak bounded.
+            slot.clear();
+            Source::open(&path, &Edits::default(), true, engine)?.estimate_awb()
         };
         let (k, w, t) = estimate.ok_or("没有足够中性样本供独立白平衡估计")?;
         Ok(format!("{{\"kelvin\":{k},\"warmth\":{w},\"tint\":{t}}}").into_bytes())

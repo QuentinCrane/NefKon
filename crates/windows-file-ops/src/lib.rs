@@ -166,6 +166,46 @@ pub struct FileStamp {
     pub change: i64,
 }
 pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
+    stamp_impl(path, false)
+}
+/// A stronger eligibility check for reusing a preview's cryptographic digest.
+/// Only local fixed NTFS files with reliable identity/change time qualify.
+/// Unknown, network, removable, reparse/placeholder and other files use full hashing.
+pub fn local_preview_stamp(path: &Path) -> io::Result<FileStamp> {
+    use std::os::windows::fs::MetadataExt;
+    use std::{
+        os::windows::ffi::OsStrExt,
+        path::{Component, Prefix},
+    };
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.file_attributes() & (0x400 | 0x1000 | 0x4_0000 | 0x40_0000) != 0 {
+        return Err(io::Error::other("not an ordinary local preview file"));
+    }
+    let resolved = path.canonicalize()?;
+    let disk = match resolved.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => d,
+            _ => return Err(io::Error::other("non-local preview source")),
+        },
+        _ => return Err(io::Error::other("non-local preview source")),
+    };
+    let drive = format!("{}:\\", disk as char);
+    let wide: Vec<u16> = std::ffi::OsStr::new(&drive)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    // SAFETY: null-terminated drive-root string; DRIVE_FIXED == 3.
+    if unsafe { GetDriveTypeW(wide.as_ptr()) } != 3 {
+        return Err(io::Error::other("non-fixed preview source"));
+    }
+    let stamp = stamp_impl(path, true)?;
+    if path.canonicalize()? != resolved {
+        return Err(io::Error::other("preview source resolved path changed"));
+    }
+    Ok(stamp)
+}
+fn stamp_impl(path: &Path, local_ntfs: bool) -> io::Result<FileStamp> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
@@ -190,6 +230,34 @@ pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
         } == 0
     {
         return Err(io::Error::last_os_error());
+    }
+    if local_ntfs {
+        use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+        // Reparse point, offline, recall-on-open or recall-on-data-access placeholder.
+        if identity.dwFileAttributes & (0x400 | 0x1000 | 0x4_0000 | 0x40_0000) != 0 {
+            return Err(io::Error::other(
+                "preview source is not an ordinary local file",
+            ));
+        }
+        let mut fs = [0u16; 16];
+        // SAFETY: same live handle; optional output buffers are null, fs is writable.
+        let ok = unsafe {
+            GetVolumeInformationByHandleW(
+                file.as_raw_handle().cast(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                fs.as_mut_ptr(),
+                fs.len() as u32,
+            )
+        };
+        if ok == 0 || fs[..5] != [78, 84, 70, 83, 0] {
+            return Err(io::Error::other(
+                "preview source filesystem is not verified NTFS",
+            ));
+        }
     }
     let id = (u64::from(identity.nFileIndexHigh) << 32) | u64::from(identity.nFileIndexLow);
     if id == 0 || basic.ChangeTime <= 0 {

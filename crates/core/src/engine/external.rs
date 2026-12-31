@@ -3,9 +3,11 @@
 use super::{Independent, Prepared, Provider, Quality, Source};
 mod preview_cache;
 mod runtime_guard;
+mod source_guard;
 use crate::{Result, Rgb16, catalog::Edits, decode};
 use preview_cache::{Cache, Key};
 use runtime_guard::Guard;
+use source_guard::{Hashes, Snapshot};
 use std::{
     fs::{self, File},
     io::{BufReader, Read},
@@ -19,6 +21,7 @@ pub(super) struct ExternalWorker {
     executable: PathBuf,
     guard: Arc<Guard>,
     cache: Arc<Mutex<Cache>>,
+    source_hashes: Arc<Hashes>,
 }
 impl ExternalWorker {
     pub(super) fn explicit(path: PathBuf) -> Result<Self> {
@@ -32,6 +35,7 @@ impl ExternalWorker {
         Ok(Self {
             guard: Arc::new(Guard::new(executable.clone(), None)),
             cache: Arc::new(Mutex::new(Cache::default())),
+            source_hashes: Arc::default(),
             executable,
         })
     }
@@ -121,6 +125,9 @@ impl Provider for ExternalWorker {
     fn id(&self) -> &'static str {
         "local RGB16 worker"
     }
+    fn requires_verified_render(&self) -> bool {
+        true
+    }
     fn supports(&self, path: &Path, edits: &Edits) -> bool {
         let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("");
         self.executable.is_file()
@@ -149,9 +156,11 @@ impl Provider for ExternalWorker {
         let raw = scratch
             .path()
             .join(source.file_name().ok_or("missing RAW filename")?);
-        let before = decode::file_digest(source)?;
+        let before = self.source_hashes.snapshot(source, true, cancelled)?;
         fs::copy(source, &raw)?;
-        if decode::file_digest(&raw)? != before || decode::file_digest(source)? != before {
+        if decode::file_digest_controlled(&raw, cancelled)? != before.hash
+            || before.verify(source, cancelled).is_err()
+        {
             return Err("RAW changed while copying".into());
         }
         let options = scratch.path().join("options.txt");
@@ -187,8 +196,8 @@ impl Provider for ExternalWorker {
         }
         drop(job);
         if cancelled()
-            || decode::file_digest(source)? != before
-            || decode::file_digest(&raw)? != before
+            || before.verify(source, cancelled).is_err()
+            || decode::file_digest_controlled(&raw, cancelled)? != before.hash
         {
             return Err("capability source changed or superseded".into());
         }
@@ -210,6 +219,7 @@ impl Provider for ExternalWorker {
             false,
             self.guard.clone(),
             self.cache.clone(),
+            self.source_hashes.clone(),
         )))
     }
     fn prepare_automatic(&self, path: &Path, quality: Quality) -> Result<Box<dyn Prepared>> {
@@ -220,6 +230,7 @@ impl Provider for ExternalWorker {
             true,
             self.guard.clone(),
             self.cache.clone(),
+            self.source_hashes.clone(),
         )))
     }
 }
@@ -232,6 +243,7 @@ struct ExternalPrepared {
     dimensions: Mutex<Option<[u32; 2]>>,
     guard: Arc<Guard>,
     base_cache: Arc<Mutex<Cache>>,
+    source_hashes: Arc<Hashes>,
 }
 impl ExternalPrepared {
     fn new(
@@ -241,6 +253,7 @@ impl ExternalPrepared {
         automatic: bool,
         guard: Arc<Guard>,
         base_cache: Arc<Mutex<Cache>>,
+        source_hashes: Arc<Hashes>,
     ) -> Self {
         Self {
             executable,
@@ -251,13 +264,14 @@ impl ExternalPrepared {
             dimensions: Mutex::new(None),
             guard,
             base_cache,
+            source_hashes,
         }
     }
     fn execute(
         &self,
         e: &Edits,
         profile: &[u8],
-        before: &str,
+        before: &Snapshot,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Rgb16> {
         if !supports_edits(e) {
@@ -273,7 +287,9 @@ impl ExternalPrepared {
             return Err("render cancelled".into());
         }
         fs::copy(&self.source, &path)?;
-        if decode::file_digest(&path)? != before || decode::file_digest(&self.source)? != before {
+        if decode::file_digest_controlled(&path, cancelled)? != before.hash
+            || before.verify(&self.source, cancelled).is_err()
+        {
             return Err("RAW changed while making external worker copy".into());
         }
         let icc = scratch.path().join("working.icc");
@@ -332,7 +348,9 @@ impl ExternalPrepared {
             return Err("render cancelled".into());
         }
         let result = read_frame(&output, profile, edge)?;
-        if decode::file_digest(&path)? != before || decode::file_digest(&self.source)? != before {
+        if decode::file_digest_controlled(&path, cancelled)? != before.hash
+            || before.verify(&self.source, cancelled).is_err()
+        {
             return Err("RAW changed during external rendering".into());
         }
         if self.quality == Quality::Full {
@@ -386,7 +404,9 @@ impl ExternalPrepared {
         };
         *self.actual.lock().map_err(|_| "external result lock")? = None;
         *self.dimensions.lock().map_err(|_| "external result lock")? = None;
-        let source_hash = decode::file_digest(&self.source)?;
+        let source_hash =
+            self.source_hashes
+                .snapshot(&self.source, self.quality != Quality::Full, cancelled)?;
         if cancelled() {
             return Err("render cancelled".into());
         }
@@ -396,7 +416,7 @@ impl ExternalPrepared {
             let mut image = if let Quality::Preview(edge) = self.quality {
                 let key = Key {
                     source: self.source.clone(),
-                    source_hash: source_hash.clone(),
+                    source_hash: source_hash.hash.clone(),
                     provider: runtime.fingerprint.clone(),
                     edge,
                     edits: base,
@@ -436,9 +456,7 @@ impl ExternalPrepared {
             if cancelled() {
                 return Err("render cancelled".into());
             }
-            if decode::file_digest(&self.source)? != source_hash {
-                return Err("RAW changed during rendering".into());
-            }
+            source_hash.verify(&self.source, cancelled)?;
             if self.guard.identity()? != runtime {
                 return Err("registered runtime changed during rendering".into());
             }

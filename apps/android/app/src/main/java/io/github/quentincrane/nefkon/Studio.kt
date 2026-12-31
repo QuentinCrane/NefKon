@@ -43,12 +43,13 @@ internal object Native {
 data class CameraFitResult(val fit: CameraFitState, val matched: Int)
 data class AwbResult(val kelvin: Int, val warmth: Float, val tint: Float)
 
-fun digest(input: InputStream, destination: File? = null): String {
+fun digest(input: InputStream, destination: File? = null, syncDestination:Boolean=true, checkActive:()->Unit={}): String {
     val hash = MessageDigest.getInstance("SHA-256")
     val block = ByteArray(131072)
     destination?.outputStream().use { output ->
         var size = 0L
         while (true) {
+            checkActive()
             val n = input.read(block)
             if (n < 0) break
             size += n
@@ -57,7 +58,8 @@ fun digest(input: InputStream, destination: File? = null): String {
             output?.write(block, 0, n)
         }
         check(size > 0) { "文件为空" }
-        output?.fd?.sync()
+        checkActive()
+        if(syncDestination)output?.fd?.sync()
     }
     return hash.digest().joinToString("") { "%02x".format(it) }
 }
@@ -68,8 +70,10 @@ class Studio(private val app: Application, private val db: Archive) {
     private val gate = Mutex()
     private val copies = File(app.filesDir, "originals").apply { mkdirs() }
     private val temp = File(app.cacheDir, "studio").apply { mkdirs() }
-    private data class Staged(val key:String,val file:File,val digest:String)
-    private var last: Staged? = null
+    private val lowRam=(app.getSystemService(android.content.Context.ACTIVITY_SERVICE) as? android.app.ActivityManager)?.isLowRamDevice ?: true
+    private val staged=StageCache(if(lowRam) 1 else 3,192L*1024*1024)
+    private var cleanedOrphans=false
+    private var lastLayout:Pair<PreviewLayout,Pair<Int,Int>>?=null
 
     private fun original(p: Photo, hash: String) = File(copies, hash + p.extension)
     fun offline(p: Photo, hash: String) = hash.isNotBlank() && original(p, hash).isFile
@@ -86,20 +90,22 @@ class Studio(private val app: Application, private val db: Archive) {
         return p.copy(revision=revised)
     }
 
-    private fun stage(p: Photo, verify:Boolean=false): Pair<File, String> {
+    private suspend fun stage(p: Photo, verify:Boolean=false): Pair<File, String> {
+        val context=currentCoroutineContext()
+        context.ensureActive()
         val hash = db.hash(p)
         if (offline(p,hash)) {
             val f=original(p,hash)
-            if (verify) check(f.inputStream().use { digest(it) }==hash) { "离线原片校验失败" }
+            if (verify) check(f.inputStream().use { digest(it,checkActive={context.ensureActive()}) }==hash) { "离线原片校验失败" }
             return f to hash
         }
-        last?.let { if (!verify && it.key==p.key && it.file.isFile && hash==it.digest) return it.file to hash }
-        last = null
-        temp.listFiles()?.filter { it.name.startsWith("input-") }?.forEach { it.delete() }
+        if(!cleanedOrphans){temp.listFiles()?.filter{it.name.startsWith("input-")}?.forEach{it.delete()};cleanedOrphans=true}
+        if(!verify) staged.get(p.key,hash)?.let{return it to hash} else staged.forget(p.key)
+        if(temp.usableSpace<=p.bytes+128L*1024*1024)staged.clear()
         check(temp.usableSpace > p.bytes + 128L * 1024 * 1024) { "本机可用空间不足" }
         val f = File.createTempFile("input-", p.extension, temp)
         try {
-            val actual = checkNotNull(resolver.openInputStream(p.uri)).use { digest(it, f) }
+            val actual = checkNotNull(resolver.openInputStream(p.uri)).use { digest(it, f,syncDestination=verify){context.ensureActive()} }
             check(p.bytes <= 0L || f.length() == p.bytes) { "读取不完整，请检查存储设备" }
             val expected=SourceRevision.expected(p.revision)?:hash.takeIf{it.isNotEmpty()}
             if(expected!=null && expected!=actual) {
@@ -107,8 +113,9 @@ class Studio(private val app: Application, private val db: Archive) {
                 check(revisions.edit().putString(key,actual).commit()) { "原片内容已变化；无法记录新版本，旧配方未更改" }
                 error("原片内容已变化，旧配方已保留；重新扫描后作为新照片")
             }
+            context.ensureActive()
             db.identify(p, actual)
-            last = Staged(p.key,f,actual)
+            staged.put(p.key,f,actual)
             return f to actual
         } catch (e: Exception) {
             f.delete()
@@ -116,7 +123,10 @@ class Studio(private val app: Application, private val db: Archive) {
         }
     }
 
-    suspend fun invalidateStage()=withContext(Dispatchers.IO) { gate.withLock { last?.file?.delete(); last=null } }
+    suspend fun invalidateStage()=withContext(Dispatchers.IO) { gate.withLock {
+        staged.clear();lastLayout=null
+        Native.developToml(-1,ByteArray(0),null,ByteArray(0),-3,0,0)
+    } }
 
     suspend fun inspect(p: Photo, recipe: Recipe? = null): ShootingInfo? = withContext(Dispatchers.IO) {
         runCatching {
@@ -137,26 +147,29 @@ class Studio(private val app: Application, private val db: Archive) {
             ensureActive()
             val (file, hash) = stage(p)
             val recipeBytes = edit.toToml().toByteArray(Charsets.UTF_8)
-            val buffer = Bitmap.createBitmap(1280, 1280, Bitmap.Config.ARGB_8888)
+            val layout=PreviewLayout.of(hash,mode,edit)
+            val prior=lastLayout?.takeIf{point==null&&it.first==layout}?.second
+            var buffer=Bitmap.createBitmap(prior?.first?:1280,prior?.second?:1280,Bitmap.Config.ARGB_8888)
             try {
-                val packed = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use {
-                    Native.developToml(
-                        it.fd,
-                        sourceDigest(hash),
-                        buffer,
-                        recipeBytes,
-                        if (point == null) -1 else -2,
-                        point ?: 0, mode.wire
-                    )
+                val hashBytes=sourceDigest(hash)
+                val report=ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                    fun render()=PreviewReport.fromPacked(Native.developToml(pfd.fd,hashBytes,buffer,recipeBytes,
+                        if(point==null)-1 else -2,point?:if(lowRam)1 else 2,mode.wire))
+                        ?: error("无法显影此照片，请检查格式或原片完整性")
+                    var result=render()
+                    if(result.needsResize){
+                        // Native never downsamples to an incorrect guessed buffer size.
+                        ensureActive();buffer.recycle()
+                        buffer=Bitmap.createBitmap(result.width,result.height,Bitmap.Config.ARGB_8888)
+                        result=render();check(!result.needsResize){"显影尺寸发生变化"}
+                    }
+                    result
                 }
                 ensureActive()
-                val rect=packed.toInt()
-                if (rect <= 0) {
-                    error("无法显影此照片，请检查格式或原片完整性")
-                }
-                val frame=Bitmap.createBitmap(buffer, 0, 0, rect ushr 16, rect and 65535)
-                    .also { if (it !== buffer) buffer.recycle() }
-                DevelopedFrame(frame,DevelopStatus.fromWire((packed ushr 32).toInt()),hash)
+                val frame=Bitmap.createBitmap(buffer,0,0,report.width,report.height)
+                    .also{if(it!==buffer)buffer.recycle()}
+                if(point==null)lastLayout=layout to (report.width to report.height)
+                DevelopedFrame(frame,DevelopStatus.fromWire(report.status),hash)
             }catch(t:Throwable) {
                 if(!buffer.isRecycled) buffer.recycle()
                 throw t
@@ -221,7 +234,7 @@ class Studio(private val app: Application, private val db: Archive) {
             if (file != target) {
                 check(file.inputStream().use { digest(it) } == hash) { "副本校验失败" }
                 check(file.renameTo(target)) { "无法保存离线原片" }
-                last = null
+                staged.detach(file)
             }
             return@withLock
         }
