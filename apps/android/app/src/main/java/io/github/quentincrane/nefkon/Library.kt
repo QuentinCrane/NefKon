@@ -145,6 +145,36 @@ class Library(app: Application) : AndroidViewModel(app) {
 
     private val proofStatus=LruCache<String,DevelopStatus>(64)
     private val infoCache = object : LruCache<String, ShootingInfo>(256) {}
+    private var visualCacheHidden = false
+
+    fun resumeVisualCache() = synchronized(cache) {
+        visualCacheHidden = false
+    }
+
+    private fun putVisual(key: String, bitmap: Bitmap, status: DevelopStatus? = null): Unit =
+        synchronized(cache) {
+            if (!visualCacheHidden) {
+                cache.put(key, bitmap)
+                status?.let { proofStatus.put(key, it) }
+            }
+        }
+
+    @Suppress("DEPRECATION")
+    fun trimVisualCache(level: Int) {
+        // Only derived visual data is expendable. Active viewers own their
+        // bitmap references; never recycle them, touch recipes or clear staged
+        // originals from a memory callback.
+        val budget = visualTrimBudget(level, cache.maxSize()) ?: return
+        synchronized(cache) {
+            if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+                visualCacheHidden = true
+            }
+            cache.trimToSize(budget)
+            proofStatus.evictAll()
+        }
+        infoCache.trimToSize(32)
+        viewModelScope.launch(Dispatchers.IO) { studio.trimPreparedPreview() }
+    }
 
     init {
         refreshToolRecommendations()
@@ -469,7 +499,7 @@ class Library(app: Application) : AndroidViewModel(app) {
             if(currentHash.isNotEmpty()&&ready!=null&&available!=null)return@withLock DevelopedFrame(ready,available,currentHash)
             studio.previewFrame(p,recipe,mode=mode).also {
                 val resolvedKey=proofKey(p.key,recipe,mode,generation,it.sourceHash)
-                if (state.value.generation==generation) {cache.put(resolvedKey,it.bitmap);proofStatus.put(resolvedKey,it.status)}
+                if (state.value.generation==generation) putVisual(resolvedKey,it.bitmap,it.status)
             }
         }
     }
@@ -480,7 +510,7 @@ class Library(app: Application) : AndroidViewModel(app) {
         if (ok) {
             if(bitmap!=null && status!=null) {
                 val key=proofKey(p.key,recipe,mode,state.value.generation,db.hash(p))
-                cache.put(key,bitmap);proofStatus.put(key,status)
+                putVisual(key,bitmap,status)
             }
             recordStep(listOf(p to before))
         }
@@ -814,7 +844,7 @@ class Library(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 ensureActive()
-                cache.put(key, image)
+                putVisual(key, image)
                 image
             } catch (e: CancellationException) {
                 throw e

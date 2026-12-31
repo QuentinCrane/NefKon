@@ -526,8 +526,11 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_developToml(
 ) -> i64 {
     std::panic::catch_unwind(|| -> Result<i64> {
         let mut slot = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
-        if fd < 0 || mode == -3 {
+        if fd < 0 || mode == -3 || mode == -4 {
             slot.clear();
+            if mode == -4 {
+                render::release_recycled_preview_storage();
+            }
             return Ok(0);
         }
         let raw_bytes = unsafe { jni_read_bytes(env, recipe_bytes, 1024 * 1024) }

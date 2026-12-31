@@ -41,6 +41,16 @@ fn main() {
             },
         ),
         (
+            "tone-slider",
+            Edits {
+                shadows: 0.2,
+                highlights: -0.4,
+                contrast: 0.18,
+                saturation: 0.22,
+                ..Default::default()
+            },
+        ),
+        (
             "lch",
             Edits {
                 lch: [0.15, 0.25, -0.08],
@@ -66,11 +76,18 @@ fn main() {
         ),
     ];
     for (label, e) in cases {
+        if args.get(4).is_some_and(|filter| !label.starts_with(filter)) {
+            continue;
+        }
         let mut times = Vec::new();
         let mut hash = Sha256::new();
         for n in 0..=count {
             let mut edit = e;
-            edit.ev += n as f32 * 0.01;
+            if label == "tone-slider" {
+                edit.shadows += n as f32 * 0.01;
+            } else {
+                edit.ev += n as f32 * 0.01;
+            }
             let start = Instant::now();
             let result = prepared.render(&edit).unwrap();
             let elapsed = start.elapsed().as_secs_f64() * 1000.;

@@ -6,6 +6,16 @@ import java.io.File
 import java.nio.file.Files
 
 class PreviewPerformanceTest {
+    @Test fun visualMemoryBudgetRetainsSmallWarmCacheButReleasesUnderPressure() {
+        val max = 64 * 1024 * 1024
+        assertNull(visualTrimBudget(5, max))
+        assertEquals(max / 2, visualTrimBudget(10, max))
+        assertEquals(0, visualTrimBudget(15, max))
+        assertEquals(max / 4, visualTrimBudget(20, max))
+        assertEquals(0, visualTrimBudget(40, max))
+        assertEquals(0, visualTrimBudget(80, max))
+    }
+
     @Test fun recentSourcesReusePrivateCopiesAndBudgetEvictsExactly() {
         val dir=Files.createTempDirectory("nefkon-stage-test").toFile()
         try {

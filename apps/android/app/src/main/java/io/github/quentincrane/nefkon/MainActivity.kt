@@ -46,7 +46,19 @@ val colors = listOf(
 )
 
 class MainActivity : ComponentActivity() {
-    private val library by viewModels<Library>()
+    private val libraryDelegate = viewModels<Library>()
+    private val library by libraryDelegate
+    override fun onStart() {
+        super.onStart()
+        if (libraryDelegate.isInitialized()) library.resumeVisualCache()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (libraryDelegate.isInitialized()) library.trimVisualCache(level)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {

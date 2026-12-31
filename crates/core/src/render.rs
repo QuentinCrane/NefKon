@@ -27,6 +27,16 @@ fn preview_buf_pool() -> &'static std::sync::Mutex<Option<Vec<[f32; 3]>>> {
     POOL.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+/// An explicit memory-pressure event can discard expendable recycled storage.
+/// Active prepared frames are not touched.
+pub fn release_recycled_preview_storage() {
+    let old = preview_buf_pool()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    drop(old);
+}
+
 pub(crate) enum PreviewBuf {
     Vec(Vec<[f32; 3]>),
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -965,16 +975,42 @@ fn per_pixel_mut(img: &mut Rgb16, f: impl Fn(u32, u32, &mut [u16; 3]) + Sync) {
         return;
     }
     let pixels = img.as_mut().as_chunks_mut::<3>().0;
-    if pixels.len() < 65536 {
-        for (i, p) in pixels.iter_mut().enumerate() {
-            f((i % w) as u32, (i / w) as u32, p);
+    // One row index per row handles coordinates without two runtime integer
+    // divisions per pixel. Keep contiguous multi-row chunks so Rayon never
+    // schedules one task per narrow row.
+    let rows_per_job = (16_384 / w).max(1);
+    let apply = |first_y: usize, rows: &mut [[u16; 3]]| {
+        for (dy, row) in rows.chunks_mut(w).enumerate() {
+            for (x, p) in row.iter_mut().enumerate() {
+                f(x as u32, (first_y + dy) as u32, p);
+            }
         }
+    };
+    if pixels.len() < 65_536 {
+        apply(0, pixels);
     } else {
         pixels
-            .par_iter_mut()
-            .with_min_len(16384)
+            .par_chunks_mut(rows_per_job * w)
             .enumerate()
-            .for_each(|(i, p)| f((i % w) as u32, (i / w) as u32, p));
+            .for_each(|(i, rows)| apply(i * rows_per_job, rows));
+    }
+}
+
+#[test]
+fn row_chunks_preserve_exact_pixel_coordinates() {
+    for (w, h) in [
+        (0, 0),
+        (3, 6),
+        (1, 70_000),
+        (11, 6000),
+        (257, 260),
+        (20_000, 4),
+    ] {
+        let mut got = Rgb16::new(w, h);
+        let pixel = |x: u32, y: u32| image::Rgb([x as u16, y as u16, (x ^ y) as u16]);
+        per_pixel_mut(&mut got, |x, y, p| *p = pixel(x, y).0);
+        assert_eq!(got, Rgb16::from_fn(w, h, pixel));
+        assert_eq!(parallel_image(w, h, pixel), got);
     }
 }
 
@@ -2932,7 +2968,7 @@ mod windows_core_audit_regressions {
             let preserve = c.map(|v| (v * ratio).clamp(0., 1.));
             c = std::array::from_fn(|i| 0.65 * preserve[i] + 0.35 * per_ch[i]);
         } else {
-            c = c.map(tone_curve);
+            c = per_channel(c);
         }
         let [r, g, b] = c;
         let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;

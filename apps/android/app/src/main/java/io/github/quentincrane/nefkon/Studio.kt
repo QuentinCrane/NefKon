@@ -74,6 +74,7 @@ class Studio(private val app: Application, private val db: Archive) {
     private val staged=StageCache(if(lowRam) 1 else 3,192L*1024*1024)
     private var cleanedOrphans=false
     private var lastLayout:Pair<PreviewLayout,Pair<Int,Int>>?=null
+    private var nativePreviewPrepared=false
 
     private fun original(p: Photo, hash: String) = File(copies, hash + p.extension)
     fun offline(p: Photo, hash: String) = hash.isNotBlank() && original(p, hash).isFile
@@ -128,6 +129,15 @@ class Studio(private val app: Application, private val db: Archive) {
         Native.developToml(-1,ByteArray(0),null,ByteArray(0),-3,0,0)
     } }
 
+    /** Discard only derived native preview buffers, after any active render. */
+    suspend fun trimPreparedPreview()=withContext(Dispatchers.IO) { gate.withLock {
+        if(nativePreviewPrepared){
+            Native.developToml(-1,ByteArray(0),null,ByteArray(0),-4,0,0)
+            nativePreviewPrepared=false
+        }
+    } }
+
+
     suspend fun inspect(p: Photo, recipe: Recipe? = null): ShootingInfo? = withContext(Dispatchers.IO) {
         runCatching {
             val uri = source(p)
@@ -153,6 +163,7 @@ class Studio(private val app: Application, private val db: Archive) {
             try {
                 val hashBytes=sourceDigest(hash)
                 val report=ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                    nativePreviewPrepared = nativePreviewPrepared || point==null
                     fun render()=PreviewReport.fromPacked(Native.developToml(pfd.fd,hashBytes,buffer,recipeBytes,
                         if(point==null)-1 else -2,point?:if(lowRam)1 else 2,mode.wire))
                         ?: error("无法显影此照片，请检查格式或原片完整性")
