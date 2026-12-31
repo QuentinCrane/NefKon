@@ -1222,6 +1222,7 @@ impl LinearRgb {
 
     /// Sample an already developed linear frame using precisely the same grid
     /// as the sparse RAW developer, with the ordinary preview storage policy.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub(crate) fn sampled_preview_buffer(&self, long_edge: u32) -> Result<Self> {
         use rayon::prelude::*;
         let step = self
@@ -1254,6 +1255,87 @@ impl LinearRgb {
         })
     }
 
+    /// Consume a calibration frame after full-resolution RGB16 output.
+    /// Sparse source indices never precede the destination index, so compact
+    /// in place and release surplus capacity on ordinary Vec-backed hosts.
+    pub(crate) fn into_sampled_preview(self, long_edge: u32) -> Result<Self> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            self.sampled_preview_buffer(long_edge)
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let mut source = self;
+            let step = source
+                .width
+                .max(source.height)
+                .div_ceil(long_edge.max(1))
+                .max(1);
+            let width = source.width.div_ceil(step);
+            let height = source.height.div_ceil(step);
+            let len = (width as usize)
+                .checked_mul(height as usize)
+                .ok_or("oversized preview")?;
+            let LinearPixels::Vec(mut pixels) =
+                std::mem::replace(&mut source.pixels, LinearPixels::Vec(Vec::new()));
+            for y in 0..height as usize {
+                for x in 0..width as usize {
+                    let dst = y * width as usize + x;
+                    let src = y * step as usize * source.width as usize + x * step as usize;
+                    pixels[dst] = pixels[src];
+                }
+            }
+            pixels.truncate(len);
+            pixels.shrink_to_fit();
+            if pixels.capacity() > len.saturating_mul(2) {
+                let mut preview = take_preview_buf(len)?;
+                preview.copy_from_slice(&pixels);
+                return Ok(Self {
+                    orientation: source.orientation,
+                    width,
+                    height,
+                    pixels: preview.into_linear_pixels(),
+                });
+            }
+            Ok(Self {
+                orientation: source.orientation,
+                width,
+                height,
+                pixels: LinearPixels::Vec(pixels),
+            })
+        }
+    }
+
+    #[cfg(test)]
+    fn verify_sample_compaction() {
+        for (w, h, edge) in [(1, 97, 10), (33, 17, 9), (257, 259, 128), (8, 6, 20)] {
+            let p = (0..w * h)
+                .map(|i| [i as f32, (i * 3) as f32, (i * 7) as f32])
+                .collect::<Vec<_>>();
+            let source = Self {
+                orientation: image::metadata::Orientation::Rotate90,
+                width: w,
+                height: h,
+                pixels: LinearPixels::Vec(p),
+            };
+            let expected = source.preview(edge);
+            let actual = source.into_sampled_preview(edge).unwrap();
+            assert_eq!(
+                (expected.width, expected.height, expected.orientation),
+                (actual.width, actual.height, actual.orientation)
+            );
+            assert_eq!(&*expected.pixels, &*actual.pixels);
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            {
+                let LinearPixels::Vec(v) = &actual.pixels;
+                assert!(v.capacity() <= v.len() * 2);
+            }
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if let LinearPixels::Vec(v) = &actual.pixels {
+                assert!(v.capacity() <= v.len() * 2);
+            }
+        }
+    }
     /// Compute the usual unscaled display preview directly from linear data.
     /// No new color policy: match the production RGB16 transfer followed by
     /// full-range 8-bit quantization exactly. Return None for non-linear edits,
@@ -3053,6 +3135,12 @@ mod windows_core_audit_regressions {
         }
         out.map(|x| (x.clamp(0., 1.) * 65535.).round() as u16)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn calibration_preview_compaction_preserves_exact_samples() {
+    LinearRgb::verify_sample_compaction();
 }
 
 #[cfg(test)]

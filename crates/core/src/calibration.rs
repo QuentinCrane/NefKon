@@ -902,17 +902,19 @@ pub(crate) fn estimate_with_preview(
     let a = linear.render(0.)?;
     // If this optional additional allocation fails, the calibration itself can
     // still succeed. The caller will use the prior sparse preparation fallback.
-    let preview = edge.zip(info).and_then(|(n, info)| {
+    let preview = if let Some((n, info)) = edge.zip(info) {
         linear
-            .sampled_preview_buffer(n)
+            .into_sampled_preview(n)
             .ok()
             .map(|rgb| CalibrationPreview {
                 rgb,
                 info,
                 dimensions,
             })
-    });
-    drop(linear);
+    } else {
+        drop(linear);
+        None
+    };
     let b = decode::preview(path)?.into_rgb8();
     let mut measurement = measure(&a, &b)?;
     if measurement.fit.tone
