@@ -86,6 +86,18 @@ alternate mode rejects independent raster or sensor edits rather than
 silently mixing engines.
 
 ### Unified Windows package / 统一安装包
+
+Windows current packaging command (SDK-free only):
+
+    pwsh -File scripts/windows/build-edition-binaries.ps1 -TargetDirectory target/windows-release -Jobs 6
+    pwsh -File scripts/windows/package-unified.ps1 -BuildDirectory target/windows-release/release -OutputRoot artifacts/windows/local/1.0.0 -MakeNSIS C:/path/to/makensis.exe -EvidenceDirectory target/windows-release/packaging
+    pwsh -File scripts/windows/export-release-source.ps1 -BuildDirectory target/windows-release/release -OutputDirectory artifacts/windows/local/1.0.0/corresponding-source
+
+The existing release updater expects canonical NefKon-X.Y.Z-windows-x64-setup.exe
+asset names and a newer numeric version on future signed-off releases. Builds
+sharing 1.0.0 are local test revisions and can be installed manually in place.
+The previous dual-edition scripts and packages are retained only as historical
+test/rollback artifacts, not current release commands.
 Only one SDK-free Windows setup and matching portable ZIP are produced.
 The modern WPF wizard wraps the same silent NSIS file-install engine.
 Your explicit provider selection is stored under the user's NefKon settings

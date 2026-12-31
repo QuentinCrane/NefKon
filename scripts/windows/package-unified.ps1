@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory)][string]$OutputRoot,
     [Parameter(Mandatory)][string]$MakeNSIS,
     [Parameter(Mandatory)][string]$EvidenceDirectory,
-    [string]$BuildId='r24'
+    [string]$BuildId='r29'
 )
 $ErrorActionPreference='Stop'
 if($BuildId -notmatch '^[a-z0-9-]+$'){throw 'Invalid build ID'}
@@ -65,7 +65,7 @@ No claim is made that this package has completed legal review.
             [pscustomobject]@{name=$_.Name;bytes=$_.Length;sha256=(Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant()}
         })
         $records | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $payload 'checksums.json') -Encoding utf8
-        $name="NefKon-$tag-$BuildId-windows-x64"
+        $name="NefKon-$tag-windows-x64"
         $zip=Join-Path $dir "$name-portable.zip"
         $setup=Join-Path $dir "$name-setup.exe"
         Compress-Archive -Path (Join-Path $payload.FullName '*') -DestinationPath $zip -CompressionLevel Optimal
