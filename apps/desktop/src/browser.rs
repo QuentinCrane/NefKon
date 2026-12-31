@@ -5,6 +5,7 @@ use std::sync::{atomic::AtomicUsize, mpsc};
 
 #[derive(Default)]
 pub(super) struct Browser {
+    repaint: Context,
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
     scan: Option<Scan>,
@@ -164,6 +165,12 @@ impl Photos {
 }
 
 impl Browser {
+    pub(super) fn new(ctx: &Context) -> Self {
+        Self {
+            repaint: ctx.clone(),
+            ..Default::default()
+        }
+    }
     pub(super) fn cancel(&mut self) {
         self.listing = None;
         self.opening = None;
@@ -236,10 +243,12 @@ impl Workspace {
             focus,
             marked: HashSet::new(),
         });
+        let repaint = self.browser.repaint.clone();
         std::thread::spawn(move || {
             if let Some(photos) = Photos::load(files, || weak.strong_count() == 0, Some(&progress))
+                && sender.send(photos).is_ok()
             {
-                let _ = sender.send(photos);
+                repaint.request_repaint();
             }
         });
     }
@@ -251,7 +260,9 @@ impl Workspace {
         };
         match task.receiver.try_recv() {
             Err(mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(std::time::Duration::from_millis(16))
+                // Completion wakes the GUI immediately. This timer is only
+                // for interim progress and unexpected worker disconnection.
+                ctx.request_repaint_after(std::time::Duration::from_millis(100))
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.browser.opening = None;
@@ -637,8 +648,11 @@ impl Workspace {
             started: std::time::Instant::now(),
             restore: None,
         });
+        let repaint = self.browser.repaint.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Self::scan_folder_checked(dir));
+            if tx.send(Self::scan_folder_checked(dir)).is_ok() {
+                repaint.request_repaint();
+            }
         });
     }
 
@@ -662,7 +676,9 @@ impl Workspace {
         let result = match task.receiver.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                // A successful listing wakes the GUI directly. Poll slowly
+                // only while the optional cancel/status overlay is pending.
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 return;
             }
             Err(mpsc::TryRecvError::Disconnected) => Err(("读取目录中断".into(), false)),

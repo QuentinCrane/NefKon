@@ -2303,7 +2303,7 @@ impl Workspace {
             dir: String::new(),
             current_dir: PathBuf::new(),
             tree: folder_tree::FolderTree::new(ctx),
-            browser: browser::Browser::default(),
+            browser: browser::Browser::new(ctx),
             reveal_selected: false,
             gallery_ui: Default::default(),
             menu_icon: None,
