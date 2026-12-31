@@ -2968,7 +2968,7 @@ mod windows_core_audit_regressions {
             let preserve = c.map(|v| (v * ratio).clamp(0., 1.));
             c = std::array::from_fn(|i| 0.65 * preserve[i] + 0.35 * per_ch[i]);
         } else {
-            c = per_channel(c);
+            c = c.map(tone_curve);
         }
         let [r, g, b] = c;
         let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
