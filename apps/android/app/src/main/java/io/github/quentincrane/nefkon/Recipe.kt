@@ -567,13 +567,12 @@ data class Recipe(
     fun encode(): String = toToml()
 
     // Desktop v2 TOML matching crates/core/src/recipe.rs (deny_unknown_fields).
-    fun toToml(rating: Int = 0, label: Int = 0, protected: Boolean = false): String {
+    fun toToml(rating: Int = 0, label: Int = 0, protected: Boolean = false): String =
+        encodeToml(rating, label, protected, RecipeDecimalFormatter()::format)
+
+    internal fun encodeToml(rating: Int, label: Int, protected: Boolean, number: (Float) -> String): String {
         val r = sanitized()
-        fun f(v: Float): String {
-            val clean = if (abs(v) < 1e-6f) 0f else v
-            val s = String.format(Locale.US, "%.5f", clean).trimEnd('0')
-            return if (s.endsWith('.')) "${s}0" else s
-        }
+        fun f(v: Float): String = number(v)
         fun arr(vals: List<Float>) = vals.joinToString(", ", "[", "]") { f(it) }
         return buildString {
             appendLine("version = 2")
