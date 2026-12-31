@@ -1051,7 +1051,7 @@ struct Workspace {
     panel_ratios: [f32; 2],
     capture_attempts: u8,
     capture_last: std::time::Instant,
-    files: Vec<PathBuf>,
+    files: catalog::GalleryFiles,
     visible: Vec<Item>,
     thumbs: thumbnails::Thumbnails,
     selected: Option<PathBuf>,
@@ -2340,7 +2340,7 @@ impl Workspace {
             panel_ratios: [0.167, 0.24],
             capture_attempts: 0,
             capture_last: std::time::Instant::now(),
-            files: vec![],
+            files: catalog::GalleryFiles::default(),
             visible: vec![],
             thumbs: thumbnails::Thumbnails::new(ctx),
             selected: None,
@@ -2583,7 +2583,7 @@ impl Workspace {
     fn refresh_focused(&mut self, focus: Option<&Path>) {
         self.thumbs.invalidate_order();
         self.reveal_selected = true;
-        self.visible = catalog::visible(&self.files, &self.edits, &self.filter);
+        self.visible = self.files.visible(&self.edits, &self.filter);
         if self.visible.is_empty() {
             self.thumbs.plan(&self.visible, 0..0, None);
         }

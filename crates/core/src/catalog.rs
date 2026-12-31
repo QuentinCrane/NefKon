@@ -674,7 +674,212 @@ fn is_jpeg(path: &Path) -> bool {
     has_extension(path, &["jpg", "jpeg"])
 }
 
+/// Owns the active file inventory and its derived, path-only index. All
+/// membership mutations invalidate the index. Review state and filesystem
+/// metadata are deliberately not cached here.
+#[derive(Default)]
+pub struct GalleryFiles {
+    paths: Vec<PathBuf>,
+    names: Option<Vec<String>>,
+    pairs: Option<PairIndex>,
+}
+impl std::ops::Deref for GalleryFiles {
+    type Target = [PathBuf];
+    fn deref(&self) -> &Self::Target {
+        &self.paths
+    }
+}
+impl GalleryFiles {
+    fn invalidate(&mut self) {
+        self.names = None;
+        self.pairs = None;
+    }
+    pub fn replace(&mut self, paths: Vec<PathBuf>) {
+        self.paths = paths;
+        self.invalidate();
+    }
+    pub fn clear(&mut self) {
+        self.paths.clear();
+        self.invalidate();
+    }
+    pub fn extend(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.paths.extend(paths);
+        self.invalidate();
+    }
+    pub fn push(&mut self, path: PathBuf) {
+        self.paths.push(path);
+        self.invalidate();
+    }
+    pub fn retain(&mut self, predicate: impl FnMut(&PathBuf) -> bool) {
+        self.paths.retain(predicate);
+        self.invalidate();
+    }
+    pub fn visible(&mut self, edits: &HashMap<PathBuf, Edits>, filter: &Filter) -> Vec<Item> {
+        let names = self.names.get_or_insert_with(|| lower_names(&self.paths));
+        let pairs = (filter.pair && filter.format != FileFormat::Jpeg).then(|| {
+            &*self
+                .pairs
+                .get_or_insert_with(|| PairIndex::new(&self.paths))
+        });
+        visible_indexed(&self.paths, names, pairs, edits, filter)
+    }
+}
+
+fn lower_names(files: &[PathBuf]) -> Vec<String> {
+    files
+        .iter()
+        .map(|file| {
+            file.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase()
+        })
+        .collect()
+}
+
+struct PairIndex {
+    // One index for the raw's partner; the JPEG itself remains in the
+    // inventory, but is hidden only while unambiguous pairing is enabled.
+    attached: Vec<Option<usize>>,
+    hidden: Vec<bool>,
+}
+impl PairIndex {
+    fn new(files: &[PathBuf]) -> Self {
+        #[derive(Default)]
+        struct Pair {
+            raw: Option<usize>,
+            jpeg: Option<usize>,
+            ambiguous: bool,
+        }
+        let mut groups = HashMap::<_, Pair>::new();
+        for (i, file) in files.iter().enumerate() {
+            let raw = is_raw(file);
+            if (raw || is_jpeg(file))
+                && let Some(stem) = file.file_stem()
+            {
+                let pair = groups
+                    .entry((file.parent(), stem.to_ascii_lowercase()))
+                    .or_default();
+                let slot = if raw { &mut pair.raw } else { &mut pair.jpeg };
+                if slot.replace(i).is_some() {
+                    pair.ambiguous = true;
+                }
+            }
+        }
+        let mut attached = vec![None; files.len()];
+        let mut hidden = vec![false; files.len()];
+        for pair in groups.values() {
+            if !pair.ambiguous
+                && let (Some(raw), Some(jpg)) = (pair.raw, pair.jpeg)
+            {
+                attached[raw] = Some(jpg);
+                hidden[jpg] = true;
+            }
+        }
+        Self { attached, hidden }
+    }
+}
+
 pub fn visible(files: &[PathBuf], edits: &HashMap<PathBuf, Edits>, filter: &Filter) -> Vec<Item> {
+    let names = lower_names(files);
+    let pairs = (filter.pair && filter.format != FileFormat::Jpeg).then(|| PairIndex::new(files));
+    visible_indexed(files, &names, pairs.as_ref(), edits, filter)
+}
+
+fn visible_indexed(
+    files: &[PathBuf],
+    names: &[String],
+    pairs: Option<&PairIndex>,
+    edits: &HashMap<PathBuf, Edits>,
+    filter: &Filter,
+) -> Vec<Item> {
+    let query = filter.search.trim().to_lowercase();
+    let default = Edits::default();
+    let mut result: Vec<usize> = files
+        .iter()
+        .enumerate()
+        .filter_map(|(i, file)| {
+            if pairs.is_some_and(|p| p.hidden[i])
+                || !filter.format.matches(file)
+                || (!query.is_empty() && !names[i].contains(&query))
+                || !filter.matches_review(edits.get(file).unwrap_or(&default))
+            {
+                None
+            } else {
+                Some(i)
+            }
+        })
+        .collect();
+    let name_key = |i: &usize| names[*i].as_str();
+    match filter.sort {
+        Sort::NameAsc => result.sort_by_key(name_key),
+        Sort::NameDesc => result.sort_by_key(|i| std::cmp::Reverse(name_key(i))),
+        Sort::FileType => result.sort_by_cached_key(|i| {
+            (
+                files[*i]
+                    .extension()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase(),
+                name_key(i),
+            )
+        }),
+        Sort::Smallest | Sort::Largest => result.sort_by_cached_key(|i| {
+            let size = std::fs::metadata(&files[*i]).ok().map(|m| m.len());
+            (
+                size.is_none(),
+                size.map(|v| if filter.sort == Sort::Largest { !v } else { v }),
+                name_key(i),
+            )
+        }),
+        Sort::RatingAsc | Sort::Label | Sort::LabelDesc => result.sort_by_cached_key(|i| {
+            let e = edits.get(&files[*i]).unwrap_or(&default);
+            let key = match filter.sort {
+                Sort::RatingAsc => i16::from(e.rating),
+                Sort::LabelDesc => -i16::from(e.label),
+                _ => i16::from(e.label),
+            };
+            (key, name_key(i))
+        }),
+        Sort::Rating => result.sort_by_cached_key(|i| {
+            (
+                std::cmp::Reverse(edits.get(&files[*i]).map(|e| e.rating).unwrap_or(0)),
+                name_key(i),
+            )
+        }),
+        Sort::Newest => result.sort_by_cached_key(|i| {
+            (
+                std::cmp::Reverse(
+                    std::fs::metadata(&files[*i])
+                        .and_then(|m| m.modified())
+                        .ok(),
+                ),
+                name_key(i),
+            )
+        }),
+        Sort::Oldest => result.sort_by_cached_key(|i| {
+            (
+                std::fs::metadata(&files[*i])
+                    .and_then(|m| m.modified())
+                    .ok(),
+                name_key(i),
+            )
+        }),
+    }
+    result
+        .into_iter()
+        .map(|i| Item {
+            path: files[i].clone(),
+            jpeg: pairs.and_then(|p| p.attached[i]).map(|j| files[j].clone()),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+fn reference_visible(
+    files: &[PathBuf],
+    edits: &HashMap<PathBuf, Edits>,
+    filter: &Filter,
+) -> Vec<Item> {
     // Only merge unambiguous pairs within a single folder. Keep both identities.
     let mut groups = HashMap::<_, (Vec<&PathBuf>, Vec<&PathBuf>)>::new();
     if filter.pair && filter.format != FileFormat::Jpeg {
@@ -780,6 +985,162 @@ pub fn visible(files: &[PathBuf], edits: &HashMap<PathBuf, Edits>, filter: &Filt
     result
 }
 
+#[test]
+fn compact_gallery_pairing_matches_reference_at_all_sorts() {
+    let mut files = Vec::new();
+    for i in 0..1200 {
+        let folder = format!("album{}", i % 3);
+        files.push(PathBuf::from(format!("{folder}/photo{i:04}.NEF")));
+        if i % 3 != 1 {
+            files.push(PathBuf::from(format!("{folder}/PHOTO{i:04}.jpg")));
+        }
+        if i % 7 == 0 {
+            files.push(PathBuf::from(format!("{folder}/photo{i:04}.jpeg")));
+        }
+        if i % 11 == 0 {
+            files.push(PathBuf::from(format!("{folder}/photo{i:04}.NRW")));
+        }
+        if i % 13 == 0 {
+            files.push(PathBuf::from(format!("{folder}/photo{i:04}.tif")));
+        }
+    }
+    let edits = files
+        .iter()
+        .enumerate()
+        .step_by(7)
+        .map(|(i, p)| {
+            (
+                p.clone(),
+                Edits {
+                    rating: (i % 5 + 1) as i8,
+                    label: (i % 9) as u8,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    for pair in [true, false] {
+        for search in ["", "PHOTO07", "jpeg"] {
+            for sort in [
+                Sort::NameAsc,
+                Sort::NameDesc,
+                Sort::FileType,
+                Sort::Rating,
+                Sort::RatingAsc,
+                Sort::Label,
+                Sort::LabelDesc,
+                Sort::Smallest,
+                Sort::Largest,
+                Sort::Newest,
+                Sort::Oldest,
+            ] {
+                let f = Filter {
+                    pair,
+                    search: search.into(),
+                    sort,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    visible(&files, &edits, &f),
+                    reference_visible(&files, &edits, &f)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn gallery_index_invalidates_on_all_inventory_mutations_and_updates_review() {
+    let mut gallery = GalleryFiles::default();
+    let a = PathBuf::from("one/A.NEF");
+    let b = PathBuf::from("one/a.JPG");
+    let c = PathBuf::from("one/a.jpeg");
+    let mut edits = HashMap::new();
+    let mut f = Filter {
+        pair: true,
+        ..Default::default()
+    };
+    let check = |gallery: &mut GalleryFiles, edits: &HashMap<PathBuf, Edits>, f: &Filter| {
+        let reference = reference_visible(&gallery.paths, edits, f);
+        assert_eq!(gallery.visible(edits, f), reference);
+    };
+    gallery.replace(vec![a.clone(), b.clone()]);
+    check(&mut gallery, &edits, &f);
+    check(&mut gallery, &edits, &f);
+    gallery.push(c.clone());
+    check(&mut gallery, &edits, &f);
+    gallery.retain(|p| p != &b);
+    check(&mut gallery, &edits, &f);
+    edits.insert(
+        a.clone(),
+        Edits {
+            rating: 5,
+            ..Default::default()
+        },
+    );
+    f.ratings[6] = true;
+    check(&mut gallery, &edits, &f);
+    f.ratings = [false; 7];
+    gallery.extend([b.clone()]);
+    check(&mut gallery, &edits, &f);
+    gallery.replace(vec![a.clone(), PathBuf::from("two/a.JPG")]);
+    check(&mut gallery, &edits, &f);
+    f.pair = false;
+    check(&mut gallery, &edits, &f);
+    f.pair = true;
+    f.format = FileFormat::Jpeg;
+    check(&mut gallery, &edits, &f);
+    gallery.clear();
+    check(&mut gallery, &edits, &f);
+}
+
+#[test]
+#[ignore = "synthetic 50k gallery release benchmark"]
+fn compare_gallery_pairing_cost() {
+    let mut files = Vec::new();
+    for i in 0..25000 {
+        files.push(PathBuf::from(format!("album{}/photo{i:06}.NEF", i % 30)));
+        files.push(PathBuf::from(format!("album{}/PHOTO{i:06}.JPG", i % 30)));
+    }
+    let edits = HashMap::new();
+    for search in ["", "photo012"] {
+        let f = Filter {
+            pair: true,
+            search: search.into(),
+            ..Default::default()
+        };
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        let mut gallery = GalleryFiles::default();
+        gallery.replace(files.clone());
+        for n in 0..12 {
+            let mut a = None;
+            let mut b = None;
+            for j in 0..2 {
+                let t = std::time::Instant::now();
+                if (n + j) % 2 == 0 {
+                    a = Some(reference_visible(&files, &edits, &f));
+                    if n > 1 {
+                        old.push(t.elapsed().as_micros());
+                    }
+                } else {
+                    b = Some(gallery.visible(&edits, &f));
+                    if n > 1 {
+                        new.push(t.elapsed().as_micros());
+                    }
+                }
+            }
+            assert_eq!(a, b);
+        }
+        old.sort_unstable();
+        new.sort_unstable();
+        eprintln!(
+            "gallery 50k search={search:?} old={}us new={}us",
+            (old[4] + old[5]) / 2,
+            (new[4] + new[5]) / 2
+        );
+    }
+}
 fn no_raw_denoise(v: &u8) -> bool {
     *v == 0
 }

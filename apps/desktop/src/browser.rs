@@ -155,7 +155,7 @@ impl Photos {
         if workspace.files.is_empty() {
             workspace.edits = self.edits;
             workspace.snapshots = self.snapshots;
-            workspace.files = self.paths;
+            workspace.files.replace(self.paths);
         } else {
             workspace.edits.extend(self.edits);
             workspace.snapshots.extend(self.snapshots);
