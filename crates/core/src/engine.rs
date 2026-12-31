@@ -786,6 +786,11 @@ mod tests {
         use std::{cell::RefCell, time::Instant};
         let path = PathBuf::from(std::env::var_os("NEFKON_BENCH_NEF").expect("public sample path"));
         let source_hash = source_digest(&path, None).unwrap();
+        let model = std::env::var("NEFKON_BENCH_AI_MODEL")
+            .ok()
+            .map(|s| s.parse::<u8>().unwrap())
+            .unwrap_or(0);
+        assert!(model <= 2);
         let slot = AiPreviewSlot::default();
         let events = RefCell::new(Vec::new());
         let control = AiControl {
@@ -800,7 +805,7 @@ mod tests {
             DenoiseParameters {
                 raw_denoise: 0,
                 ai_denoise: 50,
-                ai_model: 0,
+                ai_model: model,
                 ai_detail: 15,
             },
             Some(&control),
@@ -818,7 +823,7 @@ mod tests {
             DenoiseParameters {
                 raw_denoise: 0,
                 ai_denoise: 70,
-                ai_model: 0,
+                ai_model: model,
                 ai_detail: 15,
             },
             Some(&control),
@@ -832,7 +837,7 @@ mod tests {
             &*events.borrow(),
             &[AiProgress::Preparing, AiProgress::Cached]
         );
-        let reference = RustPrepared::load(&path, Quality::Full, 0, 70, 0, 15).unwrap();
+        let reference = RustPrepared::load(&path, Quality::Full, 0, 70, model, 15).unwrap();
         let sampled = reference.rgb.preview(2048);
         assert_eq!(hot.dimensions, reference.dimensions);
         let reference_display = sampled.render_edits(&Edits::default()).unwrap();

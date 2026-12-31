@@ -256,68 +256,83 @@ with open(dst,'xb') as f: np.ascontiguousarray(rgb,dtype='<f4').tofile(f)
         (fresh && enabled && bytes.len() <= 256 * 1024 * 1024).then(|| bytes.clone());
     check_cancel(control)?;
     report(control, AiProgress::Finishing);
-    let (mut pixels, plain) = if model_id == 2 {
+    let (mut ai, plain, dimensions) = if model_id == 2 {
         if w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(bytes.len()) {
             return Err("wrong Nonlocal mosaic size".into());
         }
-        let plain = develop_mapped(raw.clone(), None, highlights)?.0;
+        let (plain, dimensions) = develop_mapped(raw.clone(), edge, highlights)?;
         let width = raw.width;
         let RawImageData::Integer(src) = &mut raw.data else {
             return Err("not integer RAW".into());
         };
-        for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
-            let y = crop.p.y + i / w;
-            let x = crop.p.x + i % w;
-            let k = (y % 2) * 2 + x % 2;
-            let v = f32::from_le_bytes(*chunk);
-            if !v.is_finite() {
-                return Err("non-finite Nonlocal output".into());
+        for (row, samples) in bytes.chunks_exact(w * 4).enumerate() {
+            check_cancel(control)?;
+            let y = crop.p.y + row;
+            let dst = &mut src[y * width + crop.p.x..y * width + crop.p.x + w];
+            for (col, (out, chunk)) in dst.iter_mut().zip(samples.as_chunks::<4>().0).enumerate() {
+                let k = (y % 2) * 2 + (crop.p.x + col) % 2;
+                let v = f32::from_le_bytes(*chunk);
+                if !v.is_finite() {
+                    return Err("non-finite Nonlocal output".into());
+                }
+                *out = (v.clamp(0., 1.) * (white[k] - black[k]) + black[k]).round() as u16;
             }
-            src[y * width + x] =
-                (v.clamp(0., 1.) * (white[k] - black[k]) + black[k]).round() as u16;
         }
         drop(bytes);
-        let ai = develop_mapped(raw, None, highlights)?.0;
-        (ai.pixels.iter().copied().collect::<Vec<_>>(), plain)
+        let (ai, ai_dimensions) = develop_mapped(raw, edge, highlights)?;
+        if ai_dimensions != dimensions {
+            return Err("AI geometry mismatch".into());
+        }
+        (ai, plain, dimensions)
     } else {
         if w.checked_mul(h).and_then(|n| n.checked_mul(12)) != Some(bytes.len()) {
             return Err("wrong AI frame size".into());
         }
         let wb = raw.wb_coeffs;
-        let pixels: Vec<_> = bytes
-            .par_chunks_exact(12)
-            .map(|p| {
-                let balanced = std::array::from_fn(|i| {
-                    f32::from_le_bytes(p[i * 4..i * 4 + 4].try_into().unwrap()) * wb[i]
-                });
-                highlights(&multiply_row1(&matrix, &balanced))
-            })
-            .collect();
-        if pixels.iter().flatten().any(|v| !v.is_finite()) {
-            return Err("non-finite AI output".into());
-        }
+        let map = |p: &[u8]| {
+            let balanced = std::array::from_fn(|i| {
+                f32::from_le_bytes(p[i * 4..i * 4 + 4].try_into().unwrap()) * wb[i]
+            });
+            highlights(&multiply_row1(&matrix, &balanced))
+        };
+        let pixels = if let Some(n) = edge {
+            // Validate calibrated values even at unsampled positions, but do
+            // not create a full-size RGB float image just to discard it.
+            sample_worker_rgb(&bytes, w, h, n, map)?
+        } else {
+            let pixels: Vec<_> = bytes.par_chunks_exact(12).map(map).collect();
+            if pixels.iter().flatten().any(|v| !v.is_finite()) {
+                return Err("non-finite AI output".into());
+            }
+            pixels
+        };
         drop(bytes);
-        let plain = develop_mapped(raw, None, highlights)?.0;
-        (pixels, plain)
-    };
-    check_cancel(control)?;
-    if plain.dimensions() != (w as u32, h as u32) {
-        return Err("AI geometry mismatch".into());
-    }
-    if let Some(n) = edge {
-        let frame = LinearRgb {
+        let (plain, dimensions) = develop_mapped(raw, edge, highlights)?;
+        if pixels.len() != plain.pixels.len() {
+            return Err("AI geometry mismatch".into());
+        }
+        let ai = LinearRgb {
             orientation: plain.orientation,
             width: plain.width,
             height: plain.height,
             pixels: pixels.into(),
         };
+        (ai, plain, dimensions)
+    };
+    check_cancel(control)?;
+    if dimensions != [w as u32, h as u32]
+        || ai.dimensions() != plain.dimensions()
+        || ai.orientation != plain.orientation
+    {
+        return Err("AI geometry mismatch".into());
+    }
+    if edge.is_some() {
         let pair = PreviewPair {
             runtime_key,
-            dimensions: [plain.width, plain.height],
-            plain: plain.preview(n),
-            ai: frame.preview(n),
+            dimensions,
+            plain,
+            ai,
         };
-        drop((plain, frame));
         let pair = Arc::new(pair);
         check_cancel(control)?;
         let (rgb, dimensions) = pair.blended(amount, detail, control)?;
@@ -326,6 +341,15 @@ with open(dst,'xb') as f: np.ascontiguousarray(rgb,dtype='<f4').tofile(f)
         publish_worker_cache(key, cache_candidate);
         return Ok((rgb, dimensions, retained));
     }
+    // A full RGB frame is already owned. Reuse it rather than duplicating
+    // the Nonlocal RGB output before blending. The aligned case is only
+    // possible for a sampled frame; keep a safe fallback if that ever changes.
+    let storage = std::mem::replace(&mut ai.pixels, super::super::LinearPixels::Vec(Vec::new()));
+    let mut pixels = match storage {
+        super::super::LinearPixels::Vec(v) => v,
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        super::super::LinearPixels::Aligned(a) => a.iter().copied().collect(),
+    };
     // Retain more original luminance at intermediate strengths, while smoothly interpolating chroma.
     pixels
         .par_iter_mut()
@@ -343,6 +367,76 @@ with open(dst,'xb') as f: np.ascontiguousarray(rgb,dtype='<f4').tofile(f)
     check_cancel(control)?;
     publish_worker_cache(key, cache_candidate);
     Ok((frame, dimensions, None))
+}
+
+fn sample_worker_rgb(
+    bytes: &[u8],
+    w: usize,
+    h: usize,
+    edge: u32,
+    map: impl Fn(&[u8]) -> [f32; 3] + Sync,
+) -> Result<Vec<[f32; 3]>> {
+    let stride = w.checked_mul(12).ok_or("AI scanline overflow")?;
+    if w == 0 || h == 0 || stride.checked_mul(h) != Some(bytes.len()) {
+        return Err("wrong AI frame size".into());
+    }
+    let step = w.max(h).div_ceil(edge.max(1) as usize);
+    let width = w.div_ceil(step);
+    let height = h.div_ceil(step);
+    let rows = step.min(h);
+    let group_size = stride.checked_mul(rows).ok_or("AI sample band overflow")?;
+    let mut pixels = vec![[0.; 3]; width * height];
+    let valid = pixels
+        .par_chunks_mut(width)
+        .zip(bytes.par_chunks(group_size))
+        .all(|(dst, group)| {
+            for (row, samples) in group.chunks_exact(stride).enumerate() {
+                for (col, p) in samples.chunks_exact(12).enumerate() {
+                    let value = map(p);
+                    if !value.iter().all(|v| v.is_finite()) {
+                        return false;
+                    }
+                    if row == 0 && col % step == 0 {
+                        dst[col / step] = value;
+                    }
+                }
+            }
+            true
+        });
+    if !valid {
+        return Err("non-finite AI output".into());
+    }
+    Ok(pixels)
+}
+
+#[test]
+fn sampled_worker_rows_match_full_calibration_and_reject_unsampled_nonfinite() {
+    for (w, h, edge) in [(8, 6, 3), (1, 79, 10), (97, 1, 4), (29, 31, 8), (2, 2, 20)] {
+        let bytes = (0..w * h * 3)
+            .flat_map(|n| ((n as f32) * 0.125).to_le_bytes())
+            .collect::<Vec<_>>();
+        let map = |p: &[u8]| {
+            std::array::from_fn(|i| {
+                f32::from_le_bytes(p[i * 4..i * 4 + 4].try_into().unwrap()) * (i as f32 + 1.25)
+            })
+        };
+        let step = usize::max(w, h).div_ceil(edge as usize);
+        let want = bytes
+            .chunks_exact(w * 12)
+            .step_by(step)
+            .flat_map(|row| row.chunks_exact(12).step_by(step).map(map))
+            .collect::<Vec<_>>();
+        assert_eq!(sample_worker_rgb(&bytes, w, h, edge, map).unwrap(), want);
+    }
+    let bytes = vec![0; 8 * 8 * 12];
+    let bad = |p: &[u8]| {
+        if p.as_ptr() == bytes[12..].as_ptr() {
+            [f32::NAN, 0., 0.]
+        } else {
+            [0.; 3]
+        }
+    };
+    assert!(sample_worker_rgb(&bytes, 8, 8, 2, bad).is_err());
 }
 
 fn publish_worker_cache(key: [u8; 32], candidate: Option<Arc<Vec<u8>>>) {
