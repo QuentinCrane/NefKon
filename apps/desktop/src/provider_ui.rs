@@ -68,7 +68,8 @@ impl ProviderUi {
                 ui.colored_label(ui.visuals().warn_fg_color, format!("接入无效：{e}"));
             }
         }
-        ui.weak("需自行合法取得 SDK 与兼容适配器；不代替接受原厂协议。");
+        ui.weak("需要获得授权的 SDK 和兼容 RGB16 适配器 EXE；只下载 SDK 不能直接接入。");
+        ui.weak("接入后重启生效，原厂协议由你自行确认。");
         let busy = self.pending.is_some();
         let mut disconnect = false;
         ui.add_enabled_ui(!busy && preference.is_some(), |ui| {

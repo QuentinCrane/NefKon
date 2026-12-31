@@ -160,6 +160,73 @@ fn exposure_drag_latency() {
 }
 
 #[test]
+#[ignore = "real RAW non-destructive before/after and histogram ownership"]
+fn compare_baseline_changes_only_left_frame_and_preserves_saved_recipe() {
+    let input = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../samples/DSC_4405.NEF");
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("comparison.NEF");
+    std::fs::copy(&input, &path).unwrap();
+    let ctx = Context::default();
+    ctx.input_mut(|i| i.max_texture_side = 16384);
+    let mut ws = Workspace::new(&ctx, path.clone(), Mode::Independent, None);
+    await_frame(&ctx, &mut ws, Edits::default());
+    let edited = Edits {
+        ev: -2.45,
+        ..Default::default()
+    };
+    ws.change_edit(&ctx, edited);
+    await_frame(&ctx, &mut ws, edited);
+    assert!(ws.flush(), "{}", ws.status);
+    let recipe = nefkon_core::recipe::path_for(&path).unwrap();
+    let stored = std::fs::read(&recipe).unwrap();
+    let right = ws.histogram;
+    assert_eq!(right, image_histogram(ws.preview_pixels.as_ref().unwrap()));
+    ws.set_view(ViewMode::BeforeAfter);
+    assert_eq!(
+        ws.compare_view.as_ref().unwrap().baseline_short(),
+        "进入时快照"
+    );
+    let wait_left = |ws: &mut Workspace| {
+        let end = Instant::now() + Duration::from_secs(45);
+        ws.comparison_update(&ctx);
+        loop {
+            ws.receive(&ctx);
+            if let Some(bins) = ws.compare_view.as_ref().unwrap().panes[0]
+                .histogram
+                .as_ref()
+                && ws.compare_view.as_ref().unwrap().panes[0].texture.is_some()
+            {
+                return **bins;
+            }
+            assert!(Instant::now() < end, "left comparison not ready");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let entered = wait_left(&mut ws);
+    assert_eq!(entered, right);
+    ws.compare_view.as_mut().unwrap().before_original = true;
+    let original = wait_left(&mut ws);
+    assert_ne!(original, right, "left no-edit baseline must visibly differ");
+    assert_eq!(
+        ws.histogram, right,
+        "right histogram must not become left histogram"
+    );
+    assert_eq!(ws.edits[&path], edited);
+    assert_eq!(std::fs::read(&recipe).unwrap(), stored);
+    ws.compare_view.as_mut().unwrap().before_original = false;
+    assert_eq!(wait_left(&mut ws), entered);
+    assert_eq!(ws.histogram, right);
+    assert_eq!(std::fs::read(&recipe).unwrap(), stored);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        std::fs::read(&input).unwrap()
+    );
+    println!(
+        "actual -2.45EV vs zero baseline, left distinct, right histogram and saved recipe unchanged"
+    );
+}
+
+#[test]
 #[ignore = "requires NEFKON_BENCH_NEF pointing to a supported NEF or NRW"]
 fn raw_review_save_reopen_and_export() {
     review_round_trip(Mode::Independent);

@@ -194,6 +194,12 @@ impl Workspace {
         Ok(())
     }
 
+    pub(super) fn open_engine_settings(&mut self, ctx: &Context) {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("nefkon.settings.page"), Page::Workflow));
+        self.preference_dialog = true;
+        ctx.request_repaint();
+    }
+
     pub(super) fn preferences_ui(&mut self, ctx: &Context) {
         let dialog_id = egui::Id::new("nefkon.settings.dialog");
         let interactive = self.preference_dialog;
@@ -496,7 +502,7 @@ impl Workspace {
     }
 
     fn settings_workflow(&mut self, ui: &mut Ui) {
-        group(ui, "显影");
+        group(ui, "显影引擎");
         if self.mode == Mode::AlternateRequired {
             ui.label("当前启动参数指定专用显影引擎。");
         } else {
@@ -512,7 +518,7 @@ impl Workspace {
         }
         #[cfg(windows)]
         {
-            ui.separator();
+            group(ui, "可选 SDK 与适配器");
             if self
                 .local_provider_ui
                 .controls(ui, self.preference_path.as_deref())
@@ -530,7 +536,7 @@ impl Workspace {
         {
             self.status = format!("工具推荐设置失败：{e}");
         }
-        group(ui, "记录与预设");
+        group(ui, "元数据与保存");
         ui.label(self.sync.label());
         if ui.button("更改记录保存方式").clicked() {
             self.choose_sync_mode();

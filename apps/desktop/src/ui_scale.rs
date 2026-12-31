@@ -16,6 +16,11 @@ pub(super) fn single_panel(ctx: &Context) -> bool {
     components::modern(ctx) && ctx.content_rect().width() < 870.
 }
 
+pub(super) fn compact_editor(ctx: &Context) -> bool {
+    let size = ctx.content_rect().size();
+    size.x < 1120. || size.y < 650.
+}
+
 const STEPS: [u16; 12] = [80, 90, 100, 110, 115, 120, 125, 130, 140, 150, 160, 175];
 
 fn step(current: u16, larger: bool) -> u16 {

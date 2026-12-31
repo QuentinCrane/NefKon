@@ -209,6 +209,21 @@ impl Workspace {
         });
     }
 
+    pub(super) fn compact_film(&self, ctx: &Context) -> bool {
+        ui_scale::compact_editor(ctx)
+            && ctx
+                .data(|d| d.get_temp::<bool>(egui::Id::new("nefkon.compact-film")))
+                .unwrap_or(true)
+    }
+    pub(super) fn film_height(&self, ctx: &Context) -> f32 {
+        let h = film_height(self.thumb_size, ctx.content_rect().height());
+        if self.compact_film(ctx) {
+            h.min(72.)
+        } else {
+            h
+        }
+    }
+
     pub(super) fn context_bar(&mut self, ctx: &Context, ui: &mut Ui) {
         flat_controls(ui);
         let width = ui.available_width();
@@ -234,23 +249,32 @@ impl Workspace {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 3.;
             for &mode in modes {
-                if viewer_mode_icon(
-                    ui,
-                    mode,
-                    self.current_view() == mode && self.reference.is_none(),
-                ) {
+                let active = self.current_view() == mode && self.reference.is_none();
+                let clicked = if comparison || self.reference.is_some() {
+                    let label = match mode {
+                        ViewMode::Two => "双图选片",
+                        ViewMode::Four => "四图选片",
+                        ViewMode::BeforeAfter => "同图前后",
+                        _ => mode.name(),
+                    };
+                    ui.selectable_label(active, label).clicked()
+                } else {
+                    viewer_mode_icon(ui, mode, active)
+                };
+                if clicked {
                     self.set_view(mode);
                 }
             }
             if !self.grid {
                 let caption = if self.reference.is_some() {
-                    "退出对比"
+                    "退出锁定参考"
                 } else {
-                    "固定对比"
+                    "锁定参考图"
                 };
                 if ui
                     .add_enabled(
-                        self.canvas.is_some() || self.reference.is_some(),
+                        (self.canvas.is_some() && self.preview_state == PreviewState::Ready)
+                            || self.reference.is_some(),
                         egui::Button::new(caption).frame(false),
                     )
                     .clicked()
@@ -303,6 +327,21 @@ impl Workspace {
             } else if width >= 475. {
                 if toolbar_icon(ui, ToolbarIcon::Film, "胶片", self.show_strip) {
                     self.show_strip = !self.show_strip;
+                }
+                if self.show_strip && ui_scale::compact_editor(ctx) {
+                    let compact = self.compact_film(ctx);
+                    if ui
+                        .small_button(if compact {
+                            "展开胶片"
+                        } else {
+                            "紧凑胶片"
+                        })
+                        .clicked()
+                    {
+                        ctx.data_mut(|d| {
+                            d.insert_temp(egui::Id::new("nefkon.compact-film"), !compact)
+                        });
+                    }
                 }
                 if toolbar_icon(ui, ToolbarIcon::Info, "拍摄信息", self.show_overlay) {
                     self.show_overlay = !self.show_overlay;

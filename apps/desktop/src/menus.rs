@@ -728,7 +728,7 @@ impl Workspace {
             rows.separator(ui);
         }
         if rows.item(ui, true, "导出(E)...", "Ctrl+E", "导出… Ctrl+E") {
-            self.open_export();
+            self.open_export(ctx);
         }
         if !rows.modern {
             rows.separator(ui);
@@ -779,14 +779,6 @@ impl Workspace {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
-        }
-    }
-
-    pub(super) fn open_export(&mut self) {
-        if self.selected.as_deref().is_some_and(decode::is_raw) {
-            self.export_dialog = true;
-        } else {
-            self.utility.export(&self.current_dir);
         }
     }
 

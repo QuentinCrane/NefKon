@@ -27,6 +27,7 @@ mod native_controls;
 mod platform;
 #[cfg(windows)]
 mod provider_ui;
+mod quick_export;
 mod review;
 mod settings_ui;
 mod shooting;
@@ -784,8 +785,48 @@ struct CompareView {
     linked: bool,
     before: Edits,
     before_original: bool,
+    before_rebuilt: bool,
 }
 impl CompareView {
+    fn baseline_short(&self) -> &'static str {
+        if self.before_original {
+            "无调整"
+        } else if self.before_rebuilt {
+            "已更新快照"
+        } else {
+            "进入时快照"
+        }
+    }
+    fn baseline_caption(&self) -> String {
+        if self.before_original {
+            "无调整 · 当前显影方式".into()
+        } else {
+            format!(
+                "{} {:+.2} EV",
+                self.baseline_short(),
+                self.before.effective().ev
+            )
+        }
+    }
+    fn baseline_controls(&mut self, ui: &mut Ui, current: Edits) {
+        ui.label("同图前后 · 左图基准");
+        ui.radio_value(
+            &mut self.before_original,
+            false,
+            if self.before_rebuilt {
+                "保留已更新快照"
+            } else {
+                "进入时快照"
+            },
+        );
+        ui.radio_value(&mut self.before_original, true, "无调整基准")
+            .on_hover_text("使用当前显影方式，从默认无编辑配方生成；不修改照片或当前编辑。");
+        if ui.button("以当前设置更新快照").clicked() {
+            self.before = current;
+            self.before_original = false;
+            self.before_rebuilt = true;
+        }
+    }
     fn sync_view(&mut self, native: bool, zoom: f32) {
         let active = &mut self.panes[self.active].view;
         active.native = native;
@@ -985,7 +1026,7 @@ struct Workspace {
     reveal_selected: bool,
     gallery_ui: gallery_ui::GalleryUi,
     menu_icon: Option<TextureHandle>,
-    export_dialog: bool,
+    export_dialog: Option<quick_export::QuickExport>,
     favorites: Vec<PathBuf>,
     show_navigation: bool,
     show_toolbar: bool,
@@ -1196,7 +1237,13 @@ fn merge_histograms(mut a: [[u32; 256]; 3], b: [[u32; 256]; 3]) -> [[u32; 256]; 
     a
 }
 
-fn viewer_hist(ui: &mut Ui, area: egui::Rect, bins: &[[u32; 256]; 3], channel: usize) {
+fn viewer_hist(
+    ui: &mut Ui,
+    area: egui::Rect,
+    bins: &[[u32; 256]; 3],
+    channel: usize,
+    caption: &str,
+) {
     let width = (area.width() * 0.23)
         .clamp(76., 180.)
         .min(area.width() - 8.);
@@ -1209,7 +1256,7 @@ fn viewer_hist(ui: &mut Ui, area: egui::Rect, bins: &[[u32; 256]; 3], channel: u
         vec2(width, height),
     );
     let r = ui.allocate_rect(rect, egui::Sense::hover());
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Image, true, "图上直方图"));
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Image, true, caption));
     let p = ui.painter().with_clip_rect(rect);
     p.rect_filled(rect, 0., Color32::from_black_alpha(195));
     for i in 1..4 {
@@ -1249,6 +1296,13 @@ fn viewer_hist(ui: &mut Ui, area: egui::Rect, bins: &[[u32; 256]; 3], channel: u
         p.add(egui::Shape::mesh(mesh));
     }
     p.rect_stroke(rect, 0., (1., Color32::GRAY), egui::StrokeKind::Inside);
+    p.text(
+        rect.left_top() + vec2(3., 2.),
+        egui::Align2::LEFT_TOP,
+        caption,
+        egui::FontId::proportional(10.),
+        Color32::LIGHT_GRAY,
+    );
 }
 fn section(ui: &mut Ui, module: Module, body: impl FnOnce(&mut Ui)) {
     components::section(ui, module, body);
@@ -2070,6 +2124,41 @@ fn name(path: &Path) -> String {
         .into_owned()
 }
 
+fn histogram_caption(
+    selected: bool,
+    ready: bool,
+    has_image: bool,
+    state: PreviewState,
+    after: bool,
+    embedded: bool,
+) -> &'static str {
+    if !selected {
+        return "未选择照片 · RGB";
+    }
+    if state == PreviewState::Failed {
+        return if has_image {
+            "载入失败 · 上一帧 RGB"
+        } else {
+            "载入失败 · 无统计"
+        };
+    }
+    if !ready {
+        return if has_image {
+            "计算中 · 已显示帧 RGB"
+        } else {
+            "计算中 · 等待当前预览"
+        };
+    }
+    if embedded {
+        return "内嵌预览 · RGB";
+    }
+    if after {
+        "调整后（当前）· RGB"
+    } else {
+        "当前预览 · RGB"
+    }
+}
+
 fn actual_raw_caption(
     state: PreviewState,
     source: Option<&nefkon_core::engine::Source>,
@@ -2106,6 +2195,59 @@ fn actual_raw_caption(
         Some(s) if s.provider != "rust" => s.provider,
         _ => "独立 sRGB",
     }
+}
+#[cfg(test)]
+#[test]
+fn histogram_labels_do_not_treat_interim_or_failed_frames_as_ready() {
+    assert_eq!(
+        histogram_caption(true, true, true, PreviewState::Ready, true, false),
+        "调整后（当前）· RGB"
+    );
+    assert_eq!(
+        histogram_caption(true, false, true, PreviewState::Loading, true, false),
+        "计算中 · 已显示帧 RGB"
+    );
+    assert_eq!(
+        histogram_caption(true, false, false, PreviewState::Loading, false, false),
+        "计算中 · 等待当前预览"
+    );
+    assert_eq!(
+        histogram_caption(true, false, true, PreviewState::Failed, true, false),
+        "载入失败 · 上一帧 RGB"
+    );
+    assert_eq!(
+        histogram_caption(true, true, true, PreviewState::Ready, false, true),
+        "内嵌预览 · RGB"
+    );
+    assert_eq!(
+        histogram_caption(false, false, false, PreviewState::Loading, false, false),
+        "未选择照片 · RGB"
+    );
+}
+#[cfg(test)]
+#[test]
+fn same_photo_comparison_captions_keep_a_snapshot_and_describe_the_actual_baseline() {
+    let a = Edits {
+        ev: -2.45,
+        ..Default::default()
+    };
+    let mut view = CompareView {
+        kind: ViewMode::BeforeAfter,
+        panes: vec![],
+        active: 1,
+        linked: true,
+        before: a,
+        before_original: false,
+        before_rebuilt: false,
+    };
+    assert_eq!(view.baseline_caption(), "进入时快照 -2.45 EV");
+    view.before_original = true;
+    assert_eq!(view.baseline_caption(), "无调整 · 当前显影方式");
+    assert_eq!(view.before, a);
+    view.before_original = false;
+    view.before_rebuilt = true;
+    view.before.ev = 1.5;
+    assert_eq!(view.baseline_caption(), "已更新快照 +1.50 EV");
 }
 #[cfg(test)]
 #[test]
@@ -2173,7 +2315,7 @@ impl Workspace {
             reveal_selected: false,
             gallery_ui: Default::default(),
             menu_icon: None,
-            export_dialog: false,
+            export_dialog: None,
             favorites: Vec::new(),
             show_navigation: true,
             show_toolbar: true,
@@ -2506,6 +2648,7 @@ impl Workspace {
             let view = v.panes[v.active].view;
             if v.kind == ViewMode::BeforeAfter {
                 if v.panes.first().is_some_and(|p| p.path != path) {
+                    v.before_rebuilt = false;
                     v.before = path
                         .as_ref()
                         .and_then(|p| self.edits.get(p))
@@ -3160,6 +3303,7 @@ impl Workspace {
                     .unwrap_or_default()
                     .appearance(),
                 before_original: false,
+                before_rebuilt: false,
             });
         }
     }
@@ -3316,14 +3460,7 @@ impl Workspace {
                 motion::color(Color32::from_gray(35), Color32::from_gray(45), pane_motion),
             );
             let caption = if view.kind == ViewMode::BeforeAfter && i == 0 {
-                if view.before_original {
-                    "调整前 · 独立无编辑基准".to_string()
-                } else {
-                    format!(
-                        "调整前 · 进入对比时配方 {:+.2} EV",
-                        view.before.effective().ev
-                    )
-                }
+                format!("调整前 · {}", view.baseline_caption())
             } else if view.kind == ViewMode::BeforeAfter {
                 "调整后 · 当前配方".to_string()
             } else {
@@ -3418,7 +3555,18 @@ impl Workspace {
                         pane.histogram.as_deref()
                     }
                 {
-                    viewer_hist(ui, content, counts, self.viewer_channel);
+                    let caption = if active && self.preview_state != PreviewState::Ready {
+                        "已显示帧 RGB"
+                    } else if view.kind == ViewMode::BeforeAfter {
+                        if active {
+                            "调整后 RGB"
+                        } else {
+                            "基准 RGB"
+                        }
+                    } else {
+                        "此图 RGB"
+                    };
+                    viewer_hist(ui, content, counts, self.viewer_channel, caption);
                 }
                 if self.show_overlay {
                     shooting::card(ui, content, meta, i);
@@ -4077,6 +4225,12 @@ impl Workspace {
                         motion::popup_entry(ui);
                         ui.label(&self.info);
                         ui.label(&self.status);
+                        if self.selected.as_deref().is_some_and(decode::is_raw)
+                            && ui.button("显影引擎与 SDK 设置…").clicked()
+                        {
+                            self.open_engine_settings(ctx);
+                            ui.close();
+                        }
                     })
                     .response;
                 status.widget_info(|| {
@@ -4382,22 +4536,21 @@ impl Workspace {
         });
     }
 
+    #[cfg(test)]
     fn export_selected(&mut self, ext: &str) {
-        if self.exporting {
-            return;
-        }
         if let Some(path) = self.selected.clone().filter(|p| decode::is_raw(p)) {
             let edit = self.edits.get(&path).copied().unwrap_or_default();
-            self.jobs.export(
-                path,
-                edit,
-                ext,
-                self.small_export.then_some(2000),
-                self.mode,
-            );
-            self.exporting = true;
-            self.status = "正在导出…".into();
+            self.start_quick_export(path, edit, self.mode, ext);
         }
+    }
+    fn start_quick_export(&mut self, path: PathBuf, edit: Edits, mode: Mode, ext: &str) {
+        if self.exporting || self.utility.busy() {
+            return;
+        }
+        self.jobs
+            .export(path, edit, ext, self.small_export.then_some(2000), mode);
+        self.exporting = true;
+        self.status = "正在导出…".into();
     }
     fn navigation(&mut self, ui: &mut Ui) {
         let reference = components::reference(ui.ctx());
@@ -4695,10 +4848,13 @@ impl Workspace {
         }
     }
     fn pin_reference(&mut self) {
-        self.compare_view = None;
         if self.reference.is_some() {
             self.reference = None;
-        } else if let (Some(tex), Some(path)) = (&self.canvas, &self.selected) {
+            self.compare_view = None;
+        } else if self.preview_state == PreviewState::Ready
+            && let (Some(tex), Some(path)) = (&self.canvas, &self.selected)
+        {
+            self.compare_view = None;
             self.reference = Some((format!("{} · {}", name(path), self.info), tex.clone()));
             self.grid = false;
         }
@@ -5317,24 +5473,27 @@ impl Workspace {
     }
     fn compare_menu(&mut self, ui: &mut Ui) {
         if let Some(v) = self.compare_view.as_mut() {
-            ui.menu_button("比较选项", |ui| {
-                motion::popup_entry(ui);
-                ui.checkbox(&mut v.linked, "联动缩放")
-                    .on_hover_text("拖动画面查看细节，联动时同步图像中的相对位置");
-                if v.kind == ViewMode::BeforeAfter {
-                    ui.checkbox(&mut v.before_original, "显示无调整原始基准");
-                    if ui.button("以当前设置重建比较基准").clicked() {
-                        v.before = self
-                            .selected
-                            .as_ref()
-                            .and_then(|p| self.edits.get(p))
-                            .copied()
-                            .unwrap_or_default()
-                            .appearance();
-                        v.before_original = false;
-                    }
-                }
-            });
+            let current = self
+                .selected
+                .as_ref()
+                .and_then(|p| self.edits.get(p))
+                .copied()
+                .unwrap_or_default()
+                .appearance();
+            if v.kind == ViewMode::BeforeAfter {
+                ui.menu_button(format!("基准：{}", v.baseline_short()), |ui| {
+                    motion::popup_entry(ui);
+                    v.baseline_controls(ui, current);
+                    ui.separator();
+                    ui.weak("左图为基准，右图用于当前编辑。");
+                });
+            } else {
+                ui.weak("多图选片");
+            }
+            ui.toggle_value(&mut v.linked, "联动缩放")
+                .on_hover_text("联动时同步相对位置与缩放比例");
+        } else if self.reference.is_some() {
+            ui.weak("锁定参考图 · 固定画面");
         }
     }
     fn zoom_row(&mut self, ui: &mut Ui, reference: bool) {
@@ -5552,7 +5711,12 @@ impl Workspace {
             GalleryLayout::Grid => vec2(self.thumb_size, self.thumb_size * 0.79 + 12.),
             GalleryLayout::Horizontal if desk => {
                 let h = (ui.available_height() - 6.).clamp(52., 144.);
-                vec2((self.thumb_size * 0.76).clamp(89., 190.), h)
+                let width = if self.compact_film(ui.ctx()) {
+                    (self.thumb_size * 0.58).clamp(75., 120.)
+                } else {
+                    (self.thumb_size * 0.76).clamp(89., 190.)
+                };
+                vec2(width, h)
             }
             GalleryLayout::Horizontal => vec2(126., 106.) * (self.thumb_size / 168.),
             GalleryLayout::Vertical => vec2(
@@ -5850,17 +6014,32 @@ impl Workspace {
                         egui::Align2::CENTER_BOTTOM,
                     )
                 };
-                p.with_clip_rect(rect).text(
-                    origin,
-                    align,
-                    label,
-                    egui::FontId::proportional(12.),
-                    if selected {
-                        Color32::WHITE
-                    } else {
-                        Color32::LIGHT_GRAY
-                    },
-                );
+                let color = if selected {
+                    Color32::WHITE
+                } else {
+                    Color32::LIGHT_GRAY
+                };
+                if desk && layout == GalleryLayout::Horizontal {
+                    let mut job = egui::text::LayoutJob::simple(
+                        label.clone(),
+                        egui::FontId::proportional(12.),
+                        color,
+                        (rect.width() - 10.).max(8.),
+                    );
+                    job.wrap.max_rows = 1;
+                    let galley = p.layout_job(job);
+                    let top_left = origin - vec2(galley.size().x * 0.5, galley.size().y);
+                    p.with_clip_rect(rect).galley(top_left, galley, color);
+                    r.clone().on_hover_text(name(&item.path));
+                } else {
+                    p.with_clip_rect(rect).text(
+                        origin,
+                        align,
+                        label,
+                        egui::FontId::proportional(12.),
+                        color,
+                    );
+                }
                 let edit = self.edits.get(&item.path).copied().unwrap_or_default();
                 if edit.protected {
                     p.text(
@@ -5958,9 +6137,34 @@ impl Workspace {
         );
         let compact_h = if short { normal_h.min(58.) } else { normal_h };
         let h = egui::lerp(compact_h..=38., blend);
+        let ready = self.canvas.is_some() && self.preview_state == PreviewState::Ready;
+        let after = self
+            .compare_view
+            .as_ref()
+            .is_some_and(|v| v.kind == ViewMode::BeforeAfter)
+            || self.loupe.active()
+            || loupe::held_before_key(ui.ctx());
+        let caption = histogram_caption(
+            self.selected.is_some(),
+            ready,
+            self.canvas.is_some(),
+            self.preview_state,
+            after,
+            self.embedded,
+        );
+        let source = if self.reference.is_some() || self.compare_view.is_some() {
+            self.selected.as_deref().map(name)
+        } else {
+            None
+        };
+        let display = source.map_or(caption.to_owned(), |n| format!("{caption} · {n}"));
+        ui.add(egui::Label::new(RichText::new(&display).weak()).truncate())
+            .on_hover_text(display);
         let (rect, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), h), egui::Sense::hover());
-        response.on_hover_text("当前已完成预览的 RGB 统计；调整前局部对比不替换直方图。");
+        response.on_hover_text(
+            "当前显示域 RGB 统计，不是 RAW 感光采样；局部调整前预览不替换右侧统计。",
+        );
         let p = ui.painter();
         p.rect_filled(
             rect,
@@ -6011,28 +6215,6 @@ impl Workspace {
                 p.add(egui::Shape::mesh(mesh));
             }
             p.add(egui::Shape::line(line, (1., color)));
-        }
-        if !desk {
-            ui.weak(if self.preview_state == PreviewState::Loading {
-                "预览更新中"
-            } else {
-                "当前预览 · RGB"
-            });
-        } else if self.loupe.active()
-            || loupe::held_before_key(ui.ctx())
-            || self.preview_state == PreviewState::Loading
-        {
-            p.text(
-                rect.right_top() - vec2(2., -2.),
-                egui::Align2::RIGHT_TOP,
-                if self.preview_state == PreviewState::Loading {
-                    "预览更新中"
-                } else {
-                    "当前预览"
-                },
-                egui::FontId::proportional(10.),
-                Color32::from_gray(183),
-            );
         }
     }
     fn locate_tool(&mut self, ctx: &Context, query: &str) {
@@ -6913,12 +7095,22 @@ impl Workspace {
             native_available,
         );
         let native_quick = native_present && !searching;
-        if native_present {
+        if raw && !empty && (!searching || native_present) {
             ui.horizontal_wrapped(|ui| {
-                ui.strong(actual_raw_caption(
-                    self.preview_state,
-                    self.shown_source.as_ref(),
-                ));
+                if ui
+                    .link(actual_raw_caption(
+                        self.preview_state,
+                        self.shown_source.as_ref(),
+                    ))
+                    .on_hover_text("打开显影引擎与可选 SDK 设置")
+                    .clicked()
+                {
+                    self.open_engine_settings(ui.ctx());
+                }
+                #[cfg(windows)]
+                if !native_present && ui.small_button("接入 SDK…").clicked() {
+                    self.open_engine_settings(ui.ctx());
+                }
                 if edit.effective().ai_denoise > 0
                     || edit.effective().raw_denoise > 0
                     || edit.effective().camera_fit.is_some()
@@ -8068,7 +8260,7 @@ impl eframe::App for Workspace {
             && !self.sync.choosing
             && self.sync.notice.is_none()
             && !self.preference_dialog
-            && !self.export_dialog
+            && self.export_dialog.is_none()
             && !self.utility.dialog_open();
         #[cfg(target_os = "macos")]
         let (copy_photo, paste_photo) = {
@@ -8235,7 +8427,7 @@ impl eframe::App for Workspace {
                 self.utility.print(&self.current_dir);
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::E)) {
-                self.open_export();
+                self.open_export(ctx);
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Q)) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -8455,13 +8647,14 @@ impl eframe::App for Workspace {
                 && !self.monitors.open(monitors::Role::Browser)
                 && (!single_side || !inspector);
             let lr = desk && self.adjustment_layout == AdjustmentLayout::Lightroom;
+            let compact_layout = desk && ui_scale::compact_editor(ctx);
+            let wide_height = self.film_height(ctx);
             let wide_film = lr
                 && !self.grid
                 && self.show_strip
                 && !self.strip_vertical
                 && !self.monitors.open(monitors::Role::Browser)
                 && ctx.available_rect().height() >= 320.;
-            let wide_height = studio::film_height(self.thumb_size, ctx.content_rect().height());
             motion::slide_bottom(
                 ctx,
                 egui::Id::new("develop-film-motion"),
@@ -8473,9 +8666,17 @@ impl eframe::App for Workspace {
             );
             {
                 let side = egui::SidePanel::right(if lr {
-                    "develop-adjust"
+                    if compact_layout {
+                        "develop-adjust-compact"
+                    } else {
+                        "develop-adjust"
+                    }
                 } else if desk {
-                    "studio-adjust"
+                    if compact_layout {
+                        "studio-adjust-compact"
+                    } else {
+                        "studio-adjust"
+                    }
                 } else {
                     "adjust"
                 })
@@ -8505,7 +8706,11 @@ impl eframe::App for Workspace {
                 } else {
                     620.
                 });
-                let side = if lr {
+                let side = if compact_layout {
+                    side.min_width(244.)
+                        .max_width((width * 0.32).clamp(252., 310.))
+                        .default_width(252.)
+                } else if lr {
                     side.min_width(252.).default_width(264.)
                 } else if reference && resized {
                     side.exact_width(
@@ -8825,23 +9030,7 @@ impl eframe::App for Workspace {
                                     .text("缩略图尺寸"),
                             );
                         } else {
-                            if let Some(v) = self.compare_view.as_mut() {
-                                ui.checkbox(&mut v.linked, "联动缩放");
-                                if v.kind == ViewMode::BeforeAfter {
-                                    ui.checkbox(&mut v.before_original, "显示无调整原始基准");
-                                    if ui.small_button("以当前设置重建比较基准").clicked()
-                                    {
-                                        v.before = self
-                                            .selected
-                                            .as_ref()
-                                            .and_then(|p| self.edits.get(p))
-                                            .copied()
-                                            .unwrap_or_default()
-                                            .appearance();
-                                        v.before_original = false;
-                                    }
-                                }
-                            }
+                            self.compare_menu(ui);
                             if ui.button("适合窗口").clicked() {
                                 self.fit_view();
                             }
@@ -8923,7 +9112,7 @@ impl eframe::App for Workspace {
                 },
             );
             let film_height = if desk {
-                studio::film_height(self.thumb_size, ctx.content_rect().height())
+                self.film_height(ctx)
             } else {
                 (125. * self.thumb_size / 168.).clamp(72., 200.)
             };
@@ -9100,7 +9289,7 @@ impl eframe::App for Workspace {
                     let plain = self.canvas_tool == CanvasTool::None
                         && self.review_selection.is_none()
                         && !self.preference_dialog
-                        && !self.export_dialog
+                        && self.export_dialog.is_none()
                         && !self.utility.dialog_open()
                         && !self.curve_popup;
                     let inside = ui
@@ -9381,7 +9570,10 @@ impl eframe::App for Workspace {
                         }
                     });
                     if self.viewer_histogram {
-                        viewer_hist(ui, viewport, &self.histogram, self.viewer_channel);
+                        let caption = if self.preview_state != PreviewState::Ready { "已显示帧 RGB" }
+                            else if self.loupe.active() || loupe::held_before_key(ctx) { "调整后 RGB" }
+                            else { "当前预览 RGB" };
+                        viewer_hist(ui, viewport, &self.histogram, self.viewer_channel, caption);
                     }
                     if self.show_overlay {
                         shooting::card(ui, viewport, self.meta.as_ref(), 0);
@@ -9456,56 +9648,7 @@ impl eframe::App for Workspace {
         self.culling_window(ctx);
         self.desktop_windows(ctx);
         self.thumbs.end_frame(self.selected.as_deref());
-        if motion::window_retained(
-            ctx,
-            egui::Id::new("export-current-window"),
-            self.export_dialog,
-        ) {
-            let mut visible = self.export_dialog;
-            let interactive = visible;
-            let mut chosen = None;
-            let mut advanced = false;
-            egui::Window::new("导出当前照片")
-                .open(&mut visible)
-                .resizable(false)
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    if !interactive {
-                        ui.disable();
-                    }
-                    if let Some(path) = self.selected.clone().filter(|p| decode::is_raw(p)) {
-                        ui.strong(name(&path));
-                        ui.label("目标：同目录下 NefKon Exports");
-                        ui.checkbox(&mut self.small_export, "长边最多 2000 像素");
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(!self.exporting, egui::Button::new("JPEG · 8 位"))
-                                .clicked()
-                            {
-                                chosen = Some("jpg");
-                            }
-                            if ui
-                                .add_enabled(!self.exporting, egui::Button::new("TIFF · 16 位"))
-                                .clicked()
-                            {
-                                chosen = Some("tif");
-                            }
-                        });
-                        if ui.button("高级导出设置…").clicked() {
-                            self.utility.export(&self.current_dir);
-                            advanced = true;
-                        }
-                        ui.weak("从原始采样与当前配方显影；保留已存在文件。");
-                    } else {
-                        ui.weak("需要先选中可显影的 RAW。");
-                    }
-                });
-            if let Some(ext) = chosen {
-                self.export_selected(ext);
-                visible = false;
-            }
-            self.export_dialog = visible && !advanced;
-        }
+        self.show_quick_export(ctx);
         self.sidecar_window(ctx);
         self.grade_window(ctx);
         self.preferences_ui(ctx);
