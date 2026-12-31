@@ -18,9 +18,12 @@ const NEIGHBOURS: [(isize, isize, f32); 12] = [
     (0, -2, 0.5),
     (0, 2, 0.5),
 ];
-const ROWS: usize = 128;
+// 48 rows of four f32 features match the old 128 RGB16 rows within ~5%.
+const ROWS: usize = 48;
 const BLOCK: usize = 128;
 type Pixel = [u16; 3];
+// Encoded luma, R-G, B-G, G. Integer channel differences are exact in f32.
+type Feature = [f32; 4];
 
 #[inline(always)]
 fn sort2(a: &mut f32, b: &mut f32) {
@@ -68,14 +71,20 @@ fn median9(v: [f32; 9]) -> f32 {
 /// Shadow-adaptive chroma range limit. Encoded sRGB amplifies shadow read/shot
 /// chroma noise below ~28% luma; midtones and highlights stay at `base_limit`.
 #[inline(always)]
+#[cfg(test)]
 fn shadow_limit(r: f32, g: f32, b: f32, base_limit: f32) -> f32 {
-    let l0 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    shadow_limit_luma(0.2126 * r + 0.7152 * g + 0.0722 * b, base_limit)
+}
+
+#[inline(always)]
+fn shadow_limit_luma(l0: f32, base_limit: f32) -> f32 {
     let shadow = (1.0 - l0 * (3.5 / 65535.0)).clamp(0.0, 1.0);
     let scale = 1.0 + 0.85 * shadow * shadow;
     base_limit / (scale * scale)
 }
 
 #[inline(always)]
+#[cfg(test)]
 fn local_chroma_median_and_contrast(
     src: &[Pixel],
     w: usize,
@@ -109,6 +118,39 @@ fn local_chroma_median_and_contrast(
     (median9(rgs), median9(bgs), l_max - l_min)
 }
 
+#[inline(always)]
+fn local_features_median_and_contrast(
+    src: &[Feature],
+    w: usize,
+    src_rows: usize,
+    px: usize,
+    sy: usize,
+) -> (f32, f32, f32) {
+    let ym = sy.saturating_sub(1);
+    let yp = (sy + 1).min(src_rows - 1);
+    let xm = px.saturating_sub(1);
+    let xp = (px + 1).min(w - 1);
+    let ys = [ym, sy, yp];
+    let xs = [xm, px, xp];
+    let mut rgs = [0.0f32; 9];
+    let mut bgs = [0.0f32; 9];
+    let mut l_min = f32::MAX;
+    let mut l_max = 0.0f32;
+    let mut idx = 0;
+    for &ry in &ys {
+        let row = &src[ry * w..(ry + 1) * w];
+        for &rx in &xs {
+            let [l, rg, bg, _] = row[rx];
+            l_min = l_min.min(l);
+            l_max = l_max.max(l);
+            rgs[idx] = rg;
+            bgs[idx] = bg;
+            idx += 1;
+        }
+    }
+    (median9(rgs), median9(bgs), l_max - l_min)
+}
+
 /// Keep two unmodified rows on each side of a band. The input to the next
 /// band must never include pixels that have already been denoised.
 pub(super) fn reduce(img: &mut Rgb16, noise: ChromaNoise) {
@@ -126,14 +168,20 @@ pub(super) fn reduce(img: &mut Rgb16, noise: ChromaNoise) {
     };
     let (w, h) = (w as usize, h as usize);
     let pixels = img.as_mut().as_chunks_mut::<3>().0;
-    let mut buf = vec![[0; 3]; (ROWS.min(h) + 4) * w];
+    let mut buf = vec![[0.; 4]; (ROWS.min(h) + 4) * w];
     for base in (0..h).step_by(ROWS) {
         let end = (base + ROWS).min(h);
         let count = ((end + 2).min(h) - base) * w;
         if base != 0 {
             buf.copy_within(ROWS * w..(ROWS + 2) * w, 0);
         }
-        buf[2 * w..2 * w + count].copy_from_slice(&pixels[base * w..base * w + count]);
+        buf[2 * w..2 * w + count]
+            .par_iter_mut()
+            .zip(pixels[base * w..base * w + count].par_iter())
+            .for_each(|(dst, src)| {
+                let [r, g, b] = src.map(f32::from);
+                *dst = [0.2126 * r + 0.7152 * g + 0.0722 * b, r - g, b - g, g];
+            });
         let top = base.min(2);
         let source = &buf[(2 - top) * w..2 * w + count];
         pixels[base * w..end * w]
@@ -176,7 +224,7 @@ impl Filter {
         ]
     }
 
-    fn row(&self, src: &[Pixel], y: usize, row: &mut [Pixel]) {
+    fn row(&self, src: &[Feature], y: usize, row: &mut [Pixel]) {
         let w = row.len();
         let src_rows = src.len() / w;
         let centre = &src[y * w..(y + 1) * w];
@@ -191,8 +239,7 @@ impl Filter {
             let mut norm = [1.; BLOCK];
             let mut limit_blk = [0.; BLOCK];
             for i in 0..len {
-                let [r, g, b] = centre[x + i].map(f32::from);
-                limit_blk[i] = shadow_limit(r, g, b, self.limit);
+                limit_blk[i] = shadow_limit_luma(centre[x + i][0], self.limit);
             }
             for (dx, dy, spatial) in NEIGHBOURS {
                 let v = y.wrapping_add_signed(dy);
@@ -215,11 +262,11 @@ impl Filter {
                 let limits = &limit_blk[span];
                 let distance = spatial * self.scale;
                 for i in 0..n {
-                    let [r, g, b] = original[i].map(f32::from);
-                    let [r1, g1, b1] = neighbours[i].map(f32::from);
+                    let [_, rg, bg, g] = original[i];
+                    let [_, rg1, bg1, g1] = neighbours[i];
                     let dg = g1 - g;
-                    let a = r1 - r - dg;
-                    let c = b1 - b - dg;
+                    let a = rg1 - rg;
+                    let c = bg1 - bg;
                     let range = (a * a + c * c) * limits[i] + dg * dg * self.green;
                     let weight = distance / (1. + range * range);
                     reds[i] += a * weight;
@@ -228,13 +275,14 @@ impl Filter {
                 }
             }
             for (i, pixel) in dst.iter_mut().enumerate() {
-                let [r, g, b] = centre[x + i].map(f32::from);
+                let [_, rg, bg, g] = centre[x + i];
+                let (r, b) = (rg + g, bg + g);
                 let bilat_dr = dr[i] / norm[i];
                 let bilat_db = db[i] / norm[i];
                 let (med_rg, med_bg, contrast) =
-                    local_chroma_median_and_contrast(src, w, src_rows, x + i, y);
+                    local_features_median_and_contrast(src, w, src_rows, x + i, y);
                 let [dr, db] = self.blend_edge_zipper(
-                    [r - g, b - g],
+                    [rg, bg],
                     [bilat_dr, bilat_db],
                     [med_rg, med_bg],
                     contrast,
@@ -437,6 +485,9 @@ mod tests {
             (1, 130),
             (2, 129),
             (129, 1),
+            (127, 47),
+            (127, 48),
+            (127, 49),
             (127, 128),
             (128, 127),
             (129, 129),
