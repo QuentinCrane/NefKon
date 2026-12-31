@@ -388,7 +388,12 @@ internal fun StudioWorkspace(
     var renderedStatus by remember(focus) { mutableStateOf<DevelopStatus?>(null) }
 
     LaunchedEffect(focus, edit.turns, edit.straighten, edit.crop, edit.distortion, edit.perspective) {
-        info = focus?.let { lib.inspect(it, edit) }
+        // First metadata for a new photo remains immediate. While adjusting
+        // geometry, keep the last coherent info and coalesce intermediate work.
+        if (info != null) delay(65)
+        val latest = focus?.let { lib.inspect(it, edit) }
+        ensureActive()
+        info = latest
     }
 
     LaunchedEffect(focus, proof, p == null, retry,developMode) {
