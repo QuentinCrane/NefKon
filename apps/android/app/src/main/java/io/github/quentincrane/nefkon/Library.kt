@@ -146,9 +146,13 @@ class Library(app: Application) : AndroidViewModel(app) {
     private val proofStatus=LruCache<String,DevelopStatus>(64)
     private val infoCache = object : LruCache<String, ShootingInfo>(256) {}
     private var visualCacheHidden = false
+    private var nativeTrim: Job? = null
 
-    fun resumeVisualCache() = synchronized(cache) {
-        visualCacheHidden = false
+    fun resumeVisualCache() {
+        // Returning to the viewer makes a still-queued background trim obsolete.
+        nativeTrim?.cancel()
+        nativeTrim = null
+        synchronized(cache) { visualCacheHidden = false }
     }
 
     private fun putVisual(key: String, bitmap: Bitmap, status: DevelopStatus? = null): Unit =
@@ -173,7 +177,8 @@ class Library(app: Application) : AndroidViewModel(app) {
             proofStatus.evictAll()
         }
         infoCache.trimToSize(32)
-        viewModelScope.launch(Dispatchers.IO) { studio.trimPreparedPreview() }
+        nativeTrim?.cancel()
+        nativeTrim = viewModelScope.launch(Dispatchers.IO) { studio.trimPreparedPreview() }
     }
 
     init {
