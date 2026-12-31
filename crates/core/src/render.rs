@@ -1220,6 +1220,40 @@ impl LinearRgb {
         }
     }
 
+    /// Sample an already developed linear frame using precisely the same grid
+    /// as the sparse RAW developer, with the ordinary preview storage policy.
+    pub(crate) fn sampled_preview_buffer(&self, long_edge: u32) -> Result<Self> {
+        use rayon::prelude::*;
+        let step = self
+            .width
+            .max(self.height)
+            .div_ceil(long_edge.max(1))
+            .max(1);
+        let width = self.width.div_ceil(step);
+        let height = self.height.div_ceil(step);
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or("oversized preview")?;
+        let mut pixels = take_preview_buf(len)?;
+        if width != 0 {
+            pixels
+                .par_chunks_mut(width as usize)
+                .enumerate()
+                .for_each(|(y, row)| {
+                    let src = y * step as usize * self.width as usize;
+                    for (x, dst) in row.iter_mut().enumerate() {
+                        *dst = self.pixels[src + x * step as usize];
+                    }
+                });
+        }
+        Ok(Self {
+            orientation: self.orientation,
+            width,
+            height,
+            pixels: pixels.into_linear_pixels(),
+        })
+    }
+
     /// Compute the usual unscaled display preview directly from linear data.
     /// No new color policy: match the production RGB16 transfer followed by
     /// full-range 8-bit quantization exactly. Return None for non-linear edits,

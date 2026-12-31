@@ -507,9 +507,46 @@ impl Selection<'_> {
         self.provider.requires_verified_render()
     }
 
+    fn camera_match_data(
+        &self,
+        path: &Path,
+        q: Quality,
+    ) -> (
+        Option<Option<crate::calibration::CameraFit>>,
+        Option<Box<dyn Prepared>>,
+    ) {
+        let Some(cache) = self.camera_match else {
+            return (None, None);
+        };
+        if let Quality::Preview(edge) = q
+            && self.raw_denoise == 0
+            && self.ai_denoise == 0
+            && self.source.provider == "rust"
+        {
+            let (fit, preview) = cache.resolve_preview(path, edge);
+            let data = preview.map(|p| {
+                Box::new(RustPrepared {
+                    raw_denoise: 0,
+                    ai_denoise: 0,
+                    ai_model: 0,
+                    ai_detail: 0,
+                    rgb: Arc::new(p.rgb),
+                    info: p.info,
+                    dimensions: p.dimensions,
+                }) as Box<dyn Prepared>
+            });
+            (Some(fit), data)
+        } else {
+            (Some(cache.resolve(path)), None)
+        }
+    }
+
     pub fn prepare(&self, p: &Path, q: Quality) -> Result<Box<dyn Prepared>> {
-        let fit = self.camera_match.map(|cache| cache.resolve(p));
-        let data = self.prepare_plain(p, q)?;
+        let (fit, preview) = self.camera_match_data(p, q);
+        let data = match preview {
+            Some(value) => value,
+            None => self.prepare_plain(p, q)?,
+        };
         Ok(MatchedPrepared::wrap(data, fit))
     }
 
@@ -565,8 +602,11 @@ impl Selection<'_> {
     }
 
     pub fn prepare_for_view(&self, p: &Path, q: Quality) -> Result<Box<dyn Prepared>> {
-        let fit = self.camera_match.map(|cache| cache.resolve(p));
-        let data = self.prepare_for_view_plain(p, q)?;
+        let (fit, preview) = self.camera_match_data(p, q);
+        let data = match preview {
+            Some(value) => value,
+            None => self.prepare_for_view_plain(p, q)?,
+        };
         Ok(MatchedPrepared::wrap(data, fit))
     }
 

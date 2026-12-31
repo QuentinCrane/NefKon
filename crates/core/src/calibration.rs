@@ -872,12 +872,46 @@ fn measure(a: &Rgb16, b: &RgbImage) -> Result<Measurement> {
 }
 
 pub fn estimate(path: &Path) -> Result<Measurement> {
+    estimate_with_preview(path, None).map(|(measurement, _)| measurement)
+}
+
+pub(crate) struct CalibrationPreview {
+    pub rgb: render::LinearRgb,
+    pub info: String,
+    pub dimensions: [u32; 2],
+}
+
+/// On a cold camera-fit request the full linear frame already exists.
+/// Preserve only the requested sparse samples before releasing that full frame.
+pub(crate) fn estimate_with_preview(
+    path: &Path,
+    edge: Option<u32>,
+) -> Result<(Measurement, Option<CalibrationPreview>)> {
     if !decode::is_raw(path) {
         return Err("需要 NEF 或 NRW".into());
     }
-    let raw = decode::sensor(path)?;
-    let (linear, _) = render::develop_owned(raw, None)?;
+    let (raw, raw_bits) = decode::sensor_with_bits(path)?;
+    let info = edge.map(|_| {
+        let bits = raw_bits.map(|v| format!("{v} bit")).unwrap_or_default();
+        format!(
+            "{}   {} × {}   {bits}",
+            raw.clean_model, raw.width, raw.height
+        )
+    });
+    let (linear, dimensions) = render::develop_owned(raw, None)?;
     let a = linear.render(0.)?;
+    // If this optional additional allocation fails, the calibration itself can
+    // still succeed. The caller will use the prior sparse preparation fallback.
+    let preview = edge.zip(info).and_then(|(n, info)| {
+        linear
+            .sampled_preview_buffer(n)
+            .ok()
+            .map(|rgb| CalibrationPreview {
+                rgb,
+                info,
+                dimensions,
+            })
+    });
     drop(linear);
     let b = decode::preview(path)?.into_rgb8();
     let mut measurement = measure(&a, &b)?;
@@ -891,7 +925,7 @@ pub fn estimate(path: &Path) -> Result<Measurement> {
     {
         measurement.fit.vivid_from_portrait = Some(true);
     }
-    Ok(measurement)
+    Ok((measurement, preview))
 }
 
 #[cfg(test)]

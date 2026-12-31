@@ -10,36 +10,60 @@ pub(super) struct CameraMatchCache(Mutex<VecDeque<Entry>>);
 
 impl CameraMatchCache {
     pub(super) fn resolve(&self, path: &Path) -> Option<CameraFit> {
-        let hash = decode::file_digest(path).ok()?;
+        self.resolve_inner(path, None).0
+    }
+    pub(super) fn resolve_preview(
+        &self,
+        path: &Path,
+        edge: u32,
+    ) -> (
+        Option<CameraFit>,
+        Option<crate::calibration::CalibrationPreview>,
+    ) {
+        self.resolve_inner(path, Some(edge))
+    }
+    fn resolve_inner(
+        &self,
+        path: &Path,
+        edge: Option<u32>,
+    ) -> (
+        Option<CameraFit>,
+        Option<crate::calibration::CalibrationPreview>,
+    ) {
+        let Ok(hash) = decode::file_digest(path) else {
+            return (None, None);
+        };
         if let Ok(mut cache) = self.0.lock()
             && let Some(i) = cache.iter().position(|(key, _)| *key == hash)
+            && let Some(entry) = cache.remove(i)
         {
-            let entry = cache.remove(i)?;
             let fit = entry.1;
             cache.push_front(entry);
-            return fit;
+            return (fit, None);
         }
-        // Do not hold a shared cache lock during RAW decode. An obsolete view may
-        // finish measurement, but cannot publish a result from changing file bytes.
-        let fit = std::panic::catch_unwind(|| crate::calibration::estimate(path))
-            .ok()
-            .and_then(Result::ok)
-            .and_then(|m| {
+        // Do not hold a shared cache lock during RAW decode. Both the
+        // measurement and its optional sampled frame share the same exact
+        // pre/post file digest verification.
+        let result =
+            std::panic::catch_unwind(|| crate::calibration::estimate_with_preview(path, edge))
+                .ok()
+                .and_then(Result::ok);
+        let (fit, preview) = match result {
+            Some((m, preview)) => {
                 let f = m.fit;
-                // A validated per-shot radial estimate matches the camera's image
-                // composition. The view receives the exact effective geometry;
-                // inferred transforms never enter the user's stored edit record.
-                (f.tone && f.valid()).then_some(f)
-            });
+                ((f.tone && f.valid()).then_some(f), preview)
+            }
+            None => (None, None),
+        };
         if decode::file_digest(path).ok().as_ref() != Some(&hash) {
-            return None;
+            return (None, None);
         }
         if let Ok(mut cache) = self.0.lock() {
             cache.retain(|(key, _)| key != &hash);
             cache.push_front((hash, fit));
             cache.truncate(32);
         }
-        fit
+        (fit, preview)
     }
 }
 
@@ -137,6 +161,89 @@ mod tests {
         assert!(cache.resolve(f.path()).is_none());
         assert_eq!(cache.0.lock().unwrap().len(), 2);
     }
+    #[test]
+    #[ignore = "local Z30 RAW samples and cold camera match benchmark"]
+    fn cold_camera_match_reuses_exact_preview_and_fits() {
+        use std::time::Instant;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples");
+        let mut files = std::fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("nef") || e.eq_ignore_ascii_case("nrw"))
+            })
+            .collect::<Vec<_>>();
+        files.sort();
+        assert!(!files.is_empty());
+        let edit = Edits::default();
+        let mut old_ms = Vec::new();
+        let mut new_ms = Vec::new();
+        for (i, path) in files.iter().enumerate() {
+            for edge in [1280, 2048] {
+                let q = Quality::Preview(edge);
+                let mut values = [None, None];
+                let mut micros = [0, 0];
+                for j in 0..2 {
+                    let pass = (i + j) % 2;
+                    let registry = Registry::default();
+                    let chosen = registry.select(Mode::CameraMatched, path, &edit).unwrap();
+                    let start = Instant::now();
+                    let ready = if pass == 0 {
+                        let fit = registry.camera_match.resolve(path);
+                        MatchedPrepared::wrap(
+                            chosen.prepare_for_view_plain(path, q).unwrap(),
+                            Some(fit),
+                        )
+                    } else {
+                        chosen.prepare_for_view(path, q).unwrap()
+                    };
+                    micros[pass] = start.elapsed().as_micros();
+                    values[pass] = Some(ready);
+                }
+                let [Some(old), Some(new)] = values else {
+                    unreachable!()
+                };
+                assert_eq!(old.description(), new.description(), "{path:?}");
+                assert_eq!(old.source_dimensions(), new.source_dimensions(), "{path:?}");
+                for e in [
+                    edit,
+                    Edits {
+                        ev: 0.7,
+                        warmth: 0.15,
+                        shadows: 0.2,
+                        ..edit
+                    },
+                ] {
+                    assert_eq!(old.resolved_edits(&e), new.resolved_edits(&e), "{path:?}");
+                    assert_eq!(
+                        old.render(&e).unwrap(),
+                        new.render(&e).unwrap(),
+                        "{path:?} edge={edge}"
+                    );
+                }
+                eprintln!(
+                    "sample={} edge={edge} old={}us new={}us exact",
+                    path.file_name().unwrap().to_string_lossy(),
+                    micros[0],
+                    micros[1]
+                );
+                old_ms.push(micros[0]);
+                new_ms.push(micros[1]);
+            }
+        }
+        old_ms.sort_unstable();
+        new_ms.sort_unstable();
+        let median = |v: &[u128]| (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2;
+        eprintln!(
+            "cold camera match count={} old_median={}us new_median={}us exact",
+            old_ms.len(),
+            median(&old_ms),
+            median(&new_ms)
+        );
+    }
+
     #[test]
     #[ignore = "requires local untracked Z30 DSC_4405.NEF"]
     fn matched_default_matches_explicit_independent_color_baseline() {
