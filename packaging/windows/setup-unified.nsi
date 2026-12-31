@@ -113,9 +113,9 @@ Function ValidateInstallDirectory
   FindClose $0
 FunctionEnd
 
-!macro AssertEditorClosed
-  ${If} ${FileExists} "$INSTDIR\nefkon.exe"
-    System::Call 'kernel32::CreateFileW(w "$INSTDIR\nefkon.exe", i 0x40000000, i 0, p 0, i 3, i 0, p 0) p .r1'
+!macro AssertEditorClosed NAME
+  ${If} ${FileExists} "$INSTDIR\${NAME}"
+    System::Call 'kernel32::CreateFileW(w "$INSTDIR\${NAME}", i 0x40000000, i 0, p 0, i 3, i 0, p 0) p .r1'
     ${If} $1 == -1
       SetErrorLevel 17
       MessageBox MB_ICONSTOP "请先关闭正在运行的 NefKon 编辑器。" /SD IDOK
@@ -126,7 +126,8 @@ FunctionEnd
 !macroend
 Section "NefKon"
   Call ValidateInstallDirectory
-  !insertmacro AssertEditorClosed
+  !insertmacro AssertEditorClosed "nefkon.exe"
+  !insertmacro AssertEditorClosed "nefkon-lab.exe"
   SetOutPath "$INSTDIR"
   SetOverwrite on
   File "${PAYLOAD}\nefkon.exe"
@@ -186,7 +187,8 @@ Section "Uninstall"
     SetErrorLevel 16
     Abort
   ${EndIf}
-  !insertmacro AssertEditorClosed
+  !insertmacro AssertEditorClosed "nefkon.exe"
+  !insertmacro AssertEditorClosed "nefkon-lab.exe"
   Delete "$INSTDIR\nefkon.exe"
   Delete "$INSTDIR\nefkon-lab.exe"
   Delete "$INSTDIR\LOCAL_PROVIDER.md"

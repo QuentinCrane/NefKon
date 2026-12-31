@@ -599,7 +599,7 @@ mod tests {
         let old = d.path().join("NefKon-Private").join(CONFIG_NAME);
         let pref = d.path().join("NefKon").join("preferences.toml");
         fs::create_dir_all(old.parent().unwrap()).unwrap();
-        fs::write(&old, "schema=1\\nenabled=false\\n").unwrap();
+        fs::write(&old, "schema=1\nenabled=false\n").unwrap();
         assert_eq!(load_unified(Some(&pref), None, false), State::Absent);
         assert_eq!(load_unified(Some(&pref), None, true), State::Disabled);
         assert!(config_path(&pref).exists());
