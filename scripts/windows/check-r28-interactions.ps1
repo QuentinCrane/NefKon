@@ -104,7 +104,7 @@ try{
  Write-Result 'PASS visible comparison choices, updated baseline and current after histogram label'
  Click '锁定参考图';[void](Wait-Enabled '退出锁定参考');Proof '125-locked';Click '退出锁定参考';Click '单图工作区'
  if(Find-Control '展开胶片'){Click '展开胶片';[void](Wait-Enabled '紧凑胶片');Click '紧凑胶片';[void](Wait-Enabled '展开胶片');Write-Result 'PASS reversible compact strip'}
- Click '接入 SDK…';[void](Wait-Enabled '可选 SDK 与适配器');[void](Wait-Enabled '验证并接入');Proof '125-provider';Write-Result 'PASS public direct existing SDK settings entry'
+ Click '接入 SDK…';[void](Wait-Enabled '可选 SDK 与适配器');Wait-ForControl '验证并接入';if((Find-Control '验证并接入').Current.IsEnabled){throw 'SDK import must remain disabled until authorization'};Proof '125-provider';Write-Result 'PASS public direct existing SDK settings entry'
  if((Get-FileHash $raw).Hash-ne$sha-or (Get-FileHash $other).Hash-ne$sha2){throw 'copies changed'}
  Close-Trial
  }
