@@ -140,20 +140,20 @@ if digest_file(code)!='ac5faab5f82c49dda9bd71a390e007a32e78fa8b92a0941a109816991
 spec=importlib.util.spec_from_file_location('nonlocal_noise',code);mod=importlib.util.module_from_spec(spec);sys.modules[spec.name]=mod;spec.loader.exec_module(mod)
 s=open_ai_session(model,provider,True)
 w,h=map(int,np.fromfile(src,'<u4',2));raw=np.fromfile(src,'<f4',offset=8).reshape(h,w)
-pos=((0,0),(0,1),(1,1),(1,0));image=np.stack([raw[y::2,x::2] for y,x in pos]);profile=mod.estimate_noise(image)
-variance=profile.variance(image);conditioned=np.concatenate([np.clip(image,0,1),np.sqrt(np.maximum(variance,1e-12))]);height,width=image.shape[1:];halo=40;core=240
+pos=((0,0),(0,1),(1,1),(1,0));image=np.stack([raw[y::2,x::2] for y,x in pos]);del raw;profile=mod.estimate_noise(image)
+variance=profile.variance(image);conditioned=np.concatenate([np.clip(image,0,1),np.sqrt(np.maximum(variance,1e-12))]);height,width=image.shape[1:];del variance,image,profile;halo=40;core=240
 ny,nx=(height+core-1)//core,(width+core-1)//core
 count=0
 print(f"NEFKON_AI_PROGRESS {count} {ny*nx}",flush=True)
-pad=np.pad(conditioned,((0,0),(halo,ny*core-height+halo),(halo,nx*core-width+halo)),mode='reflect');output=np.empty_like(image)
-for y in range(0,height,core):
- for x in range(0,width,core):
-  tile=np.ascontiguousarray(pad[None,:,y:y+320,x:x+320]);q=s.run(['denoised_raw'],{'raw_with_noise':tile})[0][0]
-  if q.shape!=(4,320,320) or not np.isfinite(q).all(): raise ValueError('invalid Nonlocal prediction')
-  cy,cx=min(core,height-y),min(core,width-x);output[:,y:y+cy,x:x+cx]=q[:,halo:halo+cy,halo:halo+cx]
-  count+=1;print(f"NEFKON_AI_PROGRESS {count} {ny*nx}",flush=True)
+row_axis=reflected_axis(height,core,halo);column_axis=reflected_axis(width,core,halo)
 mosaic=np.empty((h,w),np.float32)
-for plane,(y,x) in zip(output,pos):mosaic[y::2,x::2]=plane
+for y in range(0,height,core):
+ rows=row_axis[y:y+320]
+ for x in range(0,width,core):
+  tile=reflected_tile(conditioned,rows,column_axis[x:x+320]);q=s.run(['denoised_raw'],{'raw_with_noise':tile})[0][0]
+  if q.shape!=(4,320,320) or not np.isfinite(q).all(): raise ValueError('invalid Nonlocal prediction')
+  cy,cx=min(core,height-y),min(core,width-x);write_mosaic_tile(mosaic,q,pos,y,x,cy,cx,halo)
+  count+=1;print(f"NEFKON_AI_PROGRESS {count} {ny*nx}",flush=True)
 finish_ai_session(s,provider)
 with open(dst,'xb') as f: np.ascontiguousarray(mosaic,dtype='<f4').tofile(f)
 "#,

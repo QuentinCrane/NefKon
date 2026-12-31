@@ -41,6 +41,37 @@ class Helpers(unittest.TestCase):
             self.assertEqual(expected,ai_ort_backend.digest_file(path))
             self.assertEqual(expected,z30_denoise.digest(path))
 
+    def test_reflected_tile_and_mosaic_exact(self):
+        # Compare byte-for-byte to the previous full padding + packed output.
+        halo, core = 40, 240
+        positions = ((0,0),(0,1),(1,1),(1,0))
+        for h,w in ((1,1),(2,3),(7,9),(239,241),(481,337)):
+            with self.subTest(h=h,w=w):
+                image=np.arange(8*h*w,dtype=np.float32).reshape(8,h,w)
+                ny,nx=(h+core-1)//core,(w+core-1)//core
+                padded=np.pad(image,((0,0),(halo,ny*core-h+halo),
+                                    (halo,nx*core-w+halo)),mode="reflect")
+                packed=np.empty((4,h,w),np.float32)
+                mosaic=np.empty((h*2,w*2),np.float32)
+                row_axis=ai_ort_backend.reflected_axis(h,core,halo)
+                column_axis=ai_ort_backend.reflected_axis(w,core,halo)
+                for y in range(0,h,core):
+                    rows=row_axis[y:y+320]
+                    for x in range(0,w,core):
+                        columns=column_axis[x:x+320]
+                        tile=ai_ort_backend.reflected_tile(image,rows,columns)
+                        expected=padded[None,:,y:y+320,x:x+320]
+                        self.assertTrue(tile.flags.c_contiguous)
+                        self.assertEqual(tile.tobytes(),expected.tobytes())
+                        prediction=tile[0,:4]
+                        cy,cx=min(core,h-y),min(core,w-x)
+                        packed[:,y:y+cy,x:x+cx]=prediction[:,halo:halo+cy,halo:halo+cx]
+                        ai_ort_backend.write_mosaic_tile(mosaic,prediction,positions,y,x,cy,cx,halo)
+                expected_mosaic=np.empty_like(mosaic)
+                for plane,(dy,dx) in zip(packed,positions):
+                    expected_mosaic[dy::2,dx::2]=plane
+                self.assertEqual(mosaic.tobytes(),expected_mosaic.tobytes())
+
     def test_progress_tracks_actual_completed_tiles(self):
         with tempfile.TemporaryDirectory() as temp:
             path=Path(temp)/"synthetic.bayer"

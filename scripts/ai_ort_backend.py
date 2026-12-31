@@ -10,6 +10,23 @@ def digest_file(path):
             sha.update(chunk)
     return sha.hexdigest()
 
+def reflected_axis(size, core, halo):
+    """Pad indices rather than the full sensor, exactly as NumPy would."""
+    import numpy as np
+    if size < 1:
+        raise ValueError("empty sensor dimension")
+    rounded = ((size + core - 1) // core) * core
+    return np.pad(np.arange(size, dtype=np.intp),
+                  (halo, rounded-size+halo), mode="reflect")
+
+def reflected_tile(image, rows, columns):
+    import numpy as np
+    return np.ascontiguousarray(image[:, rows[:, None], columns][None, ...])
+
+def write_mosaic_tile(mosaic, prediction, positions, y, x, cy, cx, halo):
+    for plane, (dy, dx) in zip(prediction, positions):
+        mosaic[2*y+dy:2*(y+cy)+dy:2, 2*x+dx:2*(x+cx)+dx:2] = plane[halo:halo+cy, halo:halo+cx]
+
 def open_ai_session(model, provider, nonlocal_graph=False):
     available=ort.get_available_providers()
     if provider not in available:
