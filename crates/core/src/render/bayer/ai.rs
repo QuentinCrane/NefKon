@@ -345,9 +345,11 @@ with open(dst,'xb') as f: np.ascontiguousarray(rgb,dtype='<f4').tofile(f)
     // the Nonlocal RGB output before blending. The aligned case is only
     // possible for a sampled frame; keep a safe fallback if that ever changes.
     let storage = std::mem::replace(&mut ai.pixels, super::super::LinearPixels::Vec(Vec::new()));
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let super::super::LinearPixels::Vec(mut pixels) = storage;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let mut pixels = match storage {
         super::super::LinearPixels::Vec(v) => v,
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         super::super::LinearPixels::Aligned(a) => a.iter().copied().collect(),
     };
     // Retain more original luminance at intermediate strengths, while smoothly interpolating chroma.
@@ -391,7 +393,7 @@ fn sample_worker_rgb(
         .zip(bytes.par_chunks(group_size))
         .all(|(dst, group)| {
             for (row, samples) in group.chunks_exact(stride).enumerate() {
-                for (col, p) in samples.chunks_exact(12).enumerate() {
+                for (col, p) in samples.as_chunks::<12>().0.iter().enumerate() {
                     let value = map(p);
                     if !value.iter().all(|v| v.is_finite()) {
                         return false;
@@ -424,7 +426,7 @@ fn sampled_worker_rows_match_full_calibration_and_reject_unsampled_nonfinite() {
         let want = bytes
             .chunks_exact(w * 12)
             .step_by(step)
-            .flat_map(|row| row.chunks_exact(12).step_by(step).map(map))
+            .flat_map(|row| row.as_chunks::<12>().0.iter().step_by(step).map(|p| map(p)))
             .collect::<Vec<_>>();
         assert_eq!(sample_worker_rgb(&bytes, w, h, edge, map).unwrap(), want);
     }
