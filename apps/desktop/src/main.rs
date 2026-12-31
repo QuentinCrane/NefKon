@@ -6135,7 +6135,13 @@ impl Workspace {
             search_small,
             motion::Token::Disclosure,
         );
-        let compact_h = if short { normal_h.min(58.) } else { normal_h };
+        let compact_h = if desk && ui_scale::compact_editor(ui.ctx()) {
+            normal_h.min(44.)
+        } else if short {
+            normal_h.min(58.)
+        } else {
+            normal_h
+        };
         let h = egui::lerp(compact_h..=38., blend);
         let ready = self.canvas.is_some() && self.preview_state == PreviewState::Ready;
         let after = self
@@ -7117,7 +7123,7 @@ impl Workspace {
                 {
                     ui.weak("独立传感器处理");
                 }
-                if let Some(message) = native_view.message() {
+                if native_present && let Some(message) = native_view.message() {
                     ui.weak(message);
                     if native_available
                         && message == "当前参数能力不可用"
