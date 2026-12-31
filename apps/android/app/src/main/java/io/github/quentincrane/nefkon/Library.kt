@@ -395,8 +395,8 @@ class Library(app: Application) : AndroidViewModel(app) {
                                 indexed = photos.size
                                 if (indexed == 12) {
                                     val keys = photos.map { it.key }.toSet()
-                                    val shelf = db.shelf(tree, studio)
-                                    publish(Shelf(photos.toList(), shelf.marks.filterKeys { it in keys }), "扫描中", true)
+                                    val shelf = db.shelf(tree, studio, keys)
+                                    publish(Shelf(photos.toList(), shelf.marks), "扫描中", true)
                                 } else state.update { it.copy(message = "已扫描 $indexed 张") }
                             }
                         }

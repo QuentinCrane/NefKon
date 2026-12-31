@@ -171,14 +171,14 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 2) {
 
     private fun Cursor.photo() = Photo(Uri.parse(getString(0)), getString(1), getString(2), getString(3))
 
-    fun shelf(tree: String?, studio: Studio): Shelf {
+    fun shelf(tree: String?, studio: Studio, keys: Collection<String>? = null): Shelf {
         val items = mutableListOf<Photo>()
         val marks = mutableMapOf<String, Mark>()
-        val where = if (tree == null) "hash <> ''" else "tree=? AND visible=1"
+        val selection = shelfSelection(tree, keys)
         readableDatabase.rawQuery(
             """SELECT uri,name,revision,folder,stars,label,protected,recipe,hash,xmp FROM photos
-               WHERE $where ORDER BY folder,name COLLATE NOCASE""",
-            tree?.let { arrayOf(it) }
+               WHERE ${selection.where} ORDER BY folder,name COLLATE NOCASE""",
+            selection.args.toTypedArray()
         ).use { c ->
             while (c.moveToNext()) {
                 val p = c.photo()
