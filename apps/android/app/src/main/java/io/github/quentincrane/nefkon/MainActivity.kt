@@ -163,18 +163,12 @@ fun Workspace(a: Album, lib: Library, tablet: Boolean, choose: () -> Unit) {
     var folder by rememberSaveable { mutableStateOf("") }
     var sort by rememberSaveable { mutableIntStateOf(0) }
 
-    val galleryItems = remember(a.photos, a.marks, compoundFilter, query, folder, sort, pairRawJpeg) {
-        val paired = pairPhotos(a.photos, pairRawJpeg && compoundFilter.format != 2)
-        val filtered = paired.filter { item ->
-            val p = item.photo
-            val mark = a.mark(p)
-            p.folder.startsWith(folder) &&
-                (p.folder + p.name).contains(query, true) &&
-                compoundFilter.matches(p, mark)
-        }
-        val orderedPhotos = filtered.map { it.photo }.orderedBy(sort, a)
-        val pairLookup = filtered.associateBy { it.photo.key }
-        orderedPhotos.map { pairLookup.getValue(it.key) }
+    val effectivePair = pairRawJpeg && compoundFilter.format != 2
+    val galleryIndex = remember(a.photos, effectivePair) {
+        GalleryIndex(a.photos.map { it.galleryFile() }, effectivePair, ::GalleryItem)
+    }
+    val galleryItems = remember(galleryIndex, a.marks, compoundFilter, query, folder, sort) {
+        galleryIndex.visible(query, folder, sort, a::mark, compoundFilter::matches)
     }
     val items = remember(galleryItems) { galleryItems.map { it.photo } }
 

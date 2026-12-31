@@ -236,25 +236,10 @@ data class ShootingInfo(
 // Mirror of apps/desktop/src/catalog.rs::visible RAW+JPEG unambiguous pairing.
 data class GalleryItem(val photo: Photo, val pairedJpeg: Photo? = null)
 
-fun pairPhotos(photos: List<Photo>, mergePairs: Boolean): List<GalleryItem> {
-    if (!mergePairs) return photos.map { GalleryItem(it) }
-    val buckets = HashMap<Pair<String, String>, Pair<MutableList<Photo>, MutableList<Photo>>>()
-    for (p in photos) {
-        val stem = p.name.substringBeforeLast('.').lowercase(Locale.ROOT)
-        val bucket = buckets.getOrPut(p.folder to stem) { mutableListOf<Photo>() to mutableListOf() }
-        if (p.raw) bucket.first += p
-        else if (p.jpeg) bucket.second += p
+fun pairPhotos(photos: List<Photo>, mergePairs: Boolean): List<GalleryItem> =
+    pairInventory(photos.map { it.galleryFile() }, mergePairs).map { pair ->
+        GalleryItem(pair.file.photo, pair.jpeg?.photo)
     }
-    val paired = HashMap<String, Photo>()
-    val hidden = HashSet<String>()
-    for ((raws, jpgs) in buckets.values) {
-        if (raws.size == 1 && jpgs.size == 1) {
-            paired[raws[0].key] = jpgs[0]
-            hidden += jpgs[0].key
-        }
-    }
-    return photos.filter { it.key !in hidden }.map { GalleryItem(it, paired[it.key]) }
-}
 
 // Mirror of apps/desktop/src/cull.rs burst grouping and relative/absolute group tweak.
 data class BurstShot(val photo: Photo, val camera: String, val ticksMs: Long?)

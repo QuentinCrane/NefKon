@@ -37,22 +37,6 @@ internal val sortNames = listOf(
     "已调整优先"
 )
 
-internal fun List<Photo>.orderedBy(order: Int, a: Album): List<Photo> = when (order) {
-    0 -> sortedBy { it.name.lowercase() }
-    1 -> sortedByDescending { it.name.lowercase() }
-    2 -> sortedWith(compareByDescending<Photo> { it.modifiedMs }.thenBy { it.name.lowercase() })
-    3 -> sortedWith(compareBy<Photo> { it.modifiedMs }.thenBy { it.name.lowercase() })
-    4 -> sortedWith(compareByDescending<Photo> { a.mark(it).stars }.thenBy { it.name.lowercase() })
-    5 -> sortedWith(compareBy<Photo> { a.mark(it).stars }.thenBy { it.name.lowercase() })
-    6 -> sortedWith(compareBy<Photo> { a.mark(it).label }.thenBy { it.name.lowercase() })
-    7 -> sortedWith(compareByDescending<Photo> { a.mark(it).label }.thenBy { it.name.lowercase() })
-    8 -> sortedWith(compareBy<Photo> { it.bytes }.thenBy { it.name.lowercase() })
-    9 -> sortedWith(compareByDescending<Photo> { it.bytes }.thenBy { it.name.lowercase() })
-    10 -> sortedWith(compareBy<Photo> { it.ext }.thenBy { it.name.lowercase() })
-    11 -> sortedWith(compareByDescending<Photo> { a.mark(it).edited }.thenBy { it.name.lowercase() })
-    else -> this
-}
-
 @Composable
 private fun Navigator(
     a: Album,
