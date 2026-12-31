@@ -565,7 +565,7 @@ fn extra_tone_prepared(rgb: [u16; 3], e: &Edits, constants: ToneConstants) -> [u
     }
     out.map(|x| (x.clamp(0., 1.) * 65535.).round() as u16)
 }
-fn lch_adjust(rgb: [u16; 3], a: [f32; 3]) -> [u16; 3] {
+fn lch_adjust(rgb: [u16; 3], a: [f32; 3], encode: impl Fn(f32) -> u16) -> [u16; 3] {
     if a == [0.; 3] {
         return rgb;
     }
@@ -606,7 +606,7 @@ fn lch_adjust(rgb: [u16; 3], a: [f32; 3]) -> [u16; 3] {
         -0.969266 * x + 1.8760108 * y + 0.041556 * z,
         0.0556434 * x - 0.2040259 * y + 1.0572252 * z,
     ]
-    .map(srgb)
+    .map(encode)
 }
 fn curve_value(x: f32, points: [f32; 3]) -> f32 {
     let anchors = [0., 0.25 + points[0], 0.5 + points[1], 0.75 + points[2], 1.];
@@ -1776,7 +1776,7 @@ fn render_into(
                     *v = (y * 65535.).round() as u16;
                 }
             }
-            out = lch_adjust(extra_tone_prepared(out, e, tone_constants), e.lch);
+            out = lch_adjust(extra_tone_prepared(out, e, tone_constants), e.lch, encode);
             if let Some(t) = &tables {
                 for i in 0..3 {
                     out[i] = t[i][out[i] as usize];
@@ -1905,10 +1905,31 @@ mod tests {
         }
     }
     #[test]
+    fn lch_transfer_reuse_preserves_scalar_codes() {
+        let table = transfer::table();
+        let encode = |x| transfer::encode(table, x);
+        let codes = [0, 1, 317, 8021, 32768, 58931, 65534, 65535];
+        for a in [
+            [0.15, 0.25, -0.08],
+            [-1., -1., 1.],
+            [1., 1., -1.],
+            [0., 0., 0.5],
+        ] {
+            for r in codes {
+                for g in codes {
+                    for b in codes {
+                        let rgb = [r, g, b];
+                        assert_eq!(lch_adjust(rgb, a, encode), lch_adjust(rgb, a, srgb));
+                    }
+                }
+            }
+        }
+    }
+    #[test]
     fn independent_lch_clone_and_skin() {
         let rgb = [41000, 24000, 16000];
-        assert_eq!(lch_adjust(rgb, [0.; 3]), rgb);
-        assert_ne!(lch_adjust(rgb, [0.1, 0.2, 0.3]), rgb);
+        assert_eq!(lch_adjust(rgb, [0.; 3], srgb), rgb);
+        assert_ne!(lch_adjust(rgb, [0.1, 0.2, 0.3], srgb), rgb);
         let mut img = Rgb16::from_fn(21, 21, |x, _| image::Rgb([x as u16 * 2000; 3]));
         let mut e = Edits::default();
         e.patches[0] = crate::catalog::ClonePatch {
