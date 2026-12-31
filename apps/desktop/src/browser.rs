@@ -921,7 +921,7 @@ fn ejected_media_clears_stale_thumbnails_reports_offline_and_recovers_on_same_na
     .unwrap();
     ws.reload_gallery(&ctx);
     wait_open(&mut ws);
-    assert_eq!(&*ws.files, &[a1.clone()]);
+    assert_eq!(&*ws.files, std::slice::from_ref(&a1));
     assert_eq!(ws.selected.as_ref(), Some(&a1));
 
     // Simulate ejecting card B and trying to view a photo BEFORE clicking Refresh.
