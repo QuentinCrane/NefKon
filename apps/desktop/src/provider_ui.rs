@@ -69,17 +69,29 @@ impl ProviderUi {
                 ui.colored_label(ui.visuals().warn_fg_color, format!("接入无效：{e}"));
             }
         }
-        ui.weak(
-            "选择已授权的兼容适配器 ZIP 或 EXE；官方 SDK 安装包需先自行安装，再接入配套适配器。",
-        );
-        ui.weak("接入后重启生效，原厂协议由你自行确认。");
+        ui.weak("接入一次，更新自动保留；重启后生效。");
+        ui.collapsing("接入教程", |ui| {
+            ui.label("1. 从官网获取并安装本地 Nikon SDK。");
+            ui.label("2. 准备兼容适配器 EXE，或将它与所需运行库打包成 ZIP。");
+            ui.label("3. 浏览适配器，确认授权并验证接入。");
+            ui.label("4. 重启 NefKon，开始原厂显影。");
+            if let Some(guide) = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("LOCAL_PROVIDER.md")))
+                .filter(|p| p.is_file())
+                && ui.button("打开完整接入指南").clicked()
+                && let Err(e) = crate::platform::open_local(&guide)
+            {
+                self.feedback = format!("打开指南失败：{e}");
+            }
+        });
         let busy = self.pending.is_some();
         let mut disconnect = false;
         ui.add_enabled_ui(!busy && preference.is_some(), |ui| {
             ui.horizontal(|ui| {
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut self.path)
-                        .hint_text("本地适配器 EXE 的完整路径")
+                        .hint_text("兼容适配器 ZIP / EXE 路径")
                         .desired_width((ui.available_width() - 80.).max(130.)),
                 );
                 // The upstream text widget exposes a value but does not handle

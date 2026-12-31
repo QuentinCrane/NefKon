@@ -2,6 +2,9 @@
 
 # NefKon
 
+Windows optional RAW SDK: [setup guide](docs/CONNECT_LOCAL_PROVIDER.md). Install NefKon, connect a compatible local adapter once, and keep the selection across updates.
+
+
 [简体中文](README.md) · English | [User guide](docs/GUIDE.md) · [Camera support](docs/CAMERAS.md) · [Docs](docs/README.md) · [Issues](https://github.com/QuentinCrane/NefKon/issues)
 
 A local viewer, culling tool and non-destructive RAW editor for Nikon NEF / NRW files. Windows, macOS and Android share the same Rust processing core.

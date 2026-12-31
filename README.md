@@ -2,6 +2,9 @@
 
 # NefKon
 
+Windows 可选原厂 SDK：[四步接入教程](docs/CONNECT_LOCAL_PROVIDER.md)。统一安装包安装后即可使用，选择本地兼容适配器一次，后续升级会保留。
+
+
 简体中文 · [English](README.en.md) ｜ [上手指南](docs/GUIDE.md) · [机型与格式](docs/CAMERAS.md) · [文档目录](docs/README.md) · [提 Issue](https://github.com/QuentinCrane/NefKon/issues)
 
 一个面向尼康 NEF / NRW 的本地看图、选片和无损修图工具，Windows、macOS 和 Android 共用一套 Rust 显影核心。

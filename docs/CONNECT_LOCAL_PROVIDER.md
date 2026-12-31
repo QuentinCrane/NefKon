@@ -1,21 +1,52 @@
-# 可选本地 RAW SDK 接入（Windows x64）
+# 在 NefKon 中接入 Nikon SDK
 
-NefKon 默认使用内置独立 Rust 显影，无需任何原厂 SDK。公开发布候选包不包含 Nikon SDK、任何原厂 DLL、私有适配器实现、不包含照片或模型。
+Windows 的安装版和便携版使用同一个 NefKon；安装后可以直接用 Rust 引擎修图。如果喜欢尼康原厂显影，可以按下面四步接入一次。
 
-如果你依法取得 Nikon 的 NEF/NRW Image SDK，且有经授权的、与本项目兼容的本地 RGB16 适配器，可在 NefKon 的「设置 → 处理与元数据 → 可选原厂 SDK 接入」选择其 EXE，点击验证并接入，重新启动后进入本地显影。设置中可断开并继续使用独立引擎。适配器必须与其合法获得的运行时放在同一用户选定目录。当前已验证的私有适配器配套实际 PE 文件版本为 1.47.0.3000；其他版本必须通过相应适配器握手与测试，不能用同名 DLL 直接替换。
+## 1. 准备本地 SDK
 
-官方获取：https://sdk.nikonimaging.com/ （NEF/NRW Image SDK）。
-请自行阅读并决定是否接受 Nikon 的条款。NefKon 不会替你接受条款、登录、下载或重新分发 SDK。官方 SDK 自身不包含 NefKon 的 RGB16 进程协议，因此 **仅下载 SDK 不能自动完成接入**。需另有适配器；其源码或二进制的使用和分享必须获得相应权利。
+在 [Nikon Image SDK 官网](https://sdk.nikonimaging.com/) 获取 NEF/NRW Image SDK，按照官方说明完成你有授权的下载和安装/解压。
 
-## 从自己的授权适配器源码本地构建
+再准备能够与 NefKon 连接的 RGB16 适配器：它将 NefKon 的显影请求转交给本地 SDK。已有兼容适配器时，下面两种形式任选其一。
 
-公开包提供 Build-Local-Provider.ps1。这个脚本不含 SDK 专有代码，也不会复制 SDK DLL、联网或获取协议许可。它仅调用你指定的本地 Cargo 工作区（需具有兼容适配器 bin target），使用离线锁定构建，将你自己的编译产物放入你指定的、已存在的 SDK 运行时目录，再由公开 NefKon CLI 验证和注册。构建会运行你选择的源码及其本地构建脚本，因此请只使用可信且有权使用的源码。默认不覆盖已有不同适配器文件或配置。
+| 文件 | 准备方式 |
+| --- | --- |
+| EXE | 兼容的 64 位 nefkon-local-render.exe / nefkon-local-render-*.exe / NefKon-local-provider-*.exe，放在它所需的 SDK 运行库旁 |
+| ZIP | 将一个上述适配器 EXE 和它声明的运行库直接放在压缩包根目录（不套文件夹），最多 17 个文件、512 MiB |
 
-PowerShell 示例（替换为你自己的本地路径）：
+如果手头只有官方 SDK 安装包，先安装 SDK，再准备适配器。官方包本身和 NefKon 适配器是两种东西。
 
-    .\Build-Local-Provider.ps1 -Workspace "C:\path\to\your-authorized-adapter" -RuntimeDirectory "C:\path\to\your-sdk-runtime" -Bin nefkon-local-render
+## 2. 在 NefKon 中选择
 
-按照提示重启 NefKon。如要更换现有接入配置，明确加 -ReplaceConfig。无需改动 SDK 内容。
+1. 打开任意 RAW，在右侧点击 **接入 SDK…**，也可以从 **编辑 → 选项 → 处理与元数据** 进入。
+2. 找到 **可选原厂 SDK 接入**，点击 **浏览适配器**，选择准备好的 ZIP 或 EXE。
+3. 勾选本地组件使用授权，点击 **验证并接入**。
+4. 看到成功反馈和 SDK 版本后重新打开 NefKon。自动显影模式会在照片和设置受支持时使用原厂引擎。
+
+ZIP 会保存到当前用户的独立组件目录；EXE 会记住现在的位置。以后升级 NefKon，直接覆盖安装即可，无需再选择一遍。
+
+## 3. 准备自己的适配器（已有授权源码）
+
+便携包及安装目录包含 Build-Local-Provider.ps1。已经拥有符合下面 NefKon RGB16 协议、可合法本地构建的 Cargo 工作区时，可以直接这样构建并注册：
+
+    pwsh -File .\Build-Local-Provider.ps1 -Workspace "C:\path\to\your-adapter" -RuntimeDirectory "C:\path\to\your-sdk-runtime" -Bin nefkon-local-render
+
+脚本会离线构建你指定的适配器，把结果放在你指定的运行库目录，然后由 NefKon 校验注册。如果希望保留原有连接，先不要选替换；明确更换时加入 -ReplaceConfig。
+
+## 4. 以后怎么更新、切换
+
+- NefKon 更新：正常运行新的统一安装器，已经接入的组件和版本校验会保留。
+- 换 SDK 或适配器：在设置中重新选择，验证后重启。
+- 暂时不用：点击「断开本地 SDK」，重启后恢复 Rust 引擎。
+- 移除自己导入的 ZIP：先断开并关闭应用，再按设置目录中的 local-provider/bundle-* 路径删除对应组件；EXE 原目录由你自己管理。
+
+### 遇到问题
+
+- **选了官方 SDK 安装程序**：在官方流程完成安装/解压，选择与 NefKon 兼容的适配器。
+- **ZIP 格式不对**：直接压缩适配器和它声明的文件；不包含额外安装程序或子目录。
+- **文件移动、版本变化或校验失败**：将适配器和依赖放回原位置，或在设置中重新接入。
+- **照片或调整不支持**：自动模式显示实际的 Rust/原厂引擎；严格原厂模式会报告不支持。
+
+当前项目公开候选不随附专有 SDK 或私有适配器；拥有适配器源码的用户可自行构建，其他用户仍可完整使用独立 Rust 引擎。
 
 ## Vendor-neutral process contract
 
@@ -108,18 +139,10 @@ user-owned runtime. Previously registered private-edition settings and a
 validated legacy local manifest may be migrated if no unified selection
 exists; explicit disabled or invalid selections never activate another SDK.
 
-在设置中选择自己已取得授权的兼容适配器 ZIP 或 EXE。
-直接 EXE 必须是 nefkon-local-render.exe / nefkon-local-render-*.exe /
-NefKon-local-provider-*.exe 兼容适配器，而非官方 SDK 安装程序。
-选择 EXE 会注册现有路径，因此请保留原文件；ZIP 会导入到固定的当前用户
-配置目录下 local-provider/bundle-*。ZIP 是平面目录结构，最多17个
-文件，含一个上述适配器和它声明的运行库（总量不超过512 MiB）。
-禁止目录穿越、重复文件名和非适配器 EXE。导入时由用户确认授权，
-校验 x64 PE、协议及实际 SDK PE 版本，并保存各文件 SHA256；这不是
-数字签名认证或原厂授权证明。官方安装程序不会被启动、解包或代接受协议，
-官方裸 SDK 仍需要用户自行取得兼容适配器。请只接入可信来源。
-若确需删除本地导入的组件，先断开、关闭 NefKon，再仅删除你自己选中的
-对应 local-provider/bundle-* 目录，其他外部 SDK 不受影响。
+The host checks actual PE architecture, runtime version, compatibility
+handshake and SHA-256. Fingerprints are not a substitute for a vendor
+signature or the user's authorization. Official vendor installers are not run
+by the file-selection workflow.
 
 Public package remains a release candidate pending the application's own
 license choice and review of third-party code/model licenses. LGPL-2.1 rawler
