@@ -363,6 +363,13 @@ fn main() -> Result<()> {
             println!("Validated and registered {} {}, runtime {}",p.info.adapter_name,p.info.adapter_version,p.info.runtime_version);
         }
         #[cfg(windows)]
+        (Some("provider-import"),3)=>{
+            let pref=Path::new(&args[2]);
+            let p=nefkon_core::local_provider::register_selected(Path::new(&args[1]),pref)?;
+            nefkon_core::preferences::update_engine(pref,true,false)?;
+            println!("Ready {} SDK {}",p.info.adapter_name,p.info.runtime_version);
+        }
+        #[cfg(windows)]
         (Some("provider-check"),2)=>{
             use nefkon_core::local_provider as lp;
             match lp::load(None,Some(Path::new(&args[1]))){

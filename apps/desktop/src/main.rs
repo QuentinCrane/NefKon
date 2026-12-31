@@ -450,24 +450,16 @@ fn main() -> eframe::Result {
                 p.parent()
                     .map(|dir| dir.join(nefkon_core::local_provider::PRIVATE_CONFIG_NAME))
             });
+            #[cfg(windows)]
+            let use_normal_settings = settings_dir.is_none();
             let preference_path = settings_dir
                 .map(|p| p.join("preferences.toml"))
-                .or_else(|| {
-                    let normal = nefkon_core::preferences::default_path();
-                    #[cfg(windows)]
-                    if private_manifest.as_ref().is_some_and(|p| p.exists()) {
-                        return normal.and_then(|p| {
-                            p.parent()?
-                                .parent()
-                                .map(|root| root.join("NefKon-Private").join("preferences.toml"))
-                        });
-                    }
-                    normal
-                });
+                .or_else(nefkon_core::preferences::default_path);
             #[cfg(windows)]
-            let provider_state = nefkon_core::local_provider::load(
+            let provider_state = nefkon_core::local_provider::load_unified(
                 preference_path.as_deref(),
                 private_manifest.as_deref(),
+                use_normal_settings,
             );
             #[cfg(windows)]
             let engines = {

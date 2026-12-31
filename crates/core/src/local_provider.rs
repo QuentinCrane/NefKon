@@ -284,6 +284,204 @@ pub fn verify(provider: &LocalProvider) -> Result<()> {
     }
     Ok(())
 }
+/// The file picker accepts a compatible, user-authorised adapter, not a
+/// vendor installer. ZIPs are imported into a private per-user directory.
+/// No archive path is ever interpreted as a command or executed by the host.
+pub fn register_selected(path: &Path, preference: &Path) -> Result<LocalProvider> {
+    if !path.is_absolute() {
+        return Err("Choose an absolute local path".into());
+    }
+    let extension = path.extension().and_then(|x| x.to_str()).unwrap_or("");
+    if extension.eq_ignore_ascii_case("exe") {
+        if !compatible_adapter_name(path.file_name().and_then(|x| x.to_str()).unwrap_or("")) {
+            return Err("This looks like an SDK installer, not a compatible NefKon adapter. Install/extract it yourself under the official terms, then select a compatible nefkon-local-render EXE.".into());
+        }
+        let p = enroll(path)?;
+        save(preference, Some(&p))?;
+        return Ok(p);
+    }
+    if !extension.eq_ignore_ascii_case("zip") {
+        return Err("Select a compatible local adapter EXE or ZIP bundle".into());
+    }
+    let archive = fs::canonicalize(path)?;
+    if !fs::metadata(&archive)?.is_file() || fs::metadata(&archive)?.len() > 512 * 1024 * 1024 {
+        return Err("ZIP must be a local file at most 512 MiB".into());
+    }
+    let parent = preference
+        .parent()
+        .ok_or("Missing settings directory")?
+        .join("local-provider");
+    fs::create_dir_all(&parent)?;
+    let staging = tempfile::Builder::new()
+        .prefix("bundle-")
+        .tempdir_in(parent)?;
+    extract_adapter_zip(&archive, staging.path())?;
+    let mut candidates = fs::read_dir(staging.path())?.collect::<std::io::Result<Vec<_>>>()?;
+    candidates.retain(|f| compatible_adapter_name(&f.file_name().to_string_lossy()));
+    if candidates.len() != 1 {
+        return Err("ZIP must contain exactly one compatible nefkon-local-render EXE and its runtime files. An official SDK ZIP alone is not a compatible adapter.".into());
+    }
+    let p = enroll(&candidates[0].path())?;
+    // Do not publish extraneous executables or undeclared runtime files.
+    let mut allowed: BTreeSet<String> = p
+        .dependencies
+        .iter()
+        .map(|x| x.name.to_ascii_lowercase())
+        .collect();
+    allowed.insert(
+        p.adapter
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_ascii_lowercase(),
+    );
+    for f in fs::read_dir(staging.path())? {
+        let f = f?;
+        if !allowed.contains(&f.file_name().to_string_lossy().to_ascii_lowercase()) {
+            return Err("ZIP contains undeclared files; use a flat bundle of adapter plus its declared runtime only".into());
+        }
+    }
+    verify(&p)?;
+    save(preference, Some(&p))?;
+    // The selection refers to this exact path. Retain only after a durable
+    // successful save; old editions and ordinary uninstall never remove it.
+    let _ = staging.keep();
+    Ok(p)
+}
+fn compatible_adapter_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    simple_name(name)
+        && n.ends_with(".exe")
+        && (n == "nefkon-local-render.exe"
+            || n.starts_with("nefkon-local-render-")
+            || n.starts_with("nefkon-local-provider-"))
+}
+fn extract_adapter_zip(archive: &Path, dest: &Path) -> Result<()> {
+    // Windows .NET Framework's ZIP reader; constant script, paths via env,
+    // no shell interpolation and no archive-supplied executable invocation.
+    const SCRIPT: &str = r#"
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$z=[IO.Compression.ZipFile]::OpenRead($env:NEFKON_ZIP_INPUT)
+try {
+  if($z.Entries.Count -lt 1 -or $z.Entries.Count -gt 17){throw 'ZIP entry count'}
+  $seen=@{}; [long]$total=0; $adapterCount=0
+  foreach($e in $z.Entries){
+    $name=$e.FullName
+    if($name -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$' -or $name.EndsWith('.') -or $name -match '^(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)'){throw 'Unsafe ZIP entry'}
+    if($seen.ContainsKey($name)){throw 'Duplicate ZIP entry'}
+    $seen[$name]=$true
+    if($e.Length -lt 1 -or $e.Length -gt 268435456){throw 'ZIP file size'}
+    $total+=$e.Length
+    if($total -gt 536870912){throw 'ZIP size limit'}
+    if($name -match '(?i)\.exe$'){
+      if($name -notmatch '^(?i:nefkon-local-render(?:-[A-Za-z0-9._-]+)?|nefkon-local-provider-[A-Za-z0-9._-]+)\.exe$'){throw 'Not a compatible adapter bundle'}
+      $adapterCount++
+    }
+  }
+  if($adapterCount -ne 1){throw 'ZIP must contain one compatible adapter'}
+  foreach($e in $z.Entries){
+    $target=[IO.Path]::Combine($env:NEFKON_ZIP_OUTPUT,$e.FullName)
+    $input=$e.Open()
+    try {
+      $out=[IO.File]::Open($target,[IO.FileMode]::CreateNew)
+      try {
+        $buffer=New-Object byte[] 65536; [long]$written=0
+        while(($n=$input.Read($buffer,0,$buffer.Length)) -gt 0){
+          $written+=$n
+          if($written -gt $e.Length){throw 'ZIP actual size exceeds declared length'}
+          $out.Write($buffer,0,$n)
+        }
+        if($written -ne $e.Length){throw 'Invalid ZIP file length'}
+      } finally {$out.Dispose()}
+    } finally {$input.Dispose()}
+  }
+} finally {$z.Dispose()}
+"#;
+    let ps = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .ok_or("Missing Windows system directory")?
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    let mut cmd = Command::new(ps);
+    cmd.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        SCRIPT,
+    ])
+    .env("NEFKON_ZIP_INPUT", archive)
+    .env("NEFKON_ZIP_OUTPUT", dest)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    let (job, mut child) = nefkon_windows_worker_job::Job::spawn(&mut cmd)?;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err("ZIP rejected: use a flat compatible x64 adapter bundle, no duplicate paths, at most 17 files / 512 MiB".into())
+            };
+        }
+        if start.elapsed() > Duration::from_secs(90) {
+            drop(job);
+            let _ = child.wait();
+            return Err("ZIP import timed out".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+/// Migrate a previously enrolled private-edition configuration if and only
+/// if no explicit unified configuration exists. Never override a disconnect.
+pub fn load_unified(
+    preference: Option<&Path>,
+    legacy_manifest: Option<&Path>,
+    migrate: bool,
+) -> State {
+    let Some(pref) = preference else {
+        return load(None, legacy_manifest);
+    };
+    let primary = load(Some(pref), None);
+    if !matches!(primary, State::Absent) {
+        return primary;
+    }
+    if !migrate {
+        return load(Some(pref), legacy_manifest);
+    }
+    let previous = pref
+        .parent()
+        .and_then(Path::parent)
+        .map(|root| root.join("NefKon-Private").join(CONFIG_NAME));
+    let state = if let Some(path) = previous.filter(|p| p.exists()) {
+        read_selection(&path).unwrap_or_else(|e| State::Invalid(e.to_string()))
+    } else {
+        let local = load(None, legacy_manifest);
+        if matches!(local, State::Absent) {
+            let old = pref.parent().and_then(Path::parent).map(|root| {
+                root.join("Programs")
+                    .join("NefKon-private")
+                    .join(PRIVATE_CONFIG_NAME)
+            });
+            load(None, old.as_deref())
+        } else {
+            local
+        }
+    };
+    if let State::Ready(p) = &state {
+        if let Err(e) = save(pref, Some(p)) {
+            return State::Invalid(format!("Could not preserve previous SDK registration: {e}"));
+        }
+        let _ = crate::preferences::update_engine(pref, true, false);
+    } else if state == State::Disabled {
+        let _ = save(pref, None);
+    }
+    state
+}
 pub fn config_path(preference: &Path) -> PathBuf {
     preference.with_file_name(CONFIG_NAME)
 }
@@ -378,6 +576,35 @@ mod tests {
         let mut m = info();
         m.runtime_version = "1.x".into();
         assert!(validate_info(&m).is_err());
+    }
+    #[test]
+    fn official_installer_names_are_not_launched() {
+        assert!(compatible_adapter_name("nefkon-local-render-r25.exe"));
+        assert!(compatible_adapter_name("NefKon-local-provider-012345.exe"));
+        assert!(!compatible_adapter_name("NkImgSDKSetup.exe"));
+        assert!(!compatible_adapter_name("../nefkon-local-render.exe"));
+        let d = tempfile::tempdir().unwrap();
+        let fake = d.path().join("setup.exe");
+        fs::write(&fake, b"not executed").unwrap();
+        assert!(
+            register_selected(&fake, &d.path().join("preferences.toml"))
+                .unwrap_err()
+                .to_string()
+                .contains("SDK installer")
+        );
+    }
+    #[test]
+    fn unified_migration_respects_disconnect_and_isolated_settings() {
+        let d = tempfile::tempdir().unwrap();
+        let old = d.path().join("NefKon-Private").join(CONFIG_NAME);
+        let pref = d.path().join("NefKon").join("preferences.toml");
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(&old, "schema=1\\nenabled=false\\n").unwrap();
+        assert_eq!(load_unified(Some(&pref), None, false), State::Absent);
+        assert_eq!(load_unified(Some(&pref), None, true), State::Disabled);
+        assert!(config_path(&pref).exists());
+        fs::write(&old, "invalid").unwrap();
+        assert_eq!(load_unified(Some(&pref), None, true), State::Disabled);
     }
     #[test]
     fn pe_machine_validation() {

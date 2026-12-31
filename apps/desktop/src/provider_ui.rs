@@ -18,6 +18,7 @@ pub(super) struct ProviderUi {
     feedback: String,
     pending: Option<mpsc::Receiver<RegistrationResult>>,
     restart: bool,
+    authorized: bool,
     activate_on_restart: bool,
 }
 impl ProviderUi {
@@ -68,7 +69,9 @@ impl ProviderUi {
                 ui.colored_label(ui.visuals().warn_fg_color, format!("接入无效：{e}"));
             }
         }
-        ui.weak("需要获得授权的 SDK 和兼容 RGB16 适配器 EXE；只下载 SDK 不能直接接入。");
+        ui.weak(
+            "选择已授权的兼容适配器 ZIP 或 EXE；官方 SDK 安装包需先自行安装，再接入配套适配器。",
+        );
         ui.weak("接入后重启生效，原厂协议由你自行确认。");
         let busy = self.pending.is_some();
         let mut disconnect = false;
@@ -103,13 +106,17 @@ impl ProviderUi {
                 });
                 if ui.button("浏览适配器").clicked()
                     && let Some(p) = rfd::FileDialog::new()
-                        .add_filter("Windows x64 适配器", &["exe"])
+                        .add_filter("Windows x64 适配器", &["exe", "zip"])
                         .pick_file()
                 {
                     self.path = p.display().to_string();
                 }
             });
-            if ui.button("验证并接入").clicked() {
+            ui.checkbox(&mut self.authorized, "我已获得本地 SDK 和适配器的使用授权");
+            if ui
+                .add_enabled(self.authorized, egui::Button::new("验证并接入"))
+                .clicked()
+            {
                 let selected = PathBuf::from(self.path.trim());
                 let target = preference.unwrap().to_owned();
                 if !selected.is_absolute() {
@@ -121,8 +128,8 @@ impl ProviderUi {
                     let ctx = ui.ctx().clone();
                     std::thread::spawn(move || {
                         let result = (|| -> Result<(LocalProvider, Option<String>), String> {
-                            let p = local_provider::enroll(&selected).map_err(|e| e.to_string())?;
-                            local_provider::save(&target, Some(&p)).map_err(|e| e.to_string())?;
+                            let p = local_provider::register_selected(&selected, &target)
+                                .map_err(|e| e.to_string())?;
                             let warning = preferences::update_engine(&target, true, false)
                                 .err()
                                 .map(|e| e.to_string());

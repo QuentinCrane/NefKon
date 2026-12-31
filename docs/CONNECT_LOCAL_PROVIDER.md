@@ -85,13 +85,31 @@ camera calibration still uses Rust. The effective provider is shown; strict
 alternate mode rejects independent raster or sensor edits rather than
 silently mixing engines.
 
-### Public package readiness
+### Unified Windows package / 统一安装包
+Only one SDK-free Windows setup and matching portable ZIP are produced.
+The modern WPF wizard wraps the same silent NSIS file-install engine.
+Your explicit provider selection is stored under the user's NefKon settings
+directory, separately from the application installation; ordinary updates and
+uninstall retain the provider setting and locally imported files.
+The settings panel can explicitly disconnect the SDK without deleting any
+user-owned runtime. Previously registered private-edition settings and a
+validated legacy local manifest may be migrated if no unified selection
+exists; explicit disabled or invalid selections never activate another SDK.
 
-Both edition executables are SDK-free; the private local edition additionally
-references an already authorized local adapter/runtime via a local manifest.
-Never share that private manifest or package. The public package is a release
-candidate pending the application's own license choice and final review of
-third-party code and model licenses. LGPL-2.1 rawler notices and corresponding
-source/relinking instructions are separate from Nikon SDK terms. The embedded
-epaint font assets carry their own license texts (Hack, Noto Emoji, Ubuntu
-Light, and emoji-icon-font); the installer notice file includes all four.
+在设置中选择自己已取得授权的兼容适配器 ZIP 或 EXE。
+直接 EXE 必须是 nefkon-local-render.exe / nefkon-local-render-*.exe /
+NefKon-local-provider-*.exe 兼容适配器，而非官方 SDK 安装程序。
+选择 EXE 会注册现有路径，因此请保留原文件；ZIP 会导入到固定的当前用户
+配置目录下 local-provider/bundle-*。ZIP 是平面目录结构，最多17个
+文件，含一个上述适配器和它声明的运行库（总量不超过512 MiB）。
+禁止目录穿越、重复文件名和非适配器 EXE。导入时由用户确认授权，
+校验 x64 PE、协议及实际 SDK PE 版本，并保存各文件 SHA256；这不是
+数字签名认证或原厂授权证明。官方安装程序不会被启动、解包或代接受协议，
+官方裸 SDK 仍需要用户自行取得兼容适配器。请只接入可信来源。
+若确需删除本地导入的组件，先断开、关闭 NefKon，再仅删除你自己选中的
+对应 local-provider/bundle-* 目录，其他外部 SDK 不受影响。
+
+Public package remains a release candidate pending the application's own
+license choice and review of third-party code/model licenses. LGPL-2.1 rawler
+notices and corresponding source/relinking instructions are separate from
+Nikon SDK terms. Embedded fonts retain their license texts.
