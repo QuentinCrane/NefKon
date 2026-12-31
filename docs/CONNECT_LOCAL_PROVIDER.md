@@ -4,7 +4,7 @@ Windows 的安装版和便携版使用同一个 NefKon；安装后可以直接�
 
 ## 1. 准备本地 SDK
 
-在 [Nikon Image SDK 官网](https://sdk.nikonimaging.com/) 获取 NEF/NRW Image SDK，按照官方说明完成你有授权的下载和安装/解压。
+在 [Nikon Image SDK 下载入口](https://sdk.nikonimaging.com/apply/selectcategory) 选择 Operations for NEF/NRW files (RAW image)，按[官方步骤](https://sdk.nikonimaging.com/apply/guide)完成你有授权的下载和安装/解压。
 
 再准备能够与 NefKon 连接的 RGB16 适配器：它将 NefKon 的显影请求转交给本地 SDK。已有兼容适配器时，下面两种形式任选其一。
 

@@ -103,8 +103,9 @@ Function ValidateInstallDirectory
   ${While} $1 != ""
     ${If} $1 != "."
     ${AndIf} $1 != ".."
+    ${AndIf} $1 != "nefkon-private-provider.toml"
       FindClose $0
-      MessageBox MB_ICONSTOP "请选择空目录，避免覆盖其他程序。" /SD IDOK
+      MessageBox MB_ICONSTOP "请选择空安装目录，避免覆盖其他文件。" /SD IDOK
       SetErrorLevel 14
       Abort
     ${EndIf}
@@ -186,6 +187,13 @@ Section "Uninstall"
   ${IfNot} ${FileExists} "$INSTDIR\edition-unified.txt"
     SetErrorLevel 16
     Abort
+  ${EndIf}
+  ${If} $Isolated != "1"
+    ReadRegStr $0 HKCU "${EDITION_KEY}" "InstallLocation"
+    ${If} $0 != $INSTDIR
+      SetErrorLevel 16
+      Abort
+    ${EndIf}
   ${EndIf}
   !insertmacro AssertEditorClosed "nefkon.exe"
   !insertmacro AssertEditorClosed "nefkon-lab.exe"

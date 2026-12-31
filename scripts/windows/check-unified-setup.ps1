@@ -12,8 +12,8 @@ $setup=@(Get-ChildItem -LiteralPath $PackageRoot -Filter '*setup.exe');$zip=@(Ge
 if($setup.Count-ne1 -or $zip.Count-ne1){throw 'Expected exactly one setup and portable ZIP'}
 $setup=$setup[0].FullName
 function Log($msg){$msg|Tee-Object -FilePath (Join-Path $out 'system.log') -Append}
-function Run([string]$exe,[string]$args,[int]$timeout=120000){
- $p=Start-Process -FilePath $exe -ArgumentList $args -WindowStyle Hidden -PassThru
+function Run([string]$exe,[string]$arguments,[int]$timeout=120000){
+ $p=Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Hidden -PassThru
  if(!$p.WaitForExit($timeout)){Stop-Process -Id $p.Id;throw "Process timed out: $exe"}
  if($p.ExitCode-ne0){throw "Exit $($p.ExitCode): $exe"}
 }
@@ -83,7 +83,10 @@ try {
  try{$e=$z.CreateEntry('../escape.exe');$w=[IO.StreamWriter]::new($e.Open());$w.Write('not a PE');$w.Dispose()}finally{$z.Dispose()}
  & $lab provider-import $bad $pref 2> "$out\traversal-reject.log"
  if($LASTEXITCODE-eq0 -or $configSha-ne(Get-FileHash $conf).Hash -or (Test-Path (Join-Path $settings 'escape.exe'))){throw 'Traversal rejection failed'}
- Log 'PASS stable ZIP import and traversal rejection preserving prior config'
+ # The input archive is no longer needed once the verified local bundle exists.
+ Remove-Item -LiteralPath $archive
+ CheckConfig
+ Log 'PASS stable ZIP import, input archive deletion and traversal rejection preserving prior config'
  $native=Join-Path $run 'native.tif'
  & $lab provider-render $conf $raw $native $TargetIcc
  if($LASTEXITCODE -or !(Test-Path $native)){throw 'Native full render failed'}
@@ -103,6 +106,19 @@ try {
  & $lab provider-check $badConf 2> "$out\tamper-reject.log"
  if($LASTEXITCODE-eq0){throw 'Altered adapter fingerprint accepted'}
  Log 'PASS invalid fingerprint refused'
+ # Mutate only the temporary managed copy and restore exact original bytes.
+ $managed=@(Get-ChildItem -LiteralPath "$settings\local-provider" -Recurse -File -Filter '*.dll')
+ if(!$managed.Count){throw 'Missing managed runtime for guard test'}
+ $testFile=$managed[0].FullName
+ $original=[IO.File]::ReadAllBytes($testFile);$copy=[byte[]]$original.Clone()
+ $copy[$copy.Length-1]=$copy[$copy.Length-1] -bxor 1
+ [IO.File]::WriteAllBytes($testFile,$copy)
+ try{
+  & $lab provider-check $conf 2> "$out\runtime-tamper.log"
+  if($LASTEXITCODE-eq0){throw 'Altered local runtime accepted'}
+ }finally{[IO.File]::WriteAllBytes($testFile,$original)}
+ CheckConfig
+ Log 'PASS changed managed runtime refused and exact restoration re-enabled'
  Run "$root\Uninstall.exe" '/S /ISOLATED'
  Start-Sleep -Seconds 2
  if(Test-Path "$root\nefkon.exe"){throw 'Uninstall retained program'}
@@ -117,3 +133,4 @@ try {
  $root|Set-Content "$out\install-path.txt" -Encoding utf8
  if($null-ne$previousRenderer){$env:NEFKON_EXTERNAL_RENDERER=$previousRenderer}
 }
+

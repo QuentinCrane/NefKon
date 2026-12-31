@@ -80,6 +80,8 @@ internal static class Setup
             case 10: return "请选择安装文件夹。";
             case 11: return "请选择空文件夹。";
             case 12: return "请在原安装位置更新。";
+            case 14: return "请选择空文件夹。";
+            case 17: return "请退出 NefKon 后重试。";
             case 32: return "请退出 NefKon 后重试。";
             default: return "安装失败，请检查磁盘空间和写入权限。";
         }
