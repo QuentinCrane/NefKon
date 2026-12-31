@@ -79,7 +79,8 @@ Preview 17 基于主工作区，未合并主题实验分支的自定义壁纸、
 在仓库根目录执行（请将 `-MakeNSIS` 替换为本机实际路径）：
 
 ```powershell
-.\scripts\package-windows.ps1 -MakeNSIS 'C:\Program Files (x86)\NSIS\makensis.exe'
+.\scripts\windows\build-edition-binaries.ps1 -TargetDirectory .\target\windows-release
+.\scripts\windows\package-unified.ps1 -BuildDirectory .\target\windows-release\release -OutputRoot .\artifacts\windows\local\1.0.0 -MakeNSIS 'C:\Program Files (x86)\NSIS\makensis.exe' -EvidenceDirectory .\target\windows-release\packaging
 ```
 
 打包流程说明：
