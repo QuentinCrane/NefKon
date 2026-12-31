@@ -162,6 +162,39 @@ mod tests {
         assert_eq!(cache.0.lock().unwrap().len(), 2);
     }
     #[test]
+    #[ignore = "one pre/post cold RAW process; host sampler measures peak working set"]
+    fn camera_match_single_process_profile() {
+        use sha2::{Digest, Sha256};
+        let path = std::path::PathBuf::from(std::env::var_os("NEFKON_BENCH_NEF").unwrap());
+        let kind = std::env::var("NEFKON_CAMERA_MATCH_PROFILE").unwrap();
+        let edge = std::env::var("NEFKON_CAMERA_MATCH_EDGE")
+            .unwrap_or("2048".into())
+            .parse()
+            .unwrap();
+        let q = Quality::Preview(edge);
+        let registry = Registry::default();
+        let edit = Edits::default();
+        let chosen = registry.select(Mode::CameraMatched, &path, &edit).unwrap();
+        let now = std::time::Instant::now();
+        let p = if kind == "old" {
+            let fit = registry.camera_match.resolve(&path);
+            MatchedPrepared::wrap(chosen.prepare_for_view_plain(&path, q).unwrap(), Some(fit))
+        } else {
+            chosen.prepare_for_view(&path, q).unwrap()
+        };
+        let preparation = now.elapsed().as_micros();
+        let rgb = p.render(&edit).unwrap();
+        let mut sha = Sha256::new();
+        for v in rgb.as_raw() {
+            sha.update(v.to_le_bytes());
+        }
+        eprintln!(
+            "camera_profile {kind} edge={edge} prepare_us={preparation} pixels_sha={:x}",
+            sha.finalize()
+        );
+    }
+
+    #[test]
     #[ignore = "local Z30 RAW samples and cold camera match benchmark"]
     fn cold_camera_match_reuses_exact_preview_and_fits() {
         use std::time::Instant;

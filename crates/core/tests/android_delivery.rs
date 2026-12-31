@@ -261,3 +261,29 @@ fn android_sized_fast_preview_matches_previous_rgb16_path() {
             .is_none()
     );
 }
+
+#[test]
+#[ignore = "requires host-generated Android JVM fixture in NEFKON_INTEROP_FIXTURE_DIR"]
+fn actual_jvm_recipe_roundtrips_through_desktop_serializer() {
+    let root = std::path::PathBuf::from(std::env::var_os("NEFKON_INTEROP_FIXTURE_DIR").unwrap());
+    let input = std::fs::read(root.join("android-generated.toml")).unwrap();
+    let e = nefkon_core::recipe::decode_toml(&input).unwrap();
+    e.validate().unwrap();
+    assert_eq!((e.rating, e.label, e.protected), (4, 6, true));
+    assert_eq!((e.ev, e.warmth, e.wb_kelvin), (0.93, -0.25, 5200));
+    assert_eq!(e.native_pc_contrast, Some(0.0));
+    assert_eq!(e.native_tint, Some(0.0));
+    assert_eq!(
+        e.native_flex_grading,
+        Some([359, 10, -3, 0, 0, 0, 15, 40, 7])
+    );
+    assert_eq!(e.native_flex_shared, Some([50, 0]));
+    assert_eq!(e.crop, [0.05, 0.04, 0.07, 0.08]);
+    let desktop = nefkon_core::recipe::encode_toml(e).unwrap();
+    assert_eq!(nefkon_core::recipe::decode_toml(&desktop).unwrap(), e);
+    std::fs::write(root.join("desktop-generated.toml"), desktop).unwrap();
+    assert_eq!(
+        std::fs::read(root.join("android-generated.toml")).unwrap(),
+        input
+    );
+}
