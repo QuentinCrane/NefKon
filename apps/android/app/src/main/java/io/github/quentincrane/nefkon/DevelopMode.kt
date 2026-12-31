@@ -16,10 +16,19 @@ internal fun sourceDigest(hash:String):ByteArray {
     require(hash.length==64)
     return ByteArray(32) { hash.substring(it*2,it*2+2).toInt(16).toByte() }
 }
-internal fun proofKey(photoKey:String,recipe:Recipe,mode:DevelopMode,generation:Long,sourceHash:String=""):String {
-    val digest=MessageDigest.getInstance("SHA-256").digest(recipe.toToml().toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
-    return "proof:$generation:${mode.wire}:$photoKey:$sourceHash:$digest"
+/** Exact legacy lowercase SHA-256 encoding without a Formatter for each byte. */
+internal fun proofRecipeDigest(recipe: Recipe): String {
+    val bytes = MessageDigest.getInstance("SHA-256").digest(recipe.toToml().toByteArray(Charsets.UTF_8))
+    val digits = "0123456789abcdef"
+    return String(CharArray(bytes.size * 2) { i ->
+        val byte = bytes[i / 2].toInt() and 0xff
+        digits[if (i % 2 == 0) byte ushr 4 else byte and 0x0f]
+    })
 }
+internal fun proofKeyFromDigest(photoKey: String, recipeDigest: String, mode: DevelopMode, generation: Long, sourceHash: String = "") =
+    "proof:$generation:${mode.wire}:$photoKey:$sourceHash:$recipeDigest"
+internal fun proofKey(photoKey:String,recipe:Recipe,mode:DevelopMode,generation:Long,sourceHash:String=""):String =
+    proofKeyFromDigest(photoKey, proofRecipeDigest(recipe), mode, generation, sourceHash)
 
 internal fun Recipe.desktopRenderNotice():String? {
     val native=nativeWb>0||nativeKelvin>0||nativePicture>0||nativeAdl>0||nativeProcess>0||
