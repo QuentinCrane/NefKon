@@ -8,6 +8,7 @@ serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 tempfile = "3"
 sha2 = "0.10"
+bytemuck = "1"
 rawler.workspace = true
 rayon = "1"
 image.workspace = true

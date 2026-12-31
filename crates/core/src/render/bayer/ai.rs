@@ -1233,16 +1233,95 @@ fn cache_key(
     for x in black.into_iter().chain(white) {
         sha.update(x.to_le_bytes());
     }
-    let mut buf = Vec::with_capacity(crop.d.w * 2);
+    hash_sensor_rows(&mut sha, src, width, control)?;
+    Ok(sha.finalize().into())
+}
+
+fn hash_sensor_rows(
+    sha: &mut Sha256,
+    src: &[u16],
+    width: usize,
+    control: Option<&AiControl<'_>>,
+) -> Result<()> {
+    #[cfg(target_endian = "big")]
+    let mut buf = Vec::with_capacity(width * 2);
     for row in src.chunks(width) {
         check_cancel(control)?;
+        #[cfg(target_endian = "little")]
+        sha.update(bytemuck::cast_slice::<u16, u8>(row));
+        #[cfg(target_endian = "big")]
+        {
+            buf.clear();
+            for sample in row {
+                buf.extend_from_slice(&sample.to_le_bytes());
+            }
+            sha.update(&buf);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn reference_sensor_digest(src: &[u16], width: usize) -> [u8; 32] {
+    let mut sha = Sha256::new();
+    let mut buf = Vec::with_capacity(width * 2);
+    for row in src.chunks(width) {
         buf.clear();
         for sample in row {
             buf.extend_from_slice(&sample.to_le_bytes());
         }
         sha.update(&buf);
     }
-    Ok(sha.finalize().into())
+    sha.finalize().into()
+}
+
+#[test]
+fn sensor_hash_is_exact_for_rows_and_changed_samples() {
+    let mut src: Vec<u16> = (0..979).map(|i| (i * 373) as u16).collect();
+    for width in [1, 7, 64, 1500] {
+        let mut sha = Sha256::new();
+        hash_sensor_rows(&mut sha, &src, width, None).unwrap();
+        let digest: [u8; 32] = sha.finalize().into();
+        assert_eq!(digest, reference_sensor_digest(&src, width));
+        src[83] ^= 1;
+        let mut changed = Sha256::new();
+        hash_sensor_rows(&mut changed, &src, width, None).unwrap();
+        assert_ne!(digest, <[u8; 32]>::from(changed.finalize()));
+    }
+}
+
+#[test]
+#[ignore = "synthetic sensor hash timing in release mode"]
+fn compare_sensor_hash_cost() {
+    let width = 5568;
+    let src: Vec<u16> = (0..width * 3712).map(|i| (i * 373) as u16).collect();
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    for i in 0..12 {
+        let mut digests = [[0; 32]; 2];
+        for j in 0..2 {
+            let pass = (i + j) % 2;
+            let now = std::time::Instant::now();
+            digests[pass] = if pass == 0 {
+                reference_sensor_digest(&src, width)
+            } else {
+                let mut sha = Sha256::new();
+                hash_sensor_rows(&mut sha, &src, width, None).unwrap();
+                sha.finalize().into()
+            };
+            if i > 1 {
+                if pass == 0 { &mut before } else { &mut after }.push(now.elapsed().as_micros());
+            }
+        }
+        assert_eq!(digests[0], digests[1]);
+    }
+    before.sort_unstable();
+    after.sort_unstable();
+    eprintln!(
+        "sensor hash 10 rounds: old median={}us new median={}us",
+        (before[4] + before[5]) / 2,
+        (after[4] + after[5]) / 2
+    );
 }
 fn verified_digest(
     path: &std::path::Path,

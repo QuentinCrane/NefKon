@@ -2263,6 +2263,7 @@ version = "0.1.0-preview.17"
 dependencies = [
  "ab_glyph",
  "base64",
+ "bytemuck",
  "image",
  "moxcms",
  "nefkon-apple",
