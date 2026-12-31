@@ -17,6 +17,47 @@ enum Action {
     Advanced,
 }
 
+// Only focus a node actually rendered in the current egui pass. Menu items
+// disappear as soon as their popup closes; requesting their old IDs creates
+// an invalid AccessKit tree and can panic the Windows accessibility adapter.
+pub(super) fn register_focus_return(ctx: &Context, response: &egui::Response) {
+    if !response.enabled() {
+        return;
+    }
+    let pass = ctx.cumulative_pass_nr();
+    let key = egui::Id::new("quick-export-live-return-targets");
+    ctx.data_mut(|d| {
+        let (previous, mut ids) = d.get_temp::<(u64, Vec<egui::Id>)>(key).unwrap_or_default();
+        if previous != pass {
+            ids.clear();
+        }
+        ids.push(response.id);
+        d.insert_temp(key, (pass, ids));
+    });
+}
+
+fn restore_focus(ctx: &Context, previous: Option<egui::Id>) {
+    let pass = ctx.cumulative_pass_nr();
+    let key = egui::Id::new("quick-export-live-return-targets");
+    let live = ctx
+        .data(|d| d.get_temp::<(u64, Vec<egui::Id>)>(key))
+        .filter(|(current, _)| *current == pass);
+    let target = live.and_then(|(_, ids)| {
+        previous
+            .filter(|id| ids.contains(id))
+            .or_else(|| ids.first().copied())
+    });
+    ctx.memory_mut(|m| {
+        if let Some(id) = m.focused() {
+            m.surrender_focus(id);
+        }
+        if let Some(id) = target {
+            m.request_focus(id);
+        }
+    });
+    ctx.request_repaint();
+}
+
 impl Workspace {
     pub(super) fn open_export(&mut self, ctx: &Context) {
         if self.export_dialog.is_some() || self.utility.dialog_open() {
@@ -105,15 +146,14 @@ impl Workspace {
         match choice {
             Action::Keep => self.export_dialog = Some(target),
             Action::Cancel => {
-                if let Some(id) = target.return_focus {
-                    ctx.memory_mut(|m| m.request_focus(id));
-                }
+                restore_focus(ctx, target.return_focus);
             }
-            Action::Advanced => self.utility.export(&self.current_dir),
+            Action::Advanced => {
+                restore_focus(ctx, target.return_focus);
+                self.utility.export(&self.current_dir)
+            }
             Action::Jpeg | Action::Tiff => {
-                if let Some(id) = target.return_focus {
-                    ctx.memory_mut(|m| m.request_focus(id));
-                }
+                restore_focus(ctx, target.return_focus);
                 self.start_quick_export(
                     target.path,
                     target.edit,
@@ -171,6 +211,7 @@ mod tests {
     #[test]
     fn escape_restores_previous_focus_and_modal_tab_stays_inside() {
         let ctx = Context::default();
+        ctx.enable_accesskit();
         let mut ws = Workspace::new(
             &ctx,
             PathBuf::from("missing-test-folder"),
@@ -183,13 +224,15 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let r = ui.button("original control");
                 outside = Some(r.id);
+                register_focus_return(ctx, &r);
                 r.request_focus();
             });
         });
         let outside = outside.unwrap();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let _ = ui.button("original control");
+                let r = ui.button("original control");
+                register_focus_return(ctx, &r);
             });
             ws.open_export(ctx);
             ws.show_quick_export(ctx);
@@ -215,7 +258,8 @@ mod tests {
         for modifiers in [egui::Modifiers::NONE, egui::Modifiers::SHIFT] {
             let _ = ctx.run(event(Key::Tab, modifiers), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let _ = ui.button("original control");
+                    let r = ui.button("original control");
+                    register_focus_return(ctx, &r);
                 });
                 ws.show_quick_export(ctx);
             });
@@ -224,12 +268,67 @@ mod tests {
         }
         let _ = ctx.run(event(Key::Escape, egui::Modifiers::NONE), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let _ = ui.button("original control");
+                let r = ui.button("original control");
+                register_focus_return(ctx, &r);
             });
             ws.show_quick_export(ctx);
         });
         assert!(ws.export_dialog.is_none() && !ws.exporting);
         assert_eq!(ctx.memory(|m| m.focused()), Some(outside));
+    }
+
+    #[test]
+    fn disappearing_menu_item_cannot_be_focused_in_accesskit_tree() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut ws = Workspace::new(
+            &ctx,
+            PathBuf::from("missing-test-folder"),
+            Mode::Independent,
+            None,
+        );
+        ws.selected = Some(PathBuf::from("A.NEF"));
+        let mut root_id = None;
+        let mut popup_id = None;
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let root = ui.button("file menu");
+                register_focus_return(ctx, &root);
+                root_id = Some(root.id);
+                let popup = ui.button("temporary export menu item");
+                popup_id = Some(popup.id);
+                popup.request_focus();
+                ws.open_export(ctx);
+            });
+            ws.show_quick_export(ctx);
+        });
+        assert_eq!(ws.export_dialog.as_ref().unwrap().return_focus, popup_id);
+        let event = egui::RawInput {
+            focused: true,
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let result = ctx.run(event, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let root = ui.button("file menu");
+                assert_eq!(Some(root.id), root_id);
+                register_focus_return(ctx, &root);
+            });
+            ws.show_quick_export(ctx);
+        });
+        assert!(ws.export_dialog.is_none());
+        assert_eq!(ctx.memory(|m| m.focused()), root_id);
+        let tree = result.platform_output.accesskit_update.unwrap();
+        assert!(
+            tree.nodes.iter().any(|(id, _)| *id == tree.focus),
+            "focus must exist in emitted tree"
+        );
     }
 
     #[test]

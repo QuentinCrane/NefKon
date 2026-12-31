@@ -846,7 +846,10 @@ impl Workspace {
             let menu = |ui: &mut Ui, label: &str, body: &mut dyn FnMut(&mut Ui)| {
                 menu_style::root(ui, label, modern, reference, body);
             };
-            menu(ui, "文件(F)", &mut |ui| self.file_menu(ctx, ui));
+            let file_root = menu_style::root(ui, "文件(F)", modern, reference, &mut |ui| {
+                self.file_menu(ctx, ui)
+            });
+            quick_export::register_focus_return(ctx, &file_root);
             menu(ui, "编辑(E)", &mut |ui| self.edit_menu(ui));
             menu(ui, "浏览器(B)", &mut |ui| self.browser_menu(ui));
             ui.add_enabled_ui(!self.visible.is_empty(), |ui| {
