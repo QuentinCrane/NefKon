@@ -821,6 +821,7 @@ internal fun SelectivePasteDialog(
                 CheckRow("风格、明暗、降噪与锐化", fields.style) { fields = fields.copy(style = it) }
                 CheckRow("旋转、裁剪与镜头校正", fields.geometry) { fields = fields.copy(geometry = it) }
                 CheckRow("控制点与克隆补丁", fields.local) { fields = fields.copy(local = it) }
+                if (source.maskStack.rasterIds.isNotEmpty()) Text("照片专属智能蒙版不参与跨图粘贴。", fontSize = 11.sp, color = muted)
                 if (!isRaw && source.rawDenoise > 0) {
                     Text("当前为普通图像，将忽略传统 RAW 降噪强度。", fontSize = 11.sp, color = muted)
                 }

@@ -1,0 +1,97 @@
+package io.github.quentincrane.nefkon
+
+import android.app.Activity
+import android.app.Instrumentation
+import android.graphics.BitmapFactory
+import android.os.Bundle
+import android.os.SystemClock
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.cancelAndJoin
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.security.MessageDigest
+
+/** Explicit isolated debug instrumentation; no test entry point in the production APK. */
+class SmartMaskBenchmarkInstrumentation : Instrumentation() {
+    private lateinit var args: Bundle
+    override fun onCreate(arguments: Bundle?) {
+        super.onCreate(arguments)
+        args = arguments ?: Bundle()
+        start()
+    }
+
+    private fun hash(bytes:ByteArray):String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString(""){"%02x".format(it.toInt() and 255)}
+
+    private fun memoryKb(field:String):Long? =
+        runCatching {
+            File("/proc/self/status").useLines { lines ->
+                lines.firstOrNull { it.startsWith("$field:") }?.substringAfter(':')?.trim()?.substringBefore(' ')?.toLong()
+            }
+        }.getOrNull()
+
+    override fun onStart() {
+        val bundle = Bundle()
+        try {
+            val result=runBlocking {
+                val directory=File(targetContext.filesDir,"smart-mask-benchmark")
+                val model=File(directory,"model.onnx")
+                require(model.isFile) { "Missing isolated filesDir/smart-mask-benchmark/model.onnx" }
+                val files=(args.getString("images") ?: "portrait.png,group.png,landscape.png").split(',')
+                require(files.size in 3..8 && files.all { it.matches(Regex("[A-Za-z0-9_-]+\\.(png|jpg|jpeg)")) })
+                val report=JSONArray()
+                val cold=mutableListOf<Long>();val warm=mutableListOf<Long>()
+                for(name in files){
+                    val file=File(directory,name)
+                    // Caller supplies public/isolated oriented images, already limited to <=768 long edge.
+                    val b=BitmapFactory.decodeFile(file.absolutePath) ?: error("Cannot decode fixture $name")
+                    try {
+                        require(maxOf(b.width,b.height)<=768)
+                        SmartMaskInference.release()
+                        suspend fun run(kind:String):List<MobileMaskCandidate>{
+                            val t=SystemClock.elapsedRealtime()
+                            val chosen=SmartMaskInference.recognize(model,b)
+                            val ms=SystemClock.elapsedRealtime()-t
+                            if(kind=="cold")cold+=ms else warm+=ms
+                            val candidates=JSONArray()
+                            chosen.forEach {
+                                candidates.put(JSONObject().put("category_id",it.categoryId).put("name",it.name)
+                                    .put("instance_index",it.instanceIndex ?: JSONObject.NULL).put("confidence",it.confidence.toDouble())
+                                    .put("width",it.width).put("height",it.height)
+                                    .put("alpha_sha256",hash(it.alpha)).put("coverage",it.alpha.count{x->x.toInt()!=0}.toDouble()/it.alpha.size))
+                            }
+                            report.put(JSONObject().put("name",name).put("kind",kind).put("ms",ms)
+                                .put("source_width",b.width).put("source_height",b.height).put("rss_kib",memoryKb("VmRSS") ?: JSONObject.NULL)
+                                .put("peak_rss_kib",memoryKb("VmHWM") ?: JSONObject.NULL).put("candidates",candidates))
+                            return chosen
+                        }
+                        val c=run("cold");val w=run("warm")
+                        require(c.map{Triple(it.categoryId,it.instanceIndex,hash(it.alpha))}==w.map{Triple(it.categoryId,it.instanceIndex,hash(it.alpha))}){"Warm/cold mask mismatch"}
+                    }finally{SmartMaskInference.release();b.recycle()}
+                }
+                // Explicitly cancel ongoing work and drain executor before freeing the bitmap.
+                val bitmap=BitmapFactory.decodeFile(File(directory,files.first()).absolutePath)
+                try {
+                    val job=launch { SmartMaskInference.recognize(model,bitmap) }
+                    delay(100)
+                    job.cancelAndJoin()
+                    val t=SystemClock.elapsedRealtime()
+                    SmartMaskInference.release()
+                    fun quantile(v:List<Long>,q:Double)=v.sorted()[(kotlin.math.ceil(v.size*q).toInt()-1).coerceIn(0,v.lastIndex)]
+                    JSONObject().put("runs",report).put("cold_p50_ms",quantile(cold,.5)).put("cold_p95_ms",quantile(cold,.95))
+                        .put("warm_p50_ms",quantile(warm,.5)).put("warm_p95_ms",quantile(warm,.95))
+                        .put("cancelled",job.isCancelled).put("release_after_cancel_ms",SystemClock.elapsedRealtime()-t)
+                        .put("final_rss_kib",memoryKb("VmRSS") ?: JSONObject.NULL)
+                } finally { SmartMaskInference.release();bitmap.recycle() }
+            }
+            bundle.putString("report",result.toString())
+            finish(Activity.RESULT_OK,bundle)
+        } catch(t:Throwable) {
+            bundle.putString("error",t.stackTraceToString())
+            finish(Activity.RESULT_CANCELED,bundle)
+        }
+    }
+}

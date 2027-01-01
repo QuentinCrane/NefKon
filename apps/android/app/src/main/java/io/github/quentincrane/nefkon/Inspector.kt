@@ -704,7 +704,7 @@ internal fun blockHasChanges(block: ToolBlock, e: Recipe): Boolean = when (block
         (1..3).any { ch -> e.curves[ch].any { it != 0f } }
     ToolBlock.Portrait -> e.skinSoftness != 0f || e.skinTone != 0f
     ToolBlock.Detail -> e.rawDenoise > 0 || e.aiDenoise > 0 || e.denoise != 0f || e.sharpness != 0f || e.clarity != 0f || e.grain != 0f
-    ToolBlock.Local -> e.local.any { it.active } || e.patches.any { it.active } || (e.disabledGroups and GROUP_LOCAL) != 0
+    ToolBlock.Local -> e.maskStack.layers.any { it.active } || e.local.any { it.active } || e.patches.any { it.active } || (e.disabledGroups and GROUP_LOCAL) != 0
     ToolBlock.Crop -> e.turns != 0 || e.straighten != 0f || e.crop.any { it != 0f } ||
         e.perspective.any { it != 0f } || (e.disabledGroups and GROUP_CROP) != 0
     ToolBlock.Lens -> e.cameraFit != null || e.distortion != 0f || e.vignette != 0f || e.negative
@@ -878,6 +878,7 @@ internal fun ToolBlockBody(
             }
         }
         ToolBlock.Local -> {
+            SmartMaskPanel(p, lib, edit, change)
             LocalRetouchPanel(
                 edit, canvasTool, onCanvasTool, activeLocal, onSelectLocal,
                 activePatch, onSelectPatch, showLocalMask, onToggleLocalMask

@@ -40,3 +40,11 @@ python = 'C:\AI\.nefkon-ai\Scripts\python.exe'
 - COCO Panoptic 类别定义：https://github.com/cocodataset/panopticapi/blob/master/panoptic_coco_categories.json 。模型支持整个人及检测到的物件实例、天空、树、草、水体、山等具体分类，不提供独立皮肤、面部、发丝或任意点/框提示细分。
 
 模型独立下载，不在安装包或仓库源码内；识别结果可能出现漏检、错分和边缘误差，可用普通蒙版工具修正。
+
+## Android 手机和平板
+
+打开一张照片，进入「局部 → 智能蒙版」。首次点击「选择模型」，从下载目录选择上面的固定 FP32 DETR 文件；应用会校验 SHA-256 并复制到本机私有文件目录，之后不必再次选择。点击「识别照片」，选择实际识别的主体、人物实例或风景类别，确认后调整曝光等局部参数。手机和平板使用同一模型和配方/蒙版资产格式，已经保存的桌面蒙版不需要安装模型就可以继续显影。跨照片复制时取消包含照片专属智能蒙版的局部部分，在新照片重新识别。
+
+移动端使用官方 ONNX Runtime Android 1.22.0 CPU 后端，模型独立下载（约164.3MiB）；应用不要求 Python，识别时不上传原片。需要较多内存的识别会话按需创建，18秒空闲、离开应用等情况释放。桌面会话15秒空闲释放，连续识别不同照片时复用已校验模型和会话，最近少量照片也可直接复用实际识别结果。CPU/CUDA 模型输出等价性已验证；具体手机速度仍需真机测量，不把桌面CUDA性能当作手机成绩。
+
+Android APK含独立的ORT MIT和第三方声明。发布者可使用官方 Maven Central `com.microsoft.onnxruntime:onnxruntime-android:1.22.0` 构建；离线可通过 `NEFKON_ORT_MAVEN_REPO` 指向已核验的官方AAR/POM组成的临时 Maven 目录，无需更改系统配置。

@@ -1,0 +1,142 @@
+"""Research-only persistent smart mask worker. No application integration."""
+import baseline as b
+import argparse, collections, hashlib, json, os, pathlib, stat, sys, threading, time
+from dataclasses import dataclass
+import numpy as np
+import onnxruntime as ort
+
+MODES={'cpu':'CPUExecutionProvider','cuda':'CUDAExecutionProvider','coreml':'CoreMLExecutionProvider'}
+
+def emit(**data): print(json.dumps(data,ensure_ascii=True,allow_nan=False),flush=True)
+
+def signature(p):
+ s=p.stat();return (s.st_size,s.st_mtime_ns,s.st_ctime_ns,s.st_dev,s.st_ino)
+
+class Session:
+ def __init__(self,model,backend,gpu_limit):
+  self.model=model;self.backend=backend;self.gpu_limit=gpu_limit
+  self.session=None;self.model_signature=None;self.nodes=None;self.requested=MODES[backend];self.profile_path=None
+ def check_identity(self):
+  if self.model_signature is not None and signature(self.model)!=self.model_signature:raise RuntimeError('model changed; restart required')
+ def init(self,check,out_dir):
+  check();t=time.perf_counter();st=signature(self.model)
+  if st[0]!=b.SIZE:raise RuntimeError('unpinned model bytes')
+  # Load one immutable verified snapshot; ORT never reopens a mutable model path.
+  with self.model.open('rb') as f:data=f.read(b.SIZE+1)
+  check()
+  if len(data)!=b.SIZE or hashlib.sha256(data).hexdigest()!=b.SHA or signature(self.model)!=st:raise RuntimeError('unpinned model bytes')
+  hash_ms=(time.perf_counter()-t)*1000;check()
+  if self.requested not in ort.get_available_providers():raise RuntimeError(f'{self.requested} unavailable')
+  so=ort.SessionOptions();so.intra_op_num_threads=4;so.inter_op_num_threads=1;so.graph_optimization_level=ort.GraphOptimizationLevel.ORT_ENABLE_ALL;so.enable_cpu_mem_arena=False;so.enable_mem_pattern=False;so.enable_profiling=True;so.profile_file_prefix=str(out_dir/'ort');so.log_severity_level=3
+  providers=[self.requested]
+  if self.backend=='cuda':providers=[(self.requested,{'gpu_mem_limit':str(self.gpu_limit*1024**2),'arena_extend_strategy':'kSameAsRequested','cudnn_conv_algo_search':'HEURISTIC','use_tf32':'0'}),'CPUExecutionProvider']
+  elif self.backend=='coreml':providers=[(self.requested,{'ModelFormat':'MLProgram','MLComputeUnits':'ALL'}),'CPUExecutionProvider']
+  t=time.perf_counter();self.session=ort.InferenceSession(data,sess_options=so,providers=providers);del data;self.session.disable_fallback();load_ms=(time.perf_counter()-t)*1000;check()
+  if self.session.get_providers()[0]!=self.requested:raise RuntimeError('requested provider could not be initialized')
+  spec={v.name:v for v in self.session.get_inputs()}
+  if set(spec)!={'pixel_values','pixel_mask'} or spec['pixel_values'].type!='tensor(float)' or spec['pixel_mask'].type!='tensor(int64)' or spec['pixel_mask'].shape[1:]!=[64,64]:raise RuntimeError('unexpected model input contract')
+  if signature(self.model)!=st:raise RuntimeError('model changed during initialization')
+  self.model_signature=st
+  return hash_ms,load_ms
+ def request(self,a):
+  start=time.perf_counter();stop=threading.Event();cancelled=threading.Event();run=[None];peak=[0];proc=b.psutil.Process() if b.psutil else None
+  def check():
+   if cancelled.is_set() or a.cancel_file.exists():raise b.Cancelled('cancelled')
+  def watch():
+   while not stop.is_set():
+    if proc:peak[0]=max(peak[0],proc.memory_info().rss)
+    if a.cancel_file.exists():
+     cancelled.set()
+     if run[0] is not None:run[0].terminate=True
+    stop.wait(.02)
+  monitor=threading.Thread(target=watch,daemon=True);monitor.start()
+  try:
+   check();self.check_identity();t=time.perf_counter();source_sha=b.digest(a.source_rgb,check);source_size,x=b.read_rgb_png(a.source_rgb,a.short_edge,a.long_edge);h,w=x.shape[2:];check();preprocess_ms=(time.perf_counter()-t)*1000
+   a.out_dir.mkdir(parents=True)
+   cold=self.session is None
+   hash_ms,load_ms=self.init(check,a.out_dir) if cold else (0.,0.)
+   self.check_identity();
+   if self.session.get_providers()[0]!=self.requested:raise RuntimeError('provider changed; restart required')
+   run[0]=ort.RunOptions();t=time.perf_counter()
+   try:logits,masks=self.session.run(['logits','pred_masks'],{'pixel_values':x,'pixel_mask':np.ones((1,64,64),np.int64)},run_options=run[0])
+   except Exception:
+    check();raise
+   finally:run[0]=None
+   infer_ms=(time.perf_counter()-t)*1000;check()
+   if self.session.get_providers()[0]!=self.requested:raise RuntimeError('provider changed during run')
+   t=time.perf_counter()
+   if cold:
+    profile=pathlib.Path(self.session.end_profiling());check()
+    self.nodes=dict(collections.Counter(e.get('args',{}).get('provider') for e in json.loads(profile.read_text(encoding='utf-8')) if e.get('cat')=='Node' and e.get('args',{}).get('provider')))
+    if not self.nodes.get(self.requested,0):raise RuntimeError('requested provider ran no nodes')
+    profile.unlink()
+   profiling_ms=(time.perf_counter()-t)*1000
+   t=time.perf_counter();chosen,discarded=b.select_masks(logits,masks,w,h,a.score_threshold,check);post_ms=(time.perf_counter()-t)*1000
+   t=time.perf_counter();items=[]
+   for index,(item,alpha) in enumerate(chosen):
+    check();assert alpha.shape==(h,w) and alpha.dtype==np.uint8
+    data=alpha.tobytes(order='C');name=f'mask-{index:03d}.gray8'
+    with (a.out_dir/name).open('xb') as f:f.write(data)
+    item.update(file=name,coverage=float(np.count_nonzero(alpha)/alpha.size),sha256=hashlib.sha256(data).hexdigest(),bytes=len(data));items.append(item)
+   check();self.check_identity()
+   if b.digest(a.source_rgb,check)!=source_sha:raise RuntimeError('source changed during inference')
+   manifest={'version':1,'request_id':a.request_id,'width':w,'height':h,'source_width':source_size[0],'source_height':source_size[1],'backend':self.backend,'provider_nodes':self.nodes,'provider_evidence':'first successful session run; same fixed session thereafter','model_sha256':b.SHA,'source_sha256':source_sha,'score_threshold':a.score_threshold,'mask_threshold':.5,'overlap_area_threshold':.8,'load_ms':load_ms,'inference_ms':infer_ms,'post_ms':post_ms,'elapsed_ms':(time.perf_counter()-start)*1000,'peak_rss_bytes_observed':peak[0] if proc else None,'discarded':discarded,'items':items,'cold':cold,'model_hash_ms':hash_ms,'preprocess_ms':preprocess_ms,'profiling_ms':profiling_ms,'write_ms':(time.perf_counter()-t)*1000}
+   temp=a.out_dir/'manifest.json.part';temp.write_text(json.dumps(manifest,ensure_ascii=True,indent=2),encoding='utf-8');check();os.replace(temp,a.out_dir/'manifest.json')
+   return manifest
+  finally:stop.set();monitor.join(timeout=.25)
+
+@dataclass
+class Request:
+ request_id:str;source_rgb:pathlib.Path;out_dir:pathlib.Path;cancel_file:pathlib.Path;short_edge:int;long_edge:int;score_threshold:float
+
+def ordinary(path,kind):
+ s=path.lstat()
+ if stat.S_ISLNK(s.st_mode) or getattr(s,'st_file_attributes',0)&getattr(stat,'FILE_ATTRIBUTE_REPARSE_POINT',0x400):raise ValueError('redirected request path')
+ if not (stat.S_ISDIR(s.st_mode) if kind=='dir' else stat.S_ISREG(s.st_mode)):raise ValueError('invalid request path type')
+
+def parse(data,root):
+ if not isinstance(data,dict) or set(data)!={'version','request_id','source_rgb','out_dir','cancel_file','short_edge','long_edge','score_threshold'} or data.get('version')!=1:raise ValueError('malformed request')
+ rid=data['request_id']
+ if not isinstance(rid,str) or not (1<=len(rid)<=80) or not all(c.isascii() and (c.isalnum() or c in '-_') for c in rid):raise ValueError('invalid request id')
+ for field in ('source_rgb','out_dir','cancel_file'):
+  p=data[field]
+  if not isinstance(p,str) or not (1<=len(p)<=8192) or not pathlib.Path(p).is_absolute():raise ValueError('invalid absolute path')
+ if type(data['short_edge']) is not int or type(data['long_edge']) is not int or type(data['score_threshold']) not in (int,float):raise ValueError('invalid budget')
+ short,long,threshold=data['short_edge'],data['long_edge'],data['score_threshold']
+ if not (200<=short<=512 and short<=long<=768 and .5<=threshold<=.95):raise ValueError('invalid inference budget')
+ req=Request(rid,pathlib.Path(data['source_rgb']),pathlib.Path(data['out_dir']),pathlib.Path(data['cancel_file']),short,long,float(threshold))
+ expected=root/('request-'+rid)
+ ordinary(root,'dir');ordinary(expected,'dir')
+ if expected.resolve(strict=True).parent!=root:raise ValueError('redirected request directory')
+ if (req.source_rgb,req.out_dir,req.cancel_file)!=(expected/'source.png',expected/'output',expected/'cancel'):raise ValueError('request paths outside fixed request directory')
+ ordinary(req.source_rgb,'file')
+ if os.path.lexists(req.out_dir):raise ValueError('output directory must be new')
+ if os.path.lexists(req.cancel_file):ordinary(req.cancel_file,'file')
+ return req
+
+def main():
+ p=argparse.ArgumentParser();p.add_argument('--model',required=True,type=pathlib.Path);p.add_argument('--backend',choices=MODES,required=True);p.add_argument('--gpu-limit-mib',type=int,default=2048);p.add_argument('--session-root',required=True,type=pathlib.Path);a=p.parse_args()
+ if not 512<=a.gpu_limit_mib<=4096:raise ValueError('invalid memory budget')
+ if not a.session_root.is_absolute():raise ValueError('session root must be absolute')
+ ordinary(a.session_root,'dir');root=a.session_root.resolve(strict=True)
+ session=Session(a.model,a.backend,a.gpu_limit_mib);emit(version=1,ready=True,backend=a.backend)
+ # Bounded sequential stdin protocol; host owns one process/one in-flight job, cancellation via per-job flag.
+ while True:
+  line=sys.stdin.buffer.readline(65537)
+  if not line:return
+  if len(line)>65536 or not line.endswith(b'\n'):emit(ok=False,error='oversized/truncated command',fatal=True);return
+  rid=None
+  try:
+   data=json.loads(line)
+   if data=={'version':1,'shutdown':True}:emit(ok=True,shutdown=True);return
+   rid=data.get('request_id') if isinstance(data,dict) else None
+   req=parse(data,root)
+  except Exception as e:emit(ok=False,request_id=rid,error=str(e),fatal=False);continue
+  try:
+   manifest=session.request(req);emit(ok=True,request_id=req.request_id,items=len(manifest['items']),cold=manifest['cold'],inference_ms=manifest['inference_ms'])
+  except b.Cancelled as e:
+   # Restart process on any cancellation to avoid uncertain ORT/driver state and stale provider profiling.
+   emit(ok=False,request_id=req.request_id,error=str(e),cancelled=True,fatal=True);return
+  except Exception as e:
+   emit(ok=False,request_id=req.request_id,error=str(e),fatal=True);return
+if __name__=='__main__':main()

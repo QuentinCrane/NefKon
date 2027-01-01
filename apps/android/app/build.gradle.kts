@@ -41,6 +41,7 @@ android {
     defaultConfig {
         applicationId = namespace
         minSdk = 30
+        testInstrumentationRunner = "io.github.quentincrane.nefkon.SmartMaskBenchmarkInstrumentation"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         targetSdk = 37
         versionCode = 11
@@ -61,6 +62,7 @@ android {
 }
 dependencies {
     testImplementation("junit:junit:4.13.2")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
     implementation(platform("androidx.compose:compose-bom:2026.11.01"))
     implementation("androidx.compose.material3:material3")
     implementation("androidx.activity:activity-compose:1.13.0")

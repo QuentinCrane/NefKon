@@ -306,11 +306,11 @@ fn android_color_management_profiles_embed_and_roundtrip_jpeg_and_tiff() {
     let mut chart = Rgb16::new(48, 32);
     let swatches = [
         [58000u16, 12000, 12000], // saturated red
-        [14000, 56000, 14000],   // saturated green
-        [12000, 16000, 60000],   // saturated blue
-        [52000, 38000, 30000],   // warm portrait skin
-        [32768, 32768, 32768],   // neutral mid-gray
-        [6000, 6000, 6000],      // deep shadow
+        [14000, 56000, 14000],    // saturated green
+        [12000, 16000, 60000],    // saturated blue
+        [52000, 38000, 30000],    // warm portrait skin
+        [32768, 32768, 32768],    // neutral mid-gray
+        [6000, 6000, 6000],       // deep shadow
     ];
     for (x, y, px) in chart.enumerate_pixels_mut() {
         let idx = ((x / 16) + (y / 16) * 3) as usize % swatches.len();
@@ -395,7 +395,10 @@ fn android_color_management_profiles_embed_and_roundtrip_jpeg_and_tiff() {
             .map(|(a, b)| u64::from(a.abs_diff(*b)))
             .sum::<u64>() as f64
             / orig_u8.as_raw().len() as f64;
-        assert!(mae < 3.0, "{name} JPEG ICC round-trip MAE too high: {mae:.3}");
+        assert!(
+            mae < 3.0,
+            "{name} JPEG ICC round-trip MAE too high: {mae:.3}"
+        );
     }
 
     // Verify deterministic sRGB ICC export on JPEG.
@@ -407,10 +410,7 @@ fn android_color_management_profiles_embed_and_roundtrip_jpeg_and_tiff() {
 
 #[test]
 fn android_local_geometry_matches_core_local_position_reference_vectors() {
-    use nefkon_core::{
-        recipe::decode_toml,
-        render::local_position,
-    };
+    use nefkon_core::{recipe::decode_toml, render::local_position};
 
     // Case 1: Combined rotation + straighten + crop + perspective + distortion.
     let e1 = Edits {
@@ -424,8 +424,14 @@ fn android_local_geometry_matches_core_local_position_reference_vectors() {
     let src1 = [0.35f32, 0.62f32];
     let disp1 = local_position(src1, &e1, 1.4, false).expect("case 1 forward");
     let back1 = local_position(disp1, &e1, 1.4, true).expect("case 1 inverse");
-    assert!((back1[0] - src1[0]).abs() < 1e-4, "case 1 x mismatch: {back1:?}");
-    assert!((back1[1] - src1[1]).abs() < 1e-4, "case 1 y mismatch: {back1:?}");
+    assert!(
+        (back1[0] - src1[0]).abs() < 1e-4,
+        "case 1 x mismatch: {back1:?}"
+    );
+    assert!(
+        (back1[1] - src1[1]).abs() < 1e-4,
+        "case 1 y mismatch: {back1:?}"
+    );
     println!("LOCAL_GEOM_CASE1 disp=({:.6}, {:.6})", disp1[0], disp1[1]);
 
     // Case 2: 270 deg turn + crop + CameraFit radial distortion decoded from v2 TOML.
@@ -441,8 +447,14 @@ fn android_local_geometry_matches_core_local_position_reference_vectors() {
     let src2 = [0.28f32, 0.71f32];
     let disp2 = local_position(src2, &e2, 0.75, false).expect("case 2 forward");
     let back2 = local_position(disp2, &e2, 0.75, true).expect("case 2 inverse");
-    assert!((back2[0] - src2[0]).abs() < 1e-4, "case 2 x mismatch: {back2:?}");
-    assert!((back2[1] - src2[1]).abs() < 1e-4, "case 2 y mismatch: {back2:?}");
+    assert!(
+        (back2[0] - src2[0]).abs() < 1e-4,
+        "case 2 x mismatch: {back2:?}"
+    );
+    assert!(
+        (back2[1] - src2[1]).abs() < 1e-4,
+        "case 2 y mismatch: {back2:?}"
+    );
     println!("LOCAL_GEOM_CASE2 disp=({:.6}, {:.6})", disp2[0], disp2[1]);
 }
 
@@ -453,8 +465,7 @@ fn android_real_z30_sample_develop_denoise_cancel_and_p3_export() {
         color::{BuiltinRgb, srgb_icc},
         output::{Options, export_with},
     };
-    let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../samples/DSC_4301.NEF");
+    let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/DSC_4301.NEF");
     if !sample.is_file() {
         return;
     }
@@ -503,7 +514,13 @@ fn android_real_z30_sample_develop_denoise_cancel_and_p3_export() {
     // Export both sRGB and Display P3 to a temp directory (never touches samples/).
     let dir = tempfile::tempdir().unwrap();
     let srgb_path = dir.path().join("z30_srgb.jpg");
-    export_with(&srgb_path, rendered.clone(), Some(srgb_icc().unwrap()), Options::default()).unwrap();
+    export_with(
+        &srgb_path,
+        rendered.clone(),
+        Some(srgb_icc().unwrap()),
+        Options::default(),
+    )
+    .unwrap();
     assert!(fs::metadata(&srgb_path).unwrap().len() > 4096);
 
     let p3 = BuiltinRgb::DisplayP3.target().unwrap();

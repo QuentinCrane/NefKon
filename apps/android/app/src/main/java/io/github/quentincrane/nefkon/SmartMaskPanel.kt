@@ -1,0 +1,300 @@
+package io.github.quentincrane.nefkon
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.*
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+
+/** Only the pinned, compatible optional model is accepted; replacement never removes a working old model. */
+private object SmartMaskModels {
+    private val lock = kotlinx.coroutines.sync.Mutex()
+    fun file(context: Context) = File(context.filesDir, "ai-mask/model.onnx")
+    fun available(context: Context) = file(context).let { it.isFile && it.length() == SmartMaskInference.MODEL_BYTES }
+    suspend fun install(context: Context, uri: Uri) = withContext(Dispatchers.IO) {
+        lock.lock()
+        try {
+            SmartMaskInference.release()
+            val destination = file(context)
+            val directory = checkNotNull(destination.parentFile)
+            check(directory.isDirectory || directory.mkdirs()) { "无法创建模型目录" }
+            check(directory.usableSpace > SmartMaskInference.MODEL_BYTES + 16L * 1024 * 1024) { "剩余空间不足" }
+            val temporary = File.createTempFile("import-", ".onnx", directory)
+            try {
+                val hash = MessageDigest.getInstance("SHA-256")
+                val buffer = ByteArray(1024 * 1024)
+                var total = 0L
+                val input = checkNotNull(context.contentResolver.openInputStream(uri)) { "无法打开模型文件" }
+                input.use { stream -> FileOutputStream(temporary).use { output ->
+                    while (true) {
+                        ensureActive()
+                        val n = stream.read(buffer)
+                        if (n < 0) break
+                        total += n
+                        check(total <= SmartMaskInference.MODEL_BYTES) { "不是指定的 DETR 模型" }
+                        hash.update(buffer, 0, n)
+                        output.write(buffer, 0, n)
+                    }
+                    output.fd.sync()
+                } }
+                val digest = hash.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+                check(total == SmartMaskInference.MODEL_BYTES && digest == SmartMaskInference.MODEL_SHA256) { "模型校验未通过，请选择兼容的 DETR ONNX 文件" }
+                ensureActive()
+                Files.move(temporary.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } finally { temporary.delete() }
+        } finally { lock.unlock() }
+    }
+}
+
+private fun smartLabel(candidate: MobileMaskCandidate): String = when (candidate.categoryId) {
+    1 -> "人物"
+    187 -> "天空"
+    184 -> "树木"
+    192 -> "山体"
+    193 -> "草地"
+    148 -> "河流"
+    155 -> "海洋"
+    178 -> "水面"
+    159 -> "雪地"
+    198 -> "岩石"
+    197 -> "建筑"
+    149 -> "道路"
+    191 -> "铺装地面"
+    199 -> "墙面"
+    3 -> "汽车"
+    2 -> "自行车"
+    17 -> "猫"
+    18 -> "狗"
+    77 -> "手机"
+    else -> candidate.name.removeSuffix("-merged").replace('-', ' ')
+}
+
+internal data class SmartMaskChoice(val title: String, val members: List<MobileMaskCandidate>, val invert: Boolean = false)
+
+internal fun smartMaskChoices(candidates: List<MobileMaskCandidate>): List<Pair<String, List<SmartMaskChoice>>> = buildList {
+    val people = candidates.filter { it.categoryId == 1 }.sortedByDescending { it.confidence }
+    val things = candidates.filter { it.isThing }.sortedByDescending { it.confidence }
+    val objects = things.filter { it.categoryId != 1 }
+    val sky = candidates.filter { it.categoryId == 187 }
+    val scenes = candidates.filter { !it.isThing && it.categoryId != 187 }
+    if (things.isNotEmpty()) add("主体与背景" to listOf(SmartMaskChoice("全部主体", things), SmartMaskChoice("背景（主体反选）", things, true)))
+    if (people.isNotEmpty()) add("人物" to buildList {
+        if (people.size > 1) add(SmartMaskChoice("全部人物（${people.size}）", people))
+        people.forEachIndexed { index, item -> add(SmartMaskChoice("人物 ${index + 1} · ${(item.confidence * 100).toInt()}%", listOf(item))) }
+    })
+    if (sky.isNotEmpty()) add("天空" to listOf(SmartMaskChoice("天空", sky)))
+    if (objects.isNotEmpty()) add("对象" to objects.groupBy { it.categoryId }.values.flatMap { group ->
+        group.mapIndexed { i, item -> SmartMaskChoice("${smartLabel(item)}${if (group.size > 1) " ${i + 1}" else ""} · ${(item.confidence * 100).toInt()}%", listOf(item)) }
+    })
+    if (scenes.isNotEmpty()) add("场景" to scenes.map { SmartMaskChoice(smartLabel(it), listOf(it)) })
+}
+
+/** Merge in model lattice; inversion is stored on the layer, not baked into the reusable asset. */
+internal fun combineSmartMaskChoice(choice: SmartMaskChoice): MobileMaskCandidate {
+    val first = choice.members.first()
+    val alpha = first.alpha.copyOf()
+    choice.members.drop(1).forEach { item ->
+        check(item.width == first.width && item.height == first.height && item.alpha.size == alpha.size)
+        for (i in alpha.indices) if ((item.alpha[i].toInt() and 255) > (alpha[i].toInt() and 255)) alpha[i] = item.alpha[i]
+    }
+    return first.copy(alpha = alpha, confidence = choice.members.maxOf { it.confidence }, queries = choice.members.flatMap { it.queries }.distinct())
+}
+
+private fun overlay(source: Bitmap, mask: MobileMaskCandidate, invert: Boolean): Bitmap {
+    val basis = Bitmap.createScaledBitmap(source, mask.width, mask.height, true)
+    val pixels = IntArray(mask.width * mask.height)
+    basis.getPixels(pixels, 0, mask.width, 0, 0, mask.width, mask.height)
+    for (i in pixels.indices) {
+        val c = pixels[i]; val raw = mask.alpha[i].toInt() and 255
+        val a = (if (invert) 255 - raw else raw) * .45f / 255f
+        val r = ((c shr 16 and 255) * (1f - a) + 255 * a).toInt()
+        val g = ((c shr 8 and 255) * (1f - a) + 68 * a).toInt()
+        val b = ((c and 255) * (1f - a) + 50 * a).toInt()
+        pixels[i] = (255 shl 24) or (r shl 16) or (g shl 8) or b
+    }
+    if (basis !== source) basis.recycle()
+    return Bitmap.createBitmap(pixels, mask.width, mask.height, Bitmap.Config.ARGB_8888)
+}
+
+@Composable
+internal fun SmartMaskPanel(p: Photo, lib: Library, edit: Recipe, change: (Recipe, String?) -> Unit) {
+    var dialog by remember(p.key) { mutableStateOf(false) }
+    var selected by remember(p.key) { mutableIntStateOf(0) }
+    val active = edit.maskStack.layers.withIndex().filter { it.value.active }
+    val enabled = !edit.bypass && edit.isGroupEnabled(GROUP_LOCAL)
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        DeskButton("智能蒙版", active = dialog, enabled = !edit.bypass && active.size < 4) { dialog = true }
+        Text("${active.size}/4 层", Modifier.weight(1f), fontSize = 12.sp, color = muted)
+    }
+    if (active.isNotEmpty()) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            active.forEach { (index, _) -> DeskTab("层 ${index + 1}", active = selected == index) { selected = index } }
+        }
+        val index = active.firstOrNull { it.index == selected }?.index ?: active.first().index
+        val layer = edit.maskStack.layers[index]
+        val raster = edit.maskStack.components.any { it.layer == index && it.rasterId != null }
+        Text(if (raster) "照片专属区域 · 跨图粘贴时保留各自蒙版" else "已保存的局部蒙版", color = muted, fontSize = 11.sp)
+        fun set(next: DesktopMaskLayer, key: String? = null) = change(edit.copy(maskStack = edit.maskStack.updateLayer(index, next)), key)
+        CheckRow("启用选中蒙版", !layer.disabled, enabled) { set(layer.copy(disabled = !it)) }
+        CheckRow("反选蒙版", layer.invert, enabled && !layer.disabled) { set(layer.copy(invert = it)) }
+        FloatParam("局部曝光", layer.ev, -3f..3f, 0.05f, 2, " EV", null, enabled = enabled && !layer.disabled) { set(layer.copy(ev = it), "mask_ev_$index") }
+        FloatParam("局部对比度", layer.contrast * 100f, -100f..100f, 1f, 0, "%", null, enabled = enabled && !layer.disabled) { set(layer.copy(contrast = it / 100f), "mask_contrast_$index") }
+        FloatParam("局部高光", layer.highlights * 100f, -100f..100f, 1f, 0, "%", null, enabled = enabled && !layer.disabled) { set(layer.copy(highlights = it / 100f), "mask_highlights_$index") }
+        FloatParam("局部阴影", layer.shadows * 100f, -100f..100f, 1f, 0, "%", null, enabled = enabled && !layer.disabled) { set(layer.copy(shadows = it / 100f), "mask_shadows_$index") }
+        FloatParam("局部冷暖", layer.warmth * 100f, -100f..100f, 1f, 0, "%", null, enabled = enabled && !layer.disabled) { set(layer.copy(warmth = it / 100f), "mask_warmth_$index") }
+        FloatParam("局部饱和度", layer.saturation * 100f, -100f..100f, 1f, 0, "%", null, enabled = enabled && !layer.disabled) { set(layer.copy(saturation = it / 100f), "mask_sat_$index") }
+        DeskButton("删除选中蒙版") { change(edit.copy(maskStack = edit.maskStack.removeLayer(index)), null) }
+    }
+    HorizontalDivider(color = rule, modifier = Modifier.padding(vertical = 5.dp))
+    if (dialog) key(p.key) {
+        SmartMaskDialog(p, lib, edit, change, onCreated = { selected = it; dialog = false }, onDismiss = { dialog = false })
+    }
+}
+
+@Composable
+private fun SmartMaskDialog(p: Photo, lib: Library, edit: Recipe, change: (Recipe, String?) -> Unit, onCreated: (Int) -> Unit, onDismiss: () -> Unit) {
+    val uiContext = LocalContext.current
+    val context = uiContext.applicationContext
+    val lifecycleOwner = uiContext as? LifecycleOwner
+    val clipboard = context.getSystemService(ClipboardManager::class.java)
+    val scope = rememberCoroutineScope()
+    val latestEdit by rememberUpdatedState(edit)
+    val latestChange by rememberUpdatedState(change)
+    var hasModel by remember { mutableStateOf(SmartMaskModels.available(context)) }
+    var busy by remember { mutableStateOf(false) }
+    var job by remember { mutableStateOf<Job?>(null) }
+    var status by remember { mutableStateOf("") }
+    var source by remember { mutableStateOf<SmartMaskSource?>(null) }
+    var results by remember { mutableStateOf<List<MobileMaskCandidate>>(emptyList()) }
+    var choice by remember { mutableStateOf<SmartMaskChoice?>(null) }
+    var preview by remember { mutableStateOf<Bitmap?>(null) }
+    var completed by remember { mutableStateOf(false) }
+    val groups = remember(results) { smartMaskChoices(results) }
+    fun start(action: suspend () -> Unit) {
+        if (busy) return
+        busy = true; status = ""
+        job = scope.launch {
+            try { action() }
+            catch (e: CancellationException) { status = "已取消"; throw e }
+            catch (e: Exception) { status = e.message ?: "操作未完成" }
+            finally { busy = false }
+        }
+    }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) start {
+            status = "正在校验模型…"
+            SmartMaskModels.install(context, uri)
+            hasModel = true; results = emptyList(); source = null; choice = null; completed = false
+            status = "模型已就绪"
+        }
+    }
+    // The modal owns the recognition job. Closing it or switching the photo cancels the scope.
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                job?.cancel()
+                // MainActivity queues session release behind the canceled ORT run.
+            }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer); job?.cancel() }
+    }
+    LaunchedEffect(source, choice) {
+        preview = null
+        val s = source ?: return@LaunchedEffect
+        val c = choice ?: return@LaunchedEffect
+        val out = withContext(Dispatchers.Default) { overlay(s.bitmap, combineSmartMaskChoice(c), c.invert) }
+        ensureActive(); preview = out
+    }
+    AlertDialog(
+        onDismissRequest = { job?.cancel(); onDismiss() }, shape = menuShape,
+        title = { Text("智能蒙版") },
+        text = {
+            Column(Modifier.fillMaxWidth().heightIn(max = 460.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (!hasModel) {
+                    Text("首次使用：选择兼容的 DETR ONNX 模型（172 MB），识别在设备上离线进行。", fontSize = 13.sp)
+                    DeskButton("复制模型下载地址") {
+                        clipboard?.setPrimaryClip(ClipData.newPlainText("NefKon DETR ONNX", "https://huggingface.co/Xenova/detr-resnet-50-panoptic/resolve/ea24b2d4e0bfae31f0a1299ba3fb892a2df064de/onnx/model.onnx"))
+                        status = "已复制下载地址"
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    DeskButton(if (hasModel) "更换模型" else "选择模型", enabled = !busy) { picker.launch(arrayOf("application/octet-stream", "*/*")) }
+                    DeskButton(if (completed) "重新识别" else "识别照片", active = hasModel, enabled = hasModel && !busy) {
+                        start {
+                            status = "正在识别…"; results = emptyList(); choice = null; source = null; completed = false
+                            val input = lib.studio.smartMaskSource(p)
+                            val found = SmartMaskInference.recognize(SmartMaskModels.file(context), input.bitmap)
+                            currentCoroutineContext().ensureActive()
+                            source = input; results = found; completed = true
+                            status = if (found.isEmpty()) "没有识别到区域" else "识别到 ${found.size} 个区域"
+                        }
+                    }
+                }
+                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (status.isNotEmpty()) Text(status, color = muted, fontSize = 12.sp)
+                if (completed && results.isNotEmpty()) {
+                    val missing = buildList {
+                        if (results.none { it.categoryId == 1 }) add("人物")
+                        if (results.none { it.categoryId == 187 }) add("天空")
+                        if (results.none { it.isThing && it.categoryId != 1 }) add("独立对象")
+                    }
+                    if (missing.isNotEmpty()) Text("未检出：${missing.joinToString("、")}", color = muted, fontSize = 12.sp)
+                    preview?.let { bmp -> Image(bmp.asImageBitmap(), "选中区域的红色覆盖预览", Modifier.fillMaxWidth().heightIn(max = 150.dp), contentScale = ContentScale.Fit) }
+                    for ((heading, entries) in groups) {
+                        Text(heading, color = muted, fontSize = 12.sp)
+                        for (item in entries) Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(selected = choice === item, enabled = !busy, role = Role.RadioButton) { choice = item }, verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                            RadioButton(selected = choice === item, onClick = null, enabled = !busy)
+                            Text(item.title, Modifier.weight(1f), fontSize = 13.sp)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val input = source ?: return@TextButton
+                val pick = choice ?: return@TextButton
+                start {
+                    val merged = withContext(Dispatchers.Default) { combineSmartMaskChoice(pick) }
+                    val id = lib.studio.saveSmartMask(p, input, merged, pick.title)
+                    currentCoroutineContext().ensureActive()
+                    val current = latestEdit
+                    val index = current.maskStack.layers.indexOfFirst { !it.active }
+                    check(index >= 0) { "蒙版层已满" }
+                    val updated = current.copy(maskStack = current.maskStack.addRaster(id, invert = pick.invert)).setGroupEnabled(GROUP_LOCAL, true)
+                    latestChange(updated, null)
+                    onCreated(index)
+                }
+            }, enabled = !busy && choice != null && latestEdit.maskStack.layers.any { !it.active }) { Text("添加蒙版") }
+        },
+        dismissButton = {
+            TextButton(onClick = { if (busy) job?.cancel() else onDismiss() }) { Text(if (busy) "取消任务" else "关闭") }
+        }
+    )
+}

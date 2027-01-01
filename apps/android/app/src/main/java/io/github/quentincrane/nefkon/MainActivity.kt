@@ -8,6 +8,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.lifecycle.lifecycleScope
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.*
 import androidx.compose.foundation.layout.*
@@ -57,6 +58,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         if (libraryDelegate.isInitialized()) library.flushSessionToDisk()
+        lifecycleScope.launch { runCatching { SmartMaskInference.release() } }
         super.onStop()
     }
 
@@ -64,6 +66,7 @@ class MainActivity : ComponentActivity() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (libraryDelegate.isInitialized()) library.trimVisualCache(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) lifecycleScope.launch { runCatching { SmartMaskInference.release() } }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

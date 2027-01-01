@@ -229,7 +229,10 @@ data class PasteFields(
             copyMask(GROUP_CROP)
         }
         if (local) {
-            r = r.copy(local = source.local, patches = source.patches)
+            // Raster masks are source-bound; never assign image-specific references.
+            r = r.copy(local = source.local, patches = source.patches,
+                maskStack = if (source.maskStack.rasterIds.isEmpty() && target.maskStack.rasterIds.isEmpty())
+                    source.maskStack else target.maskStack)
             copyMask(GROUP_LOCAL)
         }
         if (color) {
@@ -397,7 +400,8 @@ data class Recipe(
     val smoothCurves: Boolean = false,
     val crop: List<Float> = listOf(0f, 0f, 0f, 0f),
     val local: List<LocalPointState> = List(8) { LocalPointState() },
-    val patches: List<ClonePatchState> = List(8) { ClonePatchState() }
+    val patches: List<ClonePatchState> = List(8) { ClonePatchState() },
+    val maskStack: DesktopMaskStack = DesktopMaskStack()
 ) {
     fun isGroupEnabled(bit: Int) = (disabledGroups and bit) == 0
 
@@ -725,6 +729,10 @@ data class Recipe(
                 val padded = List(8) { i -> c.nodes.getOrNull(i) ?: (0f to 0f) }
                 appendLine("nodes = [${padded.joinToString(", ") { "[${f(it.first)}, ${f(it.second)}]" }}]")
             }
+            if (!r.maskStack.isEmpty) {
+                appendLine()
+                appendLine(r.maskStack.toml(number))
+            }
             r.cameraFit?.let { fit ->
                 appendLine()
                 appendLine(fit.renderSection())
@@ -818,6 +826,7 @@ data class Recipe(
             val patchList = mutableListOf<ClonePatchState>()
             val freeList = mutableListOf<FreeCurveState>()
             val fitLines = mutableListOf<String>()
+            val maskLines = mutableListOf<String>()
             var fitTone = true; var fitGeom = false; var fitCorner = 0f; var fitRadial = false; var fitRadialCoeffs = listOf(0f, 0f, 0f); var fitHorizontal = 0.5f
             var fitColorRef: Boolean? = null; var fitVivid: Boolean? = null; var fitChroma: Boolean? = null
 
@@ -857,10 +866,23 @@ data class Recipe(
             }
 
             var inCameraFit = false
+            var inMasks = false
             for (line in logicalLines) {
                 val t = line.trim()
                 if (t.isEmpty()) {
                     if (inCameraFit) fitLines += ""
+                    continue
+                }
+                if (t.startsWith("[edits.masks") || t.startsWith("[[edits.masks")) {
+                    flushArrayItem()
+                    inMasks = true
+                    inCameraFit = false
+                    maskLines += t
+                    continue
+                }
+                if (t.startsWith("[")) inMasks = false
+                if (inMasks) {
+                    maskLines += t
                     continue
                 }
                 if (t.startsWith("[[") && t.endsWith("]]")) {
@@ -1060,7 +1082,8 @@ data class Recipe(
                 freeCurves = List(4) { freeList.getOrElse(it) { FreeCurveState() } },
                 smoothCurves = smoothCurves, crop = crop,
                 local = List(8) { localList.getOrElse(it) { LocalPointState() } },
-                patches = List(8) { patchList.getOrElse(it) { ClonePatchState() } }
+                patches = List(8) { patchList.getOrElse(it) { ClonePatchState() } },
+                maskStack = DesktopMaskStack.parse(maskLines)
             ).sanitized()
             return ParsedRecipeDoc(
                 rating = rating.coerceIn(-1, 5),

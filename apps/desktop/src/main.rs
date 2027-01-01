@@ -2812,6 +2812,8 @@ impl Workspace {
         if target.ai_denoise == 0 || target.validate().is_err() || self.ai_pending.is_some() {
             return;
         }
+        // Release any resident smart-mask inference session before a new AI denoise job.
+        smart_mask::retire();
         self.ai_error = None;
         self.ai_pending = Some(PendingAi {
             path,

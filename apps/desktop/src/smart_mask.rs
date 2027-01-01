@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File},
-    io::Read,
+    io::{BufRead, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Mutex,
@@ -72,10 +72,14 @@ pub struct Inference {
     pub inference_ms: f64,
     pub post_ms: f64,
     pub elapsed_ms: f64,
+    pub cold_session: bool,
+    pub host_elapsed_ms: f64,
+    pub source_prepare_ms: f64,
+    pub worker_start_ms: f64,
     pub peak_rss_bytes_observed: Option<u64>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 struct RuntimeConfig {
     python: Option<PathBuf>,
@@ -219,56 +223,437 @@ fn source_frame(photo: &Path, cancelled: &dyn Fn() -> bool) -> Result<(image::Rg
         Ok((rgb, dims))
     }
 }
-fn run_worker(
-    mut cmd: Command,
-    cancel_file: &Path,
-    log: &Path,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<()> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(File::create(log)?);
+const PERSISTENT_WORKER: &str = include_str!("smart_mask_persistent.py");
+const SESSION_IDLE: Duration = Duration::from_secs(15);
+const IPC_LIMIT: usize = 65536;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+static SESSIONS: Mutex<Option<PersistentChild>> = Mutex::new(None);
+static REAPER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+// The notification lock is deliberately separate from the session mutex.
+// UI invalidation never waits for the inference or process cleanup lock.
+static REAPER_WAKE: (Mutex<u64>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Clone, PartialEq, Eq)]
+struct SessionKey {
+    model: PathBuf,
+    size: u64,
+    modified: std::time::SystemTime,
+    file_identity: Option<(u64, u64)>,
+    file_change: Option<(i64, i64)>,
+    backend: Backend,
+    python: PathBuf,
+    config: RuntimeConfig,
+    env_path: Option<std::ffi::OsString>,
+}
+impl SessionKey {
+    fn new(
+        model: PathBuf,
+        backend: Backend,
+        python: PathBuf,
+        config: RuntimeConfig,
+    ) -> Result<Self> {
+        let meta = fs::symlink_metadata(&model)?;
+        if !meta.is_file() || meta.len() != MODEL_SIZE {
+            return Err("smart mask model is not the pinned supported file".into());
+        }
+        #[cfg(windows)]
+        let (file_identity, file_change) = nefkon_desktop::file_snapshot_with_change(&model)
+            .map(|(_, identity, change)| (identity, change.map(|v| (v, 0))))
+            .unwrap_or((None, None));
+        #[cfg(unix)]
+        let (file_identity, file_change) = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                Some((meta.dev(), meta.ino())),
+                Some((meta.ctime(), meta.ctime_nsec())),
+            )
+        };
+        #[cfg(not(any(windows, unix)))]
+        let (file_identity, file_change) = (None, None);
+        Ok(Self {
+            model,
+            size: meta.len(),
+            modified: meta.modified()?,
+            file_identity,
+            file_change,
+            backend,
+            python,
+            config,
+            env_path: std::env::var_os("PATH"),
+        })
+    }
+}
+
+struct PersistentChild {
+    key: SessionKey,
+    generation: u64,
+    _root: tempfile::TempDir,
+    root_path: PathBuf,
+    provider_nodes: Option<BTreeMap<String, u64>>,
+    child: std::process::Child,
     #[cfg(windows)]
-    let (job, mut child) = nefkon_windows_worker_job::Job::spawn(&mut cmd)?;
-    #[cfg(not(windows))]
-    let mut child = cmd.spawn()?;
-    let start = Instant::now();
-    let outcome = loop {
-        if cancelled() || start.elapsed() > Duration::from_secs(180) {
-            let _ = File::create(cancel_file);
-            let grace = Instant::now();
-            while grace.elapsed() < Duration::from_millis(250) {
-                match child.try_wait() {
-                    Ok(Some(_)) | Err(_) => break,
-                    Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+    job: Option<nefkon_windows_worker_job::Job>,
+    stdin: Option<std::process::ChildStdin>,
+    replies: std::sync::mpsc::Receiver<std::result::Result<serde_json::Value, String>>,
+    stderr: std::sync::Arc<Mutex<Vec<u8>>>,
+    last_used: Instant,
+}
+fn bounded_line(reader: &mut impl std::io::BufRead) -> Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    let n = reader
+        .take((IPC_LIMIT + 1) as u64)
+        .read_until(b'\n', &mut bytes)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if bytes.len() > IPC_LIMIT || bytes.last() != Some(&b'\n') {
+        return Err("smart mask protocol line oversized or truncated".into());
+    }
+    Ok(Some(bytes))
+}
+fn canonical_request_path(path: &Path) -> Result<PathBuf> {
+    let path = path.canonicalize()?;
+    #[cfg(windows)]
+    {
+        // Python pathlib resolves short TEMP aliases and normalizes ordinary
+        // drive paths. Use the same filename spelling on both sides.
+        let name = path.to_str().ok_or("smart mask temp path is not Unicode")?;
+        if let Some(name) = name.strip_prefix(r"\\?\UNC\") {
+            return Ok(PathBuf::from(format!(r"\\{name}")));
+        }
+        if let Some(name) = name.strip_prefix(r"\\?\") {
+            return Ok(PathBuf::from(name));
+        }
+    }
+    Ok(path)
+}
+fn verify_output_root(out: &Path, request: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(out)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err("invalid smart mask output directory".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err("redirected smart mask output directory".into());
+        }
+    }
+    if canonical_request_path(out)?.parent() != Some(canonical_request_path(request)?.as_path()) {
+        return Err("smart mask output escaped request directory".into());
+    }
+    Ok(())
+}
+fn checked_cmd(key: &SessionKey, root: &Path, script: &Path) -> Result<Command> {
+    let mut cmd = Command::new(&key.python);
+    cmd.current_dir(root)
+        .arg("-u")
+        .arg(script)
+        .arg("--model")
+        .arg(&key.model)
+        .arg("--backend")
+        .arg(key.backend.name())
+        .arg("--session-root")
+        .arg(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd.env("PYTHONNOUSERSITE", "1")
+        .env("PYTHONDONTWRITEBYTECODE", "1");
+    if let Some(p) = key.config.dependencies.as_ref() {
+        cmd.env("PYTHONPATH", std::path::absolute(p)?);
+    }
+    if !key.config.dll_paths.is_empty() {
+        let mut paths = key
+            .config
+            .dll_paths
+            .iter()
+            .map(std::path::absolute)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        if let Some(path) = key.env_path.as_ref() {
+            paths.extend(std::env::split_paths(path));
+        }
+        cmd.env("PATH", std::env::join_paths(paths)?);
+    }
+    Ok(cmd)
+}
+impl PersistentChild {
+    fn start(key: SessionKey, generation: u64, cancelled: &dyn Fn() -> bool) -> Result<Self> {
+        check(cancelled)?;
+        // A host-side hash is required when the session starts. The worker
+        // independently reads immutable model bytes and verifies the same SHA.
+        verify_model(&key.model)?;
+        check(cancelled)?;
+        let root = tempfile::tempdir()?;
+        let root_path = canonical_request_path(root.path())?;
+        let script = root_path.join("persistent.py");
+        fs::write(&script, PERSISTENT_WORKER.as_bytes())?;
+        fs::write(root_path.join("baseline.py"), WORKER.as_bytes())?;
+        let mut cmd = checked_cmd(&key, &root_path, &script)?;
+        #[cfg(windows)]
+        let (job, mut child) = nefkon_windows_worker_job::Job::spawn(&mut cmd)?;
+        #[cfg(not(windows))]
+        let mut child = cmd.spawn()?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let (tx, replies) = std::sync::mpsc::sync_channel(2);
+        let stderr = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let mut out = Self {
+            key,
+            generation,
+            _root: root,
+            root_path,
+            provider_nodes: None,
+            child,
+            #[cfg(windows)]
+            job: Some(job),
+            stdin,
+            replies,
+            stderr,
+            last_used: Instant::now(),
+        };
+        let stdout = stdout.ok_or("smart mask worker missing stdout")?;
+        let mut err_pipe = stderr_pipe.ok_or("smart mask worker missing stderr")?;
+        if out.stdin.is_none() {
+            return Err("smart mask worker missing stdin".into());
+        }
+        std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(stdout);
+            loop {
+                let value = match bounded_line(&mut reader) {
+                    Ok(Some(bytes)) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+                    Ok(None) => break,
+                    Err(e) => Err(e.to_string()),
+                };
+                let failed = value.is_err();
+                if tx.send(value).is_err() || failed {
+                    break;
                 }
             }
-            break Err(if cancelled() {
-                "smart mask cancelled"
-            } else {
-                "smart mask worker timed out"
+        });
+        let log = std::sync::Arc::clone(&out.stderr);
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 4096];
+            while let Ok(n) = err_pipe.read(&mut buffer) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut bytes) = log.lock() {
+                    bytes.extend_from_slice(&buffer[..n]);
+                    if bytes.len() > 16384 {
+                        let remove = bytes.len() - 16384;
+                        bytes.drain(..remove);
+                    }
+                }
             }
-            .into());
+        });
+        let ready = out.wait_reply(None, cancelled)?;
+        if ready.get("version").and_then(|v| v.as_u64()) != Some(1)
+            || ready.get("ready").and_then(|v| v.as_bool()) != Some(true)
+            || ready.get("backend").and_then(|v| v.as_str()) != Some(out.key.backend.name())
+        {
+            return Err("invalid smart mask session handshake".into());
         }
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break Ok(()),
-            Ok(Some(_)) => {
-                let message = read_bounded(log, 16 * 1024)
-                    .ok()
-                    .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
-                    .unwrap_or_default();
-                break Err(format!("smart mask worker failed: {message}").into());
+        Ok(out)
+    }
+    fn diagnostic(&self) -> String {
+        self.stderr
+            .lock()
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
+            .unwrap_or_default()
+    }
+    fn send(&mut self, request: &serde_json::Value) -> Result<()> {
+        let mut bytes = serde_json::to_vec(request)?;
+        bytes.push(b'\n');
+        if bytes.len() > IPC_LIMIT {
+            return Err("smart mask command exceeds IPC limit".into());
+        }
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or("smart mask session stdin closed")?;
+        stdin.write_all(&bytes)?;
+        stdin.flush()?;
+        Ok(())
+    }
+    fn wait_reply(
+        &mut self,
+        cancel_file: Option<&Path>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<serde_json::Value> {
+        let start = Instant::now();
+        loop {
+            if cancelled() || start.elapsed() > REQUEST_TIMEOUT {
+                if let Some(flag) = cancel_file {
+                    let _ = File::create(flag);
+                    // A session is always discarded after cancellation, even
+                    // when ORT terminates cooperatively within the grace.
+                    let _ = self.replies.recv_timeout(Duration::from_millis(250));
+                }
+                self.abort();
+                return Err(if cancelled() {
+                    "smart mask cancelled"
+                } else {
+                    "smart mask worker timed out"
+                }
+                .into());
             }
-            Err(e) => break Err(e.into()),
-            Ok(None) => std::thread::sleep(Duration::from_millis(30)),
+            match self.replies.recv_timeout(Duration::from_millis(20)) {
+                Ok(Ok(value)) => return Ok(value),
+                Ok(Err(e)) => return Err(format!("smart mask IPC: {e}").into()),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if self.child.try_wait()?.is_some() {
+                        return Err(
+                            format!("smart mask worker exited: {}", self.diagnostic()).into()
+                        );
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(
+                        format!("smart mask worker disconnected: {}", self.diagnostic()).into(),
+                    );
+                }
+            }
         }
-    };
-    // Closing the Windows Job kills the Python process tree, including launchers.
-    #[cfg(windows)]
-    drop(job);
-    let _ = child.kill();
-    let _ = child.wait();
-    outcome
+    }
+    fn request(
+        &mut self,
+        dir: &tempfile::TempDir,
+        id: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<serde_json::Value> {
+        let source = dir.path().join("source.png");
+        let output = dir.path().join("output");
+        let cancel = dir.path().join("cancel");
+        let value = serde_json::json!({
+            "version":1,"request_id":id,
+            "source_rgb":source.to_str().ok_or("non-Unicode smart mask temp source")?,
+            "out_dir":output.to_str().ok_or("non-Unicode smart mask temp output")?,
+            "cancel_file":cancel.to_str().ok_or("non-Unicode smart mask cancel file")?,
+            "short_edge":512,"long_edge":768,"score_threshold":0.5
+        });
+        check(cancelled)?;
+        self.send(&value)?;
+        let reply = self.wait_reply(Some(&cancel), cancelled)?;
+        if reply.get("request_id").and_then(|v| v.as_str()) != Some(id)
+            || reply.get("ok").and_then(|v| v.as_bool()) != Some(true)
+        {
+            let message = reply
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("invalid or stale smart mask response");
+            return Err(message.to_owned().into());
+        }
+        check(cancelled)?;
+        self.last_used = Instant::now();
+        Ok(reply)
+    }
+    fn abort(&mut self) {
+        drop(self.stdin.take());
+        #[cfg(windows)]
+        drop(self.job.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+impl Drop for PersistentChild {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+fn wake_reaper() {
+    let (epoch, condvar) = &REAPER_WAKE;
+    let mut epoch = epoch
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *epoch = epoch.wrapping_add(1);
+    condvar.notify_one();
+}
+fn start_reaper() {
+    REAPER.get_or_init(|| {
+        std::thread::spawn(|| {
+            use std::sync::atomic::Ordering;
+            let (epoch, condvar) = &REAPER_WAKE;
+            let mut observed = 0;
+            loop {
+                // The session mutex is never held when waiting on the
+                // independent notification mutex (or vice versa).
+                let remaining = {
+                    let mut slot = match SESSIONS.lock() {
+                        Ok(slot) => slot,
+                        Err(poisoned) => {
+                            drop(poisoned.into_inner().take());
+                            return;
+                        }
+                    };
+                    if slot.as_ref().is_some_and(|s| {
+                        s.generation != GENERATION.load(Ordering::Acquire)
+                            || s.last_used.elapsed() >= SESSION_IDLE
+                    }) {
+                        // Keep exclusive ownership while joining the child so
+                        // a replacement cannot overlap the retired worker.
+                        drop(slot.take());
+                    }
+                    slot.as_ref()
+                        .map(|s| SESSION_IDLE.saturating_sub(s.last_used.elapsed()))
+                };
+                let mut signal = epoch
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Catch a notification issued between inspection of the
+                // session and entering the wait: no lost wake is possible.
+                if *signal == observed {
+                    signal = if let Some(timeout) = remaining {
+                        condvar
+                            .wait_timeout(signal, timeout)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .0
+                    } else {
+                        condvar
+                            .wait(signal)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    };
+                }
+                observed = *signal;
+            }
+        });
+    });
+}
+/// Invalidate the current worker and its active request without waiting for
+/// child termination on the GUI thread. Use for backend/model changes and
+/// mutually exclusive inference workflows.
+pub fn retire() {
+    use std::sync::atomic::Ordering;
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+    wake_reaper();
+}
+/// App-exit only: cancel work and wait briefly for process containment cleanup.
+pub fn shutdown() {
+    use std::sync::TryLockError;
+    retire();
+    let deadline = Instant::now() + Duration::from_millis(700);
+    loop {
+        match SESSIONS.try_lock() {
+            Ok(mut slot) => {
+                drop(slot.take());
+                wake_reaper();
+                return;
+            }
+            Err(TryLockError::Poisoned(poisoned)) => {
+                drop(poisoned.into_inner().take());
+                wake_reaper();
+                return;
+            }
+            Err(TryLockError::WouldBlock) => {}
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[derive(Deserialize)]
@@ -297,6 +682,20 @@ struct Discarded {
 #[serde(deny_unknown_fields)]
 struct Manifest {
     version: u32,
+    #[serde(default)]
+    request_id: Option<String>,
+    #[serde(default)]
+    cold: Option<bool>,
+    #[serde(default)]
+    model_hash_ms: Option<f64>,
+    #[serde(default)]
+    preprocess_ms: Option<f64>,
+    #[serde(default)]
+    profiling_ms: Option<f64>,
+    #[serde(default)]
+    write_ms: Option<f64>,
+    #[serde(default)]
+    provider_evidence: Option<String>,
     width: u32,
     height: u32,
     source_width: u32,
@@ -327,6 +726,20 @@ fn category_name(id: u32) -> Option<&'static str> {
         (key.parse::<u32>().ok() == Some(id)).then_some(value)
     })
 }
+struct ManifestIdentity {
+    frame_sha: MaskAssetId,
+    original_sha: MaskAssetId,
+    frame: [u32; 2],
+    dims: [u32; 2],
+    backend: Backend,
+}
+fn read_manifest(dir: &Path) -> Result<Manifest> {
+    Ok(serde_json::from_slice(&read_bounded(
+        &dir.join("manifest.json"),
+        MAX_MANIFEST,
+    )?)?)
+}
+#[cfg(test)]
 fn validate_manifest(
     dir: &Path,
     frame_sha: MaskAssetId,
@@ -336,10 +749,55 @@ fn validate_manifest(
     backend: Backend,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Inference> {
+    let manifest = read_manifest(dir)?;
+    validate_manifest_data(
+        dir,
+        manifest,
+        ManifestIdentity {
+            frame_sha,
+            original_sha,
+            frame,
+            dims,
+            backend,
+        },
+        cancelled,
+    )
+}
+fn validate_persistent_envelope(m: &Manifest, reply: &serde_json::Value, id: &str) -> Result<()> {
+    let cold = m.cold.ok_or("missing smart session cold/warm metadata")?;
+    if m.request_id.as_deref() != Some(id)
+        || reply.get("request_id").and_then(|v| v.as_str()) != Some(id)
+        || reply.get("cold").and_then(|v| v.as_bool()) != Some(cold)
+        || reply.get("items").and_then(|v| v.as_u64()) != Some(m.items.len() as u64)
+        || reply
+            .get("inference_ms")
+            .and_then(|v| v.as_f64())
+            .is_none_or(|v| (v - m.inference_ms).abs() > 0.001)
+        || m.provider_evidence.as_deref()
+            != Some("first successful session run; same fixed session thereafter")
+        || [m.model_hash_ms, m.preprocess_ms, m.profiling_ms, m.write_ms]
+            .into_iter()
+            .any(|v| v.is_none_or(|x| !x.is_finite() || !(0.0..=180000.).contains(&x)))
+        || (!cold && (m.load_ms != 0. || m.model_hash_ms != Some(0.)))
+    {
+        return Err("stale or invalid persistent smart mask worker result".into());
+    }
+    Ok(())
+}
+fn validate_manifest_data(
+    dir: &Path,
+    m: Manifest,
+    identity: ManifestIdentity,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Inference> {
     check(cancelled)?;
-    let manifest: Manifest =
-        serde_json::from_slice(&read_bounded(&dir.join("manifest.json"), MAX_MANIFEST)?)?;
-    let m = manifest;
+    let ManifestIdentity {
+        frame_sha,
+        original_sha,
+        frame,
+        dims,
+        backend,
+    } = identity;
     let [fw, fh] = frame;
     if fw == 0 || fh == 0 {
         return Err("invalid smart mask frame dimensions".into());
@@ -456,6 +914,10 @@ fn validate_manifest(
         inference_ms: m.inference_ms,
         post_ms: m.post_ms,
         elapsed_ms: m.elapsed_ms,
+        cold_session: m.cold.unwrap_or(true),
+        host_elapsed_ms: m.elapsed_ms,
+        source_prepare_ms: 0.,
+        worker_start_ms: 0.,
         peak_rss_bytes_observed: m.peak_rss_bytes_observed,
     })
 }
@@ -467,86 +929,122 @@ pub fn infer(
     backend: Backend,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Inference> {
-    let _slot = INFERENCE_SLOT
-        .try_lock()
-        .map_err(|_| "smart mask inference already running")?;
-    check(cancelled)?;
+    use std::sync::{TryLockError, atomic::Ordering};
+    let host_start = Instant::now();
+    let generation = GENERATION.load(Ordering::Acquire);
+    let cancelled = &|| cancelled() || GENERATION.load(Ordering::Acquire) != generation;
+    // A superseded job may still be cancelling. The next current request
+    // waits cooperatively rather than racing two model sessions.
+    let _slot = loop {
+        check(cancelled)?;
+        match INFERENCE_SLOT.try_lock() {
+            Ok(lock) => break lock,
+            Err(TryLockError::WouldBlock) => {
+                if host_start.elapsed() > REQUEST_TIMEOUT {
+                    return Err("smart mask queue timed out".into());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(TryLockError::Poisoned(_)) => return Err("smart mask service unavailable".into()),
+        }
+    };
     let model = std::path::absolute(
         model
             .map(Path::to_owned)
             .or_else(default_model_path)
             .ok_or("smart mask model not configured")?,
     )?;
-    verify_model(&model)?;
-    check(cancelled)?;
     let (python, cfg) = runtime()?;
+    let key = SessionKey::new(model, backend, python, cfg)?;
+    let prep = Instant::now();
     let original_sha = mask_assets::sha256_file(photo)?;
     let (rgb, dims) = source_frame(photo, cancelled)?;
     let frame = [rgb.width(), rgb.height()];
-    let temp = tempfile::tempdir()?;
-    let source = temp.path().join("source.png");
-    rgb.save_with_format(&source, image::ImageFormat::Png)?;
-    drop(rgb);
-    let source_sha = mask_assets::sha256_file(&source)?;
-    let worker = temp.path().join("worker.py");
-    fs::write(&worker, WORKER.as_bytes())?;
-    let out = temp.path().join("output");
-    let cancel = temp.path().join("cancel");
-    let log = temp.path().join("stderr.log");
-    let mut cmd = Command::new(python);
-    cmd.current_dir(temp.path())
-        .arg("-u")
-        .arg(&worker)
-        .arg("--model")
-        .arg(&model)
-        .arg("--source-rgb")
-        .arg(&source)
-        .arg("--out-dir")
-        .arg(&out)
-        .arg("--cancel-file")
-        .arg(&cancel)
-        .args([
-            "--backend",
-            backend.name(),
-            "--short-edge",
-            "512",
-            "--long-edge",
-            "768",
-        ]);
-    cmd.env("PYTHONNOUSERSITE", "1")
-        .env("PYTHONDONTWRITEBYTECODE", "1");
-    if let Some(p) = cfg.dependencies {
-        cmd.env("PYTHONPATH", std::path::absolute(p)?);
-    }
-    if !cfg.dll_paths.is_empty() {
-        let mut paths = cfg
-            .dll_paths
-            .into_iter()
-            .map(std::path::absolute)
-            .collect::<std::io::Result<Vec<_>>>()?;
-        if let Some(path) = std::env::var_os("PATH") {
-            paths.extend(std::env::split_paths(&path));
-        }
-        cmd.env("PATH", std::env::join_paths(paths)?);
-    }
+    let before_worker = prep.elapsed().as_secs_f64() * 1000.;
     check(cancelled)?;
-    run_worker(cmd, &cancel, &log, cancelled)?;
-    check(cancelled)?;
-    verify_model(&model)?;
-    if mask_assets::sha256_file(photo)? != original_sha
-        || mask_assets::sha256_file(&source)? != source_sha
+    start_reaper();
+    let mut slot = SESSIONS
+        .lock()
+        .map_err(|_| "smart mask session service unavailable")?;
+    if slot.as_ref().is_some_and(|s| {
+        s.key != key || s.generation != generation || s.last_used.elapsed() >= SESSION_IDLE
+    }) {
+        drop(slot.take());
+    }
+    if slot
+        .as_mut()
+        .is_some_and(|s| !matches!(s.child.try_wait(), Ok(None)))
     {
-        return Err("smart mask source changed during inference".into());
+        drop(slot.take());
     }
-    validate_manifest(
-        &out,
-        source_sha,
-        original_sha,
-        frame,
-        dims,
-        backend,
-        cancelled,
-    )
+    let start = Instant::now();
+    if slot.is_none() {
+        *slot = Some(PersistentChild::start(key, generation, cancelled)?);
+    }
+    let worker_start_ms = start.elapsed().as_secs_f64() * 1000.;
+    let result = (|| -> Result<Inference> {
+        let session = slot.as_mut().ok_or("smart mask session unavailable")?;
+        let request = tempfile::Builder::new()
+            .prefix("request-")
+            .tempdir_in(&session.root_path)?;
+        let id = request
+            .path()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("request-"))
+            .ok_or("invalid smart mask request directory")?
+            .to_owned();
+        let source = request.path().join("source.png");
+        let prep = Instant::now();
+        rgb.save_with_format(&source, image::ImageFormat::Png)?;
+        drop(rgb);
+        let source_sha = mask_assets::sha256_file(&source)?;
+        let source_prepare_ms = before_worker + prep.elapsed().as_secs_f64() * 1000.;
+        let reply = session.request(&request, &id, cancelled)?;
+        check(cancelled)?;
+        if mask_assets::sha256_file(photo)? != original_sha
+            || mask_assets::sha256_file(&source)? != source_sha
+        {
+            return Err("smart mask source changed during inference".into());
+        }
+        let out = request.path().join("output");
+        verify_output_root(&out, request.path())?;
+        let manifest = read_manifest(&out)?;
+        validate_persistent_envelope(&manifest, &reply, &id)?;
+        match (&session.provider_nodes, manifest.cold) {
+            (None, Some(true)) => {}
+            (Some(previous), Some(false)) if previous == &manifest.provider_nodes => {}
+            _ => return Err("smart mask worker changed its session provider proof".into()),
+        }
+        let mut result = validate_manifest_data(
+            &out,
+            manifest,
+            ManifestIdentity {
+                frame_sha: source_sha,
+                original_sha,
+                frame,
+                dims,
+                backend,
+            },
+            cancelled,
+        )?;
+        if result.cold_session {
+            session.provider_nodes = Some(result.provider_nodes.clone());
+        }
+        result.source_prepare_ms = source_prepare_ms;
+        result.worker_start_ms = worker_start_ms;
+        result.host_elapsed_ms = host_start.elapsed().as_secs_f64() * 1000.;
+        session.last_used = Instant::now();
+        Ok(result)
+    })();
+    // Any timeout, cancellation, manifest/identity failure, provider failure
+    // or stale reply poisons the session rather than falling back silently.
+    if result.is_err() {
+        drop(slot.take());
+    }
+    drop(slot);
+    wake_reaper();
+    result
 }
 
 /// Persist the chosen candidate only. Asset storage independently validates source identity.
@@ -555,7 +1053,6 @@ pub fn persist(photo: &Path, candidate: &Candidate) -> Result<MaskAssetId> {
         || candidate.metadata.model_id != MODEL_ID
         || candidate.metadata.model_version != MODEL_VERSION
         || candidate.metadata.preprocess != PREPROCESS
-        || candidate.metadata.source_sha256 != mask_assets::sha256_file(photo)?
     {
         return Err("smart mask candidate belongs to a different image or model".into());
     }
@@ -638,6 +1135,50 @@ mod tests {
         assert!(validate_fixture(tmp.path(), &duplicated).is_err());
         fs::write(tmp.path().join("mask-000.gray8"), [0u8; 10]).unwrap();
         assert!(validate_fixture(tmp.path(), &baseline).is_err());
+    }
+    #[test]
+    fn smart_persistent_protocol_bounded_frames_and_stale_replies() {
+        let mut reader = std::io::Cursor::new(b"{\"ok\":true}\n{\"ok\":false}\n");
+        assert_eq!(
+            bounded_line(&mut reader).unwrap().unwrap(),
+            b"{\"ok\":true}\n"
+        );
+        assert_eq!(
+            bounded_line(&mut reader).unwrap().unwrap(),
+            b"{\"ok\":false}\n"
+        );
+        assert!(bounded_line(&mut reader).unwrap().is_none());
+        assert!(bounded_line(&mut std::io::Cursor::new(b"truncated")).is_err());
+        let mut oversized = vec![b'x'; IPC_LIMIT];
+        oversized.push(b'\n');
+        assert!(bounded_line(&mut std::io::Cursor::new(oversized)).is_err());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut manifest = fixture(tmp.path());
+        manifest["request_id"] = json!("abc");
+        manifest["cold"] = json!(true);
+        manifest["model_hash_ms"] = json!(100.);
+        manifest["preprocess_ms"] = json!(20.);
+        manifest["profiling_ms"] = json!(5.);
+        manifest["write_ms"] = json!(3.);
+        manifest["provider_evidence"] =
+            json!("first successful session run; same fixed session thereafter");
+        let reply = json!({"ok":true,"request_id":"abc","items":1,"cold":true,"inference_ms":24.});
+        let parsed = |m: &Value| serde_json::from_value::<Manifest>(m.clone()).unwrap();
+        assert!(validate_persistent_envelope(&parsed(&manifest), &reply, "abc").is_ok());
+        assert!(validate_persistent_envelope(&parsed(&manifest), &reply, "other").is_err());
+        let mut stale = reply.clone();
+        stale["items"] = json!(2);
+        assert!(validate_persistent_envelope(&parsed(&manifest), &stale, "abc").is_err());
+        let mut warm_reply = reply.clone();
+        warm_reply["cold"] = json!(false);
+        manifest["cold"] = json!(false);
+        assert!(validate_persistent_envelope(&parsed(&manifest), &warm_reply, "abc").is_err());
+        manifest["load_ms"] = json!(0.);
+        manifest["model_hash_ms"] = json!(0.);
+        assert!(validate_persistent_envelope(&parsed(&manifest), &warm_reply, "abc").is_ok());
+        manifest["provider_evidence"] = json!("unverified warm provider");
+        assert!(validate_persistent_envelope(&parsed(&manifest), &warm_reply, "abc").is_err());
     }
     #[test]
     fn full_oriented_dimensions_and_category_contract() {

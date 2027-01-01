@@ -303,21 +303,32 @@ impl Source {
         Ok(Self::Raster(img))
     }
 
-    fn render_rgb16(&self, edit: &Edits) -> Result<Rgb16> {
+    fn render_rgb16(
+        &self,
+        edit: &Edits,
+        assets: &nefkon_core::mask_assets::MaskAssets,
+    ) -> Result<Rgb16> {
         match self {
-            Self::Sensor(raw) => raw.render(edit),
-            Self::Raster(img) => Ok(render::adjust_rgb(img.clone(), edit)?.into_rgb16()),
+            Self::Sensor(raw) => raw.render_with_assets(edit, assets),
+            Self::Raster(img) => {
+                Ok(render::adjust_rgb_with_assets(img.clone(), edit, assets)?.into_rgb16())
+            }
         }
     }
 
-    fn render_rgb16_controlled(&self, edit: &Edits, cancelled: &dyn Fn() -> bool) -> Result<Rgb16> {
+    fn render_rgb16_controlled(
+        &self,
+        edit: &Edits,
+        assets: &nefkon_core::mask_assets::MaskAssets,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Rgb16> {
         if cancelled() {
             return Err("render cancelled".into());
         }
         match self {
-            Self::Sensor(raw) => raw.render_controlled(edit, cancelled),
+            Self::Sensor(raw) => raw.render_controlled_with_assets(edit, assets, cancelled),
             Self::Raster(img) => {
-                let out = render::adjust_rgb(img.clone(), edit)?.into_rgb16();
+                let out = render::adjust_rgb_with_assets(img.clone(), edit, assets)?.into_rgb16();
                 if cancelled() {
                     return Err("render cancelled".into());
                 }
@@ -558,6 +569,26 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_cancelDevelo
     CANCEL.bump() as i64
 }
 
+unsafe fn local_mask_assets(
+    env: Handle,
+    root: Handle,
+    hash: Handle,
+    edit: &Edits,
+) -> Result<nefkon_core::mask_assets::MaskAssets> {
+    use nefkon_core::mask_assets::{MaskAssets, referenced_ids};
+    let ids = referenced_ids(edit);
+    if ids.is_empty() {
+        return Ok(MaskAssets::default());
+    }
+    let digest: [u8; 32] = unsafe { jni_read_bytes(env, hash, 32) }
+        .ok_or("missing mask source digest")?
+        .try_into()
+        .map_err(|_| "invalid mask source digest")?;
+    let root = unsafe { jni_read_bytes(env, root, 4096) }.ok_or("missing mask asset directory")?;
+    let root = std::path::PathBuf::from(String::from_utf8(root)?);
+    MaskAssets::load_private_directory(&root, digest, ids)
+}
+
 unsafe fn develop_toml_impl(
     env: Handle,
     fd: i32,
@@ -570,6 +601,7 @@ unsafe fn develop_toml_impl(
     max_edge: i32,
     color_space: i32,
     cancel_token: i64,
+    mask_root: Handle,
 ) -> i64 {
     let token = cancel_token.max(0) as u64;
     std::panic::catch_unwind(|| -> Result<i64> {
@@ -595,6 +627,7 @@ unsafe fn develop_toml_impl(
         let edge = (max_edge as u32).clamp(512, 1280);
         let wide_p3 = color_space == 1;
         let check_cancel = || CANCEL.is_cancelled(token);
+        let assets = unsafe { local_mask_assets(env, mask_root, hash, &edit) }?;
 
         if mode == -2 {
             if bitmap.is_null() {
@@ -608,7 +641,7 @@ unsafe fn develop_toml_impl(
             if check_cancel() {
                 return Ok(PREVIEW_CANCELLED);
             }
-            let rgb16 = match source.render_rgb16_controlled(&edit, &check_cancel) {
+            let rgb16 = match source.render_rgb16_controlled(&edit, &assets, &check_cancel) {
                 Ok(img) => img,
                 Err(_) if check_cancel() => return Ok(PREVIEW_CANCELLED),
                 Err(e) => return Err(e),
@@ -660,6 +693,7 @@ unsafe fn develop_toml_impl(
             // Same pixel quantization as RGB16 -> RGB8, avoiding full RGB16/RGBA
             // intermediates on standard sRGB display previews.
             if !wide_p3
+                && !edit.masks.contains_raster()
                 && let Source::Sensor(prepared) = source
                 && let Some((w, h, rgb, _)) = prepared.render_display_rgb8(&edit, edge)
             {
@@ -668,7 +702,7 @@ unsafe fn develop_toml_impl(
                 }
                 return Ok(blit_preview_rgb8(env, bitmap, w, h, &rgb, status));
             }
-            let mut rgb16 = match source.render_rgb16_controlled(&edit, &check_cancel) {
+            let mut rgb16 = match source.render_rgb16_controlled(&edit, &assets, &check_cancel) {
                 Ok(img) => img,
                 Err(_) if check_cancel() => return Ok(PREVIEW_CANCELLED),
                 Err(e) => return Err(e),
@@ -717,6 +751,7 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_developToml(
             1280,
             0,
             0,
+            ptr::null_mut(),
         )
     }
 }
@@ -749,6 +784,41 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_developTomlE
             max_edge,
             color_space,
             cancel_token,
+            ptr::null_mut(),
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_developTomlMasks(
+    env: Handle,
+    _receiver: Handle,
+    fd: i32,
+    hash: Handle,
+    bitmap: Handle,
+    recipe_bytes: Handle,
+    mode: i32,
+    arg: i32,
+    engine_mode: i32,
+    max_edge: i32,
+    color_space: i32,
+    cancel_token: i64,
+    mask_root: Handle,
+) -> i64 {
+    unsafe {
+        develop_toml_impl(
+            env,
+            fd,
+            hash,
+            bitmap,
+            recipe_bytes,
+            mode,
+            arg,
+            engine_mode,
+            max_edge,
+            color_space,
+            cancel_token,
+            mask_root,
         )
     }
 }
@@ -768,6 +838,8 @@ unsafe fn export_toml_impl(
     color_space: i32,
     embed_icc: i32,
     icc_bytes: Handle,
+    mask_root: Handle,
+    hash: Handle,
 ) -> i32 {
     std::panic::catch_unwind(|| -> Result<i32> {
         if fd < 0 || out_fd < 0 {
@@ -805,7 +877,17 @@ unsafe fn export_toml_impl(
         let edit = sanitize_local_render(recipe::decode_toml(&raw_bytes)?);
         let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
         let source = Source::open(&path, &edit, None, local_mode(engine_mode)?)?;
-        let mut rgb = source.render_rgb16(&edit)?;
+        let assets = unsafe { local_mask_assets(env, mask_root, hash, &edit) }?;
+        if edit.masks.contains_raster() {
+            let supplied: [u8; 32] = unsafe { jni_read_bytes(env, hash, 32) }
+                .ok_or("missing source SHA")?
+                .try_into()
+                .map_err(|_| "invalid source SHA")?;
+            if nefkon_core::mask_assets::sha256_file(&path)? != supplied {
+                return Err("mask source changed".into());
+            }
+        }
+        let mut rgb = source.render_rgb16(&edit, &assets)?;
         drop(source);
         rgb = render::limit_delivery(
             rgb,
@@ -918,6 +1000,8 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_exportToml(
             0,
             1,
             ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
         )
     }
 }
@@ -956,6 +1040,50 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_exportTomlEx
             color_space,
             embed_icc,
             icc_bytes,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_exportTomlMasks(
+    env: Handle,
+    _receiver: Handle,
+    fd: i32,
+    out_fd: i32,
+    recipe_bytes: Handle,
+    xmp_bytes: Handle,
+    format: i32,
+    quality: i32,
+    limit_edge: i32,
+    short_edge: i32,
+    keep_exif: i32,
+    engine_mode: i32,
+    color_space: i32,
+    embed_icc: i32,
+    icc_bytes: Handle,
+    mask_root: Handle,
+    hash: Handle,
+) -> i32 {
+    unsafe {
+        export_toml_impl(
+            env,
+            fd,
+            out_fd,
+            recipe_bytes,
+            xmp_bytes,
+            format,
+            quality,
+            limit_edge,
+            short_edge,
+            keep_exif,
+            engine_mode,
+            color_space,
+            embed_icc,
+            icc_bytes,
+            mask_root,
+            hash,
         )
     }
 }
@@ -1213,8 +1341,8 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_parseXmp(
     xmp_bytes: Handle,
 ) -> Handle {
     let result = std::panic::catch_unwind(|| -> Result<Vec<u8>> {
-        let bytes = unsafe { jni_read_bytes(env, xmp_bytes, 4 * 1024 * 1024) }
-            .ok_or("missing xmp xml")?;
+        let bytes =
+            unsafe { jni_read_bytes(env, xmp_bytes, 4 * 1024 * 1024) }.ok_or("missing xmp xml")?;
         let text = String::from_utf8(bytes)?;
         let packet = xmp::Packet::parse(text)?;
         if packet.values.len() != xmp::FIELDS.len() || packet.values.iter().all(|v| v.is_empty()) {
@@ -1285,6 +1413,30 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_analyzeTone(
     recipe_bytes: Handle,
     engine_mode: i32,
 ) -> Handle {
+    unsafe { analyze_tone_impl(env, fd, hash, recipe_bytes, engine_mode, ptr::null_mut()) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_analyzeToneMasks(
+    env: Handle,
+    _receiver: Handle,
+    fd: i32,
+    hash: Handle,
+    recipe_bytes: Handle,
+    engine_mode: i32,
+    mask_root: Handle,
+) -> Handle {
+    unsafe { analyze_tone_impl(env, fd, hash, recipe_bytes, engine_mode, mask_root) }
+}
+
+unsafe fn analyze_tone_impl(
+    env: Handle,
+    fd: i32,
+    hash: Handle,
+    recipe_bytes: Handle,
+    engine_mode: i32,
+    mask_root: Handle,
+) -> Handle {
     let result = std::panic::catch_unwind(|| -> Result<Vec<u8>> {
         if fd < 0 {
             return Err("invalid fd".into());
@@ -1297,7 +1449,8 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_analyzeTone(
         let mut slot = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
         let key = unsafe { source_key(env, hash, engine, edit.effective().raw_denoise, 1280) }?;
         let source = slot.get_or_load(key, 1, || Source::open(&path, &edit, Some(1280), engine))?;
-        let rgb = source.render_rgb16(&edit)?;
+        let assets = unsafe { local_mask_assets(env, mask_root, hash, &edit) }?;
+        let rgb = source.render_rgb16(&edit, &assets)?;
         let analysis = tone_assist::analyze_rgb16(rgb.as_raw().as_chunks::<3>().0)
             .ok_or("无法分析画面直方图")?;
         Ok(format!(
@@ -1317,4 +1470,37 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_analyzeTone(
         Ok(Ok(bytes)) => unsafe { jni_new_bytes(env, &bytes) },
         _ => ptr::null_mut(),
     }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_smartMaskDimensions(
+    env: Handle,
+    _receiver: Handle,
+    fd: i32,
+    hash: Handle,
+) -> i64 {
+    std::panic::catch_unwind(|| -> Result<i64> {
+        let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
+        let dims = if decode::is_raw(&path) {
+            let edit = Edits::default();
+            let mut slot = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
+            let key = unsafe { source_key(env, hash, Mode::CameraMatched, 0, 768) }?;
+            let source = slot.get_or_load(key, 1, || {
+                Source::open(&path, &edit, Some(768), Mode::CameraMatched)
+            })?;
+            match source {
+                Source::Sensor(prepared) => prepared
+                    .source_dimensions()
+                    .ok_or("missing RAW dimensions")?,
+                _ => return Err("missing RAW dimensions".into()),
+            }
+        } else {
+            let (w, h) = image::image_dimensions(&path)?;
+            [w, h]
+        };
+        Ok((i64::from(dims[0]) << 32) | i64::from(dims[1]))
+    })
+    .ok()
+    .and_then(|r| r.ok())
+    .unwrap_or(0)
 }

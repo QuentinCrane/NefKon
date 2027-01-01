@@ -12,7 +12,7 @@ use nefkon_core::{
 
 use crate::smart_mask::{self, Backend, Candidate, Inference};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -21,18 +21,54 @@ use std::{
     },
     time::SystemTime,
 };
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SmartStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    identity: Option<(u64, u64)>,
+    changed: Option<(i64, i64)>,
+}
+impl SmartStamp {
+    fn strong(self) -> bool {
+        self.identity.is_some() && self.changed.is_some()
+    }
+}
 #[derive(Clone, PartialEq, Eq)]
 struct SmartKey {
     photo: PathBuf,
-    source_stamp: (u64, Option<SystemTime>),
+    source_stamp: SmartStamp,
     model: Option<PathBuf>,
-    model_stamp: Option<(u64, Option<SystemTime>)>,
+    model_stamp: Option<SmartStamp>,
     backend: Backend,
 }
-fn stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
-    std::fs::metadata(path)
-        .ok()
-        .map(|m| (m.len(), m.modified().ok()))
+fn stamp(path: &Path) -> Option<SmartStamp> {
+    #[cfg(windows)]
+    if let Some((m, identity, change)) = nefkon_desktop::file_snapshot_with_change(path) {
+        return Some(SmartStamp {
+            len: m.len(),
+            modified: m.modified().ok(),
+            identity,
+            changed: change.map(|v| (v, 0)),
+        });
+    }
+    let m = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        return Some(SmartStamp {
+            len: m.len(),
+            modified: m.modified().ok(),
+            identity: Some((m.dev(), m.ino())),
+            changed: Some((m.ctime(), m.ctime_nsec())),
+        });
+    }
+    #[cfg(not(unix))]
+    Some(SmartStamp {
+        len: m.len(),
+        modified: m.modified().ok(),
+        identity: None,
+        changed: None,
+    })
 }
 impl SmartKey {
     fn new(photo: &Path, model: Option<PathBuf>, backend: Backend) -> Option<Self> {
@@ -49,7 +85,7 @@ type AssetLabels = HashMap<[u8; 32], String>;
 #[derive(Clone, PartialEq, Eq)]
 struct LabelKey {
     photo: PathBuf,
-    stamp: (u64, Option<SystemTime>),
+    stamp: SmartStamp,
     ids: Vec<[u8; 32]>,
 }
 struct LabelTask {
@@ -165,11 +201,68 @@ struct SmartTask {
     receiver: mpsc::Receiver<SmartReply>,
     commit: Option<MaskCommit>,
 }
+// A small content-identity-aware cache makes A/B/A review instantaneous without
+// retaining an unbounded set of full candidate rasters. On a filesystem lacking
+// reliable change identity we keep only the current photo's result, and the
+// persistence path always verifies the actual source SHA-256 independently.
+const SMART_CACHE_BYTES: usize = 36 * 1024 * 1024;
+const SMART_CACHE_PHOTOS: usize = 4;
+#[derive(Default)]
+struct SmartCache {
+    entries: VecDeque<(SmartKey, Arc<Inference>, usize)>,
+}
+impl SmartCache {
+    fn get(&self, key: &SmartKey) -> Option<Arc<Inference>> {
+        self.entries
+            .iter()
+            .find(|(k, _, _)| k == key)
+            .map(|(_, v, _)| Arc::clone(v))
+    }
+    fn touch(&mut self, key: &SmartKey) -> bool {
+        let Some(i) = self.entries.iter().position(|(k, _, _)| k == key) else {
+            return false;
+        };
+        if let Some(entry) = self.entries.remove(i) {
+            self.entries.push_front(entry);
+        }
+        true
+    }
+    fn insert(&mut self, key: SmartKey, result: Arc<Inference>) {
+        let bytes = result
+            .candidates
+            .iter()
+            .map(|c| c.alpha.len().saturating_add(512))
+            .sum::<usize>();
+        self.entries.retain(|(k, _, _)| k != &key);
+        if bytes > SMART_CACHE_BYTES {
+            self.entries.clear();
+            self.entries.push_front((key, result, bytes));
+            return;
+        }
+        while self.entries.len() >= SMART_CACHE_PHOTOS
+            || self
+                .entries
+                .iter()
+                .map(|(_, _, b)| *b)
+                .sum::<usize>()
+                .saturating_add(bytes)
+                > SMART_CACHE_BYTES
+        {
+            self.entries.pop_back();
+        }
+        self.entries.push_front((key, result, bytes));
+    }
+    fn photo_changed(&mut self) {
+        self.entries.retain(|(k, _, _)| {
+            k.source_stamp.strong() && k.model_stamp.is_some_and(SmartStamp::strong)
+        });
+    }
+}
 #[derive(Default)]
 struct SmartState {
     backend: Backend,
     model: Option<PathBuf>,
-    cache: Option<(SmartKey, Arc<Inference>)>,
+    cache: SmartCache,
     task: Option<SmartTask>,
     message: String,
 }
@@ -181,6 +274,7 @@ impl SmartState {
     }
     fn selected_photo_changed(&mut self) {
         self.cancel();
+        self.cache.photo_changed();
         self.message.clear();
     }
     fn key(&self, photo: &Path) -> Option<SmartKey> {
@@ -191,7 +285,7 @@ impl SmartState {
         )
     }
     fn launch(&mut self, key: SmartKey, ctx: &egui::Context) {
-        if self.cache.as_ref().is_some_and(|(k, _)| k == &key) {
+        if self.cache.touch(&key) {
             self.message = "已使用当前照片的识别结果".into();
             return;
         }
@@ -287,10 +381,10 @@ impl SmartState {
                     format!(
                         "已识别 {} 个区域 · {:.1} 秒",
                         result.candidates.len(),
-                        result.elapsed_ms / 1000.
+                        result.host_elapsed_ms / 1000.
                     )
                 };
-                self.cache = Some((task.key, Arc::new(result)));
+                self.cache.insert(task.key, Arc::new(result));
             }
             SmartReply::Asset(Ok(id)) => {
                 let commit = task.commit?;
@@ -327,6 +421,7 @@ impl SmartState {
 impl Drop for SmartState {
     fn drop(&mut self) {
         self.cancel();
+        smart_mask::shutdown();
     }
 }
 fn merge_candidates(
@@ -544,6 +639,7 @@ impl State {
             }
             if previous != self.smart.backend {
                 self.smart.cancel();
+                smart_mask::retire();
             }
             if ui.button("选择本地 ONNX 模型").clicked()
                 && let Some(path) = rfd::FileDialog::new()
@@ -551,6 +647,7 @@ impl State {
                     .pick_file()
             {
                 self.smart.cancel();
+                smart_mask::retire();
                 self.smart.model = Some(path);
                 self.smart.message.clear();
             }
@@ -612,20 +709,19 @@ impl State {
         if !self.smart.message.is_empty() {
             ui.weak(&self.smart.message);
         }
-        let Some((_, result)) = self.smart.cache.as_ref().filter(|(k, _)| k == &key) else {
+        let Some(result) = self.smart.cache.get(&key) else {
             return;
         };
-        let result = Arc::clone(result);
         ui.small(format!(
-            "{} · {:.0} ms",
+            "{} · {} · {:.0} ms 推理",
             result.backend.name().to_uppercase(),
+            if result.cold_session { "冷会话" } else { "复用会话" },
             result.inference_ms
         ))
         .on_hover_text(format!(
-            "加载 {:.0} ms，推理 {:.0} ms，后处理 {:.0} ms；节点 {:?}；内存 {} MiB",
-            result.load_ms,
-            result.inference_ms,
-            result.post_ms,
+            "请求总 {:.0} ms（原片准备 {:.0} ms、进程启动 {:.0} ms）；worker {:.0} ms：加载 {:.0} ms，推理 {:.0} ms，后处理 {:.0} ms；会话首次实际节点 {:?}；观测进程内存 {} MiB",
+            result.host_elapsed_ms, result.source_prepare_ms, result.worker_start_ms,
+            result.elapsed_ms, result.load_ms, result.inference_ms, result.post_ms,
             result.provider_nodes,
             result.peak_rss_bytes_observed.unwrap_or(0) / 1_048_576
         ));
@@ -1551,6 +1647,58 @@ mod smart_selection_tests {
             },
             alpha,
         }
+    }
+    fn cache_key(n: u64, strong: bool) -> SmartKey {
+        let stamp = SmartStamp {
+            len: 4,
+            modified: None,
+            identity: strong.then_some((1, n)),
+            changed: strong.then_some((2, n as i64)),
+        };
+        SmartKey {
+            photo: PathBuf::from(format!("photo-{n}.NEF")),
+            source_stamp: stamp,
+            model: Some(PathBuf::from("detr.onnx")),
+            model_stamp: Some(stamp),
+            backend: Backend::Cpu,
+        }
+    }
+    fn cache_value(n: usize) -> Arc<Inference> {
+        Arc::new(Inference {
+            candidates: vec![candidate(1, vec![1; n], [7; 32])],
+            backend: Backend::Cpu,
+            provider_nodes: Default::default(),
+            load_ms: 0.,
+            inference_ms: 1.,
+            post_ms: 0.,
+            elapsed_ms: 1.,
+            peak_rss_bytes_observed: None,
+            cold_session: false,
+            host_elapsed_ms: 2.,
+            source_prepare_ms: 1.,
+            worker_start_ms: 0.,
+        })
+    }
+    #[test]
+    fn smart_recent_cache_is_lru_byte_bounded_and_rejects_weak_cross_photo_reuse() {
+        let mut cache = SmartCache::default();
+        for n in 1..=4 {
+            cache.insert(cache_key(n, true), cache_value(4));
+        }
+        assert!(cache.touch(&cache_key(1, true)));
+        cache.insert(cache_key(5, true), cache_value(4));
+        assert!(cache.get(&cache_key(1, true)).is_some());
+        assert!(cache.get(&cache_key(2, true)).is_none());
+        cache.insert(cache_key(6, false), cache_value(4));
+        cache.photo_changed();
+        assert!(cache.get(&cache_key(6, false)).is_none());
+        cache.insert(cache_key(7, true), cache_value(20 * 1024 * 1024));
+        cache.insert(cache_key(8, true), cache_value(20 * 1024 * 1024));
+        assert!(cache.get(&cache_key(7, true)).is_none());
+        assert!(cache.get(&cache_key(8, true)).is_some());
+        let mut replaced = cache_key(8, true);
+        replaced.source_stamp.changed = Some((3, 8));
+        assert!(cache.get(&replaced).is_none());
     }
     #[test]
     fn smart_group_merges_actual_candidates_and_inverts_only_nonempty_subject() {

@@ -69,6 +69,17 @@ internal object Native {
         embedIcc: Int,
         iccBytes: ByteArray?
     ): Int
+    external fun developTomlMasks(
+        fd:Int, hash:ByteArray, target:Bitmap?, recipeUtf8:ByteArray, mode:Int,arg:Int,
+        engineMode:Int,maxEdge:Int,colorSpace:Int,cancelToken:Long,maskRoot:ByteArray
+    ):Long
+    external fun exportTomlMasks(
+        fd:Int,outFd:Int,recipeUtf8:ByteArray,xmpUtf8:ByteArray?,format:Int,quality:Int,limitEdge:Int,
+        shortEdge:Int,keepExif:Int,engineMode:Int,colorSpace:Int,embedIcc:Int,iccBytes:ByteArray?,
+        maskRoot:ByteArray,hash:ByteArray
+    ):Int
+    external fun smartMaskDimensions(fd:Int,hash:ByteArray):Long
+    external fun analyzeToneMasks(fd:Int,hash:ByteArray,recipeUtf8:ByteArray,engineMode:Int,maskRoot:ByteArray):ByteArray?
     external fun inspect(fd: Int, isTiff: Int, recipeUtf8: ByteArray?): ByteArray?
     external fun estimateCameraFit(fd: Int): ByteArray?
     external fun estimateAwb(fd: Int, hash: ByteArray, engineMode: Int): ByteArray?
@@ -79,6 +90,8 @@ internal object Native {
     external fun validateIcc(colorSpace: Int, iccBytes: ByteArray?): ByteArray?
     external fun analyzeTone(fd: Int, hash: ByteArray, recipeUtf8: ByteArray, engineMode: Int): ByteArray?
 }
+
+internal data class SmartMaskSource(val bitmap:Bitmap,val sourceSha256:String,val sourceWidth:Int,val sourceHeight:Int)
 
 data class CameraFitResult(val fit: CameraFitState, val matched: Int)
 data class AwbResult(val kelvin: Int, val warmth: Float, val tint: Float)
@@ -280,7 +293,7 @@ class Studio(private val app: Application, private val db: Archive) {
                 val report = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                     nativePreviewPrepared = nativePreviewPrepared || point == null
                     fun renderOnce(): PreviewReport {
-                        val packed = Native.developTomlEx(
+                        val packed = Native.developTomlMasks(
                             pfd.fd,
                             hashBytes,
                             buffer,
@@ -290,7 +303,8 @@ class Studio(private val app: Application, private val db: Archive) {
                             mode.wire,
                             clampedEdge,
                             colorSpaceWire,
-                            token
+                            token,
+                            db.maskDirectory(hash).absolutePath.toByteArray(Charsets.UTF_8)
                         )
                         if (packed == PreviewReport.CANCELLED) throw CancellationException("preview superseded")
                         return PreviewReport.fromPacked(packed)
@@ -318,6 +332,36 @@ class Studio(private val app: Application, private val db: Archive) {
         }
     }
 
+    internal suspend fun smartMaskSource(p:Photo):SmartMaskSource {
+        val frame=previewFrame(p,Recipe(),mode=DevelopMode.CameraMatched,maxEdge=768)
+        val bitmap=frame.bitmap
+        try {
+            val dims=withContext(Dispatchers.IO){ gate.withLock {
+                val (file,hash)=stage(p)
+                check(hash==frame.sourceHash) { "Mask source changed" }
+                ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY).use { Native.smartMaskDimensions(it.fd,sourceDigest(hash)) }
+            }}
+            val w=(dims ushr 32).toInt();val h=dims.toInt()
+            check(w>0 && h>0)
+            fun error(a:Int,b:Int)=kotlin.math.abs(a.toLong()*bitmap.height-b.toLong()*bitmap.width)
+            val swap=error(h,w)<error(w,h)
+            val fw=if(swap)h else w;val fh=if(swap)w else h
+            check(error(fw,fh)<=2L*maxOf(fw,fh)) { "Mask frame geometry differs from original" }
+            return SmartMaskSource(bitmap,frame.sourceHash,fw,fh)
+        }catch(t:Throwable){ bitmap.recycle();throw t }
+    }
+
+    internal suspend fun saveSmartMask(p:Photo,source:SmartMaskSource,candidate:MobileMaskCandidate,label:String=candidate.name):String=withContext(Dispatchers.IO){
+        gate.withLock {
+            val (_,hash)=stage(p,verify=true)
+            check(hash==source.sourceSha256) { "Mask source changed" }
+            val bytes=MaskEnvelope.encode(hash,source.sourceWidth,source.sourceHeight,candidate.width,candidate.height,label,candidate.alpha)
+            val id=MaskEnvelope.hash(bytes)
+            db.installMaskAsset(p,hash,id,bytes)
+            id
+        }
+    }
+
     suspend fun analyzeTone(
         p: Photo,
         edit: Recipe,
@@ -328,7 +372,7 @@ class Studio(private val app: Application, private val db: Archive) {
             val (file, hash) = stage(p)
             val recipeBytes = edit.toToml().toByteArray(Charsets.UTF_8)
             val raw = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use {
-                Native.analyzeTone(it.fd, sourceDigest(hash), recipeBytes, mode.wire)
+                Native.analyzeToneMasks(it.fd, sourceDigest(hash), recipeBytes, mode.wire,db.maskDirectory(hash).absolutePath.toByteArray(Charsets.UTF_8))
             }?.toString(Charsets.UTF_8)
             ToneAnalysisResult.parseJson(raw)
         }
@@ -411,7 +455,7 @@ class Studio(private val app: Application, private val db: Archive) {
                 bytes
             } else null
 
-            val (srcFile, _) = stage(p, verify = true)
+            val (srcFile, sourceHash) = stage(p, verify = true)
             val recipeBytes = task.edit.toToml().toByteArray(Charsets.UTF_8)
             val xmpBytes = if (opts.embedXmp) {
                 val vals = db.xmp(p)
@@ -422,7 +466,7 @@ class Studio(private val app: Application, private val db: Archive) {
                     outFile,
                     ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_TRUNCATE or ParcelFileDescriptor.MODE_WRITE_ONLY
                 ).use { dst ->
-                    Native.exportTomlEx(
+                    Native.exportTomlMasks(
                         src.fd,
                         dst.fd,
                         recipeBytes,
@@ -435,7 +479,9 @@ class Studio(private val app: Application, private val db: Archive) {
                         opts.developMode.wire,
                         opts.colorSpace,
                         if (opts.embedIcc) 1 else 0,
-                        customIccBytes
+                        customIccBytes,
+                        db.maskDirectory(sourceHash).absolutePath.toByteArray(Charsets.UTF_8),
+                        sourceDigest(sourceHash)
                     )
                 }
             }

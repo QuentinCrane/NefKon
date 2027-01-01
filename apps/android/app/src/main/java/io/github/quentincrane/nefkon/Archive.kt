@@ -132,6 +132,16 @@ data class Shelf(val photos: List<Photo>, val marks: Map<String, Mark>)
 
 class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
     private val legacy = app.getSharedPreferences("album", 0)
+    private val maskAssets = MaskAssetStore(java.io.File(app.filesDir,"mask-assets"))
+    internal fun maskDirectory(sourceHash:String):java.io.File = maskAssets.directory(sourceHash)
+    internal fun maskBytes(sourceHash:String,assetId:String):ByteArray = maskAssets.bytes(sourceHash,assetId)
+    internal fun installMaskAsset(p:Photo,sourceSha:String,assetId:String,bytes:ByteArray){
+        check(hash(p)==sourceSha) { "Mask source changed" }
+        maskAssets.install(sourceSha,assetId,bytes)
+    }
+    private fun verifyMaskReferences(p:Photo,recipe:Recipe) {
+        if(recipe.maskStack.rasterIds.isNotEmpty()) maskAssets.checkReferences(hash(p),recipe)
+    }
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -210,6 +220,7 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
         favorite: Boolean? = null,
         overwriteLocal: Boolean = false
     ): Boolean = transaction { db ->
+        verifyMaskReferences(p,doc.recipe)
         val edited = doc.recipe != Recipe()
         val guard = if (overwriteLocal) "" else "AND changed=0"
         if (favorite != null) {
@@ -246,6 +257,7 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
             .use { it.moveToFirst() && it.getInt(0) != 0 }
 
     fun importDesktopVersionIfMissing(p: Photo, name: String, recipe: Recipe) {
+        verifyMaskReferences(p,recipe)
         val clean = name.trim()
         if (clean.isEmpty() || clean.length > 150 || clean.any { it in "/\\:*?\"<>|" }) return
         writableDatabase.execSQL(
@@ -309,6 +321,7 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
     }
 
     fun save(p: Photo, mark: Mark) {
+        verifyMaskReferences(p,mark.recipe)
         check(
             writableDatabase.update(
                 "photos",
@@ -361,6 +374,7 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
     }
 
     fun saveVersion(p: Photo, name: String, recipe: Recipe) {
+        verifyMaskReferences(p,recipe)
         val clean = name.trim()
         require(clean.isNotEmpty() && clean.length <= 150 && clean.none { it in "/\\:*?\"<>|" }) {
             "版本名称无效"
@@ -419,6 +433,7 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
     }
 
     fun savePreset(name: String, category: String, recipe: Recipe, fields: PasteFields) {
+        require(!fields.local || recipe.maskStack.rasterIds.isEmpty()) { "AI masks belong to their original photo" }
         val clean = name.trim()
         require(clean.isNotEmpty() && clean.length <= 80 && clean.none { it in "/\\:*?\"<>|" }) {
             "预设名称无效"
@@ -430,7 +445,7 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
             ContentValues().apply {
                 put("name", clean)
                 put("category", category.trim().ifEmpty { "自定义" }.take(24))
-                put("recipe", recipe.encode())
+                put("recipe", recipe.copy(maskStack=if(recipe.maskStack.rasterIds.isEmpty()) recipe.maskStack else DesktopMaskStack()).encode())
                 put("fields_mask", fields.encodeMask())
                 put("created", System.currentTimeMillis())
             },

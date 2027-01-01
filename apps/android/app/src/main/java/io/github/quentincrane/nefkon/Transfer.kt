@@ -43,11 +43,13 @@ internal data class ParsedBundlePhoto(
     val favorite: Boolean?,
     val recipeBytes: ByteArray?,
     val versions: List<Pair<String, ByteArray>>,
-    val xmpBytes: ByteArray?
+    val xmpBytes: ByteArray?,
+    val maskAssets:Map<String,ByteArray> = emptyMap()
 )
 
 internal fun parseBundleZip(input: InputStream, maxEntries: Int = 4096): List<ParsedBundlePhoto> {
     val files = HashMap<String, ByteArray>()
+    var packageBytes=0L
     ZipInputStream(input.buffered()).use { zip ->
         var count = 0
         while (true) {
@@ -59,15 +61,17 @@ internal fun parseBundleZip(input: InputStream, maxEntries: Int = 4096): List<Pa
                 val out = ByteArrayOutputStream()
                 val buf = ByteArray(8192)
                 var total = 0
-                val limit = if (name == "manifest.json") 8 * 1024 * 1024 else 4 * 1024 * 1024
+                val limit = if (name == "manifest.json") 8 * 1024 * 1024 else if(name.endsWith(".nkmask")) MaskEnvelope.MAX_BYTES else 4 * 1024 * 1024
                 while (true) {
                     val n = zip.read(buf)
                     if (n < 0) break
                     total += n
+                    packageBytes+=n
+                    require(packageBytes<=128L*1024*1024) { "Bundle exceeds memory budget" }
                     if (total > limit) error("配方包单文件超过上限：$name")
                     out.write(buf, 0, n)
                 }
-                files[name] = out.toByteArray()
+                check(files.put(name,out.toByteArray())==null) { "Duplicate bundle entry" }
             }
             zip.closeEntry()
         }
@@ -97,7 +101,12 @@ internal fun parseBundleZip(input: InputStream, maxEntries: Int = 4096): List<Pa
             }
             val xmpPath = obj.optString("xmp", "")
             val xmpBytes = if (xmpPath.isNotEmpty()) files[xmpPath] else null
-            add(ParsedBundlePhoto(relPath, sha, fav, recipeBytes, versions, xmpBytes))
+            val leaf=relPath.substringAfterLast('/')
+            val parent=relPath.substringBeforeLast('/',"").let { if(it.isEmpty()) "" else "$it/" }
+            val prefix=parent+"NefKon Masks/"+leaf+"/"
+            val assets=files.filterKeys { it.startsWith(prefix) && it.removePrefix(prefix).matches(Regex("[0-9a-f]{64}\\.nkmask")) }
+                .mapKeys { it.key.removePrefix(prefix).removeSuffix(".nkmask") }
+            add(ParsedBundlePhoto(relPath, sha, fav, recipeBytes, versions, xmpBytes,assets))
         }
     }
 }
@@ -138,11 +147,19 @@ fun bundle(
             db.identify(p, hash)
             val mark = marks.getValue(p.key)
             val recipePath = p.folder + "NefKon Edits/" + p.name + ".toml"
+            val versions=db.versions(p)
+            val ids=(mark.recipe.maskStack.rasterIds+versions.flatMap { it.recipe.maskStack.rasterIds }).distinct()
+            val maskPaths=JSONArray()
+            for(id in ids){
+                val path=p.folder+"NefKon Masks/"+p.name+"/"+id+".nkmask"
+                zip.entry(path,db.maskBytes(hash,id))
+                maskPaths.put(path)
+            }
             zip.textEntry(recipePath, mark.recipeText())
 
             // Export saved named versions matching desktop NefKon Versions/<photo>/<version>.toml.
             val versionNames = JSONArray()
-            for (ver in db.versions(p)) {
+            for (ver in versions) {
                 val verPath = p.folder + "NefKon Versions/" + p.name + "/" + ver.name + ".toml"
                 zip.textEntry(verPath, ver.recipe.toToml())
                 versionNames.put(verPath)
@@ -174,6 +191,7 @@ fun bundle(
                     .put("favorite", mark.favorite)
                     .apply {
                         if (versionNames.length() > 0) put("versions", versionNames)
+                        if(maskPaths.length()>0) put("masks",maskPaths)
                         if (xmpPath != null) put("xmp", xmpPath)
                     }
             )
@@ -223,12 +241,17 @@ fun importBundle(
             return@forEachIndexed
         }
         // Verify photo SHA-256 when manifest supplies one, preventing cross-card misapplication.
-        if (entry.sha256.length == 64) {
+        if (entry.sha256.matches(Regex("[0-9a-f]{64}"))) {
             var knownHash = db.hash(candidate)
-            if (knownHash.isBlank()) {
+            if (knownHash.isBlank() || entry.maskAssets.isNotEmpty()) {
                 knownHash = runCatching {
                     checkNotNull(resolver.openInputStream(studio.source(candidate))).use { digest(it) }
                 }.getOrDefault("")
+                val old=db.hash(candidate)
+                if(old.isNotBlank() && old!=knownHash) {
+                    skippedHashMismatch++
+                    return@forEachIndexed
+                }
                 if (knownHash.length == 64) db.identify(candidate, knownHash)
             }
             if (knownHash.lowercase() != entry.sha256) {
@@ -246,6 +269,23 @@ fun importBundle(
             invalidEntries++
             return@forEachIndexed
         }
+        val parsedVersions=entry.versions.mapNotNull { (name,bytes)->
+            DesktopRecipeImport.parse(bytes.inputStream(),Native::normalizeRecipe)?.let { name to it.recipe }
+        }
+        val ids=(doc.recipe.maskStack.rasterIds+parsedVersions.flatMap{it.second.maskStack.rasterIds}).distinct()
+        if(ids.isNotEmpty()) {
+            val installed=runCatching {
+                require(entry.sha256.matches(Regex("[0-9a-f]{64}")) && db.hash(candidate)==entry.sha256)
+                var total=0L
+                for(id in ids) {
+                    val bytes=entry.maskAssets[id] ?: error("Missing AI mask asset")
+                    total+=bytes.size
+                    require(total<=64L*1024*1024)
+                    db.installMaskAsset(candidate,entry.sha256,id,bytes)
+                }
+            }.isSuccess
+            if(!installed){invalidEntries++;return@forEachIndexed}
+        }
         if (!overwriteLocal && db.isLocallyChanged(candidate)) {
             skippedConflict++
         } else if (db.importDesktopRecipeIfUnchanged(candidate, doc, entry.favorite, overwriteLocal)) {
@@ -253,9 +293,8 @@ fun importBundle(
         } else {
             skippedConflict++
         }
-        for ((verName, verBytes) in entry.versions) {
-            val vDoc = DesktopRecipeImport.parse(verBytes.inputStream(), Native::normalizeRecipe) ?: continue
-            db.importDesktopVersionIfMissing(candidate, verName, vDoc.recipe)
+        for ((verName, vRecipe) in parsedVersions) {
+            db.importDesktopVersionIfMissing(candidate, verName, vRecipe)
             versionsImported++
         }
         entry.xmpBytes?.let { rawXmp ->
@@ -333,17 +372,43 @@ fun exportSidecarFolder(
         checkNotNull(resolver.openOutputStream(docUri, "wt")).use { it.write(body) }
     }
 
+    fun writeMaskDocument(dirId:String,name:String,body:ByteArray){
+        val children=DocumentsContract.buildChildDocumentsUriUsingTree(treeUri,dirId)
+        resolver.query(children,arrayOf(Document.COLUMN_DOCUMENT_ID,Document.COLUMN_DISPLAY_NAME),null,null,null)?.use{c->
+            while(c.moveToNext()){
+                if(c.getString(1).equals(name,ignoreCase=true)){
+                    val uri=DocumentsContract.buildDocumentUriUsingTree(treeUri,c.getString(0))
+                    require(checkNotNull(resolver.openInputStream(uri)).use(MaskEnvelope::read).contentEquals(body)) { "Existing mask asset differs" }
+                    return
+                }
+            }
+        }
+        val parent=DocumentsContract.buildDocumentUriUsingTree(treeUri,dirId)
+        val uri=checkNotNull(DocumentsContract.createDocument(resolver,parent,"application/octet-stream",name))
+        val actual=resolver.query(uri,arrayOf(Document.COLUMN_DISPLAY_NAME),null,null,null)?.use { if(it.moveToFirst()) it.getString(0) else null }
+        require(actual==name) { "Mask export filename changed" }
+        checkNotNull(resolver.openOutputStream(uri,"wt")).use { it.write(body) }
+        require(checkNotNull(resolver.openInputStream(uri)).use(MaskEnvelope::read).contentEquals(body))
+    }
     val manifestEntries = JSONArray()
     photos.forEachIndexed { idx, p ->
         progress(idx)
         val mark = marks.getValue(p.key)
         val hash = checkNotNull(resolver.openInputStream(studio.source(p))).use { digest(it) }
+        val previous=db.hash(p)
+        check(previous.isBlank() || previous==hash) { "Original changed" }
         db.identify(p, hash)
+        val versions=db.versions(p)
+        val maskPaths=JSONArray()
+        for(id in (mark.recipe.maskStack.rasterIds+versions.flatMap{it.recipe.maskStack.rasterIds}).distinct()){
+            val folder=p.folder+"NefKon Masks/"+p.name
+            writeMaskDocument(ensureSubpath(folder),id+".nkmask",db.maskBytes(hash,id))
+            maskPaths.put(folder+"/"+id+".nkmask")
+        }
 
         val editsDir = ensureSubpath(p.folder + "NefKon Edits")
         writeDocument(editsDir, "application/toml", "${p.name}.toml", mark.recipeText().toByteArray(Charsets.UTF_8))
 
-        val versions = db.versions(p)
         val verNames = JSONArray()
         if (versions.isNotEmpty()) {
             val verDir = ensureSubpath(p.folder + "NefKon Versions/" + p.name)
@@ -373,6 +438,7 @@ fun exportSidecarFolder(
                 .put("favorite", mark.favorite)
                 .apply {
                     if (verNames.length() > 0) put("versions", verNames)
+                    if(maskPaths.length()>0) put("masks",maskPaths)
                     if (xmpPath != null) put("xmp", xmpPath)
                 }
         )

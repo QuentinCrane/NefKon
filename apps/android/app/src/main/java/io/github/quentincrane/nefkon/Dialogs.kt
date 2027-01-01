@@ -209,6 +209,7 @@ internal fun BatchGradeDialog(
                 CheckRow("风格、明暗、降噪与锐化", fields.style) { fields = fields.copy(style = it) }
                 CheckRow("旋转、裁剪与镜头校正", fields.geometry) { fields = fields.copy(geometry = it) }
                 CheckRow("控制点与克隆补丁", fields.local) { fields = fields.copy(local = it) }
+                if (sample.recipe.maskStack.rasterIds.isNotEmpty()) Text("照片专属智能蒙版不参与跨图套用。", fontSize = 11.sp, color = muted)
                 Text("保留评级、标签、保护、收藏、机内观感估算与总开关。样片本身不参与套用。", fontSize = 11.sp, color = muted)
             }
         },

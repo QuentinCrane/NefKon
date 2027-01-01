@@ -207,6 +207,7 @@ internal fun PhoneInspector(
                                     }
                                 }
                                 "局部" -> {
+                                    SmartMaskPanel(p, lib, edit, change)
                                     LocalRetouchPanel(
                                         edit, canvasTool, onCanvasTool, activeLocal, onSelectLocal,
                                         activePatch, onSelectPatch, showLocalMask, onToggleLocalMask

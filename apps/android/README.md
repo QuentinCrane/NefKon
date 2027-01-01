@@ -103,3 +103,7 @@ API 36 的 x86_64 模拟器覆盖竖屏与横屏大窗口、目录授权、旧�
   - Kotlin 编译：**0 错误、0 警告**；`lintDebug`：**0 错误**；全量双 ABI 调试包 `app-debug.apk`（59,076,353 字节）通过 `zipalign -c -P 16 4`、`arm64-v8a` & `x86_64` 16 KB ELF 页对齐校验及 `assets/ThirdPartyNotices.txt`（148 Cargo 包 / 104 份许可声明）核验，无任何私有或样片文件泄露。
 - **仍需实体 ARM64 设备完成的实机验收**：
   - 当前开发主机未连接物理 Android 手机/平板（`adb devices` 为空），因此**未声称已完成实体机 30 分钟连续编辑、读卡器热插拔、物理屏 Display P3 观感与真机温升/耗电实测**。接入设备后可直接运行 `pwsh -File scripts/android/soak-android.ps1 -DurationMinutes 30 -ExerciseBackgroundRestore` 完成连续负载与后台恢复采集。
+
+### 智能蒙版（r38）
+
+进入照片的「局部 → 智能蒙版」，首次选择经过 SHA-256 校验的固定 DETR ONNX 模型，随后在本机离线识别。支持共享桌面智能蒙版资产，无需模型即可继续显影已保存蒙版。模型来源、使用与部署见 [智能蒙版用户指南](../../docs/SMART_MASK_USER_GUIDE.md)。

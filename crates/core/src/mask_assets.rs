@@ -335,6 +335,28 @@ impl MaskAssets {
         }
         let hash = sha256_file(photo)?;
         let dir = verified_dir(photo, false)?;
+        Self::load_private_directory(&dir, hash, unique)
+    }
+
+    /// App-private immutable assets imported from a SAF source whose content
+    /// digest was already verified by the host's staging layer.
+    pub fn load_private_directory(
+        dir: &Path,
+        hash: MaskAssetId,
+        ids: impl IntoIterator<Item = MaskAssetId>,
+    ) -> Result<Self> {
+        let unique: std::collections::HashSet<_> = ids.into_iter().collect();
+        if unique.is_empty() {
+            return Ok(Self::default());
+        }
+        if unique.len() > 32 || hash == [0; 32] {
+            return Err("invalid private mask source identity".into());
+        }
+        let meta = fs::symlink_metadata(dir)?;
+        if !meta.is_dir() || !ordinary(&meta) {
+            return Err("invalid private mask asset directory".into());
+        }
+        let dir = dir.canonicalize()?;
         let mut map = HashMap::new();
         let mut total = 0;
         for id in unique {

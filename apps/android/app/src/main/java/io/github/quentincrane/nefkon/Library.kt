@@ -502,6 +502,7 @@ class Library(app: Application) : AndroidViewModel(app) {
                 val desktopRecipes = HashMap<String, Uri>()
                 val desktopVersions = HashMap<String, MutableList<Pair<String, Uri>>>()
                 val desktopXmp = HashMap<String, Uri>()
+                val desktopMaskFolders = HashMap<String,String>()
                 var indexed = 0
                 val columns = arrayOf(
                     Document.COLUMN_DOCUMENT_ID,
@@ -563,6 +564,20 @@ class Library(app: Application) : AndroidViewModel(app) {
                                     }
                                     continue
                                 }
+                                if(name.equals("NefKon Masks",true)){
+                                    val root=DocumentsContract.buildChildDocumentsUriUsingTree(uri,id)
+                                    resolver.query(root,arrayOf(Document.COLUMN_DOCUMENT_ID,Document.COLUMN_DISPLAY_NAME,Document.COLUMN_MIME_TYPE),null,null,null)?.use{mc->
+                                        while(mc.moveToNext()){
+                                            ensureActive()
+                                            if(mc.getString(2)==Document.MIME_TYPE_DIR) {
+                                                val leaf=mc.getString(1) ?: continue
+                                                val pid=mc.getString(0) ?: continue
+                                                desktopMaskFolders["$folder$leaf".lowercase()]=pid
+                                            }
+                                        }
+                                    }
+                                    continue
+                                }
                                 if (name.equals("NefKon Metadata", true)) {
                                     val metaRoot = DocumentsContract.buildChildDocumentsUriUsingTree(uri, id)
                                     runCatching {
@@ -618,13 +633,47 @@ class Library(app: Application) : AndroidViewModel(app) {
                         ensureActive()
                         if (SourceRevision.expected(p.revision) != null) continue
                         val relKey = "${p.folder}${p.name}".lowercase()
+                        var maskHash:String?=null
+                        // SAF direct import hashes full original lazily only when
+                        // a recipe or named version actually references a raster.
+                        fun installMasks(recipe:Recipe) {
+                            val ids=recipe.maskStack.rasterIds
+                            if(ids.isEmpty())return
+                            val verified=maskHash ?: checkNotNull(resolver.openInputStream(studio.source(p))).use{input->
+                                digest(input,checkActive={ensureActive()})
+                            }.also { actual->
+                                val old=db.hash(p)
+                                check(old.isBlank() || old==actual) { "Original changed" }
+                                db.identify(p,actual);maskHash=actual
+                            }
+                            val pid=desktopMaskFolders[relKey] ?: error("Missing AI mask folder")
+                            val root=DocumentsContract.buildChildDocumentsUriUsingTree(uri,pid)
+                            val files=HashMap<String,Uri>()
+                            resolver.query(root,arrayOf(Document.COLUMN_DOCUMENT_ID,Document.COLUMN_DISPLAY_NAME,Document.COLUMN_MIME_TYPE),null,null,null)?.use{mc->
+                                while(mc.moveToNext()){
+                                    ensureActive()
+                                    val name=mc.getString(1) ?: continue
+                                    if(mc.getString(2)==Document.MIME_TYPE_DIR || !name.endsWith(".nkmask"))continue
+                                    val aid=mc.getString(0) ?: continue
+                                    check(files.put(name.removeSuffix(".nkmask"),DocumentsContract.buildDocumentUriUsingTree(uri,aid))==null) { "Duplicate mask asset" }
+                                }
+                            }
+                            for(id in ids){
+                                val asset=files[id] ?: error("Missing AI mask asset")
+                                val bytes=checkNotNull(resolver.openInputStream(asset)).use(MaskEnvelope::read)
+                                db.installMaskAsset(p,verified,id,bytes)
+                            }
+                        }
                         desktopRecipes[relKey]?.let { rUri ->
                             try {
                                 val doc = resolver.openInputStream(rUri)?.use { input ->
                                     DesktopRecipeImport.parse(input, Native::normalizeRecipe)
                                 }
                                 if (doc == null) skippedDesktopRecipes++
-                                else db.importDesktopRecipeIfUnchanged(p, doc)
+                                else {
+                                    installMasks(doc.recipe)
+                                    db.importDesktopRecipeIfUnchanged(p,doc)
+                                }
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (_: Exception) {
@@ -635,7 +684,10 @@ class Library(app: Application) : AndroidViewModel(app) {
                             runCatching {
                                 resolver.openInputStream(vUri)?.use { input ->
                                     DesktopRecipeImport.parse(input, Native::normalizeRecipe)
-                                }?.let { vDoc -> db.importDesktopVersionIfMissing(p, vName, vDoc.recipe) }
+                                }?.let { vDoc ->
+                                    installMasks(vDoc.recipe)
+                                    db.importDesktopVersionIfMissing(p,vName,vDoc.recipe)
+                                }
                             }
                         }
                         desktopXmp[relKey]?.let { xUri ->
