@@ -18,7 +18,7 @@ class ManualMaskGeometryTest {
         assertEquals(original.components.first(),s4.components.first())
         val recipe=Recipe(maskStack=s4).setGroupEnabled(GROUP_LOCAL,true)
         assertEquals(s4,Recipe.parse(recipe.toToml()).maskStack)
-        assertEquals(ManualMaskKind.entries.toSet(),s4.components.mapNotNull { ManualMaskGeometry.from(it)?.kind }.toSet())
+        assertEquals(ManualMaskKind.entries.filter { it!=ManualMaskKind.ColorRange }.toSet(),s4.components.mapNotNull { ManualMaskGeometry.from(it)?.kind }.toSet())
         val new=s4.editManual(1,ManualMaskGeometry(ManualMaskKind.Linear,end=MaskPoint(.95f,.2f)),MaskCombine.Add)
         assertEquals(s4.components[0],new.components[0]);assertEquals(s4.components[2],new.components[2])
         assertEquals("add",new.components[1].operation)
@@ -27,6 +27,29 @@ class ManualMaskGeometryTest {
         assertFalse(removed.layers[1].active)
         assertEquals(3,removed.components.size)
         assertEquals(listOf(asset),removed.rasterIds)
+    }
+    @Test fun colorRangeRoundTripAndCombination() {
+        val color=ManualMaskGeometry(ManualMaskKind.ColorRange,target=MaskRgb(.12f,.23f,.75f),tolerance=.27f,feather=.6f)
+        assertEquals(color,ManualMaskGeometry.from(DesktopMaskComponent(shape=color.shape())))
+        assertFalse(color.copy(target=MaskRgb(Float.NaN,0f,1f)).valid())
+        assertFalse(color.copy(tolerance=0f).valid())
+        assertTrue(color.copy(tolerance=.001f).valid())
+        val a=DesktopMaskStack().addManual(ManualMaskGeometry(ManualMaskKind.Linear)).second
+        val b=a.addManual(color,0,MaskCombine.Intersect).second
+        assertEquals(b,Recipe.parse(Recipe(maskStack=b).toToml()).maskStack)
+        assertEquals(a.components[0],b.components[0])
+        val c=b.editManual(1,color.copy(tolerance=.45f),MaskCombine.Subtract)
+        assertEquals(MaskCombine.Subtract.wire,c.components[1].operation)
+        assertEquals(.45f,ManualMaskGeometry.from(c.components[1])!!.tolerance,0.00001f)
+    }
+    @Test fun writeActualColorInteropRecipeWhenRequested() {
+        val location=System.getenv("NEFKON_MANUAL_INTEROP_DIR")
+        org.junit.Assume.assumeTrue(!location.isNullOrBlank())
+        val s=DesktopMaskStack().addManual(ManualMaskGeometry(ManualMaskKind.ColorRange,target=MaskRgb(.70f,.45f,.20f),tolerance=.40f,feather=.3f)).second
+        val recipe=Recipe(maskStack=s.updateLayer(0,s.layers[0].copy(ev=1.0f))).setGroupEnabled(GROUP_LOCAL,true)
+        val out=File(checkNotNull(location),"android-color-mask.toml")
+        out.parentFile!!.mkdirs()
+        if(out.exists()) assertEquals(recipe.toToml(),out.readText()) else out.writeText(recipe.toToml())
     }
     @Test fun geometryBoundariesAndCapacity() {
         val linear=ManualMaskGeometry(ManualMaskKind.Linear)

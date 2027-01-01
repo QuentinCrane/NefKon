@@ -187,7 +187,7 @@ internal fun SmartMaskPanel(p: Photo, lib: Library, edit: Recipe, change: (Recip
     }
     HorizontalDivider(color = rule, modifier = Modifier.padding(vertical = 5.dp))
     manual?.let { request ->
-        ManualMaskDialog(p,lib,request,request.component?.let(edit.maskStack.components::getOrNull),onConfirmed={ geometry, combine ->
+        ManualMaskDialog(p,lib,edit,request,request.component?.let(edit.maskStack.components::getOrNull),onConfirmed={ geometry, combine ->
             val next = if(request.component!=null) {
                 selected=request.layer ?: selected
                 edit.maskStack.editManual(request.component,geometry,combine)
