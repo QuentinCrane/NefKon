@@ -638,7 +638,7 @@ mod tests {
         std::fs::create_dir_all(&ordinary).unwrap();
         std::fs::create_dir_all(&explicit).unwrap();
         assert_eq!(list(root).unwrap(), [ordinary]);
-        assert_eq!(list(&hidden).unwrap(), [explicit.clone()]);
+        assert_eq!(list(&hidden).unwrap().as_slice(), std::slice::from_ref(&explicit));
         let mut tree = Branches::default();
         tree.expanded
             .extend(explicit.ancestors().map(Path::to_owned));

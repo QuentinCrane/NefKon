@@ -1307,7 +1307,7 @@ fn dot_hidden_explicit_photo_survives_gallery_and_recursive_reload() {
         image.save(p).unwrap();
     }
     let (_, files, focus) = Workspace::scan_folder(root.clone()).unwrap();
-    assert_eq!(files, [normal.clone()]);
+    assert_eq!(files.as_slice(), std::slice::from_ref(&normal));
     assert!(focus.is_none());
     let (_, files, focus) = Workspace::scan_folder(explicit.clone()).unwrap();
     assert_eq!(files.len(), 2);
