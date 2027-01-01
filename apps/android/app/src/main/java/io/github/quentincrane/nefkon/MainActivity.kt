@@ -77,6 +77,9 @@ class MainActivity : ComponentActivity() {
     @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
     override fun onLowMemory() {
         super.onLowMemory()
+        // This is a memory pressure notification, not a window visibility
+        // transition. Clear derived previews without suspending the foreground.
+        if(libraryDelegate.isInitialized())library.trimVisualCache(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
         lifecycleScope.launch { runCatching { SmartMaskInference.release() } }
     }
 

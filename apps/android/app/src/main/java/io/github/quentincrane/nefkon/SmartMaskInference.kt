@@ -41,6 +41,8 @@ internal object SmartMaskInference {
     private data class Loaded(val identity: Identity, val session: OrtSession, val options: OrtSession.SessionOptions)
     private var loaded: Loaded? = null // confined to executor
     private val epoch = AtomicLong()
+    private val preparationGate=MaskPreparationGate(epoch::get)
+    private val cleanupQueue=MaskCleanupQueue()
     private val requestSerial = AtomicLong()
     private val runLock = Any()
     private var activeRun: Pair<Long, OrtSession.RunOptions>? = null // protected by runLock
@@ -131,31 +133,39 @@ internal object SmartMaskInference {
     }
 
     // Existing cold/warm benchmark deliberately bypasses the result cache.
-    suspend fun recognize(model: File, source: Bitmap): List<MobileMaskCandidate> {
-        val generation = epoch.get()
-        val input = prepare(source)
-        return recognizePrepared(model,input,null,generation).candidates
+    suspend fun recognize(model:File,source:Bitmap):List<MobileMaskCandidate> {
+        val generation=epoch.get()
+        return preparationGate.run(generation){
+            val input=prepare(source)
+            preparationGate.check(generation)
+            recognizePrepared(model,input,null,generation).candidates
+        }
     }
-    suspend fun recognize(model: File, source: SmartMaskSource): MobileMaskRecognition {
-        val generation = epoch.get()
-        // The executor receives only an owned array; cancellation can safely
-        // return to the UI without freeing a bitmap still in use by ORT.
-        val lease = source.acquire() ?: throw java.util.concurrent.CancellationException()
-        val input = lease.use { prepare(it.value) }
-        return recognizePrepared(model,input,SourceIdentity(source.sourceSha256,source.sourceWidth,source.sourceHeight),generation)
+    suspend fun recognize(model:File,source:SmartMaskSource):MobileMaskRecognition {
+        val generation=epoch.get()
+        return preparationGate.run(generation){
+            // The native worker receives only our owned scaled array. A closed
+            // source may refuse a lease before any preprocessing allocation.
+            val lease=source.acquire()?:throw java.util.concurrent.CancellationException()
+            val input=lease.use{prepare(it.value)}
+            preparationGate.check(generation)
+            recognizePrepared(model,input,SourceIdentity(source.sourceSha256,source.sourceWidth,source.sourceHeight),generation)
+        }
     }
     private suspend fun recognizePrepared(model: File,input: PreparedInput,source: SourceIdentity?,generation:Long): MobileMaskRecognition =
         suspendCancellableCoroutine { continuation ->
             started.set(true)
             val request = requestSerial.incrementAndGet()
             val valid = AtomicBoolean(true)
+            val submission=MaskWorkSubmission()
             fun check() { if (!continuation.isActive || !valid.get() || epoch.get()!=generation) throw java.util.concurrent.CancellationException() }
             continuation.invokeOnCancellation {
                 valid.set(false)
+                submission.cancel()
                 synchronized(runLock) { if(activeRun?.first==request) runCatching { activeRun?.second?.setTerminate(true) } }
-                executor.execute { results.removeInvalid() }
+                cleanupQueue.schedule(executor){results.removeInvalid()}
             }
-            executor.execute {
+            submission.submit(executor) {
                 idleExpiry?.cancel(false); idleExpiry = null
                 try {
                     check()
@@ -169,7 +179,7 @@ internal object SmartMaskInference {
                         check()
                         require(identity(model)==verified.identity) { "Model changed during recognition" }
                         continuation.resume(MobileMaskRecognition(cached,true))
-                        return@execute
+                        return@submit
                     } }
                     val session = session(model,verified,::check)
                     val tensorInput=ByteBuffer.allocateDirect(3*w*h*4).order(ByteOrder.nativeOrder()).asFloatBuffer()

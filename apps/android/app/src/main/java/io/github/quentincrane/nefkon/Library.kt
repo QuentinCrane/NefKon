@@ -359,7 +359,7 @@ class Library(app: Application) : AndroidViewModel(app) {
             cache.trimToSize(budget)
             proofStatus.evictAll()
         }
-        infoCache.trimToSize(32)
+        infoCache.trimToSize(if(budget==0)0 else 32)
         cancelNeighborPrefetch()
         nativeTrim?.cancel()
         nativeTrim = viewModelScope.launch(Dispatchers.IO) { studio.trimPreparedPreview() }
