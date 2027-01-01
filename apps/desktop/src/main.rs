@@ -2636,7 +2636,8 @@ impl Workspace {
     }
     fn request_render(&mut self, override_edit: Option<Edits>) {
         self.id += 1;
-        self.canvas_native &= self.canvas.is_some() && self.native_zoom;
+        let full_pixels = self.native_zoom || self.loupe.detail_full_pixels();
+        self.canvas_native &= self.canvas.is_some() && full_pixels;
         self.preview_state = PreviewState::Loading;
         if self.canvas.is_none() {
             self.shown_source = None;
@@ -2670,7 +2671,7 @@ impl Workspace {
                 path,
                 edit,
                 embedded: self.embedded,
-                full_pixels: self.native_zoom,
+                full_pixels,
                 mode: self.mode,
                 mask_overlay,
             });
@@ -7588,7 +7589,7 @@ tool_order::Block::Picture=>{
                             clicked = ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new(if native_present {"独立色彩风格"}else{"色彩风格"}).strong(),
+                                        RichText::new(if lr && !searching {"显影与高级参数"}else if native_present {"独立色彩风格"}else{"色彩风格"}).strong(),
                                     )
                                     .frame(false),
                                 )
@@ -7649,6 +7650,7 @@ tool_order::Block::Picture=>{
                             self.canvas = None;
                             self.request();
                         }
+                        if !lr || searching || native_quick && !self.advanced_tools && edit.style == 0 {
                         let labels = &nefkon_core::looks::LOOKS;
                         let styles = egui::ComboBox::from_id_salt("independent_style")
                             .width(ui.available_width())
@@ -7661,6 +7663,7 @@ tool_order::Block::Picture=>{
                         styles.response.widget_info(|| {
                             egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "选择照片风格")
                         });
+                        }
                         egui::CollapsingHeader::new("高级设定")
                             .default_open(!empty && !components::studio(ui.ctx()))
                             .open(components::filtering(ui.ctx()).then_some(true))

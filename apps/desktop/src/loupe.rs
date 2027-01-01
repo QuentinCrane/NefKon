@@ -61,6 +61,7 @@ struct DetailPreview {
     mode: DetailMode,
     pick: bool,
     drag_center: Option<Vec2>,
+    full_pixels: bool,
     pane: Option<Box<ComparePane>>,
 }
 impl Default for DetailPreview {
@@ -70,6 +71,7 @@ impl Default for DetailPreview {
             mode: DetailMode::Current,
             pick: false,
             drag_center: None,
+            full_pixels: false,
             pane: None,
         }
     }
@@ -123,6 +125,9 @@ impl Loupe {
             return self.pane.as_deref_mut();
         }
         self.detail.pane.as_deref_mut().filter(|p| p.request == id)
+    }
+    pub(super) fn detail_full_pixels(&self) -> bool {
+        self.detail.full_pixels
     }
     pub(super) fn active(&self) -> bool {
         self.basis.is_some()
@@ -282,6 +287,7 @@ impl Workspace {
     pub(super) fn detail_hidden(&mut self) {
         self.loupe.detail.pick = false;
         self.loupe.detail.drag_center = None;
+        self.loupe.detail.full_pixels = false;
         self.loupe.detail.pane = None;
         self.loupe.detail.mode = DetailMode::Current;
     }
@@ -295,10 +301,8 @@ impl Workspace {
         let ready = self.preview_state == PreviewState::Ready;
         let lr = self.adjustment_layout == AdjustmentLayout::Lightroom;
         if !ready {
-            self.loupe.detail.pane = None;
             self.loupe.detail.pick = false;
             self.loupe.detail.drag_center = None;
-            self.loupe.detail.mode = DetailMode::Current;
         }
         let Some(current) = self.canvas.clone() else {
             let sz = detail_size(ui.available_width(), false, lr);
@@ -316,20 +320,22 @@ impl Workspace {
             return;
         };
         let can_ai =
-            ready && self.can_compare_detail() && self.shown_edits.effective().ai_denoise != 0;
+            self.can_compare_detail() && self.shown_edits.effective().ai_denoise != 0;
         if !can_ai {
             self.loupe.detail.mode = DetailMode::Current;
             self.loupe.detail.pane = None;
         }
         if can_ai {
-            ui.horizontal_wrapped(|ui| {
-                for (mode, label) in [
-                    (DetailMode::Current, "当前"),
-                    (DetailMode::Before, "去杂色前"),
-                    (DetailMode::Split, "前后"),
-                ] {
-                    ui.selectable_value(&mut self.loupe.detail.mode, mode, label);
-                }
+            ui.add_enabled_ui(ready, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (mode, label) in [
+                        (DetailMode::Current, "当前"),
+                        (DetailMode::Before, "去杂色前"),
+                        (DetailMode::Split, "前后"),
+                    ] {
+                        ui.selectable_value(&mut self.loupe.detail.mode, mode, label);
+                    }
+                });
             });
         } else if lr {
             // Reserve the title/switch row from the moment the Detail pane opens.
@@ -344,11 +350,11 @@ impl Workspace {
             );
         }
         let mode = self.loupe.detail.mode;
-        if mode != DetailMode::Current {
+        if ready && mode != DetailMode::Current {
             // Basis::Ai clears AI only; the normal comparison worker renders
             // it without rerunning any AI model and checks the same generation.
             self.request_before_for(Basis::Ai, true);
-        } else if can_ai {
+        } else if ready && can_ai {
             // Keep one matching baseline for repeated Current/Before toggles.
             // A different recipe/geometry/source invalidates even a hidden pane.
             let stamp = self.before_stamp(Basis::Ai);
@@ -461,10 +467,6 @@ impl Workspace {
                 Color32::WHITE,
             );
         }
-        if !ready {
-            ui.weak("处理中 · 上次显示帧");
-            return;
-        }
         response.on_hover_text("拖动查看同一张照片的其他细节区域");
         let before_same = mode == DetailMode::Current
             || before
@@ -479,7 +481,11 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|p| p.native_ready);
         ui.horizontal_wrapped(|ui| {
-            ui.weak(if !before_same {
+            ui.weak(if self.preview_state == PreviewState::Failed {
+                "处理失败 · 上次显示帧"
+            } else if !ready {
+                "处理中 · 上次显示帧"
+            } else if !before_same {
                 "同位置对比 · 纹理尺寸不同"
             } else if self.canvas_native && before_native {
                 "原尺寸纹理 1:1"
@@ -488,22 +494,28 @@ impl Workspace {
             });
             if self.can_compare_detail()
                 && ui
-                    .selectable_label(self.loupe.detail.pick, "画面选点")
+                    .add_enabled(
+                        ready,
+                        egui::Button::selectable(self.loupe.detail.pick, "画面选点"),
+                    )
                     .on_hover_text("启用后单击照片选区，不改变画布倍率")
                     .clicked()
             {
                 self.loupe.detail.pick = !self.loupe.detail.pick;
             }
-            if !self.canvas_native
-                && !self.native_zoom
+            if ready
+                && !self.canvas_native
+                && !self.loupe.detail.full_pixels
                 && ui
-                    .small_button("查看原尺寸")
-                    .on_hover_text("显式请求原尺寸查看；可能需要重新处理照片")
+                    .small_button("原尺寸细节")
+                    .on_hover_text("按原始像素加载细节，保留主图当前倍率")
                     .clicked()
             {
-                self.native_view();
+                self.loupe.detail.full_pixels = true;
+                self.request();
             }
-            if mode != DetailMode::Current
+            if ready
+                && mode != DetailMode::Current
                 && self.loupe.detail.pane.as_ref().is_some_and(|p| p.failed)
                 && ui.small_button("重试前图").clicked()
             {
@@ -824,12 +836,27 @@ mod tests {
         ws.loupe.detail.mode = DetailMode::Before;
         paint(&mut ws);
         assert_eq!(ws.compare_serial, detail);
+        // A cached AI amount adjustment must not close the comparison or
+        // resubmit its unchanged non-AI baseline.
+        ws.loupe.detail.mode = DetailMode::Split;
+        ws.preview_state = PreviewState::Loading;
+        ws.loupe.detail.full_pixels = true;
+        paint(&mut ws);
+        assert_eq!(ws.loupe.detail.mode as u8, DetailMode::Split as u8);
+        assert!(ws.loupe.pending(detail).is_some());
+        ws.shown_edits.ai_denoise = 51;
+        ws.preview_state = PreviewState::Ready;
+        paint(&mut ws);
+        assert_eq!(ws.compare_serial, detail);
+        assert!(ws.loupe.detail_full_pixels());
+        assert!(!ws.native_zoom);
         ws.loupe.detail.mode = DetailMode::Current;
         ws.shown_edits.ev = 2.;
         paint(&mut ws);
         assert!(ws.loupe.pending(detail).is_none());
         assert_eq!(ws.compare_serial, detail);
         ws.detail_hidden();
+        assert!(!ws.loupe.detail_full_pixels());
         assert!(ws.loupe.pending(overlay).is_some());
         assert_eq!(std::fs::read(&path).unwrap(), source);
         assert!(!dir.path().join("NefKon Edits").exists());

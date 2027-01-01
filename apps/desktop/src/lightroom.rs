@@ -293,13 +293,13 @@ pub(super) fn header(ui: &mut Ui, title: &str, open: &mut bool) {
         *open,
         super::motion::Token::Disclosure,
     );
-    let dy = egui::lerp(-1.0..=1.0, openness);
+    // A closed panel points right, not up (which looks already expanded).
+    // Rotate the same disclosure mark continuously into the down state.
+    let angle = egui::lerp(-std::f32::consts::FRAC_PI_2..=0., openness);
+    let (sin, cos) = angle.sin_cos();
+    let at = |x: f32, y: f32| c + vec2(x * cos - y * sin, x * sin + y * cos);
     p.add(egui::Shape::line(
-        vec![
-            c + vec2(-3.5, -1.5 * dy),
-            c + vec2(0., 1.5 * dy),
-            c + vec2(3.5, -1.5 * dy),
-        ],
+        vec![at(-3.5, -1.8), at(0., 1.8), at(3.5, -1.8)],
         egui::Stroke::new(1.4_f32, if *open || r.hovered() { ACCENT } else { color }),
     ));
     p.text(
@@ -405,7 +405,7 @@ impl Workspace {
                     row(ui, "色调", &mut e.tint, Rail::Tint);
                 });
                 }
-                divider(ui, if native_quick {"独立后处理"}else{"色调"});
+                divider(ui, if native_quick {"独立后处理"}else{"光线"});
                 if !native_quick {
                     let before = e.ev;
                     row(ui, "曝光度", &mut e.ev, Rail::Exposure);
@@ -419,7 +419,7 @@ impl Workspace {
                     row(ui, "白色色阶", &mut e.tone_ends[1], Rail::Neutral);
                     row(ui, "黑色色阶", &mut e.tone_ends[0], Rail::Neutral);
                 });
-                divider(ui, "偏好");
+                divider(ui, "外观");
                 ui.add_enabled_ui(e.disabled_groups & 1 == 0, |ui| {
                     row(ui, "纹理", &mut e.mid_sharp, Rail::Neutral);
                     row(ui, "清晰度", &mut e.clarity, Rail::Neutral);
