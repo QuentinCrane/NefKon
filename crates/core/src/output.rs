@@ -1,5 +1,7 @@
 use crate::{Result, Rgb16, photo::Photo};
-use image::{DynamicImage, ImageEncoder, codecs::jpeg::JpegEncoder};
+use image::{GenericImageView, ImageEncoder, codecs::jpeg::JpegEncoder};
+#[cfg(test)]
+use image::DynamicImage;
 use std::{
     io::{BufWriter, Cursor, Seek, Write},
     path::Path,
@@ -202,11 +204,63 @@ pub fn encode_to(
     )
 }
 
+/// An 8-bit export can consume the existing 16-bit allocation. Pack pairs of
+/// quantized channels into the prefix of the same Vec; every write is behind
+/// the next unread sample. Native-endian storage makes the resulting byte
+/// slice portable. No extra full-image allocation or unchecked cast is needed.
+struct PackedRgb8 {
+    width: u32,
+    height: u32,
+    samples: usize,
+    data: Vec<u16>,
+}
+
+impl PackedRgb8 {
+    fn from_rgb16(rgb: Rgb16) -> Result<Self> {
+        let (width, height) = rgb.dimensions();
+        let samples = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(3))
+            .ok_or("RGB sample count overflow")?;
+        let mut data = rgb.into_raw();
+        if data.len() < samples {
+            return Err("RGB input is undersized".into());
+        }
+        // ImageBuffer can own a longer allocation; only the image is exported.
+        data.truncate(samples);
+        #[inline]
+        fn quantize(value: u16) -> u8 {
+            // Exact image 0.25 u16 -> u8 rounding.
+            ((u32::from(value) + 128) / 257) as u8
+        }
+        for i in 0..samples / 2 {
+            data[i] = u16::from_ne_bytes([
+                quantize(data[2 * i]),
+                quantize(data[2 * i + 1]),
+            ]);
+        }
+        if samples % 2 != 0 {
+            data[samples / 2] = u16::from_ne_bytes([quantize(data[samples - 1]), 0]);
+        }
+        data.truncate(samples.div_ceil(2));
+        Ok(Self {
+            width,
+            height,
+            samples,
+            data,
+        })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &bytemuck::cast_slice::<u16, u8>(&self.data)[..self.samples]
+    }
+}
+
 /// Actual JPEG encoding shared by the ordinary and XMP-stream branches.
 /// Keeping the meter before insertion preserves encoder-byte progress counts.
 fn encode_jpeg_pixels(
     target: &mut dyn Write,
-    img: &image::RgbImage,
+    img: &impl GenericImageView<Pixel = image::Rgb<u8>>,
     profile: Option<Vec<u8>>,
     quality: u8,
     metadata: Option<&Photo>,
@@ -241,7 +295,10 @@ fn encode(
     report: &dyn Fn(Progress),
 ) -> Result<()> {
     if matches!(ext, "jpg" | "jpeg") {
-        let img = DynamicImage::ImageRgb16(rgb).into_rgb8();
+        let packed = PackedRgb8::from_rgb16(rgb)?;
+        let img = image::ImageBuffer::<image::Rgb<u8>, _>::from_raw(
+            packed.width, packed.height, packed.bytes()
+        ).ok_or("packed RGB image size mismatch")?;
         let jpeg = |target: &mut dyn Write| {
             encode_jpeg_pixels(target, &img, profile, opts.jpeg_quality, metadata, report)
         };
@@ -279,9 +336,9 @@ fn encode(
             .map(|meta| exif_directory(&mut enc, meta, rgb.width(), rgb.height()))
             .transpose()?;
         if opts.tiff8 {
-            let pixels = DynamicImage::ImageRgb16(rgb).into_rgb8();
+            let pixels = PackedRgb8::from_rgb16(rgb)?;
             let mut page =
-                enc.new_image::<tiff::encoder::colortype::RGB8>(pixels.width(), pixels.height())?;
+                enc.new_image::<tiff::encoder::colortype::RGB8>(pixels.width, pixels.height)?;
             page.encoder().write_tag(Tag::Orientation, 1u16)?;
             if let Some(packet) = xmp {
                 page.encoder().write_tag(Tag::Unknown(700), packet)?;
@@ -292,7 +349,7 @@ fn encode(
             if let Some(icc) = profile {
                 page.encoder().write_tag(Tag::IccProfile, icc.as_slice())?;
             }
-            page.write_data(pixels.as_raw())?;
+            page.write_data(pixels.bytes())?;
         } else {
             let mut page = enc.new_image::<RGB16>(rgb.width(), rgb.height())?;
             page.encoder().write_tag(Tag::Orientation, 1u16)?;
@@ -644,6 +701,60 @@ mod tests {
         assert_eq!(check.pixels, pixels);
         assert!(check.icc.is_none());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn packed_rgb8_quantization_covers_all_u16_values_odd_tail_and_padding() {
+        let all = (0u16..=u16::MAX).chain([0, u16::MAX]).collect::<Vec<_>>();
+        let mut images = vec![Rgb16::from_raw(21846, 1, all).unwrap()];
+        images.push(Rgb16::from_raw(1, 1, vec![127, 128, 65535, 12345]).unwrap());
+        images.push(Rgb16::from_fn(5, 3, |x, y| {
+            image::Rgb([(x * 271 + y * 23) as u16, 32896, 65535])
+        }));
+        for rgb in images {
+            let expected = DynamicImage::ImageRgb16(rgb.clone()).into_rgb8();
+            let ptr = rgb.as_raw().as_ptr();
+            let packed = PackedRgb8::from_rgb16(rgb).unwrap();
+            assert_eq!(packed.data.as_ptr(), ptr, "reused original allocation");
+            assert_eq!(packed.bytes(), expected.as_raw());
+            assert_eq!((packed.width, packed.height), expected.dimensions());
+            assert_eq!(packed.data.len(), packed.samples.div_ceil(2));
+        }
+    }
+
+    #[test]
+    fn packed_tiff8_is_byte_exact_with_previous_full_conversion() {
+        let rgb = Rgb16::from_fn(129, 127, |x, y| {
+            image::Rgb([
+                ((x * 317 + y * 197) & 65535) as u16,
+                ((x * 103 + y * 511) & 65535) as u16,
+                ((x * 233 + y * 173) & 65535) as u16,
+            ])
+        });
+        let packet = b"<x:xmpmeta xmlns:x='adobe:ns:meta/'/>";
+        let profile = vec![1, 2, 3, 4, 5, 6, 7];
+        for lzw in [false, true] {
+            let old_pixels = DynamicImage::ImageRgb16(rgb.clone()).into_rgb8();
+            let mut expected = Cursor::new(Vec::new());
+            let mut enc = TiffEncoder::new(&mut expected).unwrap()
+                .with_compression(if lzw { Compression::Lzw } else { Compression::Uncompressed })
+                .with_predictor(if lzw { tiff::encoder::Predictor::Horizontal }
+                                else { tiff::encoder::Predictor::None });
+            let mut page = enc.new_image::<tiff::encoder::colortype::RGB8>(
+                old_pixels.width(), old_pixels.height()
+            ).unwrap();
+            page.encoder().write_tag(Tag::Orientation, 1u16).unwrap();
+            page.encoder().write_tag(Tag::Unknown(700), &packet[..]).unwrap();
+            page.encoder().write_tag(Tag::IccProfile, profile.as_slice()).unwrap();
+            page.write_data(old_pixels.as_raw()).unwrap();
+            let mut actual = Cursor::new(Vec::new());
+            encode(
+                &mut actual, "tif", rgb.clone(), Some(profile.clone()),
+                Options { tiff8: true, lzw, ..Options::default() },
+                (None, Some(packet)), &|_| {}
+            ).unwrap();
+            assert_eq!(actual.into_inner(), expected.into_inner(), "LZW={lzw}");
+        }
     }
 
     #[test]
