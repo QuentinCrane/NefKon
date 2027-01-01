@@ -84,6 +84,7 @@ internal object Native {
     external fun estimateCameraFit(fd: Int): ByteArray?
     external fun estimateAwb(fd: Int, hash: ByteArray, engineMode: Int): ByteArray?
     external fun grayBalance(r: Int, g: Int, b: Int, warmth: Float, tint: Float): ByteArray?
+    external fun maskBaseRgb16(fd:Int, hash:ByteArray, recipeUtf8:ByteArray, engineMode:Int, cancelToken:Long, cacheSlots:Int, maskRoot:ByteArray):ByteArray?
     external fun normalizeRecipe(tomlUtf8: ByteArray): ByteArray?
     external fun renderXmp(fieldsUtf8: ByteArray): ByteArray?
     external fun parseXmp(xmpUtf8: ByteArray): ByteArray?
@@ -329,6 +330,20 @@ class Studio(private val app: Application, private val db: Archive) {
                 if (!buffer.isRecycled) buffer.recycle()
                 throw t
             }
+        }
+    }
+
+    internal suspend fun maskColorFrame(p:Photo,edit:Recipe,mode:DevelopMode):MaskColorFrame = withContext(Dispatchers.IO) {
+        val token=cancelActiveRender()
+        gate.withLock {
+            ensureActive()
+            val (file,hash)=stage(p)
+            val bytes=ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY).use {
+                Native.maskBaseRgb16(it.fd,sourceDigest(hash),edit.toToml().toByteArray(Charsets.UTF_8),mode.wire,token,if(lowRam) 1 else 2,
+                    db.maskDirectory(hash).absolutePath.toByteArray(Charsets.UTF_8))
+            }
+            ensureActive()
+            checkNotNull(bytes?.let { MaskColorFrame.parse(it) }) { "颜色范围取样暂不可用" }
         }
     }
 

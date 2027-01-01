@@ -4,6 +4,8 @@ import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -29,32 +31,47 @@ internal data class ManualMaskRequest(val layer: Int? = null, val component: Int
 
 @Composable
 internal fun ManualMaskDialog(
-    p: Photo, lib: Library, request: ManualMaskRequest, initial: DesktopMaskComponent?,
+    p: Photo, lib: Library, edit: Recipe, request: ManualMaskRequest, initial: DesktopMaskComponent?,
     onConfirmed: (ManualMaskGeometry, MaskCombine) -> Unit, onDismiss: () -> Unit
 ) {
     var draft by remember(p.key, request) { mutableStateOf(initial?.let { ManualMaskGeometry.from(it) } ?: ManualMaskGeometry(ManualMaskKind.Linear)) }
     var combine by remember(p.key, request) { mutableStateOf(MaskCombine.entries.firstOrNull { it.wire == initial?.operation } ?: MaskCombine.Add) }
     var bitmap by remember(p.key) { mutableStateOf<Bitmap?>(null) }
     var error by remember(p.key) { mutableStateOf(false) }
-    LaunchedEffect(p.key) {
-        try { bitmap = lib.studio.smartMaskSource(p).bitmap }
-        catch (e: CancellationException) { throw e }
-        catch (_: Exception) { error = true }
+    val geometryActive=draft.kind!=ManualMaskKind.ColorRange && draft.kind!=ManualMaskKind.Luminance
+    LaunchedEffect(p.key,geometryActive) {
+        if(geometryActive && bitmap==null) {
+            error=false
+            try { bitmap = lib.studio.smartMaskSource(p).bitmap }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { error = true }
+        }
     }
     val source = bitmap
+    DisposableEffect(source) { onDispose { source?.recycle() } }
+    val mode by lib.developMode.collectAsState()
+    var colorFrame by remember(p.key,edit,mode) { mutableStateOf<MaskColorFrame?>(null) }
+    var colorError by remember(p.key,edit,mode) { mutableStateOf(false) }
+    LaunchedEffect(p.key,edit,mode,draft.kind==ManualMaskKind.ColorRange) {
+        if(draft.kind==ManualMaskKind.ColorRange && colorFrame==null) {
+            colorError=false
+            try { colorFrame=lib.studio.maskColorFrame(p,edit,mode) }
+            catch(e: CancellationException) { throw e }
+            catch(_:Exception) { colorError=true }
+        }
+    }
     AlertDialog(
         onDismissRequest = onDismiss, shape = menuShape,
         title = { Text(when { request.component != null -> "编辑蒙版组件"; request.layer != null -> "组合蒙版"; else -> "新建手动蒙版" }) },
         text = {
             Column(Modifier.fillMaxWidth().heightIn(max = 500.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    ManualMaskKind.entries.take(2).forEach { kind ->
-                        DeskTab(kind.title, active=draft.kind==kind) { draft=draft.copy(kind=kind) }
-                    }
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    ManualMaskKind.entries.drop(2).forEach { kind ->
-                        DeskTab(kind.title, active=draft.kind==kind) { draft=draft.copy(kind=kind, radiusX=draft.radiusX.coerceAtMost(.5f)) }
+                ManualMaskKind.entries.chunked(2).forEach { kinds ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        kinds.forEach { kind ->
+                            DeskTab(kind.title, active=draft.kind==kind) {
+                                draft=draft.copy(kind=kind, radiusX=if(kind==ManualMaskKind.Brush) draft.radiusX.coerceAtMost(.5f) else draft.radiusX)
+                            }
+                        }
                     }
                 }
                 if (request.layer != null || request.component != null) {
@@ -64,7 +81,7 @@ internal fun ManualMaskDialog(
                         }
                     }
                 }
-                if(draft.kind!=ManualMaskKind.Luminance) {
+                if(draft.kind!=ManualMaskKind.Luminance && draft.kind!=ManualMaskKind.ColorRange) {
                     if(source!=null) ManualMaskCanvas(source,draft) { draft=it }
                     else if(!error) LinearProgressIndicator(Modifier.fillMaxWidth())
                     else Text("预览暂不可用，可使用下方坐标调整", color=muted, fontSize=12.sp)
@@ -87,6 +104,20 @@ internal fun ManualMaskDialog(
                 if(draft.kind==ManualMaskKind.Luminance) {
                     FloatParam("最低亮度",draft.low*100,0f..100f,1f,0,"%",null) { draft=draft.copy(low=(it/100).coerceAtMost(draft.high)) }
                     FloatParam("最高亮度",draft.high*100,0f..100f,1f,0,"%",null) { draft=draft.copy(high=(it/100).coerceAtLeast(draft.low)) }
+                }
+                if(draft.kind==ManualMaskKind.ColorRange) {
+                    val frame=colorFrame
+                    if(frame!=null) ColorRangePicker(frame) { draft=draft.copy(target=it) }
+                    else if(!colorError) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    else Text("取色预览暂不可用，可直接设置目标颜色",color=muted,fontSize=12.sp)
+                    Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                        Box(Modifier.size(28.dp).background(Color(draft.target.r,draft.target.g,draft.target.b),menuShape))
+                        Text("目标颜色 · 点击照片取样",color=muted,fontSize=12.sp)
+                    }
+                    FloatParam("红色",draft.target.r*100,0f..100f,.1f,1,"%",null) { draft=draft.copy(target=draft.target.copy(r=it/100)) }
+                    FloatParam("绿色",draft.target.g*100,0f..100f,.1f,1,"%",null) { draft=draft.copy(target=draft.target.copy(g=it/100)) }
+                    FloatParam("蓝色",draft.target.b*100,0f..100f,.1f,1,"%",null) { draft=draft.copy(target=draft.target.copy(b=it/100)) }
+                    FloatParam("颜色容差",draft.tolerance*100,.1f..100f,.1f,1,"%",null) { draft=draft.copy(tolerance=it/100) }
                 }
                 if(draft.kind!=ManualMaskKind.Linear) FloatParam("羽化",draft.feather*100,0f..100f,1f,0,"%",null) { draft=draft.copy(feather=it/100) }
                 if(!draft.valid()) Text("请将起点与终点分开",color=muted,fontSize=12.sp)
@@ -140,4 +171,20 @@ private fun ManualMaskCanvas(source: Bitmap, draft: ManualMaskGeometry, change: 
             drawCircle(Color.White,5.dp.toPx(),a)
         }
     }
+}
+
+/** Display is quantized for Android; picked color uses original RGB16 samples. */
+@Composable
+private fun ColorRangePicker(frame:MaskColorFrame,onPick:(MaskRgb)->Unit) {
+    val latest by rememberUpdatedState(onPick)
+    val image=remember(frame) { Bitmap.createBitmap(frame.pixels(),frame.width,frame.height,Bitmap.Config.ARGB_8888) }
+    DisposableEffect(image) { onDispose { image.recycle() } }
+    Image(image.asImageBitmap(),"蒙版前工作色彩取样",Modifier.fillMaxWidth().height(180.dp)
+        .semantics { contentDescription="点击照片取样颜色范围" }
+        .pointerInput(frame) {
+            detectTapGestures { offset ->
+                MaskViewport.fit(size.width.toFloat(),size.height.toFloat(),frame.width,frame.height)
+                    ?.point(offset.x,offset.y)?.let(frame::sample)?.let(latest)
+            }
+        },contentScale=ContentScale.Fit)
 }

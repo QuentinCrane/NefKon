@@ -3,7 +3,7 @@ package io.github.quentincrane.nefkon
 /** Android authors the same normalized EXIF-forward geometry used by desktop.
  * Existing opaque components (including raster assets) are not rewritten. */
 internal enum class ManualMaskKind(val title: String) {
-    Linear("线性渐变"), Radial("径向渐变"), Brush("画笔线段"), Luminance("亮度范围")
+    Linear("线性渐变"), Radial("径向渐变"), Brush("画笔线段"), Luminance("亮度范围"), ColorRange("颜色范围")
 }
 internal enum class MaskCombine(val wire: String, val title: String) {
     Add("add", "添加"), Subtract("subtract", "减去"), Intersect("intersect", "相交")
@@ -20,7 +20,9 @@ internal data class ManualMaskGeometry(
     val feather: Float = .5f,
     val flow: Float = 1f,
     val low: Float = .2f,
-    val high: Float = .8f
+    val high: Float = .8f,
+    val target: MaskRgb = MaskRgb(.5f,.5f,.5f),
+    val tolerance: Float = .20f
 ) {
     fun valid(): Boolean {
         fun unit(v: Float) = v.isFinite() && v in 0f..1f
@@ -32,6 +34,7 @@ internal data class ManualMaskGeometry(
             ManualMaskKind.Brush -> start.valid() && end.valid() && radiusX in .001f..0.5f &&
                 unit(feather) && unit(flow)
             ManualMaskKind.Luminance -> unit(low) && unit(high) && low <= high && unit(feather)
+            ManualMaskKind.ColorRange -> target.valid() && tolerance in .001f..1f && unit(feather)
         }
     }
     fun shape(): List<String> {
@@ -44,6 +47,7 @@ internal data class ManualMaskGeometry(
             ManualMaskKind.Radial -> listOf("kind = \"radial\"", "center = ${p(start)}", "radii = [${f(radiusX)}, ${f(radiusY)}]", "feather = ${f(feather)}")
             ManualMaskKind.Brush -> listOf("kind = \"brush\"", "start = ${p(start)}", "end = ${p(end)}", "radius = ${f(radiusX)}", "feather = ${f(feather)}", "flow = ${f(flow)}")
             ManualMaskKind.Luminance -> listOf("kind = \"luminance\"", "low = ${f(low)}", "high = ${f(high)}", "feather = ${f(feather)}")
+            ManualMaskKind.ColorRange -> listOf("kind = \"color\"", "target = [${f(target.r)}, ${f(target.g)}, ${f(target.b)}]", "tolerance = ${f(tolerance)}", "feather = ${f(feather)}")
         }
     }
     companion object {
@@ -57,11 +61,19 @@ internal data class ManualMaskGeometry(
                 require(v.size == 2)
                 return MaskPoint(v[0],v[1])
             }
+            fun rgb(key: String): MaskRgb {
+                val raw = fields.getValue(key)
+                require(raw.startsWith("[") && raw.endsWith("]"))
+                val v = raw.removeSurrounding("[", "]").split(',').map { it.trim().toFloat() }
+                require(v.size == 3)
+                return MaskRgb(v[0],v[1],v[2])
+            }
             when (fields["kind"]?.removeSurrounding("\"")) {
                 "linear" -> ManualMaskGeometry(ManualMaskKind.Linear, start=point("start"), end=point("end"))
                 "radial" -> point("radii").let { ManualMaskGeometry(ManualMaskKind.Radial,start=point("center"),radiusX=it.x,radiusY=it.y,feather=number("feather")) }
                 "brush" -> ManualMaskGeometry(ManualMaskKind.Brush,start=point("start"),end=point("end"),radiusX=number("radius"),feather=number("feather"),flow=number("flow"))
                 "luminance" -> ManualMaskGeometry(ManualMaskKind.Luminance,low=number("low"),high=number("high"),feather=number("feather"))
+                "color" -> ManualMaskGeometry(ManualMaskKind.ColorRange,target=rgb("target"),tolerance=number("tolerance"),feather=number("feather"))
                 else -> null
             }?.takeIf { it.valid() }
         }.getOrNull()

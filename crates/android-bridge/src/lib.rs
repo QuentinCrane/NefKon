@@ -303,6 +303,20 @@ impl Source {
         Ok(Self::Raster(img))
     }
 
+    fn render_mask_base_rgb16(
+        &self, edit: &Edits, assets: &nefkon_core::mask_assets::MaskAssets,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Rgb16> {
+        if cancelled() { return Err("render cancelled".into()); }
+        let rgb = match self {
+            Self::Sensor(raw) => raw.render_mask_preview_with_assets(edit, None, assets, cancelled)?
+                .ok_or("missing working mask base")?,
+            Self::Raster(img) => render::adjust_rgb_mask_base_preview_with_assets(img.clone(), edit, assets)?,
+        };
+        if cancelled() { return Err("render cancelled".into()); }
+        Ok(rgb)
+    }
+
     fn render_rgb16(
         &self,
         edit: &Edits,
@@ -1465,6 +1479,43 @@ unsafe fn analyze_tone_impl(
             analysis.suggested_shadows,
         )
         .into_bytes())
+    });
+    match result {
+        Ok(Ok(bytes)) => unsafe { jni_new_bytes(env, &bytes) },
+        _ => ptr::null_mut(),
+    }
+}
+
+/// Bounded working-space RGB16 for exact color-range picking.
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_maskBaseRgb16(
+    env: Handle, _receiver: Handle, fd: i32, hash: Handle, recipe_bytes: Handle,
+    engine_mode: i32, cancel_token: i64, cache_slots: i32, mask_root: Handle,
+) -> Handle {
+    let result = std::panic::catch_unwind(|| -> Result<Vec<u8>> {
+        let token = cancel_token.max(0) as u64;
+        let cancelled = || CANCEL.is_cancelled(token);
+        if fd < 0 || cancelled() { return Err("cancelled or invalid source".into()); }
+        let raw_bytes = unsafe { jni_read_bytes(env, recipe_bytes, 1024 * 1024) }
+            .ok_or("missing recipe bytes")?;
+        let edit = sanitize_local_render(recipe::decode_toml(&raw_bytes)?);
+        let engine = local_mode(engine_mode)?;
+        let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
+        let assets = unsafe { local_mask_assets(env, mask_root, hash, &edit) }?;
+        let mut slot = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
+        let key = unsafe { source_key(env, hash, engine, edit.effective().raw_denoise, 768) }?;
+        let source = slot.get_or_load(key, if cache_slots == 2 { 2 } else { 1 }, || Source::open(&path, &edit, Some(768), engine))?;
+        let rgb = source.render_mask_base_rgb16(&edit, &assets, &cancelled)?;
+        let (w, h) = rgb.dimensions();
+        if !(1..=1280).contains(&w) || !(1..=1280).contains(&h) {
+            return Err("mask base exceeds bounded dimensions".into());
+        }
+        let mut bytes = Vec::with_capacity(8 + w as usize * h as usize * 6);
+        bytes.extend_from_slice(&w.to_le_bytes());
+        bytes.extend_from_slice(&h.to_le_bytes());
+        for value in rgb.as_raw() { bytes.extend_from_slice(&value.to_le_bytes()); }
+        if cancelled() { return Err("render cancelled".into()); }
+        Ok(bytes)
     });
     match result {
         Ok(Ok(bytes)) => unsafe { jni_new_bytes(env, &bytes) },
