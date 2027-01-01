@@ -107,7 +107,7 @@ const TOPICS: &[SettingTopic] = &[
     SettingTopic {
         page: Page::Workflow,
         title: "显影引擎",
-        keywords: "RAW Rust Nikon 原厂 自动 机内 色调 引擎 显影 engine",
+        keywords: "RAW Rust Nikon 原厂 自动 机内 色调 引擎 显影 engine Core Image Apple macOS",
     },
     SettingTopic {
         page: Page::Workflow,
@@ -691,8 +691,12 @@ impl Workspace {
             .preference_path
             .as_ref()
             .ok_or("当前环境没有设置文件目录")?;
-        self.favorites = preferences::save_options(path, self.settings_options(ctx))
-            .map_err(|e| e.to_string())?;
+        self.favorites = preferences::save_options_with_engine(
+            path,
+            self.settings_options(ctx),
+            !self.mode.requires_specific_engine(),
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
     fn reset_settings_options(&mut self, ctx: &Context) -> Result<(), String> {
@@ -1385,10 +1389,52 @@ impl Workspace {
         });
     }
 
+    #[cfg(target_os = "macos")]
+    fn can_start_core_image_session(&self) -> bool {
+        self.ai_pending.is_none()
+            && self.selected.as_ref().is_some_and(|path| {
+                let edit = self.edits.get(path).copied().unwrap_or_default();
+                self.engines.select(Mode::CoreImage, path, &edit).is_ok()
+            })
+    }
+
+    fn return_to_saved_engine(&mut self) {
+        let preferences = self
+            .preference_path
+            .as_deref()
+            .map(preferences::load)
+            .transpose();
+        match preferences {
+            Ok(preferences) => {
+                let p = preferences.unwrap_or_default();
+                self.mode = if p.automatic_engine {
+                    Mode::Auto
+                } else if p.camera_matched_engine {
+                    Mode::CameraMatched
+                } else {
+                    Mode::Independent
+                };
+                self.canvas = None;
+                self.request();
+            }
+            Err(error) => self.status = format!("默认显影引擎读取失败：{error}"),
+        }
+    }
+
     fn settings_workflow(&mut self, ui: &mut Ui) {
         group(ui, Icon::Engine, "显影引擎", |ui| {
             if self.mode.requires_specific_engine() {
-                ui.label("当前启动参数指定专用显影引擎。");
+                #[cfg(target_os = "macos")]
+                if self.mode == Mode::CoreImage {
+                    ui.label("Apple Core Image · 本次会话");
+                } else {
+                    ui.label("当前会话指定专用显影引擎。");
+                }
+                #[cfg(not(target_os = "macos"))]
+                ui.label("当前会话指定专用显影引擎。");
+                if ui.button("返回已保存的默认引擎").clicked() {
+                    self.return_to_saved_engine();
+                }
             } else {
                 let before = self.mode;
                 ui.radio_value(&mut self.mode, Mode::CameraMatched, "机内色调基准 · Rust");
@@ -1399,6 +1445,31 @@ impl Workspace {
                     #[cfg(any(windows, target_os = "macos"))]
                     self.local_provider_ui.mode_changed();
                     self.request();
+                }
+                #[cfg(target_os = "macos")]
+                if self.engines.has_core_image() {
+                    ui.separator();
+                    let unsaved = pending(ui.ctx());
+                    let available = self.can_start_core_image_session() && !unsaved;
+                    let response = ui.add_enabled(
+                        available,
+                        egui::Button::new("使用 Apple Core Image（本次会话）"),
+                    );
+                    if response.clicked() {
+                        self.mode = Mode::CoreImage;
+                        self.canvas = None;
+                        self.request();
+                    }
+                    small_hint(
+                        ui,
+                        if available {
+                            "使用 macOS 原生 RAW 显影；不改变已保存的默认引擎。"
+                        } else if unsaved {
+                            "先保存设置，再启动原生显影。"
+                        } else {
+                            "选择支持的 RAW 后可用；AI 去杂色及原厂参数需其他引擎。"
+                        },
+                    );
                 }
             }
             small_hint(
@@ -1519,6 +1590,38 @@ mod tests {
             }],
             time + 0.04,
         );
+    }
+
+    #[test]
+    fn saving_preferences_in_an_explicit_engine_session_keeps_the_startup_engine() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.toml");
+        let mut ws = Workspace::new(&ctx, dir.path().to_owned(), Mode::AlternateRequired, None);
+        ws.preference_path = Some(path.clone());
+        ws.show_strip = false;
+        for (automatic, matched) in [(true, false), (false, true)] {
+            preferences::update_engine(&path, automatic, matched).unwrap();
+            ws.save_settings_options(&ctx).unwrap();
+            let p = preferences::load(&path).unwrap();
+            assert_eq!(
+                (p.automatic_engine, p.camera_matched_engine),
+                (automatic, matched)
+            );
+            assert!(!p.show_strip);
+            assert_eq!(ws.mode, Mode::AlternateRequired);
+        }
+        ws.return_to_saved_engine();
+        assert_eq!(ws.mode, Mode::CameraMatched);
+        #[cfg(target_os = "macos")]
+        {
+            ws.mode = Mode::CoreImage;
+            ws.save_settings_options(&ctx).unwrap();
+            assert!(preferences::load(&path).unwrap().camera_matched_engine);
+            ws.return_to_saved_engine();
+            assert_eq!(ws.mode, Mode::CameraMatched);
+            assert!(!ws.can_start_core_image_session());
+        }
     }
 
     #[test]

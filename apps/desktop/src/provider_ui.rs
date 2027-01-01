@@ -48,10 +48,10 @@ impl ProviderUi {
         });
         match &self.state {
             State::Absent => {
-                ui.weak("未接入 · 使用 Rust 显影");
+                ui.weak("未接入 SDK");
             }
             State::Disabled => {
-                ui.weak("已断开 · 内置 Rust 显影");
+                ui.weak("已断开 SDK");
             }
             State::Ready(p) => {
                 ui.label(format!(

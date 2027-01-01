@@ -248,8 +248,23 @@ pub fn update_engine(path: &Path, automatic: bool, camera_matched: bool) -> Resu
     .map(|_| ())
 }
 /// Preserve live settings changed by other windows.
-pub fn save_options(path: &Path, mut options: Preferences) -> Result<Vec<PathBuf>> {
+pub fn save_options(path: &Path, options: Preferences) -> Result<Vec<PathBuf>> {
+    save_options_with_engine(path, options, true)
+}
+
+/// A strictly selected session provider is not a startup preference. Preserve
+/// the actual saved engine within the same locked write, even if another
+/// instance changed it after this window opened.
+pub fn save_options_with_engine(
+    path: &Path,
+    mut options: Preferences,
+    save_engine: bool,
+) -> Result<Vec<PathBuf>> {
     let saved = write_preferences(path, |current| {
+        if !save_engine {
+            options.automatic_engine = current.automatic_engine;
+            options.camera_matched_engine = current.camera_matched_engine;
+        }
         options.tool_order = current.tool_order;
         options.adjustment_layout = current.adjustment_layout;
         options.workspace_appearance = current.workspace_appearance;
@@ -370,6 +385,37 @@ ui_scale_percent = 150
         assert_eq!(reset.monitor_panels, monitors);
         assert_eq!(load(&path)?, reset);
         Ok(())
+    }
+
+    #[test]
+    fn session_engine_option_save_preserves_latest_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.toml");
+        let stale = Preferences {
+            show_strip: false,
+            ..Default::default()
+        };
+        for (automatic, matched) in [(true, false), (false, true), (false, false)] {
+            update_engine(&path, automatic, matched).unwrap();
+            save_options_with_engine(&path, stale.clone(), false).unwrap();
+            let saved = load(&path).unwrap();
+            assert_eq!(
+                (saved.automatic_engine, saved.camera_matched_engine),
+                (automatic, matched)
+            );
+            assert!(!saved.show_strip);
+        }
+        save_options_with_engine(
+            &path,
+            Preferences {
+                automatic_engine: true,
+                camera_matched_engine: false,
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+        assert!(load(&path).unwrap().automatic_engine);
     }
 
     #[test]
