@@ -754,11 +754,21 @@ impl Workspace {
             return true;
         }
         let id = egui::ViewportId::from_hash_of("nefkon.settings.window");
+        // A normal, resizable application window, not an overlay, floating tool
+        // palette, or sheet belonging to the photo window. AppKit supplies
+        // the titlebar and preference categories after winit creates it.
         let builder = egui::ViewportBuilder::default()
             .with_title("NefKon 设置")
             .with_active(true)
-            .with_inner_size([580., 462.])
-            .with_min_inner_size([400., 260.])
+            .with_decorations(true)
+            .with_titlebar_shown(true)
+            .with_titlebar_buttons_shown(true)
+            .with_title_shown(true)
+            .with_fullsize_content_view(false)
+            .with_window_level(egui::WindowLevel::Normal)
+            .with_inner_size([660., 510.])
+            .with_min_inner_size([440., 300.])
+            .with_resizable(true)
             .with_maximize_button(false);
         ctx.show_viewport_immediate(id, builder, |child, class| {
             if class == egui::ViewportClass::Embedded {
@@ -766,7 +776,9 @@ impl Workspace {
             }
             let escaped = !egui::Popup::is_any_open(child)
                 && child.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
-            if child.input(|i| i.viewport().close_requested()) || (escaped && !close_search(child))
+            let close_shortcut = child.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::W));
+            if child.input(|i| i.viewport().close_requested()) || close_shortcut
+                || (escaped && !close_search(child))
             {
                 self.preference_dialog = false;
                 child.request_repaint_of(egui::ViewportId::ROOT);

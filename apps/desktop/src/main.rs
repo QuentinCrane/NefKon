@@ -366,6 +366,7 @@ fn main() -> eframe::Result {
             let mut explicit_engine = false;
             let mut view = ViewMode::Single;
             let mut full = false;
+            let mut startup_settings = false;
             let mut capture = None;
             let mut capture_size = None;
             let mut window_size = None;
@@ -412,6 +413,8 @@ fn main() -> eframe::Result {
                 } else if arg == "--engine=camera" {
                     mode = Mode::CameraMatched;
                     explicit_engine = true;
+                } else if arg == "--settings" {
+                    startup_settings = true;
                 } else if arg == "--full-frame" {
                     full = true;
                 } else if arg.to_str().is_some_and(|s| s.starts_with("--view=")) {
@@ -575,6 +578,9 @@ fn main() -> eframe::Result {
                 workspace.source_zoom(pct);
             }
             workspace.startup_full = full;
+            if startup_settings && workspace.capture.is_none() {
+                workspace.open_settings(ctx);
+            }
             Ok({
                 if restore_monitors {
                     workspace.queue_restore();

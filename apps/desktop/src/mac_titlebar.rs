@@ -116,11 +116,14 @@ impl Workspace {
         } else if action == "toolbar" && !self.full_frame {
             self.show_toolbar = !self.show_toolbar;
             self.save_toolbar_state();
+        } else if action == "settings" {
+            // Preferences belongs to the app, even if a detached editor has
+            // focus or the main canvas currently disallows photo shortcuts.
+            self.open_settings(ctx);
         } else if shortcuts {
             match action.as_str() {
                 "open" => self.request_folder_picker(ctx),
                 "path" => self.request_directory_input(ctx),
-                "settings" => self.open_settings(ctx),
                 "save" => self.save_with_sync(),
                 "undo" | "redo" => self.history_step(action == "redo"),
                 "rotate" if self.can_rotate() => self.rotate_selected(ctx, 1),

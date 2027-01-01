@@ -74,9 +74,16 @@ static NKSettings *settings;
         self.symbols = @[@"paintbrush", @"rectangle.split.3x1", @"photo", @"slider.horizontal.3"];
         self.pendingPage = NSNotFound;
         window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        // This is a separate regular window, never an attached child/sheet.
+        // Do not let a fullscreen photo or its workspace titlebar own it.
+        if (window.parentWindow) [window.parentWindow removeChildWindow:window];
+        window.level = NSNormalWindowLevel;
+        window.hidesOnDeactivate = NO;
+        window.excludedFromWindowsMenu = NO;
         window.tabbingMode = NSWindowTabbingModeDisallowed;
         window.collectionBehavior = (window.collectionBehavior & ~(NSWindowCollectionBehaviorFullScreenPrimary |
-            NSWindowCollectionBehaviorFullScreenNone)) | NSWindowCollectionBehaviorFullScreenAuxiliary;
+            NSWindowCollectionBehaviorFullScreenNone | NSWindowCollectionBehaviorCanJoinAllSpaces)) |
+            NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorMoveToActiveSpace;
         if (@available(macOS 11.0,*)) window.toolbarStyle = NSWindowToolbarStylePreference;
         NSToolbar *bar = [[NSToolbar alloc] initWithIdentifier:@"NefKonSettings"];
         bar.displayMode = NSToolbarDisplayModeIconAndLabel;
@@ -108,10 +115,11 @@ bool nk_separate_settings(void) {
 // No window enumeration, toolbar rebuild or redraw during steady-state use.
 uint8_t nk_settings_page(uint8_t current, bool *save) {
     if (!NSThread.isMainThread) return UINT8_MAX;
-    if (!settings.window) {
+    if (!settings.window || !settings.window.visible) {
         for (NSWindow *w in NSApp.windows) {
-            if (w != workspace.root && [w.title isEqual:@"NefKon 设置"]) {
-                settings = [[NKSettings alloc] initWithWindow:w];
+            if (w != workspace.root && [w.title isEqual:@"NefKon 设置"] &&
+                (w.visible || w == NSApp.keyWindow)) {
+                if (settings.window != w) settings = [[NKSettings alloc] initWithWindow:w];
                 break;
             }
         }
@@ -136,6 +144,8 @@ uint8_t nk_settings_page(uint8_t current, bool *save) {
     NKWindowState s = self.state;
     // Explicit chrome control has no text-edit/slider shortcut ambiguity.
     if ([command isEqual:@"toolbar"]) return s.studio && !s.focus && !self.root.attachedSheet;
+    if ([command isEqual:@"settings"]) return self.root && !self.root.attachedSheet;
+    if ([command isEqual:@"closeWindow"]) return NSApp.keyWindow && !NSApp.keyWindow.attachedSheet;
     if (!s.enabled || s.focus || self.root.attachedSheet) return NO;
     if ([command isEqual:@"rotate"]) return s.rotate;
     if ([command isEqual:@"customize"]) return s.studio && self.bar.isVisible;
@@ -157,7 +167,8 @@ uint8_t nk_settings_page(uint8_t current, bool *save) {
     NSString *key = item.representedObject;
     NKWindowState s = self.state;
     BOOL inSettings = settings.window && NSApp.keyWindow == settings.window;
-    if ([key isEqual:@"settings"] && settings.window) return YES;
+    if ([key isEqual:@"settings"]) return [self allowed:key];
+    if ([key isEqual:@"closeWindow"]) return [self allowed:key];
     if ([key isEqual:@"save"]) {
         item.title = inSettings ? @"保存设置" : @"保存调整";
         if (inSettings) return !settings.window.attachedSheet;
@@ -179,8 +190,12 @@ uint8_t nk_settings_page(uint8_t current, bool *save) {
     self.root.contentView.needsDisplay = YES;
 }
 - (void)menuAction:(NSMenuItem *)sender {
-    if ([sender.representedObject isEqual:@"settings"] && settings.window) {
+    if ([sender.representedObject isEqual:@"settings"] && settings.window.visible) {
+        if (settings.window.miniaturized) [settings.window deminiaturize:nil];
         [settings.window makeKeyAndOrderFront:nil];
+    } else if ([sender.representedObject isEqual:@"closeWindow"]) {
+        NSWindow *active = NSApp.keyWindow;
+        if (active && !active.attachedSheet) [active performClose:nil];
     } else if ([sender.representedObject isEqual:@"save"] && settings.window && NSApp.keyWindow == settings.window) {
         settings.pendingSave = YES;
         settings.window.contentView.needsDisplay = YES;
@@ -231,7 +246,7 @@ uint8_t nk_settings_page(uint8_t current, bool *save) {
     NSMenu *file = [self menu:@"文件" entries:@[
         @[@"open",@"打开文件夹…",@"o"], @[@"path",@"打开路径…",@"l"], @[@"import",@"导入照片…",@""], @[],
         @[@"save",@"保存调整",@"s"], @[@"export",@"导出…",@"e"], @[@"batchExport",@"批量导出…",@""], @[@"print",@"打印…",@"p"], @[]]];
-    [file addItemWithTitle:@"关闭窗口" action:@selector(performClose:) keyEquivalent:@"w"];
+    [file addItem:[self command:@"closeWindow" title:@"关闭窗口" shortcut:@"w"]];
     [self menu:@"编辑" entries:@[
         @[@"undo",@"撤销调整",@"z"], @[@"redo",@"重做调整",@"Z"], @[],
         @[@"all",@"全选照片",@"a"], @[@"copy",@"复制调整",@"C"], @[@"paste",@"粘贴调整",@"V"], @[@"settings",@"选项…",@"k"]]];

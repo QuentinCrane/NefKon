@@ -1,14 +1,23 @@
 #!/bin/bash
-# Finder entry point for the local build and its isolated SDK/AI settings.
+# Finder entry point. Prefer explicitly validated local releases and let their
+# own launchers select the matching isolated settings and model configuration.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-# Prefer the isolated latest package when available, without replacing a running test app.
 if [[ -z "${NEFKON_MACOS_ARTIFACTS:-}" ]]; then
-    for edition in r46-mac-native-chrome r45-mac-native-memory r44-detail-continuity r43-lightroom-workflow r42-refined-ui r41-mac-pipeline r40-optimized r39-aligned; do
-        if [[ -x "$PWD/artifacts/macos/local/$edition/NefKon.app/Contents/MacOS/NefKon" ]]; then
-            export NEFKON_MACOS_ARTIFACTS="$PWD/artifacts/macos/local/$edition"
+    for edition in r50-mac-settings-window r49-cross-platform-integration r49-sdk-native r48-cross-platform-integration; do
+        candidate="$PWD/artifacts/macos/local/$edition"
+        if [[ -x "$candidate/NefKon.app/Contents/MacOS/NefKon" && -x "$candidate/Launch-Integrated.command" ]]; then
+            export NEFKON_MACOS_ARTIFACTS="$candidate"
             break
         fi
     done
+fi
+artifacts="${NEFKON_MACOS_ARTIFACTS:-$PWD/artifacts/macos/local}"
+if [[ "${1:-}" == --print-selection ]]; then
+    printf '%s\n' "$artifacts"
+    exit 0
+fi
+if [[ -x "$artifacts/Launch-Integrated.command" ]]; then
+    exec bash "$artifacts/Launch-Integrated.command" "$@"
 fi
 exec bash scripts/macos/run-r38-test.sh "$@"
