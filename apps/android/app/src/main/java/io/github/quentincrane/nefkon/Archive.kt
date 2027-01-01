@@ -145,6 +145,21 @@ internal fun readPhotoXmp(db:SQLiteDatabase,key:String):List<String> {
 internal fun snapshotQueuedXmp(db:SQLiteDatabase,key:String,baseOptions:String):String=
     QueuedXmpSnapshot.append(baseOptions,QueuedXmpSnapshot.capture(readPhotoXmp(db,key)))
 
+internal sealed interface RecipeColumnWrite {
+    data object Preserve:RecipeColumnWrite
+    data class Replace(val encoded:String?):RecipeColumnWrite
+}
+/** Review updates leave the original recipe bytes absent from the SQL UPDATE. */
+internal fun writeMarkColumns(db:SQLiteDatabase,key:String,mark:Mark,recipe:RecipeColumnWrite){
+    check(db.update("photos",ContentValues().apply{
+        put("stars",mark.stars);put("label",mark.label)
+        put("protected",if(mark.protected)1 else 0)
+        put("favorite",if(mark.favorite)1 else 0)
+        if(recipe is RecipeColumnWrite.Replace)put("recipe",recipe.encoded)
+        put("changed",1)
+    },"k=?",arrayOf(key))==1)
+}
+
 class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
     private val legacy = app.getSharedPreferences("album", 0)
     private val maskAssets = MaskAssetStore(java.io.File(app.filesDir,"mask-assets"))
@@ -337,24 +352,16 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
         return Shelf(items, marks)
     }
 
-    fun save(p: Photo, mark: Mark) {
+    fun save(p:Photo,mark:Mark,encodeRecipe:(Recipe)->String={it.encode()}) {
+        // All actual authored recipe changes retain source-bound validation.
         verifyMaskReferences(p,mark.recipe)
-        check(
-            writableDatabase.update(
-                "photos",
-                ContentValues().apply {
-                    put("stars", mark.stars)
-                    put("label", mark.label)
-                    put("protected", if (mark.protected) 1 else 0)
-                    put("favorite", if (mark.favorite) 1 else 0)
-                    put("recipe", if (mark.edited) mark.recipe.encode() else null)
-                    put("changed", 1)
-                },
-                "k=?",
-                arrayOf(p.key)
-            ) == 1
-        )
+        writeMarkColumns(writableDatabase,p.key,mark,RecipeColumnWrite.Replace(
+            if(mark.edited)encodeRecipe(mark.recipe) else null
+        ))
     }
+
+    internal fun saveReview(p:Photo,mark:Mark) =
+        writeMarkColumns(writableDatabase,p.key,mark,RecipeColumnWrite.Preserve)
 
     fun xmp(p: Photo): List<String> = readPhotoXmp(readableDatabase,p.key)
 

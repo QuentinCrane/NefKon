@@ -44,8 +44,8 @@ android {
         testInstrumentationRunner = "io.github.quentincrane.nefkon.SmartMaskBenchmarkInstrumentation"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         targetSdk = 37
-        versionCode = 45
-        versionName = "1.4.34"
+        versionCode = 46
+        versionName = "1.4.35"
     }
     buildFeatures { compose = true }
     if (credentials.isFile) {

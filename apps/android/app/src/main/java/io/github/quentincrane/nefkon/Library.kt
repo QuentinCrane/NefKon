@@ -853,7 +853,7 @@ class Library(app: Application) : AndroidViewModel(app) {
                         blockedProtected++
                     }
                     if (after == before) continue
-                    if (batch.save(p, after)) beforeList += p to before
+                    if (batch.save(p, after,before)) beforeList += p to before
                 }
             } finally { batch.publish() }
             batch.finish {
@@ -863,8 +863,11 @@ class Library(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun persistMark(p:Photo,m:Mark):Boolean=try {
-        db.save(p,m);true
+    private fun persistMark(p:Photo,m:Mark,recipeWritten:Boolean,encoding:BatchRecipeEncoding?=null):Boolean=try {
+        if(!recipeWritten)db.saveReview(p,m)
+        else if(encoding!=null)db.save(p,m,encoding::encode)
+        else db.save(p,m)
+        true
     }catch(_:Exception){
         notice("记录未保存，请检查可用空间");false
     }
@@ -873,15 +876,20 @@ class Library(app: Application) : AndroidViewModel(app) {
      * map is copied at most once per bounded batch, never once per DB write. */
     private inner class DeferredMarkWrites(private val generation:Long) {
         private val buffer=MarkBatchBuffer()
+        private val encoding=BatchRecipeEncoding()
         fun active()=state.value.generation==generation
         fun current(p:Photo):Mark? {
             val album=state.value
             return if(album.generation==generation)buffer.current(album.marks,p.key) else null
         }
-        fun save(p:Photo,m:Mark):Boolean {
+        fun save(p:Photo,m:Mark,basis:Mark):Boolean {
             val album=state.value
-            if(album.generation!=generation || p.key !in album.marks || !persistMark(p,m))return false
-            buffer.stage(p.key,m)
+            if(album.generation!=generation || p.key !in album.marks)return false
+            // Use the authoring state the command actually read, not an
+            // unrelated recipe refresh arriving between modify and save.
+            val recipeWritten=recipeWriteRequired(basis,m)
+            if(!persistMark(p,m,recipeWritten,encoding))return false
+            buffer.stage(p.key,m,recipeWritten)
             if(buffer.size>=MarkBatchBuffer.PUBLISH_LIMIT)publish()
             return true
         }
@@ -900,12 +908,15 @@ class Library(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun save(p:Photo,m:Mark):Boolean {
-        val generation=state.value.generation
-        if(!persistMark(p,m))return false
+    private fun save(p:Photo,m:Mark,basis:Mark):Boolean {
+        val request=state.value
+        val generation=request.generation
+        val recipeWritten=recipeWriteRequired(basis,m)
+        if(!persistMark(p,m,recipeWritten))return false
         state.update{album->
-            if(album.generation!=generation || p.key !in album.marks)album else
-                album.copy(marks=album.marks+(p.key to m.copy(offline=album.mark(p).offline,hasXmp=album.mark(p).hasXmp)))
+            val current=album.marks[p.key]
+            if(album.generation!=generation || current==null)album else
+                album.copy(marks=album.marks+(p.key to mergePublishedMark(m,current,recipeWritten)))
         }
         return true
     }
@@ -977,7 +988,7 @@ class Library(app: Application) : AndroidViewModel(app) {
     ): Boolean = withContext(storage) {
         val generation=state.value.generation
         val before = state.value.mark(p)
-        val ok = save(p, before.copy(recipe = recipe, edited = recipe != Recipe()))
+        val ok = save(p, before.copy(recipe = recipe, edited = recipe != Recipe()),before)
         if (ok && state.value.generation==generation) {
             if (bitmap != null && status != null) {
                 val budget = renderBudget.value
@@ -1015,7 +1026,7 @@ class Library(app: Application) : AndroidViewModel(app) {
                     val afterRecipe = fields.apply(before.recipe, sample.recipe, p.raw,sample.photo.raw)
                     if (afterRecipe == before.recipe) { skipped++; continue }
                     val afterMark = before.copy(recipe = afterRecipe, edited = afterRecipe != Recipe())
-                    if (batch.save(p, afterMark)) {
+                    if (batch.save(p, afterMark,before)) {
                         undoOriginals += p to before.recipe
                         historyItems += p to before
                     }
@@ -1048,7 +1059,7 @@ class Library(app: Application) : AndroidViewModel(app) {
                     val afterRecipe = preset.applyTo(before.recipe, p.raw)
                     if (afterRecipe == before.recipe) { skipped++; continue }
                     val afterMark = before.copy(recipe = afterRecipe, edited = afterRecipe != Recipe())
-                    if (batch.save(p, afterMark)) historyItems += p to before
+                    if (batch.save(p, afterMark,before)) historyItems += p to before
                 }
             } finally { batch.publish() }
             batch.finish {
@@ -1075,7 +1086,7 @@ class Library(app: Application) : AndroidViewModel(app) {
                     val restored = PasteFields.reverseBatchGrade(entry.fields, entry.applied, orig, now.recipe, p.raw,entry.sourceRaw)
                     if (restored == null) { remaining += p to orig; continue }
                     val afterMark = now.copy(recipe = restored, edited = restored != Recipe())
-                    if (batch.save(p, afterMark)) historyItems += p to now else remaining += p to orig
+                    if (batch.save(p, afterMark,now)) historyItems += p to now else remaining += p to orig
                 }
             } finally { batch.publish() }
             batch.finish {
@@ -1107,7 +1118,7 @@ class Library(app: Application) : AndroidViewModel(app) {
                     val afterRecipe = BurstLogic.applyGroupTweak(before.recipe, fields, values, relative)
                     if (afterRecipe == before.recipe) continue
                     val afterMark = before.copy(recipe = afterRecipe, edited = afterRecipe != Recipe())
-                    if (batch.save(p, afterMark)) {
+                    if (batch.save(p, afterMark,before)) {
                         if(originals.putIfAbsent(p.key,before.recipe)==null)changedPhotos+=p
                         applied[p.key] = afterRecipe
                         historyItems += p to before
@@ -1160,7 +1171,7 @@ class Library(app: Application) : AndroidViewModel(app) {
                 settleHistory(plan){(p,now,restored)->
                     ensureActive();if(!batch.active())return@launch
                     if(batch.current(p)==null)HistoryWrite.Missing
-                    else if(batch.save(p,now.copy(recipe=restored,edited=restored!=Recipe())))HistoryWrite.Applied(p to now)
+                    else if(batch.save(p,now.copy(recipe=restored,edited=restored!=Recipe()),now))HistoryWrite.Applied(p to now)
                     else HistoryWrite.Retry
                 }
             }finally{batch.publish()}
@@ -1228,7 +1239,7 @@ class Library(app: Application) : AndroidViewModel(app) {
                     ensureActive();if(!batch.active())return@launch
                     val current=batch.current(p)
                     if(current==null)HistoryWrite.Missing
-                    else if(batch.save(p,before))HistoryWrite.Applied(p to current)
+                    else if(batch.save(p,before,current))HistoryWrite.Applied(p to current)
                     else HistoryWrite.Retry
                 }
             }finally{batch.publish()}
