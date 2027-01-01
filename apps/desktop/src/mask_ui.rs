@@ -8,7 +8,7 @@ use eframe::egui::{self, Color32, Pos2, Rect, Ui};
 use nefkon_core::{
     catalog::Edits,
     engine::{Mode, Registry},
-    masks::{MaskAdjustments, MaskOp, MaskShape, MaskStack},
+    masks::{MaskAdjustments, MaskOp, MaskShape, MaskStack, MAX_POOL_POINTS, MAX_RAW_STROKE_POINTS, quantize_stroke_point, simplify_stroke_points},
 };
 
 use crate::smart_mask::{self, Backend, Candidate, Inference};
@@ -978,11 +978,7 @@ impl State {
                 100.,
                 1.,
             );
-            ui.weak(if self.operation == MaskOp::Intersect {
-                "相交画笔：拖动单条线段与现有选区相交。"
-            } else {
-                "拖动画笔，松手后应用；减去模式为擦除。连续轮廓受组件总量限制。"
-            });
+            ui.weak("自由绘制，松手后一次应用。");
         } else {
             ui.weak(if self.tool == Tool::Linear {
                 "从无选区端拖向全选区端"
@@ -1060,7 +1056,7 @@ impl State {
             let shape = match c.shape {
                 MaskShape::Linear { .. } => "线性".into(),
                 MaskShape::Radial { .. } => "径向".into(),
-                MaskShape::Brush { .. } => "画笔".into(),
+                MaskShape::Brush { .. } | MaskShape::Stroke { .. } => "画笔".into(),
                 MaskShape::Luminance { .. } => "亮度范围".into(),
                 MaskShape::Color { .. } => "色彩范围".into(),
                 MaskShape::Raster { content_sha256 } => self.asset_labels.label(&content_sha256),
@@ -1145,6 +1141,11 @@ impl State {
                             100.,
                             1.,
                         );
+                    }
+                    MaskShape::Stroke { radius, feather, flow, .. } => {
+                        nx_slider(ui, "大小", "mask-stroke-size", radius, 1., 25., 100., 1.);
+                        nx_slider(ui, "羽化", "mask-stroke-feather", feather, 0., 100., 100., 1.);
+                        nx_slider(ui, "画笔透明度", "mask-stroke-flow", flow, 1., 100., 100., 1.);
                     }
                     MaskShape::Luminance { low, high, feather } => {
                         nx_slider(ui, "亮度下限", "mask-light-low", low, 0., 100., 100., 1.);
@@ -1324,11 +1325,13 @@ impl State {
             }
             return None;
         }
+        let mut started = false;
         if response.drag_started_by(primary)
             && let Some(start) = ui
                 .input(|i| i.pointer.press_origin())
                 .and_then(|p| local_tools::to_source(p, &shown, rect, clip))
         {
+            started = true;
             self.draft = Some(Draft {
                 before: edit,
                 shown,
@@ -1346,22 +1349,15 @@ impl State {
                 .and_then(|p| local_tools::to_source(p, &shown, rect, clip))
         {
             let mut after = edit;
-            let shape = MaskShape::Brush {
-                start: position,
-                end: position,
-                radius: self.radius,
-                feather: self.feather,
-                flow: self.flow,
-            };
-            if let Some(i) = after
-                .masks
-                .push_component(self.selected, self.operation, shape)
+            if let Some(p) = quantize_stroke_point(position)
+                && let Some(i) = after.masks.push_stroke(self.selected, self.operation,
+                    &[p], self.radius, self.feather, self.flow)
             {
                 self.component = Some(i);
                 Self::activate(&mut after);
                 return Some(after);
             } else {
-                *status = "蒙版组件已满，最多 32 个".into();
+                *status = "画笔容量已满，移除一条笔画后继续。".into();
             }
         }
         let mut result = None;
@@ -1375,20 +1371,33 @@ impl State {
             && draft.op == self.operation
             && ui.input(|i| i.focused)
         {
-            let point = response
-                .interact_pointer_pos()
+            let release_pos = ui.input(|i| i.events.iter().rev().find_map(|e| {
+                if let egui::Event::PointerButton { pos, button, pressed: false, .. } = e
+                    && *button == primary { Some(*pos) } else { None }
+            }));
+            let point = release_pos.or_else(|| response.interact_pointer_pos())
                 .or_else(|| ui.input(|i| i.pointer.latest_pos()))
                 .and_then(|p| local_tools::to_source(p, &shown, rect, clip));
             if let Some(point) = point {
-                if draft.tool == Tool::Brush && draft.op != MaskOp::Intersect {
-                    // Keep meaningful motion points, without arbitrary truncation of a stroke.
-                    let last = *draft.points.last().unwrap();
-                    let delta = (point[0] - last[0]).hypot(point[1] - last[1]);
-                    if (delta >= 0.007 || response.drag_stopped_by(primary))
-                        && delta > 0.00001
-                        && draft.points.len() < 34
-                    {
-                        draft.points.push(point);
+                if draft.tool == Tool::Brush {
+                    // Keep all delivered motion, not only the latest frame endpoint.
+                    let motion = ui.input(|i| {
+                        let first = if started {
+                            i.events.iter().rposition(|e| matches!(e, egui::Event::PointerButton { button, pressed: true, .. } if *button == primary)).map_or(0, |n| n + 1)
+                        } else { 0 };
+                        i.events[first..].iter()
+                            .take_while(|e| !matches!(e, egui::Event::PointerButton { button, pressed: false, .. } if *button == primary))
+                            .filter_map(|e| {
+                                if let egui::Event::PointerMoved(p) = e { Some(*p) } else { None }
+                            }).collect::<Vec<_>>()
+                    });
+                    for p in motion.into_iter().filter_map(|p| local_tools::to_source(p, &shown, rect, clip)).chain(std::iter::once(point)) {
+                        // One extra entry is an explicit overflow sentinel, not a
+                        // silently truncated stroke.
+                        if draft.points.len() > MAX_RAW_STROKE_POINTS { break; }
+                        if quantize_stroke_point(*draft.points.last().unwrap()) != quantize_stroke_point(p) {
+                            draft.points.push(p);
+                        }
                     }
                 } else if draft.points.len() == 1 {
                     draft.points.push(point);
@@ -1409,7 +1418,11 @@ impl State {
                     result = Some(after);
                 }
             } else if complete && point.is_some() {
-                *status = "画笔路径过长、形状过小或组件已满；本次未写入".into();
+                *status = if draft.tool == Tool::Brush {
+                    "这条笔画超出可用路径容量，请分段绘制。".into()
+                } else {
+                    "形状太小，或蒙版组件已满。".into()
+                };
             }
             if !complete && ui.input(|i| i.pointer.primary_down()) {
                 self.draft = Some(draft);
@@ -1498,37 +1511,27 @@ fn draft_stack(d: &Draft, radius: f32, feather: f32, flow: f32) -> Option<(MaskS
             )?
         }
         Tool::Brush => {
-            let mut last = None;
-            for pair in d.points.windows(2) {
-                last = Some(stack.push_component(
-                    d.layer,
-                    d.op,
-                    MaskShape::Brush {
-                        start: pair[0],
-                        end: pair[1],
-                        radius,
-                        feather,
-                        flow,
-                    },
-                )?);
-            }
-            last?
+            if d.points.len() > MAX_RAW_STROKE_POINTS { return None; }
+            let points = d.points.iter().copied().map(quantize_stroke_point).collect::<Option<Vec<_>>>()?;
+            let aspect = source_aspect(d.rect, &d.shown);
+            let points = simplify_stroke_points(&points, aspect, radius, MAX_POOL_POINTS - stack.stroke_pool.len())?;
+            stack.push_stroke(d.layer, d.op, &points, radius, feather, flow)?
         }
     };
     Some((stack, index))
+}
+fn source_aspect(rect: Rect, shown: &Edits) -> f32 {
+    let effective = shown.independent_effective();
+    let [l, t, r, b] = effective.crop;
+    let post = rect.width() / rect.height() * (1. - t - b) / (1. - l - r);
+    if effective.turns.is_multiple_of(2) { post } else { 1. / post }
 }
 fn paint_overlay(ui: &Ui, rect: Rect, shown: &Edits, stack: &MaskStack, layer: usize) {
     let clip = rect.intersect(ui.clip_rect());
     if !clip.is_positive() {
         return;
     }
-    let [l, t, r, b] = shown.independent_effective().crop;
-    let post = rect.width() / rect.height() * (1. - t - b) / (1. - l - r);
-    let aspect = if shown.independent_effective().turns.is_multiple_of(2) {
-        post
-    } else {
-        1. / post
-    };
+    let aspect = source_aspect(rect, shown);
     // Vertex colors interpolate the exact analytical geometric mask. A small
     // mesh stays bounded even at very high zoom, with no CPU image copy.
     let Some(sampler) = stack.sampler(layer, aspect) else {
@@ -1593,8 +1596,9 @@ mod tests {
             vec![[0.1, 0.1], [0.2, 0.2], [0.3, 0.3]],
         );
         let (after, last) = draft_stack(&draft, 0.05, 0.5, 0.9).unwrap();
-        assert_eq!(last, 1);
-        assert_eq!(after.count, 2);
+        assert_eq!(last, 0);
+        assert_eq!(after.count, 1);
+        assert_eq!(after.stroke_pool.len(), 2);
         assert_eq!(draft.before.masks.count, 0);
         assert!(after.valid());
         let over = initial_draft(
@@ -1602,9 +1606,60 @@ mod tests {
             MaskOp::Subtract,
             (0..34).map(|i| [i as f32 / 35., 0.1]).collect(),
         );
-        assert!(draft_stack(&over, 0.05, 0.5, 1.).is_none());
+        assert_eq!(draft_stack(&over, 0.05, 0.5, 1.).unwrap().0.count, 1);
+        let too_complex = initial_draft(Tool::Brush, MaskOp::Intersect,
+            (0..500).map(|i| [i as f32 / 500., if i%2==0 {0.1} else {0.9}]).collect());
+        assert!(draft_stack(&too_complex, 0.01, 0.5, 1.).is_none());
         assert_eq!(over.before.masks.count, 0);
     }
+
+    #[test]
+    fn actual_pointer_frames_commit_one_curved_stroke_and_cancel_outside() {
+        let ctx = egui::Context::default();
+        let mut state = State { tool: Tool::Brush, overlay: false, ..Default::default() };
+        let mut before = Edits::default();
+        before.masks.add_layer().unwrap();
+        let mut frame = |time, events: Vec<egui::Event>, edit: Edits| {
+            let mut rect = Rect::NOTHING;
+            let mut result = None;
+            let _ = ctx.run(egui::RawInput {
+                time: Some(time),
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(640.,480.))),
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (r,response)=ui.allocate_exact_size(egui::vec2(400.,300.),egui::Sense::click_and_drag());
+                    rect=r;
+                    result=state.canvas(ui,r,&response,(edit,edit),true,&mut String::new());
+                });
+            });
+            (rect,result)
+        };
+        let (rect,_) = frame(0.,vec![],before);
+        let map=|x,y|Pos2::new(rect.left()+rect.width()*x,rect.top()+rect.height()*y);
+        let pointer=|pos,pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+        let start=map(0.15,0.25);
+        let p1=map(0.3,0.7);
+        let p2=map(0.55,0.2);
+        let p3=map(0.85,0.6);
+        assert!(frame(0.1,vec![egui::Event::PointerMoved(start),pointer(start,true)],before).1.is_none());
+        assert!(frame(0.2,vec![egui::Event::PointerMoved(p1),egui::Event::PointerMoved(p2)],before).1.is_none());
+        let after=frame(0.3,vec![egui::Event::PointerMoved(p3),pointer(p3,false)],before).1.expect("released stroke");
+        assert_eq!(after.masks.count,1);
+        assert!(after.masks.valid());
+        let MaskShape::Stroke{first,count,..}=after.masks.components[0].shape else {panic!()};
+        let points=after.masks.stroke_points(first,count).unwrap();
+        assert_eq!(points.len(),4,"both intermediate pointer events must persist");
+        assert_eq!(points[0],quantize_stroke_point([0.15,0.25]).unwrap());
+        assert_eq!(points[3],quantize_stroke_point([0.85,0.6]).unwrap());
+        let outside=Pos2::new(rect.right()+30.,rect.bottom()+30.);
+        assert!(frame(0.4,vec![egui::Event::PointerMoved(start),pointer(start,true)],after).1.is_none());
+        assert!(frame(0.5,vec![egui::Event::PointerMoved(p1)],after).1.is_none());
+        assert!(frame(0.6,vec![egui::Event::PointerMoved(outside),pointer(outside,false)],after).1.is_none());
+        assert_eq!(after.masks.count,1);
+    }
+
     #[test]
     fn source_geometry_and_range_request_are_explicit() {
         let d = initial_draft(Tool::Radial, MaskOp::Add, vec![[0.4, 0.4], [0.7, 0.6]]);

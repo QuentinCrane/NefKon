@@ -123,6 +123,33 @@ try{
   Dump 'linear-mask'
   Invoke-Control '结束工具 (Esc)';Invoke-Control '撤销';Count 2;Invoke-Control '重做';Count 3
   Write-Result 'PASS actual linear drag, no save while held, one undo/redo.'
+
+  Open-Masks;Invoke-Control '添加';Invoke-Control '画笔';Start-Sleep -Milliseconds 350
+  $box=(Find-Control '照片画布，点击切换原尺寸').Current.BoundingRectangle
+  if($box.Width-lt200-or$box.Height-lt150){throw 'Canvas too small for freehand'}
+  $vertices=@(@(.33,.43),@(.43,.59),@(.55,.40),@(.65,.55))
+  $h=[NefKonTrialWindow]::Find($proc)
+  if(![MaskInput]::SetForegroundWindow($h)){throw 'Cannot focus isolated freehand window'}
+  Start-Sleep -Milliseconds 500
+  $hash=(Get-FileHash -LiteralPath $recipe).Hash
+  $sx=[int]($box.Left+$box.Width*$vertices[0][0]);$sy=[int]($box.Top+$box.Height*$vertices[0][1])
+  [MaskInput]::Button($h,$proc.Id,$sx,$sy,$true)
+  Start-Sleep -Milliseconds 150
+  for($j=1;$j-lt$vertices.Count;$j++){
+      $sx=[int]($box.Left+$box.Width*$vertices[$j][0]);$sy=[int]($box.Top+$box.Height*$vertices[$j][1])
+      [MaskInput]::Move($h,$proc.Id,$sx,$sy);Start-Sleep -Milliseconds 180
+  }
+  if((Get-FileHash -LiteralPath $recipe).Hash-ne$hash){throw 'Premature write during curved freehand gesture'}
+  [MaskInput]::Button($h,$proc.Id,$sx,$sy,$false);Count 4
+  $state=RecipeState;$stroke=$state.components[3].shape
+  if($stroke.kind-ne'stroke'-or$stroke.count-lt4-or$state.stroke_pool.Length-ne($stroke.count*8)){throw 'Curved freehand gesture was not persisted as one multi-point component'}
+  $pool=$state.stroke_pool
+  Dump 'curved-stroke'
+  Invoke-Control '结束工具 (Esc)';Invoke-Control '撤销';Count 3
+  if((RecipeState).stroke_pool){throw 'Undo left orphan brush points'}
+  Invoke-Control '重做';Count 4
+  if((RecipeState).stroke_pool-ne$pool){throw 'Redo did not restore exact freehand point pool'}
+  Write-Result "PASS actual curved freehand physical gesture, one component with $($stroke.count) points, one undo/redo, no intermediate write."
  }else{
   Open-Masks;Invoke-Control '新建蒙版';Invoke-Control '线性渐变';Invoke-Control '添加默认形状';Count 3
   Invoke-Control '径向渐变';Invoke-Control '添加默认形状';Count 4
