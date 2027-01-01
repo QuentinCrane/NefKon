@@ -112,24 +112,11 @@ fun digest(
     syncDestination: Boolean = true,
     checkActive: () -> Unit = {}
 ): String {
-    val hash = MessageDigest.getInstance("SHA-256")
-    val block = ByteArray(131072)
-    destination?.outputStream().use { output ->
-        var size = 0L
-        while (true) {
-            checkActive()
-            val n = input.read(block)
-            if (n < 0) break
-            size += n
-            check(size <= 512L * 1024 * 1024) { "单张照片超过 512 MB" }
-            hash.update(block, 0, n)
-            output?.write(block, 0, n)
-        }
-        check(size > 0) { "文件为空" }
-        checkActive()
-        if (syncDestination) output?.fd?.sync()
+    return destination?.outputStream().use { output ->
+        val hash=streamSha256(input,output,checkActive)
+        if(syncDestination)output?.fd?.sync()
+        hash
     }
-    return hash.digest().joinToString("") { "%02x".format(it) }
 }
 
 class Studio(private val app: Application, private val db: Archive) {
@@ -657,7 +644,9 @@ class Studio(private val app: Application, private val db: Archive) {
     private fun publish(task: Work, file: File) {
         val opts = task.options
         val name = outputName(task)
-        val hash = file.inputStream().use { digest(it) }
+        // Reject unsupported sizes before creating a provider document.
+        check(file.length() in 1L..MAX_STUDIO_STREAM_BYTES){"导出文件为空或超过 512 MB"}
+        val stream=ExportStreamVerification { file.inputStream() }
         val existing = db.output(task.id)
         if (task.kind.startsWith("folder:")) {
             // Never truncate or replace a user document, even during recovery.
@@ -667,7 +656,7 @@ class Studio(private val app: Application, private val db: Archive) {
             if (existing == null) {
                 db.output(task.id, uri)
                 try {
-                    checkNotNull(resolver.openOutputStream(uri, "w")).use { out -> file.inputStream().use { it.copyTo(out) } }
+                    checkNotNull(resolver.openOutputStream(uri, "w")).use { out -> stream.copyTo(out) }
                 } catch (e: Exception) {
                     if (runCatching { DocumentsContract.deleteDocument(resolver, uri) }.getOrDefault(false)) {
                         db.clearOutput(task.id)
@@ -675,12 +664,12 @@ class Studio(private val app: Application, private val db: Archive) {
                     throw e
                 }
             }
-            val verified = runCatching { resolver.openInputStream(uri)?.use { digest(it) } == hash }.getOrDefault(false)
+            val verified = runCatching { resolver.openInputStream(uri)?.use { digest(it) } == stream.expectedHash() }.getOrDefault(false)
             check(verified) { "外接目标待核验，请检查文件，重试仅重新校验" }
             return
         }
         if (existing != null) {
-            val ok = runCatching { resolver.openInputStream(existing)?.use { digest(it) } == hash }.getOrDefault(false)
+            val ok = runCatching { resolver.openInputStream(existing)?.use { digest(it) } == stream.expectedHash() }.getOrDefault(false)
             if (ok) {
                 check(resolver.update(existing, ContentValues().apply { put("is_pending", 0) }, null, null) == 1)
                 return
@@ -705,8 +694,8 @@ class Studio(private val app: Application, private val db: Archive) {
         )
         try {
             db.output(task.id, uri)
-            checkNotNull(resolver.openOutputStream(uri, "w")).use { out -> file.inputStream().use { it.copyTo(out) } }
-            check(resolver.openInputStream(uri)?.use { digest(it) } == hash) { "导出校验失败" }
+            checkNotNull(resolver.openOutputStream(uri, "w")).use { out -> stream.copyTo(out) }
+            check(resolver.openInputStream(uri)?.use { digest(it) } == stream.expectedHash()) { "导出校验失败" }
             check(resolver.update(uri, ContentValues().apply { put("is_pending", 0) }, null, null) == 1)
         } catch (e: Exception) {
             resolver.delete(uri, null, null)
