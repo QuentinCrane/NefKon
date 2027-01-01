@@ -183,6 +183,7 @@ mod tests {
             slot
         };
         let mut r = Request {
+            mask_overlay: None,
             id: 1,
             path: path.clone(),
             edit: Edits::default(),

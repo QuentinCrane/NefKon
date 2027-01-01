@@ -17,6 +17,7 @@ mod grade;
 mod jobs;
 mod lightroom;
 mod local_tools;
+mod mask_ui;
 mod loupe;
 #[cfg(all(test, target_os = "macos"))]
 mod mac_tests;
@@ -848,6 +849,7 @@ enum CanvasTool {
     Crop,
     Local,
     Retouch,
+    Mask,
 }
 #[derive(Clone, Copy)]
 struct ZoomAnchor {
@@ -1080,6 +1082,7 @@ struct Workspace {
     patch_index: usize,
     patch_source: Option<[f32; 2]>,
     local_drag: Option<local_tools::Drag>,
+    masks_ui: mask_ui::State,
     crop_start: Option<egui::Pos2>,
     curve_channel: usize,
     curve_drag: Option<usize>,
@@ -1504,6 +1507,7 @@ enum EditIcon {
     Gray,
     Retouch,
     Local,
+    Mask,
     Crop,
     Rotate,
     Grid,
@@ -1564,6 +1568,10 @@ fn edit_icon(ui: &mut Ui, kind: EditIcon, label: &str, enabled: bool, active: bo
                     p.line_segment([at(-3., y), at(9., y)], (1.2, c));
                     p.circle_filled(at(x, y), 1.9, c);
                 }
+            }
+            EditIcon::Mask => {
+                p.circle_stroke(r.center(),8.,s);
+                for n in 0..8 {let a=n as f32*std::f32::consts::TAU/8.;p.circle_filled(r.center()+vec2(a.cos(),a.sin())*5.,1.1,c);}
             }
             EditIcon::Crop => {
                 p.line_segment([at(-5., -9.), at(-5., 5.)], s);
@@ -2373,6 +2381,7 @@ impl Workspace {
             patch_index: 0,
             patch_source: None,
             local_drag: None,
+            masks_ui: mask_ui::State::default(),
             crop_start: None,
             curve_channel: 0,
             curve_drag: None,
@@ -2772,6 +2781,8 @@ impl Workspace {
             if std::env::var_os("NEFKON_PREVIEW_TRACE").is_some() {
                 jobs::preview_trace("request", self.id, &path, &format!("ev={:+.2}", edit.ev));
             }
+            let mask_overlay = if self.canvas_tool == CanvasTool::Mask && !self.embedded { self.masks_ui.request(&edit) } else {None};
+            self.masks_ui.invalidate_preview();
             let _ = self.jobs.preview.send(Request {
                 id: self.id,
                 path,
@@ -2779,6 +2790,7 @@ impl Workspace {
                 embedded: self.embedded,
                 full_pixels: self.native_zoom,
                 mode: self.mode,
+                mask_overlay,
             });
         }
     }
@@ -2972,7 +2984,11 @@ impl Workspace {
                         resolved_edits,
                         source,
                         stamp,
+                        mask_preview,
                     } = frame;
+                    if state == PreviewState::Ready && self.canvas_tool == CanvasTool::Mask {
+                        self.masks_ui.accept_preview(ctx,mask_preview);
+                    }
                     if state == PreviewState::Ready
                         && let (Some(path), Some(current)) = (self.selected.as_deref(), stamp)
                     {
@@ -3350,6 +3366,7 @@ impl Workspace {
                     embedded: self.embedded,
                     full_pixels: pane.view.native,
                     mode: self.mode,
+                    mask_overlay:None,
                 },
                 Arc::downgrade(&pane.ticket),
             ));
@@ -3971,11 +3988,13 @@ impl Workspace {
         self.patch_source = None;
         self.crop_start = None;
         self.local_drag = None;
+        self.masks_ui.clear();
     }
     fn activate_canvas_tool(&mut self, tool: CanvasTool) {
         self.set_view(ViewMode::Single);
         self.finish_canvas_tool();
         self.canvas_tool = tool;
+        if tool == CanvasTool::Mask {self.request();}
     }
     fn toggle_canvas_tool(&mut self, tool: CanvasTool) {
         if self.canvas_tool == tool {
@@ -4055,6 +4074,12 @@ impl Workspace {
         };
         if self.embedded && decode::is_raw(&path) {
             self.local_drag = None;
+            self.masks_ui.clear();
+            return;
+        }
+        if self.canvas_tool == CanvasTool::Mask {
+            let edit=self.edits.get(&path).copied().unwrap_or_default();
+            if (!decode::is_raw(&path) || self.mode != Mode::AlternateRequired) && let Some(after)=self.masks_ui.canvas(ui,r,response,edit,self.shown_edits,self.preview_state==PreviewState::Ready,&mut self.status) {self.change_edit(ui.ctx(),after);}
             return;
         }
         if self.canvas_tool == CanvasTool::Gray
@@ -6783,6 +6808,7 @@ impl Workspace {
             ) {
                 self.toggle_canvas_tool(CanvasTool::Local);
             }
+            if edit_icon(ui, EditIcon::Mask,"蒙版", !raw || !self.embedded, self.canvas_tool == CanvasTool::Mask) { self.toggle_canvas_tool(CanvasTool::Mask); }
             if edit_icon(
                 ui,
                 EditIcon::Crop,
@@ -7050,6 +7076,7 @@ impl Workspace {
                     CanvasTool::Retouch => "克隆：点击来源或选择 / 拖动端点；Shift 点击新建来源",
                     CanvasTool::Local => "控制点：点击添加或选择，拖动位置后松手应用",
                     CanvasTool::Crop => "裁剪：在图像上拖出矩形",
+                    CanvasTool::Mask => "蒙版：选择或绘制局部选区",
                     CanvasTool::None => "",
                 };
                 ui.colored_label(ACCENT, hint);
@@ -7057,6 +7084,24 @@ impl Workspace {
                     self.finish_canvas_tool();
                 }
             });
+        }
+        if self.canvas_tool == CanvasTool::Mask && !empty {
+            let prior_preview = self.masks_ui.request(&edit);
+            let mask_allowed = (!raw || (!self.embedded && self.mode != Mode::AlternateRequired)) && !self.ai_initial_busy();
+            ui.add_enabled_ui(mask_allowed, |ui| self.masks_ui.panel(ui,&mut edit,&mut self.status));
+            if raw && self.mode == Mode::AlternateRequired {
+                ui.weak("纯外部显影模式不执行独立蒙版；切换自动或独立显影后编辑。");
+            }
+            let next_preview = self.masks_ui.request(&edit);
+            if edit != before {
+                mask_ui::State::activate(&mut edit);
+                if edit.validate().is_ok() {
+                    self.change_edit_gesture(ui.ctx(), edit, ui.input(|i|i.pointer.primary_down()));
+                } else {
+                    self.status = "蒙版参数无效，请保留不同的渐变端点".into();
+                }
+            } else if prior_preview != next_preview { self.request(); }
+            return;
         }
         let searching = components::filtering(ui.ctx());
         let compact = !searching
@@ -7772,6 +7817,7 @@ tool_order::Block::Detail=>{
 tool_order::Block::Local=>{
                 if !compact { components::heading(ui,"润饰",&[Module::Local]); }
                 lightroom::group(ui,compact,Module::Local,"润饰画笔 / 色彩控制点",|ui| {
+                        if ui.button("蒙版工具").clicked(){ self.activate_canvas_tool(CanvasTool::Mask); }
                         group_switch(ui, &mut edit, 32, "启用独立局部调整");
                         if ui.button("在图片中添加独立控制点").clicked() {
                             self.activate_canvas_tool(CanvasTool::Local);
@@ -9780,6 +9826,7 @@ mod tests {
                 resolved_edits: None,
                 source: None,
                 stamp: None,
+                mask_preview:None,
             }
         }
         for switch_photo in [false, true] {
@@ -10249,6 +10296,7 @@ mod tests {
                     resolved_edits: None,
                     source: None,
                     stamp: None,
+                    mask_preview:None,
                 },
                 Box::default(),
                 state,

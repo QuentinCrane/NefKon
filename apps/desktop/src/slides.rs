@@ -331,6 +331,7 @@ impl Run {
             workspace.compare_serial += 1;
             let id = workspace.compare_serial;
             let request = Request {
+                mask_overlay: None,
                 id,
                 edit: workspace.edits.get(&path).copied().unwrap_or_default(),
                 path,

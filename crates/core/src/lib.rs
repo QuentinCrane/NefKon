@@ -13,6 +13,7 @@ pub mod ingest;
 #[cfg(windows)]
 pub mod local_provider;
 pub mod looks;
+pub mod masks;
 pub mod native_capabilities;
 pub mod native_detail;
 pub mod native_raw;

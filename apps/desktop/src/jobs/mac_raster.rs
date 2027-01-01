@@ -194,6 +194,7 @@ fn replacement_with_same_size_and_timestamp_evicts_source_and_frame() {
         }
         std::fs::rename(&temp, &path).unwrap();
         let r = Request {
+            mask_overlay: None,
             id: n as u64,
             path: path.clone(),
             edit: Edits::default(),
@@ -281,6 +282,7 @@ pub(super) fn interim(path: &Path, limit: u32) -> Option<Frame> {
         resolved_edits: None,
         source: None,
         stamp: None,
+        mask_preview: None,
     })
 }
 

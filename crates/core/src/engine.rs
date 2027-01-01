@@ -88,6 +88,17 @@ pub trait Prepared: Send {
         }
         Ok(result)
     }
+    /// Preview-only coverage (Some layer) or unmasked pre-local working colors
+    /// (None for eyedropper). None means the provider cannot produce an honest
+    /// preview; never substitute raw/embedded or altered output for the mask.
+    fn render_mask_preview(
+        &self,
+        _edits: &Edits,
+        _layer: Option<usize>,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Rgb16>> {
+        Ok(None)
+    }
     /// Optional direct, validated target-profile render for full-resolution
     /// output only. None preserves the normal sRGB working-space contract.
     /// The caller must not apply the target transform a second time.
@@ -178,6 +189,32 @@ impl Prepared for RustPrepared {
             return Err("RAW denoise amount changed, prepare again".into());
         }
         self.rgb.render_edits(edits)
+    }
+    fn render_mask_preview(
+        &self,
+        edits: &Edits,
+        layer: Option<usize>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Rgb16>> {
+        if cancelled() {
+            return Err("render cancelled".into());
+        }
+        let e = edits.effective();
+        if e.raw_denoise != self.raw_denoise
+            || e.ai_denoise != self.ai_denoise
+            || (self.ai_denoise > 0
+                && (e.ai_model != self.ai_model || e.ai_detail != self.ai_detail))
+        {
+            return Err("RAW denoise amount changed, prepare again".into());
+        }
+        let image = match layer {
+            Some(index) => self.rgb.render_mask_preview(edits, index)?,
+            None => self.rgb.render_mask_base_preview(edits)?,
+        };
+        if cancelled() {
+            return Err("render cancelled".into());
+        }
+        Ok(Some(image))
     }
     fn render_with_progress(&self, edits: &Edits, report: &render::Reporter<'_>) -> Result<Rgb16> {
         if edits.effective().raw_denoise != self.raw_denoise

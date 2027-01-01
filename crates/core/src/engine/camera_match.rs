@@ -141,6 +141,15 @@ impl Prepared for MatchedPrepared {
     fn render(&self, edit: &Edits) -> Result<Rgb16> {
         self.data.render(&with_baseline(edit, self.fit))
     }
+    fn render_mask_preview(
+        &self,
+        edit: &Edits,
+        layer: Option<usize>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Rgb16>> {
+        self.data
+            .render_mask_preview(&with_baseline(edit, self.fit), layer, cancelled)
+    }
     fn render_with_progress(&self, edit: &Edits, report: &render::Reporter<'_>) -> Result<Rgb16> {
         self.data
             .render_with_progress(&with_baseline(edit, self.fit), report)

@@ -213,8 +213,42 @@ pub fn adjust_rgb_with_progress(
         edit,
         report,
         |_, p| p.map(|v| table[usize::from(v)]),
+        None,
     )?;
     Ok(image::DynamicImage::ImageRgb16(out))
+}
+
+/// Render the selected mask alpha from the true mask-free working RGB16 stage.
+/// The input is already EXIF-oriented sRGB. Result channels are identical
+/// linear alpha values, not display-referred color. No image/recipe is changed.
+pub fn adjust_rgb_mask_preview(
+    img: image::DynamicImage,
+    edit: &Edits,
+    layer: usize,
+) -> Result<Rgb16> {
+    let table = linear_table();
+    render_into(
+        img.into_rgb16(),
+        image::metadata::Orientation::NoTransforms,
+        edit,
+        &|_| {},
+        |_, p| p.map(|v| table[usize::from(v)]),
+        Some(MaskPreviewKind::Alpha(layer)),
+    )
+}
+
+/// True pre-mask working sRGB16, transformed to final display geometry.
+/// Used for precisely sampling a color-range selector. No detail or grain.
+pub fn adjust_rgb_mask_base_preview(img: image::DynamicImage, edit: &Edits) -> Result<Rgb16> {
+    let table = linear_table();
+    render_into(
+        img.into_rgb16(),
+        image::metadata::Orientation::NoTransforms,
+        edit,
+        &|_| {},
+        |_, p| p.map(|v| table[usize::from(v)]),
+        Some(MaskPreviewKind::BaseColor),
+    )
 }
 
 pub(crate) fn linear_table() -> &'static [f32] {
@@ -1479,6 +1513,7 @@ impl LinearRgb {
                 .local
                 .iter()
                 .any(|p| p.active && (p.ev != 0. || p.saturation != 0.))
+            && !effective.masks.affects_image()
             && effective.denoise == 0.
             && effective.sharpness == 0.
             && effective.mid_sharp == 0.
@@ -1546,6 +1581,31 @@ impl LinearRgb {
             e,
             report,
             |i, _| self.pixels[i],
+            None,
+        )
+    }
+
+    /// Selected alpha in the same geometry and prepared resolution as render_edits.
+    /// This explicit path cannot affect the normal preview or full image output.
+    pub fn render_mask_preview(&self, edit: &Edits, layer: usize) -> Result<Rgb16> {
+        render_into(
+            Rgb16::new(self.width, self.height),
+            self.orientation,
+            edit,
+            &|_| {},
+            |i, _| self.pixels[i],
+            Some(MaskPreviewKind::Alpha(layer)),
+        )
+    }
+
+    pub fn render_mask_base_preview(&self, edit: &Edits) -> Result<Rgb16> {
+        render_into(
+            Rgb16::new(self.width, self.height),
+            self.orientation,
+            edit,
+            &|_| {},
+            |i, _| self.pixels[i],
+            Some(MaskPreviewKind::BaseColor),
         )
     }
 }
@@ -1796,14 +1856,28 @@ fn display_cuts() -> &'static [f32; 256] {
     })
 }
 
+#[derive(Clone, Copy)]
+enum MaskPreviewKind {
+    Alpha(usize),
+    BaseColor,
+}
+
 fn render_into(
     mut pixels: Rgb16,
     orientation: image::metadata::Orientation,
     e: &Edits,
     report: &Reporter<'_>,
     sample: impl Fn(usize, [u16; 3]) -> [f32; 3] + Sync,
+    preview: Option<MaskPreviewKind>,
 ) -> Result<Rgb16> {
     e.validate()?;
+    if matches!(preview, Some(MaskPreviewKind::Alpha(i)) if i >= crate::masks::MAX_LAYERS) {
+        return Err("invalid mask preview layer".into());
+    }
+    // Keep authored zero-amount layers visible while editing their geometry.
+    // The normal rendering copy deliberately drops these neutral layers.
+    let authored_mask = &e.masks;
+    let mask_bypass = e.bypass || e.disabled_groups & 32 != 0;
     let (width, height) = pixels.dimensions();
     let mut effective = e.independent_effective();
     let portrait_vivid = effective.style == 2
@@ -1928,11 +2002,26 @@ fn render_into(
     skin_adjust(&mut oriented, e);
     vignette(&mut oriented, e);
     local_color(&mut oriented, e);
-    let mut img = detail(oriented, e, report);
-    if e.grain != 0. {
-        report(Progress::Grain);
-    }
-    film_grain(&mut img, e);
+    let mut img = match preview {
+        Some(MaskPreviewKind::Alpha(layer)) => {
+            if mask_bypass {
+                oriented.as_mut().fill(0);
+            } else {
+                crate::masks::write_alpha(&mut oriented, authored_mask, layer);
+            }
+            oriented
+        }
+        Some(MaskPreviewKind::BaseColor) => oriented,
+        None => {
+            crate::masks::apply(&mut oriented, &e.masks);
+            let mut img = detail(oriented, e, report);
+            if e.grain != 0. {
+                report(Progress::Grain);
+            }
+            film_grain(&mut img, e);
+            img
+        }
+    };
     report(Progress::Geometry);
     img = match e.turns {
         1 => orient_rgb16(img, image::metadata::Orientation::Rotate90),

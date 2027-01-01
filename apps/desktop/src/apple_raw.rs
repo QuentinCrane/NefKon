@@ -56,6 +56,28 @@ impl Prepared for ApplePrepared {
     fn render(&self, edits: &Edits) -> Result<Rgb16> {
         self.render_with_progress(edits, &|_| {})
     }
+    fn render_mask_preview(
+        &self,
+        edits: &Edits,
+        layer: Option<usize>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Rgb16>> {
+        if cancelled()
+            || nefkon_core::native_raw::active(&edits.effective())
+            || edits.camera_fit.is_some()
+        {
+            return Ok(None);
+        }
+        let img = image::DynamicImage::ImageRgb16(self.pixels.clone());
+        let result = match layer {
+            Some(index) => render::adjust_rgb_mask_preview(img, edits, index)?,
+            None => render::adjust_rgb_mask_base_preview(img, edits)?,
+        };
+        if cancelled() {
+            return Ok(None);
+        }
+        Ok(Some(result))
+    }
     fn render_with_progress(&self, edits: &Edits, report: &render::Reporter<'_>) -> Result<Rgb16> {
         if nefkon_core::native_raw::active(&edits.effective()) {
             return Err("Core Image 不执行原厂 SDK 参数，请切换独立或已接入的原厂显影".into());
