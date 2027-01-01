@@ -323,7 +323,7 @@ impl Module {
             Self::Curve => "曲线 rgb 分通道 色阶 调色 tone curve",
             Self::Lch => "色相 色度 色明度 颜色增强 鲜艳度 lch",
             Self::PortraitNotice => "皮肤 人像 柔化 印象",
-            Self::Detail => "降噪 锐化 颗粒 清晰度 detail noise grain",
+            Self::Detail => "细节 去杂色 AI 降噪 锐化 颗粒 清晰度 detail denoise noise grain",
             Self::Portrait => "人像 肤色 柔化 肤色色域",
             Self::Local => "润饰 克隆 局部 控制点 蒙版 mask clone",
             Self::Crop => "裁剪 构图 比例 crop",
@@ -671,6 +671,278 @@ pub fn studio_slider(
     }
 }
 
+/// Compact Lightroom-style adjustment: a single row with a label, thin
+/// tonal rail, keyboard-operable handle, and editable numeric value. The
+/// ordinary Slider/DragValue retain exactly the same parameter contract as
+/// the Workshop presentation; only the arrangement and painting change.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared compact numeric control contract"
+)]
+pub fn lightroom_slider(
+    ui: &mut Ui,
+    label: &str,
+    key: &str,
+    v: &mut f32,
+    lo: f32,
+    hi: f32,
+    factor: f32,
+    step: f32,
+) {
+    if ui.available_width() < 230. {
+        studio_slider(ui, label, key, v, lo, hi, factor, step);
+        return;
+    }
+    let original = *v;
+    let mut display = (*v * factor).clamp(lo, hi);
+    let default = 0_f32.clamp(lo, hi);
+    let mut changed = false;
+    let mut reset = false;
+    let mut delta = 0.;
+    ui.push_id(("lightroom-adjustment-slider", key), |ui| {
+        let enabled = ui.is_enabled();
+        let surface = field(ui.ctx());
+        let text = if enabled {
+            TEXT
+        } else {
+            MUTED.gamma_multiply(0.7)
+        };
+        let label = if label.is_empty() { key } else { label };
+        let title = if key == "EV" && label != "EV" && !label.contains("EV") {
+            format!("{label} EV")
+        } else {
+            label.to_owned()
+        };
+        let width = ui.available_width();
+        let numeric_width = if step < 1. { 50. } else { 40. };
+        let ev = key == "EV";
+        let button_width = 18.;
+        let label_width = (width * 0.25).clamp(54., 88.);
+        ui.spacing_mut().interact_size.y = 22.;
+        ui.spacing_mut().item_spacing = vec2(4., 1.);
+        ui.spacing_mut().button_padding = vec2(2., 1.);
+        ui.visuals_mut().widgets.inactive.weak_bg_fill = surface;
+        ui.visuals_mut().widgets.inactive.bg_fill = surface;
+        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
+        ui.horizontal(|ui| {
+            // Fixed visual column rather than a text-sized allocation: all rails start
+            // at the same x-position even for short translated parameter names.
+            let (label_rect, label_r) =
+                ui.allocate_exact_size(vec2(label_width, 22.), egui::Sense::click());
+            ui.painter().with_clip_rect(label_rect).text(
+                label_rect.left_center(),
+                egui::Align2::LEFT_CENTER,
+                &title,
+                egui::FontId::proportional(12.),
+                text,
+            );
+            label_r.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Label, enabled, &title)
+            });
+            reset |= label_r.double_clicked();
+            #[cfg(test)]
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new(("lr.slider.label", key)), label_r.rect));
+            animated_tip(label_r, format!("{title} · 双击复位"));
+            let reserved = numeric_width
+                + if ev {
+                    2. * button_width + 3. * ui.spacing().item_spacing.x
+                } else {
+                    ui.spacing().item_spacing.x
+                };
+            ui.spacing_mut().slider_width = (ui.available_width() - reserved).max(32.);
+            let rail = ui.add(
+                egui::Slider::new(&mut display, lo..=hi)
+                    .step_by(f64::from(step))
+                    .show_value(false)
+                    .clamping(egui::SliderClamping::Edits)
+                    .handle_shape(egui::style::HandleShape::Circle),
+            );
+            rail.widget_info(|| egui::WidgetInfo::slider(enabled, f64::from(display), key));
+            if rail.is_pointer_button_down_on() || rail.drag_started() {
+                rail.request_focus();
+            }
+            changed |= rail.changed();
+            reset |= rail.double_clicked()
+                || (rail.hovered()
+                    && ui.input(|i| {
+                        i.pointer
+                            .button_double_clicked(egui::PointerButton::Primary)
+                    }));
+            #[cfg(test)]
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new(("lr.slider.rail", key)), rail.rect));
+            // Step buttons are only shown for exposure, the existing explicit
+            // +/- operation. All other rows remain a three-column control.
+            if ev {
+                let dec = ui.add_sized(
+                    [button_width, 22.],
+                    egui::Button::new(RichText::new("−").color(text)).frame(false),
+                );
+                dec.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        enabled,
+                        format!("减少 {key}"),
+                    )
+                });
+                if dec.clicked() {
+                    delta -= step;
+                }
+                #[cfg(test)]
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(egui::Id::new(("lr.slider.dec", key)), dec.rect));
+            }
+            let numeric = ui
+                .scope(|ui| {
+                    ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
+                    ui.spacing_mut().interact_size.x = numeric_width;
+                    ui.add_sized(
+                        [numeric_width, 22.],
+                        egui::DragValue::new(&mut display)
+                            .range(lo..=hi)
+                            .speed(f64::from(step))
+                            .fixed_decimals(if step < 1. { 2 } else { 0 }),
+                    )
+                })
+                .inner;
+            numeric.widget_info(|| {
+                egui::WidgetInfo::slider(enabled, f64::from(display), format!("数值 {key}"))
+            });
+            #[cfg(test)]
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new(("lr.slider.value", key)), numeric.rect));
+            changed |= animated_tip(numeric, "单击输入准确数值，Enter 确认；拖动微调").changed();
+            if ev {
+                let inc = ui.add_sized(
+                    [button_width, 22.],
+                    egui::Button::new(RichText::new("+").color(text)).frame(false),
+                );
+                inc.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        enabled,
+                        format!("增加 {key}"),
+                    )
+                });
+                if inc.clicked() {
+                    delta += step;
+                }
+                #[cfg(test)]
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(egui::Id::new(("lr.slider.inc", key)), inc.rect));
+            }
+            if enabled && reset {
+                display = default;
+                changed = true;
+            } else if enabled && delta != 0. && first_action(ui.ctx(), rail.id) {
+                display = (display + delta).clamp(lo, hi);
+                changed = true;
+            }
+            let rect = rail.rect;
+            let paint = ui.painter_at(rect.expand(1.));
+            // egui Circle position_range shrinks by the actual handle radius.
+            // Painting remains synchronized with the hidden interactive Slider.
+            let left = rect.left() + rect.height() / 2.5;
+            let right = rect.right() - rect.height() / 2.5;
+            let y = rect.center().y;
+            let at = |x: f32| {
+                egui::lerp(
+                    left..=right,
+                    ((x - lo) / (hi - lo).max(0.001)).clamp(0., 1.),
+                )
+            };
+            let zero = at(default);
+            let x = at(display);
+            let modified = (display - default).abs() > 0.00001;
+            let state = control_motion(ui, &rail, modified);
+            paint.rect_filled(rect.expand(1.), 0., surface);
+            let tint = |c: Color32| if enabled { c } else { c.gamma_multiply(0.40) };
+            let gradient = if key.contains("冷 / 暖")
+                || label.contains("冷 / 暖")
+                || (key == "色温" && lo < 0.)
+            {
+                Some([
+                    Color32::from_rgb(81, 139, 206),
+                    Color32::from_rgb(224, 167, 91),
+                ])
+            } else if key.contains("绿 / 品红") || label.contains("绿 / 品红") || key == "色调"
+            {
+                Some([
+                    Color32::from_rgb(76, 157, 114),
+                    Color32::from_rgb(194, 101, 163),
+                ])
+            } else {
+                None
+            };
+            if let Some([a, b]) = gradient {
+                let mut mesh = egui::Mesh::default();
+                for (pos, c) in [(left, a), (zero, Color32::from_gray(127)), (right, b)] {
+                    mesh.colored_vertex(egui::pos2(pos, y - 1.), tint(c));
+                    mesh.colored_vertex(egui::pos2(pos, y + 1.), tint(c));
+                }
+                for i in [0, 2] {
+                    mesh.add_triangle(i, i + 1, i + 2);
+                    mesh.add_triangle(i + 2, i + 1, i + 3);
+                }
+                paint.add(egui::Shape::mesh(mesh));
+            } else {
+                paint.line_segment(
+                    [egui::pos2(left, y), egui::pos2(right, y)],
+                    (2., tint(Color32::from_gray(106))),
+                );
+                if modified {
+                    paint.line_segment(
+                        [egui::pos2(zero, y), egui::pos2(x, y)],
+                        (2., tint(Color32::from_gray(158))),
+                    );
+                }
+            }
+            if lo < 0. && hi > 0. {
+                paint.line_segment(
+                    [egui::pos2(zero, y - 3.5), egui::pos2(zero, y + 3.5)],
+                    (1., tint(Color32::from_gray(162))),
+                );
+            }
+            let thumb = egui::Rect::from_center_size(egui::pos2(x, y), vec2(7., 12.));
+            let focus = state
+                .focus
+                .max(state.press)
+                .max(if rail.dragged() { 1. } else { 0. });
+            paint.rect(
+                thumb,
+                2.,
+                tint(crate::motion::color(
+                    Color32::from_gray(208),
+                    Color32::WHITE,
+                    state.hover,
+                )),
+                (1., tint(Color32::from_gray(88))),
+                egui::StrokeKind::Inside,
+            );
+            if focus > 0.001 {
+                paint.rect_stroke(
+                    thumb.expand(2.),
+                    3.,
+                    (1.2, crate::ACCENT.gamma_multiply(focus)),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            animated_tip(
+                rail,
+                format!("范围 {lo} – {hi} · 步长 {step} · 方向键微调，双击复位"),
+            );
+        });
+    });
+    if key == "EV" && changed {
+        display = (display * 100.).round() / 100.;
+    }
+    let next = (display / factor).clamp(lo / factor, hi / factor);
+    if changed && (next - original).abs() > 0.000001 {
+        *v = next;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -823,6 +1095,221 @@ mod tests {
         assert!(!filtering(&ctx));
         assert_eq!(panel(&ctx), PANEL);
     }
+    #[test]
+    fn lightroom_single_row_pointer_numeric_keyboard_and_reset() {
+        let ctx = Context::default();
+        set_mode(&ctx, Appearance::Studio);
+        let mut val = 0_f32;
+        let frame = |events: Vec<egui::Event>, v: &mut f32, time: f64| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(320., 170.),
+                    )),
+                    events,
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        lightroom_slider(ui, "对比度", "contrast", v, -100., 100., 100., 1.)
+                    });
+                },
+            );
+        };
+        let bounds = |name| {
+            ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new((name, "contrast"))))
+                .unwrap()
+        };
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![], &mut val, 0.);
+        let (label, rail, value) = (
+            bounds("lr.slider.label"),
+            bounds("lr.slider.rail"),
+            bounds("lr.slider.value"),
+        );
+        assert!(!label.intersects(rail) && !rail.intersects(value));
+        for r in [label, rail, value] {
+            assert!(ctx.content_rect().contains_rect(r));
+            assert!((r.center().y - rail.center().y).abs() < 3.);
+        }
+        assert!(rail.height() >= 20. && rail.width() > 60.);
+        let pos = egui::pos2(
+            egui::lerp(
+                (rail.left() + rail.height() / 2.5)..=(rail.right() - rail.height() / 2.5),
+                0.75,
+            ),
+            rail.center().y,
+        );
+        frame(
+            vec![egui::Event::PointerMoved(pos), pointer(pos, true)],
+            &mut val,
+            1.,
+        );
+        frame(vec![pointer(pos, false)], &mut val, 1.05);
+        assert!((val - 0.5).abs() < 0.03, "slider pointer {val}");
+        let old = val;
+        frame(vec![key(egui::Key::ArrowRight)], &mut val, 2.);
+        assert!((val - old - 0.01).abs() < 0.00001, "keyboard step {val}");
+        // A single click selects the numeric field's text for exact input.
+        let numeric = bounds("lr.slider.value").center();
+        frame(
+            vec![egui::Event::PointerMoved(numeric), pointer(numeric, true)],
+            &mut val,
+            3.,
+        );
+        frame(vec![pointer(numeric, false)], &mut val, 3.05);
+        frame(vec![egui::Event::Text("37".into())], &mut val, 3.15);
+        frame(vec![key(egui::Key::Enter)], &mut val, 3.2);
+        assert!((val - 0.37).abs() < 0.00001, "numeric edit {val}");
+        frame(
+            vec![egui::Event::PointerMoved(pos), pointer(pos, true)],
+            &mut val,
+            4.,
+        );
+        frame(vec![pointer(pos, false)], &mut val, 4.05);
+        frame(vec![pointer(pos, true)], &mut val, 4.12);
+        frame(vec![pointer(pos, false)], &mut val, 4.17);
+        assert_eq!(val, 0., "rail double-click reset");
+    }
+
+    #[test]
+    fn lightroom_fixed_column_alignment_at_realistic_panel_widths_and_chinese_labels() {
+        for width in [246., 266., 280., 340., 520.] {
+            let ctx = Context::default();
+            let mut vals = [0.; 2];
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(width, 100.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        lightroom_slider(ui, "高光", "short", &mut vals[0], -100., 100., 1., 1.);
+                        lightroom_slider(
+                            ui,
+                            "很长的白色色阶中文名称",
+                            "long",
+                            &mut vals[1],
+                            -100.,
+                            100.,
+                            1.,
+                            1.,
+                        );
+                    });
+                },
+            );
+            let rect = |role, key| {
+                ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new((role, key))))
+                    .unwrap()
+            };
+            for (role, first, second) in [
+                (
+                    "rail",
+                    rect("lr.slider.rail", "short"),
+                    rect("lr.slider.rail", "long"),
+                ),
+                (
+                    "value",
+                    rect("lr.slider.value", "short"),
+                    rect("lr.slider.value", "long"),
+                ),
+            ] {
+                assert!(
+                    (first.left() - second.left()).abs() < 0.1,
+                    "{role} {width}: {first:?} {second:?}"
+                );
+                assert!(
+                    ctx.content_rect().contains_rect(first)
+                        && ctx.content_rect().contains_rect(second)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lightroom_exposure_steps_and_narrow_fallback_match_contract() {
+        let ctx = Context::default();
+        set_mode(&ctx, Appearance::Studio);
+        let mut val = 0_f32;
+        let frame = |events: Vec<egui::Event>, v: &mut f32, time: f64, width: f32| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(width, 170.),
+                    )),
+                    events,
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        lightroom_slider(ui, "曝光", "EV", v, -5., 5., 1., 0.05)
+                    });
+                },
+            );
+        };
+        let bounds = |name| {
+            ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new((name, "EV"))))
+                .unwrap()
+        };
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![], &mut val, 0., 280.);
+        let (label, rail, dec, numeric, inc) = (
+            bounds("lr.slider.label"),
+            bounds("lr.slider.rail"),
+            bounds("lr.slider.dec"),
+            bounds("lr.slider.value"),
+            bounds("lr.slider.inc"),
+        );
+        let rects = [label, rail, dec, numeric, inc];
+        for (i, r) in rects.iter().enumerate() {
+            assert!(ctx.content_rect().contains_rect(*r), "EV {r:?}");
+            for other in &rects[..i] {
+                assert!(!r.intersects(*other));
+            }
+        }
+        for (i, (button, expected)) in [(inc, 0.05), (dec, 0.)].into_iter().enumerate() {
+            let time = 1. + i as f64;
+            let pos = button.center();
+            frame(
+                vec![egui::Event::PointerMoved(pos), pointer(pos, true)],
+                &mut val,
+                time,
+                280.,
+            );
+            frame(vec![pointer(pos, false)], &mut val, time + 0.05, 280.);
+            assert!((val - expected).abs() < 0.00001, "EV exact step {val}");
+        }
+        // The narrow fallback preserves values and places a second row instead
+        // of clipping horizontal targets when the panel is constrained.
+        val = 1.25;
+        frame(vec![], &mut val, 3., 210.);
+        assert_eq!(val, 1.25);
+    }
+
     #[test]
     fn filter_groups_support_zh_and_en() {
         assert!(Module::Exposure.matches("EV"));

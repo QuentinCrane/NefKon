@@ -16,36 +16,6 @@ impl Workspace {
         }
     }
 
-    pub(super) fn layout_switch(&mut self, ui: &mut Ui) {
-        let width = ((ui.available_width() - ui.spacing().item_spacing.x) * 0.5).max(55.);
-        for (layout, label, detail) in [
-            (AdjustmentLayout::Workshop, "工坊式", "按原厂与独立工具分组"),
-            (
-                AdjustmentLayout::Lightroom,
-                "Lightroom 式",
-                "把常用色调控件集中在基本组",
-            ),
-        ] {
-            let active = self.adjustment_layout == layout;
-            let r = ui
-                .push_id(layout, |ui| {
-                    studio::text_tab(ui, label, &format!("{label} 调整工具组织"), active, width)
-                })
-                .inner;
-            #[cfg(test)]
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(egui::Id::new(("layout-switch-rect", layout)), r.rect));
-            if r.on_hover_text(format!(
-                "{detail}；只切换工具组织，不改变显影、照片状态或历史。"
-            ))
-            .clicked()
-            {
-                self.set_adjustment_layout(layout);
-                ui.ctx().request_repaint();
-            }
-        }
-    }
-
     pub(super) fn white_balance_preset(&mut self, ui: &mut Ui, edit: &mut Edits, empty: bool) {
         let presets = [
             ("默认", 0),
@@ -222,16 +192,31 @@ pub(super) fn group(
     title: &str,
     body: impl FnOnce(&mut Ui),
 ) {
+    group_open(ui, compact, module, title, false, body);
+}
+
+pub(super) fn group_open(
+    ui: &mut Ui,
+    compact: bool,
+    module: super::Module,
+    title: &str,
+    force_open: bool,
+    body: impl FnOnce(&mut Ui),
+) {
     if !super::components::visible(ui, module) {
         return;
     }
     let searching = super::components::filtering(ui.ctx());
     let key = ui.make_persistent_id(("adjustment-group", module as u8));
-    let mut open = ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    let mut open = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(key))
+        .unwrap_or(force_open)
+        || force_open;
     let caption = if compact {
         match module {
             super::Module::Lch => "颜色混合器",
-            super::Module::Detail => "细节",
+            super::Module::Detail if title != "效果" => "细节",
             super::Module::Lens => "镜头校正",
             _ => title,
         }
@@ -240,16 +225,20 @@ pub(super) fn group(
     };
     if !searching {
         header(ui, caption, &mut open);
+        open |= force_open;
         ui.ctx().data_mut(|d| d.insert_temp(key, open));
     }
     animated_body(ui, key.with("body"), open || searching, |ui| {
         ui.push_id(key, |ui| {
-            panel(ui.ctx())
-                .inner_margin(if compact { 6 } else { 8 })
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    body(ui);
-                })
+            let frame = if compact {
+                egui::Frame::new().inner_margin(5)
+            } else {
+                panel(ui.ctx()).inner_margin(8)
+            };
+            frame.show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                body(ui);
+            })
         });
     });
 }
@@ -332,7 +321,7 @@ fn divider(ui: &mut Ui, title: &str) {
     ui.add_space(3.);
     if !title.is_empty() {
         ui.horizontal(|ui| {
-            ui.add_space(54.);
+            ui.add_space(8.);
             ui.label(
                 RichText::new(title)
                     .size(10.5)
@@ -344,7 +333,7 @@ fn divider(ui: &mut Ui, title: &str) {
 
 impl Workspace {
     pub(super) fn basic_sliders(&mut self, ui: &mut Ui, e: &mut Edits, native_quick: bool) {
-        panel(ui.ctx()).inner_margin(6).show(ui, |ui| {
+        egui::Frame::new().inner_margin(5).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             studio::flat_controls(ui);
             ui.spacing_mut().item_spacing = vec2(3., 3.);
@@ -460,7 +449,7 @@ fn row(ui: &mut Ui, label: &str, value: &mut f32, rail: Rail) {
         (100., 100., 1.)
     };
     let key = if exposure { "EV" } else { label };
-    super::components::studio_slider(ui, label, key, value, -range, range, factor, step);
+    super::components::lightroom_slider(ui, label, key, value, -range, range, factor, step);
 }
 
 fn bounded_width(value: f32, min: f32, max: f32) -> f32 {
@@ -502,7 +491,7 @@ mod tests {
         }
     }
     #[test]
-    fn organization_switch_clicks_preserve_photo_recipe_engine_history_zoom_and_search() {
+    fn organization_preference_preserves_photo_recipe_engine_history_zoom_and_search() {
         use crate::{CanvasTool, History, Mode};
         let ctx = egui::Context::default();
         super::super::components::set_mode(&ctx, crate::Appearance::Studio);
@@ -544,40 +533,8 @@ mod tests {
             },
         );
         let request = ws.id;
-        let mut time = 0.;
-        let mut frame = |ws: &mut Workspace, events: Vec<egui::Event>| {
-            time += 0.05;
-            ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        vec2(260., 180.),
-                    )),
-                    time: Some(time),
-                    events,
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        ui.horizontal(|ui| ws.layout_switch(ui));
-                    });
-                },
-            )
-        };
-        let _ = frame(&mut ws, vec![]);
         for target in [AdjustmentLayout::Lightroom, AdjustmentLayout::Workshop] {
-            let rect = ctx
-                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("layout-switch-rect", target))))
-                .unwrap();
-            let pos = rect.center();
-            let click = |pressed| egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
-            let _ = frame(&mut ws, vec![egui::Event::PointerMoved(pos), click(true)]);
-            let _ = frame(&mut ws, vec![click(false)]);
+            ws.set_adjustment_layout(target);
             assert_eq!(ws.adjustment_layout, target);
             assert_eq!(
                 nefkon_core::preferences::load(&prefs)
@@ -599,76 +556,6 @@ mod tests {
             assert_eq!(ws.tool_search, "白平衡");
             assert!(ws.tool_search_open && ws.advanced_tools && !ws.basic_open && ws.curve_open);
             assert!(ws.canvas_tool == CanvasTool::Mask);
-        }
-    }
-
-    #[test]
-    fn compact_rows_scale_values_and_handle_keyboard_and_double_click() {
-        for (rail, factor) in [
-            (Rail::Exposure, 5.),
-            (Rail::Temperature, 1.),
-            (Rail::Neutral, 1.),
-        ] {
-            let ctx = egui::Context::default();
-            let mut v = 0.;
-            let frame = |events, time, val: &mut f32| {
-                ctx.run(
-                    egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(
-                            egui::Pos2::ZERO,
-                            vec2(330., 90.),
-                        )),
-                        events,
-                        time: Some(time),
-                        ..Default::default()
-                    },
-                    |ctx| {
-                        egui::CentralPanel::default().show(ctx, |ui| row(ui, "control", val, rail));
-                    },
-                )
-            };
-            let out = frame(vec![], 0., &mut v);
-            let thumb = out
-                .shapes
-                .iter()
-                .find_map(|clipped| match &clipped.shape {
-                    egui::Shape::Circle(circle) if (circle.radius - 5.).abs() < 0.001 => {
-                        Some(circle.center)
-                    }
-                    _ => None,
-                })
-                .expect("shared slider thumb");
-            let point = thumb + vec2(65., 0.);
-            let click = |pressed| egui::Event::PointerButton {
-                pos: point,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
-            frame(
-                vec![egui::Event::PointerMoved(point), click(true)],
-                1.,
-                &mut v,
-            );
-            frame(vec![click(false)], 1.05, &mut v);
-            assert!((0.25..0.7).contains(&(v / factor)), "{v}");
-            let prev = v;
-            frame(
-                vec![egui::Event::Key {
-                    key: egui::Key::ArrowRight,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::NONE,
-                }],
-                2.,
-                &mut v,
-            );
-            assert!((v - prev - 0.01).abs() < 0.0001, "{prev} -> {v}");
-            for (t, pressed) in [(3., true), (3.05, false), (3.12, true), (3.17, false)] {
-                frame(vec![click(pressed)], t, &mut v);
-            }
-            assert_eq!(v, 0.);
         }
     }
 }

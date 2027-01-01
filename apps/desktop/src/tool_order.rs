@@ -70,6 +70,18 @@ pub(super) fn restore(saved: &[String]) -> Vec<Block> {
     }
     result
 }
+/// Lightroom groups color and white balance in Basic. Its dedicated Develop
+/// workspace keeps a predictable photographic sequence without usage-driven jumps.
+pub(super) fn lightroom_order(workshop_order: &[Block]) -> Vec<Block> {
+    use Block::*;
+    if workshop_order != Block::ALL {
+        return workshop_order.to_vec();
+    }
+    vec![
+        Basic, Curve, Lch, Detail, Lens, Crop, Dynamic, Picture, Portrait, Local, Color, Version,
+        Output, Batch,
+    ]
+}
 fn relocate(order: &mut Vec<Block>, from: Block, to: Block) {
     let index = |b| order.iter().position(|x| *x == b).unwrap();
     let (i, j) = (index(from), index(to));

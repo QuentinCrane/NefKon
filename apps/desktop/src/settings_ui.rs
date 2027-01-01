@@ -1142,19 +1142,19 @@ impl Workspace {
         group(ui, Icon::Options, "调整工具组织", |ui| {
             small_hint(
                 ui,
-                "同一套调整参数、历史记录与显影引擎，仅改变工具分组 · 立即保存",
+                "选择长期使用的编辑布局 · 照片、配方和显影引擎不变 · 立即保存",
             );
             let options = [
                 (
                     AdjustmentLayout::Workshop,
                     "工坊式",
-                    "按显影工具分类组织调整",
+                    "尼康式分类 · 分组展开和常用工具",
                     ChoicePreview::Layout(AdjustmentLayout::Workshop),
                 ),
                 (
                     AdjustmentLayout::Lightroom,
                     "Lightroom 式",
-                    "按工作流组织常用调整",
+                    "紧凑单行滑杆 · 基本、曲线与细节面板",
                     ChoicePreview::Layout(AdjustmentLayout::Lightroom),
                 ),
             ];

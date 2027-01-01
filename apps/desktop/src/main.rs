@@ -1364,7 +1364,15 @@ fn nx_slider(
     factor: f32,
     step: f32,
 ) {
-    components::studio_slider(ui, label, key, v, lo, hi, factor, step);
+    if ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(egui::Id::new("lr-adjustment-style")))
+        .unwrap_or(false)
+    {
+        components::lightroom_slider(ui, label, key, v, lo, hi, factor, step);
+    } else {
+        components::studio_slider(ui, label, key, v, lo, hi, factor, step);
+    }
 }
 #[derive(Clone, Copy)]
 enum EditIcon {
@@ -3611,14 +3619,59 @@ impl Workspace {
     }
     fn curve_editor(&mut self, ui: &mut Ui, e: &mut Edits) {
         ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("curve_channel")
-                .width(72.)
-                .selected_text(["RGB", "红色", "绿色", "蓝色"][self.curve_channel])
-                .show_ui(ui, |ui| {
-                    for (i, n) in ["RGB", "红色", "绿色", "蓝色"].into_iter().enumerate() {
-                        ui.selectable_value(&mut self.curve_channel, i, n);
+            if self.adjustment_layout == AdjustmentLayout::Lightroom && ui.available_width() >= 220.
+            {
+                for (i, (label, color)) in [
+                    ("RGB", Color32::LIGHT_GRAY),
+                    ("红色", Color32::LIGHT_RED),
+                    ("绿色", Color32::LIGHT_GREEN),
+                    ("蓝色", Color32::LIGHT_BLUE),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let selected = self.curve_channel == i;
+                    let (rect, response) =
+                        ui.allocate_exact_size(vec2(20., 23.), egui::Sense::click());
+                    let r = rect.center();
+                    ui.painter().circle_filled(r, 5., color);
+                    if selected || response.has_focus() || response.hovered() {
+                        ui.painter().circle_stroke(
+                            r,
+                            8.,
+                            (
+                                1.25,
+                                if selected {
+                                    ACCENT
+                                } else {
+                                    Color32::LIGHT_GRAY
+                                },
+                            ),
+                        );
                     }
-                });
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::Button,
+                            true,
+                            selected,
+                            format!("曲线 {label}"),
+                        )
+                    });
+                    if response.on_hover_text(label).clicked() {
+                        self.curve_channel = i;
+                    }
+                }
+            } else {
+                egui::ComboBox::from_id_salt("curve_channel")
+                    .width(72.)
+                    .selected_text(["RGB", "红色", "绿色", "蓝色"][self.curve_channel])
+                    .show_ui(ui, |ui| {
+                        for (i, n) in ["RGB", "红色", "绿色", "蓝色"].into_iter().enumerate()
+                        {
+                            ui.selectable_value(&mut self.curve_channel, i, n);
+                        }
+                    });
+            }
             if ui.small_button("重设当前曲线").clicked() {
                 e.curves[self.curve_channel] = [0.; 3];
                 e.free_curves[self.curve_channel] = catalog::FreeCurve::default();
@@ -3657,6 +3710,12 @@ impl Workspace {
             let y = r.top() + r.height() * i as f32 / 4.;
             p.vline(x, r.y_range(), (1., Color32::from_gray(65)));
             p.hline(r.x_range(), y, (1., Color32::from_gray(65)));
+        }
+        if self.adjustment_layout == AdjustmentLayout::Lightroom {
+            p.line_segment(
+                [r.left_bottom(), r.right_top()],
+                (1., Color32::from_gray(82)),
+            );
         }
         if e.free_curves[ch].active {
             let color = [
@@ -6235,6 +6294,69 @@ impl Workspace {
             }
             p.add(egui::Shape::line(line, (1., color)));
         }
+        if self.adjustment_layout == AdjustmentLayout::Lightroom && !search_small {
+            if ready {
+                // Show measured preview-channel endpoints, not sensor highlight recovery.
+                let endpoint = |bin: usize| -> f64 {
+                    let sum: u64 = self.histogram.iter().flatten().map(|&n| u64::from(n)).sum();
+                    if sum == 0 {
+                        0.
+                    } else {
+                        100. * self
+                            .histogram
+                            .iter()
+                            .map(|v| u64::from(v[bin]))
+                            .sum::<u64>() as f64
+                            / sum as f64
+                    }
+                };
+                let shadows = endpoint(0);
+                let highlights = endpoint(255);
+                for (x, amount, caption, color) in [
+                    (rect.left() + 8., shadows, "黑端点", Color32::LIGHT_BLUE),
+                    (rect.right() - 8., highlights, "白端点", Color32::LIGHT_RED),
+                ] {
+                    let top = egui::pos2(x, rect.top() + 3.);
+                    let fill = if amount > 0. {
+                        color
+                    } else {
+                        Color32::from_gray(85)
+                    };
+                    p.add(egui::Shape::convex_polygon(
+                        vec![top, top + vec2(-4.5, 8.), top + vec2(4.5, 8.)],
+                        fill,
+                        egui::Stroke::NONE,
+                    ));
+                    let hit = egui::Rect::from_center_size(top + vec2(0., 4.), vec2(18., 18.));
+                    ui.interact(
+                        hit,
+                        ui.make_persistent_id(("hist-endpoint", caption)),
+                        egui::Sense::hover(),
+                    )
+                    .on_hover_text(format!(
+                        "{caption}：{amount:.3}% 的显示域通道采样位于端值，不代表 RAW 饱和率"
+                    ));
+                }
+            }
+            if let Some(meta) = &self.meta {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 9.;
+                    if let Some(iso) = meta.iso {
+                        ui.weak(format!("ISO {iso}"));
+                    }
+                    if let Some(focal) = meta.focal {
+                        ui.weak(format!("{focal:.0} mm"));
+                    }
+                    if let Some(ap) = meta.aperture {
+                        ui.weak(format!("f/{ap:.1}"));
+                    }
+                    let shutter = shooting::shutter(meta);
+                    if !shutter.is_empty() {
+                        ui.weak(shutter);
+                    }
+                });
+            }
+        }
     }
     fn locate_tool(&mut self, ctx: &Context, query: &str) {
         self.reveal_inspector(ctx);
@@ -6246,6 +6368,9 @@ impl Workspace {
     }
 
     fn inspector_ui(&mut self, ui: &mut Ui) {
+        if self.inspector != Inspector::Adjust || self.selected.is_none() {
+            self.detail_hidden();
+        }
         if components::reference(ui.ctx()) {
             ui.add_space(5.);
         }
@@ -6335,77 +6460,80 @@ impl Workspace {
         } else {
             ui.separator();
         }
-        ui.columns(3, |cols| {
-            for (col, (value, name)) in cols.iter_mut().zip([
-                (Inspector::Adjust, "调整"),
-                (Inspector::Info, "信息"),
-                (Inspector::Metadata, "XMP/IPTC"),
-            ]) {
-                let active = self.inspector == value;
-                let response = if reference {
-                    let r = chrome::hit(col, name, vec2(col.available_width(), 30.), active);
-                    let selected = motion::progress(
-                        col.ctx(),
-                        r.id.with("selected"),
-                        active,
-                        motion::Token::Selection,
-                    );
-                    let hover = motion::progress(
-                        col.ctx(),
-                        r.id.with("hover"),
-                        r.hovered(),
-                        motion::Token::Hover,
-                    );
-                    let fill = motion::color(
-                        motion::color(Color32::from_gray(36), Color32::from_gray(48), hover),
-                        PANEL,
-                        selected,
-                    );
-                    col.painter().rect_filled(r.rect, 1., fill);
-                    col.painter().text(
-                        r.rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        name,
-                        egui::FontId::proportional(12.),
-                        if active || r.hovered() {
-                            Color32::WHITE
-                        } else {
-                            Color32::from_gray(191)
-                        },
-                    );
-                    if r.has_focus() {
-                        col.painter().line_segment(
-                            [r.rect.left_bottom(), r.rect.right_bottom()],
-                            (1., ACCENT),
+        if self.adjustment_layout != AdjustmentLayout::Lightroom
+            || self.inspector != Inspector::Adjust
+        {
+            ui.columns(3, |cols| {
+                for (col, (value, name)) in cols.iter_mut().zip([
+                    (Inspector::Adjust, "调整"),
+                    (Inspector::Info, "信息"),
+                    (Inspector::Metadata, "XMP/IPTC"),
+                ]) {
+                    let active = self.inspector == value;
+                    let response = if reference {
+                        let r = chrome::hit(col, name, vec2(col.available_width(), 30.), active);
+                        let selected = motion::progress(
+                            col.ctx(),
+                            r.id.with("selected"),
+                            active,
+                            motion::Token::Selection,
                         );
-                    }
-                    r
-                } else if components::mode(col.ctx()) == Appearance::Studio {
-                    components::tab(col, &value, name, active)
-                } else {
-                    col.add_sized(
-                        [col.available_width(), 30.],
-                        egui::Button::new(name)
-                            .stroke(egui::Stroke::NONE)
-                            .fill(if active {
-                                PANEL
+                        let hover = motion::progress(
+                            col.ctx(),
+                            r.id.with("hover"),
+                            r.hovered(),
+                            motion::Token::Hover,
+                        );
+                        let fill = motion::color(
+                            motion::color(Color32::from_gray(36), Color32::from_gray(48), hover),
+                            PANEL,
+                            selected,
+                        );
+                        col.painter().rect_filled(r.rect, 1., fill);
+                        col.painter().text(
+                            r.rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            name,
+                            egui::FontId::proportional(12.),
+                            if active || r.hovered() {
+                                Color32::WHITE
                             } else {
-                                Color32::from_gray(36)
-                            }),
-                    )
-                };
-                if response.clicked() {
-                    self.inspector = value;
+                                Color32::from_gray(191)
+                            },
+                        );
+                        if r.has_focus() {
+                            col.painter().line_segment(
+                                [r.rect.left_bottom(), r.rect.right_bottom()],
+                                (1., ACCENT),
+                            );
+                        }
+                        r
+                    } else if components::mode(col.ctx()) == Appearance::Studio {
+                        components::tab(col, &value, name, active)
+                    } else {
+                        col.add_sized(
+                            [col.available_width(), 30.],
+                            egui::Button::new(name)
+                                .stroke(egui::Stroke::NONE)
+                                .fill(if active {
+                                    PANEL
+                                } else {
+                                    Color32::from_gray(36)
+                                }),
+                        )
+                    };
+                    if response.clicked() {
+                        self.inspector = value;
+                    }
                 }
-            }
-        });
+            });
+        }
         if reference {
             ui.add_space(6.);
         } else {
             ui.separator();
         }
         if self.inspector == Inspector::Adjust {
-            ui.horizontal(|ui| self.layout_switch(ui));
             if let Some(path) = self.selected.clone() {
                 let mut edit = self.edits.get(&path).copied().unwrap_or_default();
                 let before = edit;
@@ -6639,6 +6767,12 @@ impl Workspace {
         });
     }
     fn adjustment(&mut self, ui: &mut Ui) {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("lr-adjustment-style"),
+                self.adjustment_layout == AdjustmentLayout::Lightroom,
+            )
+        });
         if self.selected.is_some() {
             self.adjustment_controls(ui, self.selected.clone());
         } else if components::reference(ui.ctx()) {
@@ -6649,6 +6783,8 @@ impl Workspace {
         } else {
             ui.weak("请选择照片");
         }
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new("lr-adjustment-style"), false));
     }
 
     fn edit_manager(&mut self, ui: &mut Ui, edit: &mut Edits, empty: bool) {
@@ -6702,64 +6838,92 @@ impl Workspace {
                 studio::flat_controls(ui);
             }
             ui.spacing_mut().item_spacing.x = 1.;
-            if edit_icon(
-                ui,
-                EditIcon::Gray,
-                "灰点",
-                !raw || !self.embedded,
-                self.canvas_tool == CanvasTool::Gray,
-            ) {
-                self.toggle_canvas_tool(CanvasTool::Gray);
-            }
-            if edit_icon(
-                ui,
-                EditIcon::Retouch,
-                "独立克隆润饰",
-                !raw || !self.embedded,
-                self.canvas_tool == CanvasTool::Retouch,
-            ) {
-                self.toggle_canvas_tool(CanvasTool::Retouch);
-            }
-            if edit_icon(
-                ui,
-                EditIcon::Local,
-                "独立控制点",
-                !raw || !self.embedded,
-                self.canvas_tool == CanvasTool::Local,
-            ) {
-                self.toggle_canvas_tool(CanvasTool::Local);
-            }
-            if edit_icon(
-                ui,
-                EditIcon::Mask,
-                "蒙版",
-                !raw || !self.embedded,
-                self.canvas_tool == CanvasTool::Mask,
-            ) {
-                self.toggle_canvas_tool(CanvasTool::Mask);
-            }
-            if edit_icon(
-                ui,
-                EditIcon::Crop,
-                "裁剪工具",
-                !raw || !self.embedded,
-                self.canvas_tool == CanvasTool::Crop,
-            ) {
-                self.toggle_canvas_tool(CanvasTool::Crop);
-            }
-            if edit_icon(ui, EditIcon::Rotate, "旋转", !raw || !self.embedded, false) {
-                edit.rotate(1);
-            }
-            if !components::reference(ui.ctx())
-                && edit_icon(ui, EditIcon::Grid, "矫正网格", true, self.show_grid)
-            {
-                self.show_grid = !self.show_grid;
+            if self.adjustment_layout == AdjustmentLayout::Lightroom {
+                let enabled = !raw || !self.embedded;
+                for (icon, label, tool) in [
+                    (EditIcon::Crop, "裁剪工具", CanvasTool::Crop),
+                    (EditIcon::Retouch, "独立克隆润饰", CanvasTool::Retouch),
+                    (EditIcon::Mask, "蒙版", CanvasTool::Mask),
+                ] {
+                    if edit_icon(ui, icon, label, enabled, self.canvas_tool == tool) {
+                        self.toggle_canvas_tool(tool);
+                    }
+                }
+            } else {
+                if edit_icon(
+                    ui,
+                    EditIcon::Gray,
+                    "灰点",
+                    !raw || !self.embedded,
+                    self.canvas_tool == CanvasTool::Gray,
+                ) {
+                    self.toggle_canvas_tool(CanvasTool::Gray);
+                }
+                if edit_icon(
+                    ui,
+                    EditIcon::Retouch,
+                    "独立克隆润饰",
+                    !raw || !self.embedded,
+                    self.canvas_tool == CanvasTool::Retouch,
+                ) {
+                    self.toggle_canvas_tool(CanvasTool::Retouch);
+                }
+                if edit_icon(
+                    ui,
+                    EditIcon::Local,
+                    "独立控制点",
+                    !raw || !self.embedded,
+                    self.canvas_tool == CanvasTool::Local,
+                ) {
+                    self.toggle_canvas_tool(CanvasTool::Local);
+                }
+                if edit_icon(
+                    ui,
+                    EditIcon::Mask,
+                    "蒙版",
+                    !raw || !self.embedded,
+                    self.canvas_tool == CanvasTool::Mask,
+                ) {
+                    self.toggle_canvas_tool(CanvasTool::Mask);
+                }
+                if edit_icon(
+                    ui,
+                    EditIcon::Crop,
+                    "裁剪工具",
+                    !raw || !self.embedded,
+                    self.canvas_tool == CanvasTool::Crop,
+                ) {
+                    self.toggle_canvas_tool(CanvasTool::Crop);
+                }
+                if edit_icon(ui, EditIcon::Rotate, "旋转", !raw || !self.embedded, false) {
+                    edit.rotate(1);
+                }
+                if !components::reference(ui.ctx())
+                    && edit_icon(ui, EditIcon::Grid, "矫正网格", true, self.show_grid)
+                {
+                    self.show_grid = !self.show_grid;
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.menu_button("⚙", |ui| {
                     motion::popup_entry(ui);
                     ui.set_min_width(200.);
                     self.edit_manager(ui, edit, false);
+                    if self.adjustment_layout == AdjustmentLayout::Lightroom {
+                        ui.separator();
+                        if ui.button("照片信息").clicked() {
+                            self.inspector = Inspector::Info;
+                            ui.close();
+                        }
+                        if ui.button("XMP/IPTC").clicked() {
+                            self.inspector = Inspector::Metadata;
+                            ui.close();
+                        }
+                        if ui.button("打开设置…").clicked() {
+                            self.open_settings(ui.ctx());
+                            ui.close();
+                        }
+                    }
                     ui.separator();
                     if components::studio(ui.ctx()) {
                         ui.add_enabled(false, egui::Checkbox::new(&mut false, "使用 HDR 进行调整"))
@@ -6837,6 +7001,9 @@ impl Workspace {
         if !raw {
             return;
         }
+        #[cfg(test)]
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new("ai-amount-visible"), false));
         let eligible = !empty
             && !self.embedded
             && !edit.bypass
@@ -6848,18 +7015,82 @@ impl Workspace {
             && self.shown_edits.ai_denoise > 0
             && self.shown_edits.ai_model == edit.ai_model
             && self.canvas.is_some();
+        let label = if self.adjustment_layout == AdjustmentLayout::Lightroom {
+            "去杂色"
+        } else {
+            "AI 去杂色"
+        };
         if busy {
-            ui.add_enabled(false, egui::Checkbox::new(&mut false, "AI 去杂色"));
+            ui.horizontal(|ui| {
+                let checkbox = ui.add_enabled(false, egui::Checkbox::new(&mut true, label));
+                checkbox.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::WidgetType::Checkbox, false, true, "AI 去杂色")
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let cancel = ui.button("取消");
+                    #[cfg(test)]
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(egui::Id::new("ai-cancel-rect"), cancel.rect));
+                    if cancel.clicked() {
+                        self.cancel_ai(ui.ctx());
+                    }
+                });
+            });
             self.ai_progress_ui(ui);
-            if ui.button("取消").clicked() {
-                self.cancel_ai(ui.ctx());
-            }
-            ui.separator();
             return;
+        }
+        if let Some((path, target, error)) = self.ai_error.clone()
+            && self.selected.as_ref() == Some(&path)
+        {
+            let can_retry = !empty
+                && !self.embedded
+                && !edit.bypass
+                && !self.mode.requires_specific_engine()
+                && path.is_file();
+            let mut recover = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(ACCENT, ai_error_summary(&error))
+                    .on_hover_text(error);
+                let retry = ui.add_enabled(can_retry, egui::Button::new("重试"));
+                #[cfg(test)]
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(egui::Id::new("ai-retry-rect"), retry.rect));
+                if retry.clicked() {
+                    self.begin_ai(ui.ctx(), *edit, ai_retry_target(*edit, target));
+                    recover = true;
+                }
+                if edit.ai_denoise > 0 {
+                    let off = ui.button("关闭");
+                    #[cfg(test)]
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(egui::Id::new("ai-failed-off-rect"), off.rect));
+                    if off.clicked() {
+                        edit.ai_last_amount = edit.ai_denoise;
+                        edit.ai_denoise = 0;
+                        self.ai_error = None;
+                        recover = true;
+                    }
+                }
+            });
+            if recover {
+                return;
+            }
         }
         ui.add_enabled_ui(eligible, |ui| {
             let mut checked = ready;
-            if ui.checkbox(&mut checked, "AI 去杂色").changed() {
+            let checkbox = ui.checkbox(&mut checked, label);
+            #[cfg(test)]
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new("ai-check-rect"), checkbox.rect));
+            checkbox.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::Checkbox,
+                    ui.is_enabled(),
+                    checked,
+                    "AI 去杂色",
+                )
+            });
+            if checkbox.changed() {
                 if checked {
                     let mut target = *edit;
                     if target.ai_last_amount == 0 {
@@ -6880,23 +7111,10 @@ impl Workspace {
             if self.ai_pending.is_some() {
                 return;
             }
-            if let Some((path, target, error)) = self.ai_error.clone()
-                && self.selected.as_ref() == Some(&path)
-            {
-                ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(ACCENT, ai_error_summary(&error))
-                        .on_hover_text(error);
-                    if ui.button("重试").clicked() {
-                        self.begin_ai(ui.ctx(), *edit, ai_retry_target(*edit, target));
-                    }
-                    if edit.ai_denoise > 0 && ui.button("关闭").clicked() {
-                        edit.ai_last_amount = edit.ai_denoise;
-                        edit.ai_denoise = 0;
-                        self.ai_error = None;
-                    }
-                });
-            }
             if ready && edit.ai_denoise > 0 {
+                #[cfg(test)]
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(egui::Id::new("ai-amount-visible"), true));
                 self.ai_loupe_button(ui);
                 let transition = motion::reveal(
                     ui.ctx(),
@@ -6915,7 +7133,7 @@ impl Workspace {
                     edit.ai_last_amount = amount;
                 }
             }
-            egui::CollapsingHeader::new("高级设置")
+            egui::CollapsingHeader::new("去杂色选项")
                 .id_salt("ai-advanced")
                 .default_open(false)
                 .show(ui, |ui| {
@@ -6986,6 +7204,7 @@ impl Workspace {
             });
         }
         if self.canvas_tool == CanvasTool::Mask && !empty {
+            self.detail_hidden();
             let prior_preview = self.masks_ui.request(&edit);
             let mask_allowed = (!raw || (!self.embedded && self.mode != Mode::AlternateRequired))
                 && !self.ai_initial_busy();
@@ -7020,12 +7239,10 @@ impl Workspace {
             return;
         }
         let searching = components::filtering(ui.ctx());
-        let compact = !searching && self.adjustment_layout == AdjustmentLayout::Lightroom;
-        // Common controls follow the same photographic vocabulary in both
-        // organizations. Only all-tools presentation keeps the extended
-        // workshop groups; compact all-tools retains its grouped Basic card.
-        let inline_basic = !searching && (!self.advanced_tools || compact);
-        if !searching {
+        let lr = self.adjustment_layout == AdjustmentLayout::Lightroom;
+        let compact = !searching && lr;
+        let inline_basic = compact;
+        if !searching && !lr {
             ui.horizontal(|ui| {
                 let width = (ui.available_width() - 46.).max(80.) * 0.49;
                 if studio::tab(
@@ -7072,6 +7289,9 @@ impl Workspace {
                 });
             });
         }
+        if raw && self.ai_initial_busy() && !components::visible(ui, Module::Detail) {
+            self.ai_denoise_controls(ui, &mut edit, raw, empty);
+        }
         let native_available = raw
             && !empty
             && self.engines.alternate_id() == Some("local RGB16 worker")
@@ -7099,7 +7319,7 @@ impl Workspace {
                     self.open_engine_settings(ui.ctx());
                 }
                 #[cfg(any(windows, target_os = "macos"))]
-                if !native_present && ui.small_button("接入 SDK…").clicked() {
+                if !native_present && !lr && ui.small_button("接入 SDK…").clicked() {
                     self.open_engine_settings(ui.ctx());
                 }
                 if edit.effective().ai_denoise > 0
@@ -7119,7 +7339,7 @@ impl Workspace {
                 }
             });
         }
-        if native_quick {
+        if native_quick && !lr {
             let before = edit;
             ui.add_enabled_ui(
                 !self.embedded && !self.ai_initial_busy() && !edit.bypass,
@@ -7141,22 +7361,7 @@ impl Workspace {
                 self.status = format!("工具推荐保存失败：{e}");
             }
         }
-        if raw && (!searching || components::visible(ui, Module::Detail) || self.ai_initial_busy())
-        {
-            let before_ai = edit;
-            self.ai_denoise_controls(ui, &mut edit, raw, empty);
-            if !empty
-                && let Err(e) = self.tool_habits.record(
-                    tool_order::Block::Detail,
-                    &before_ai,
-                    &edit,
-                    self.preference_path.as_deref(),
-                )
-            {
-                self.status = format!("工具推荐保存失败：{e}");
-            }
-        }
-        if native_quick {
+        if native_quick && !lr {
             let before = edit;
             ui.add_enabled_ui(
                 !self.embedded && !self.ai_initial_busy() && !edit.bypass,
@@ -7175,7 +7380,7 @@ impl Workspace {
                 self.status = format!("工具推荐保存失败：{e}");
             }
         }
-        if self.advanced_tools && !searching {
+        if self.advanced_tools && !searching && !lr {
             egui::CollapsingHeader::new("工具管理与调色参考")
                 .default_open(false)
                 .show(ui, |ui| {
@@ -7206,21 +7411,67 @@ impl Workspace {
         if searching && ui.ctx().content_rect().height() >= 620. {
             ui.weak("匹配的调整工具");
         }
+        let mut detail_visible = false;
         ui.scope(|ui| {
             let transition = motion::reveal(ui.ctx(),ui.make_persistent_id("edit-tool-page"),egui::Id::new((self.advanced_tools, searching, self.adjustment_layout)),motion::Token::Page); ui.multiply_opacity(0.86 + 0.14 * transition);
             let old = self.mode;
-            ui.add_enabled_ui((!raw || !self.embedded) && !self.ai_initial_busy(), |ui| {
-for block in if self.sorting_tools{self.tool_order.clone()}else{self.tool_habits.order(&self.tool_order,inline_basic)}{
-if !self.advanced_tools && !searching && !matches!(block,tool_order::Block::Basic|tool_order::Block::Detail|tool_order::Block::Crop|tool_order::Block::Lens) && !( !inline_basic && matches!(block,tool_order::Block::Picture|tool_order::Block::Color)) && !self.tool_habits.is_recommended(block) && !(block == tool_order::Block::Local && matches!(self.canvas_tool,CanvasTool::Local|CanvasTool::Retouch)){continue;}
+            ui.add_enabled_ui(!raw || !self.embedded, |ui| {
+for block in if lr { tool_order::lightroom_order(&self.tool_order) } else if self.sorting_tools {self.tool_order.clone()}else{self.tool_habits.order(&self.tool_order,inline_basic)}{
+if !lr && !self.advanced_tools && !searching && !matches!(block,tool_order::Block::Basic|tool_order::Block::Detail|tool_order::Block::Crop|tool_order::Block::Lens) && !( !inline_basic && matches!(block,tool_order::Block::Picture|tool_order::Block::Color)) && !self.tool_habits.is_recommended(block) && !(block == tool_order::Block::Local && matches!(self.canvas_tool,CanvasTool::Local|CanvasTool::Retouch)){continue;}
 let before_block=edit;
-ui.push_id(block,|ui| match block {
+ui.push_id(block,|ui| {
+    if block == tool_order::Block::Detail && components::visible(ui,Module::Detail) {
+        let busy = self.ai_initial_busy();
+        let has_ai_error = self.ai_error.as_ref().is_some_and(|(p,_,_)| selection.as_ref()==Some(p));
+        lightroom::group_open(ui,compact,Module::Detail,if compact {"细节"} else {"调整细节 / 降噪与锐化"}, busy || has_ai_error, |ui| {
+            detail_visible = true;
+            self.detail_preview(ui);
+            if raw {
+                self.ai_denoise_controls(ui,&mut edit,raw,empty);
+            }
+            ui.add_enabled_ui(!busy, |ui| {
+                if native_present { native_controls::details(ui,&mut edit,&native_view); }
+                egui::CollapsingHeader::new("手动降噪与锐化")
+                    .default_open(!raw || edit.raw_denoise>0 || edit.denoise!=0. || edit.sharpness!=0.)
+                    .show(ui,|ui|{
+                    if raw {
+                        let mut strength=edit.raw_denoise as f32;
+                        ui.add_enabled_ui(!self.mode.requires_specific_engine(),|ui|{nx_slider(ui,"RAW 降噪","RAW 降噪",&mut strength,0.,100.,1.,1.);});
+                        if strength.round() as u8!=edit.raw_denoise{edit.raw_denoise=strength.round() as u8;if edit.raw_denoise>0{if edit.ai_denoise>0{edit.ai_last_amount=edit.ai_denoise;}edit.ai_denoise=0;}}
+                    }
+                    nx_slider(ui,"亮度降噪","降噪",&mut edit.denoise,0.,100.,100.,1.);
+                    nx_slider(ui,"锐化","细节锐化",&mut edit.sharpness,-100.,100.,100.,1.);
+                    if !lr {nx_slider(ui,"清晰度","细节清晰度",&mut edit.clarity,-100.,100.,100.,1.);}
+                    });
+                // Granular grain controls retain their existing independent algorithm.
+                if !lr {
+                    egui::CollapsingHeader::new("颗粒效果").default_open(edit.grain != 0.).show(ui,|ui|{
+                        nx_slider(ui,"颗粒","独立颗粒",&mut edit.grain,0.,100.,100.,1.);
+                        if ui.button("重新生成独立颗粒").clicked() {edit.grain_seed=edit.grain_seed.wrapping_add(1);}
+                    });
+                }
+            });
+        });
+    } else {
+        ui.add_enabled_ui(!self.ai_initial_busy(),|ui| match block {
 tool_order::Block::Basic=>{
                 if compact {
                     lightroom::header(ui,"基本",&mut self.basic_open);
                 } else if !searching {
                     chrome::heading(ui,"基本编辑板块",&mut self.basic_open,21.);
                 }
-                if inline_basic {lightroom::animated_body(ui,ui.make_persistent_id("basic-body"),self.basic_open,|ui|self.basic_sliders(ui,&mut edit,native_quick));}
+                if inline_basic {lightroom::animated_body(ui,ui.make_persistent_id("basic-body"),self.basic_open,|ui|{
+                    if native_quick {
+                        egui::CollapsingHeader::new("原厂基础调整").default_open(true).show(ui,|ui|{
+                            ui.add_enabled_ui(!edit.bypass, |ui|{
+                                exposure_slider(ui,"曝光度",&mut edit);
+                                native_controls::wb(ui,&mut edit,&native_view);
+                                native_controls::picture(ui,&mut edit,&native_view,false,true);
+                            });
+                        });
+                    }
+                    self.basic_sliders(ui,&mut edit,native_quick);
+                });}
                 if !inline_basic { lightroom::animated_body(ui,ui.make_persistent_id("basic-body"),self.basic_open||searching,|ui|{
                 if native_present && !native_quick {
                     section(ui,Module::WhiteBalance,|ui|native_controls::wb(ui,&mut edit,&native_view));
@@ -7228,7 +7479,7 @@ tool_order::Block::Basic=>{
                 if !native_quick || self.advanced_tools || edit.warmth!=0. || edit.tint!=0. || edit.wb_preset!=0 || edit.wb_kelvin!=0 {
                 section(ui, Module::WhiteBalance, |ui| {
                     let mut clicked = false;
-                    let mut state=egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(),ui.make_persistent_id("nx_wb"),empty);
+                    let mut state=egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(),ui.make_persistent_id("nx_wb"),!self.advanced_tools||empty);
                     if components::filtering(ui.ctx()){state.set_open(true);}
                     let mut header=state.show_header(ui, |ui| {
                             clicked = ui.add(egui::Button::new(if native_present {"独立 RGB 白平衡"}else{"白平衡"}).frame(false)).clicked();
@@ -7247,8 +7498,7 @@ tool_order::Block::Basic=>{
                     header.body(|ui| {
                         self.white_balance_preset(ui,&mut edit,empty);
                         Self::kelvin(ui,&mut edit);
-                        if !empty { ui.weak("5500K 中性参考上的独立 RGB 色温近似；不是原厂按机身标定的 K 值和范围。"); }
-                        if ui.small_button("设定灰点").clicked() {
+                        if ui.small_button("设定灰点").on_hover_text("从照片取中性灰点；独立RGB白平衡以5500K为参考").clicked() {
                             self.activate_canvas_tool(CanvasTool::Gray);
                         }
                         nx_slider(
@@ -7540,6 +7790,12 @@ tool_order::Block::Picture=>{
                 }); }
 },
 tool_order::Block::Dynamic=>{
+                if lr {
+                    lightroom::group(ui,compact,Module::Detail,"效果",|ui|{
+                        nx_slider(ui,"颗粒","独立颗粒",&mut edit.grain,0.,100.,100.,1.);
+                        if ui.button("重新生成独立颗粒").clicked(){edit.grain_seed=edit.grain_seed.wrapping_add(1);}
+                    });
+                }
                 if native_present {section(ui,Module::Dynamic,|ui|native_controls::dynamic(ui,&mut edit,&native_view));}
                 lightroom::group(ui,compact,Module::Dynamic,if compact {"亮度与动态范围"} else {"动态 D-Lighting"},|ui| {
                         if inline_basic {nx_slider(ui,"亮度","亮度",&mut edit.brightness,-100.,100.,100.,1.);}
@@ -7565,6 +7821,11 @@ tool_order::Block::Dynamic=>{
                 });
 },
 tool_order::Block::Color=>{
+                if lr && inline_basic {
+                    lightroom::group(ui,compact,Module::Color,"额外色调",|ui|{
+                        nx_slider(ui,"亮度","亮度",&mut edit.brightness,-100.,100.,100.,1.);
+                    });
+                }
                 if !inline_basic {
                 lightroom::group(ui,compact,Module::Color,"亮度与色彩",|ui| {
                         nx_slider(
@@ -7692,66 +7953,9 @@ tool_order::Block::Portrait=>{
                 });
 },
 tool_order::Block::Detail=>{
-                if native_present&&[Module::Detail,Module::Dehaze,Module::Portrait,Module::PortraitNotice].iter().any(|m|components::visible(ui,*m)){
-                    native_controls::details(ui,&mut edit,&native_view);
-                }
-                if !compact { components::heading(ui,"调整细节",&[Module::Detail]); }
-                lightroom::group(ui,compact,Module::Detail,"降噪 / 锐化",|ui| {
-                        if raw {
-
-                            egui::CollapsingHeader::new("传统 RAW 降噪").default_open(edit.raw_denoise>0).show(ui,|ui|{
-                                let mut strength=edit.raw_denoise as f32;
-                                ui.add_enabled_ui(!self.mode.requires_specific_engine(),|ui|{nx_slider(ui,"RAW 降噪","RAW 降噪",&mut strength,0.,100.,1.,1.);});
-                                if strength.round() as u8!=edit.raw_denoise{edit.raw_denoise=strength.round() as u8;if edit.raw_denoise>0{if edit.ai_denoise>0{edit.ai_last_amount=edit.ai_denoise;}edit.ai_denoise=0;}}
-                            });
-                        }
-                        nx_slider(
-                            ui,
-                            "独立降噪",
-                            "降噪",
-                            &mut edit.denoise,
-                            0.,
-                            100.,
-                            100.,
-                            1.,
-                        );
-                        nx_slider(
-                            ui,
-                            "锐化",
-                            "细节锐化",
-                            &mut edit.sharpness,
-                            -100.,
-                            100.,
-                            100.,
-                            1.,
-                        );
-                        nx_slider(
-                            ui,
-                            "清晰度",
-                            "细节清晰度",
-                            &mut edit.clarity,
-                            -100.,
-                            100.,
-                            100.,
-                            1.,
-                        );
-                        ui.weak("独立高斯混合、非锐化掩模；预览与全图尺度近似。");
-                        nx_slider(
-                            ui,
-                            "独立颗粒",
-                            "独立颗粒",
-                            &mut edit.grain,
-                            0.,
-                            100.,
-                            100.,
-                            1.,
-                        );
-                        if ui.button("重新生成独立颗粒").clicked() {
-                            edit.grain_seed = edit.grain_seed.wrapping_add(1);
-                        }
-                        ui.weak("独立可复现噪声颗粒，非原厂模式。");
-                });
-                ui.separator();
+    if native_present&&[Module::Dehaze,Module::Portrait,Module::PortraitNotice].iter().any(|m|components::visible(ui,*m)) {
+        native_controls::details(ui,&mut edit,&native_view);
+    }
 },
 tool_order::Block::Local=>{
                 if !compact { components::heading(ui,"润饰",&[Module::Local]); }
@@ -7909,7 +8113,7 @@ tool_order::Block::Crop=>{
                             edit.crop = [0.; 4];
                         }
                 });
-                if self.advanced_tools || searching { lightroom::group(ui,compact,Module::Perspective,"透视控制",|ui| {
+                if lr || self.advanced_tools || searching { lightroom::group(ui,compact,Module::Perspective,"透视控制",|ui| {
                         nx_slider(ui,"垂直透视","垂直透视",&mut edit.perspective[1],-100.,100.,100.,1.);
                         nx_slider(ui,"水平透视","水平透视",&mut edit.perspective[0],-100.,100.,100.,1.);
                         if ui.button("恢复独立透视").clicked(){edit.perspective=[0.;2];}
@@ -7933,7 +8137,7 @@ tool_order::Block::Lens=>{
                         if ui.button("恢复独立镜头校正").clicked(){edit.distortion=0.;edit.vignette=0.;}
                         ui.weak("手动畸变和暗角可以叠加。原厂镜头型号标定、摩尔纹、红眼、色差仍未实现。");
                 });
-                if self.advanced_tools || searching { lightroom::group(ui,compact,Module::Negative,"负片转换",|ui| {
+                if lr || self.advanced_tools || searching { lightroom::group(ui,compact,Module::Negative,"负片转换",|ui| {
                         ui.checkbox(&mut edit.negative, "启用独立负片转换");
                         ui.weak("独立的显示域反相。原厂胶片基色、相机负片配置未复现。");
                 });
@@ -8051,11 +8255,33 @@ if let Some(path)=selection.as_ref() && components::visible(ui,Module::Batch) {c
                     });
                 });}
 },
+        });
+    }
 });
 if !empty&& let Err(e)=self.tool_habits.record(block,&before_block,&edit,self.preference_path.as_deref()){self.status=format!("工具推荐保存失败：{e}");}
 }
             });
         });
+        if !detail_visible {
+            self.detail_hidden();
+        }
+        if lr && !searching {
+            egui::CollapsingHeader::new("工具管理")
+                .default_open(false)
+                .show(ui, |ui| {
+                    self.tool_sorter(ui, true);
+                    if !empty {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("设为调色样片").clicked() {
+                                self.pin_grade();
+                            }
+                            if ui.button("批量调色…").clicked() {
+                                self.open_grade();
+                            }
+                        });
+                    }
+                });
+        }
         let Some(path) = selection else {
             return;
         };
@@ -8628,7 +8854,10 @@ impl eframe::App for Workspace {
             }
             let width = ctx.content_rect().width();
             let studio = components::modern(ctx);
-            let right_ratio = if desk {
+            let lr_layout = self.adjustment_layout == AdjustmentLayout::Lightroom;
+            let right_ratio = if lr_layout && desk {
+                0.22
+            } else if desk {
                 0.25
             } else if studio {
                 0.167
@@ -8655,6 +8884,12 @@ impl eframe::App for Workspace {
             }
             let inspector =
                 !floating && self.show_inspector && !self.monitors.open(monitors::Role::Inspector);
+            if !inspector
+                && self.floating_panel != Some(FloatingPanel::Inspector)
+                && !self.monitors.open(monitors::Role::Inspector)
+            {
+                self.detail_hidden();
+            }
             let navigation = !floating
                 && self.show_navigation
                 && !self.monitors.open(monitors::Role::Browser)
@@ -8664,6 +8899,8 @@ impl eframe::App for Workspace {
                 let side = egui::SidePanel::right(if desk {
                     if compact_layout {
                         "studio-adjust-compact"
+                    } else if lr_layout {
+                        "studio-adjust-lightroom"
                     } else {
                         "studio-adjust"
                     }
@@ -8671,7 +8908,9 @@ impl eframe::App for Workspace {
                     "adjust"
                 })
                 .default_width((width * right_ratio).clamp(
-                    if desk {
+                    if desk && lr_layout {
+                        266.
+                    } else if desk {
                         studio::INSPECTOR_MIN
                     } else if reference {
                         246.
@@ -8680,9 +8919,17 @@ impl eframe::App for Workspace {
                     } else {
                         280.
                     },
-                    if desk { 360. } else { 480. },
+                    if desk && lr_layout {
+                        330.
+                    } else if desk {
+                        360.
+                    } else {
+                        480.
+                    },
                 ))
-                .min_width(if desk {
+                .min_width(if desk && lr_layout {
+                    266.
+                } else if desk {
                     studio::INSPECTOR_MIN
                 } else if reference {
                     246.
@@ -9375,7 +9622,9 @@ impl eframe::App for Workspace {
                             && components::first_action(ctx, response.id.with("click"))
                             && let Some(pt) = pt
                         {
-                            if self.loupe.active() {
+                            if self.detail_canvas_pick(pt,image_rect) {
+                                ctx.request_repaint();
+                            } else if self.loupe.active() {
                                 self.loupe.pin(pt, image_rect);
                             } else if shown.x > fitted_size.x * 1.001 {
                                 self.fit_view();
@@ -9403,7 +9652,7 @@ impl eframe::App for Workspace {
                         }
                         self.single_center = single_center(self.single_center, shown, available);
                         image_rect = single_image_rect(viewport, shown, self.single_center);
-                        let cursor = if self.loupe.active() {
+                        let cursor = if self.loupe.active() || self.detail_picking() {
                             egui::CursorIcon::Crosshair
                         } else if response.dragged() {
                             egui::CursorIcon::Grabbing
@@ -9414,7 +9663,9 @@ impl eframe::App for Workspace {
                         };
                         if on_image.is_some() {
                             let hover = response.clone().on_hover_cursor(cursor);
-                            if !self.loupe.active() && !ui.input(|i| i.key_down(Key::Backslash)) {
+                            if self.detail_picking() {
+                                hover.on_hover_text("单击照片选择细节检视区域，不改变当前缩放");
+                            } else if !self.loupe.active() && !ui.input(|i| i.key_down(Key::Backslash)) {
                                 hover.on_hover_text("点击切换原尺寸；滚轮缩放；拖动平移；Shift 暂看细节；按住反斜杠查看调整前");
                             }
                         }
@@ -9888,6 +10139,155 @@ mod tests {
             },
             &target
         ));
+    }
+    #[test]
+    fn ai_checkbox_progress_cancel_and_amount_only_after_result_in_both_layouts() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        for layout in [AdjustmentLayout::Workshop, AdjustmentLayout::Lightroom] {
+            let ctx = Context::default();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("fixture.NEF");
+            std::fs::write(&path, b"isolated fixture").unwrap();
+            let mut ws = Workspace::new(&ctx, dir.path().to_owned(), Mode::Independent, None);
+            ws.selected = Some(path.clone());
+            ws.adjustment_layout = layout;
+            ws.preview_state = PreviewState::Ready;
+            ws.canvas = Some(ctx.load_texture(
+                "fixture",
+                egui::ColorImage::new([1, 1], vec![Color32::BLACK]),
+                egui::TextureOptions::LINEAR,
+            ));
+            let mut edit = Edits::default();
+            let mut time = 0.;
+            let mut frame = |ws: &mut Workspace, edit: &mut Edits, events| {
+                time += 0.075;
+                ctx.run(
+                    RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(340., 420.),
+                        )),
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .show(ctx, |ui| ws.ai_denoise_controls(ui, edit, true, false));
+                    },
+                )
+            };
+            let flag = || {
+                ctx.data(|d| d.get_temp::<bool>(egui::Id::new("ai-amount-visible")))
+                    .unwrap_or(false)
+            };
+            let rect = |key| {
+                ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(key)))
+                    .unwrap()
+            };
+            let press = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let _ = frame(&mut ws, &mut edit, vec![]);
+            assert!(!flag() && ws.ai_pending.is_none() && edit.ai_denoise == 0);
+            let checkbox = rect("ai-check-rect").center();
+            let _ = frame(
+                &mut ws,
+                &mut edit,
+                vec![Event::PointerMoved(checkbox), press(checkbox, true)],
+            );
+            let _ = frame(&mut ws, &mut edit, vec![press(checkbox, false)]);
+            assert!(ws.ai_pending.is_some());
+            assert_eq!(edit.ai_denoise, 0);
+            let _ = frame(&mut ws, &mut edit, vec![]);
+            assert!(!flag());
+            let cancel = rect("ai-cancel-rect").center();
+            let _ = frame(
+                &mut ws,
+                &mut edit,
+                vec![Event::PointerMoved(cancel), press(cancel, true)],
+            );
+            let _ = frame(&mut ws, &mut edit, vec![press(cancel, false)]);
+            assert!(ws.ai_pending.is_none());
+            assert_eq!(edit.ai_denoise, 0);
+            // Simulate complete pixels already accepted by receive(), which is tested separately.
+            edit.ai_denoise = 50;
+            edit.ai_last_amount = 50;
+            ws.shown_edits = edit;
+            ws.preview_state = PreviewState::Ready;
+            let _ = frame(&mut ws, &mut edit, vec![]);
+            assert!(flag());
+            let checkbox = rect("ai-check-rect").center();
+            let _ = frame(
+                &mut ws,
+                &mut edit,
+                vec![Event::PointerMoved(checkbox), press(checkbox, true)],
+            );
+            let _ = frame(&mut ws, &mut edit, vec![press(checkbox, false)]);
+            assert_eq!(edit.ai_denoise, 0);
+            assert!(!flag());
+            assert_eq!(std::fs::read(path).unwrap(), b"isolated fixture");
+        }
+    }
+    #[test]
+    fn failed_existing_ai_recipe_can_be_turned_off_even_without_ready_preview() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.NEF");
+        std::fs::write(&path, b"test").unwrap();
+        let mut ws = Workspace::new(&ctx, dir.path().to_owned(), Mode::Independent, None);
+        ws.selected = Some(path.clone());
+        ws.preview_state = PreviewState::Failed;
+        ws.canvas = None;
+        let mut edit = Edits {
+            ai_denoise: 65,
+            ai_last_amount: 65,
+            ..Default::default()
+        };
+        ws.ai_error = Some((path, edit, "model missing".into()));
+        let mut time = 0.;
+        let mut frame = |ws: &mut Workspace, edit: &mut Edits, events| {
+            time += 0.08;
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(340., 160.),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| ws.ai_denoise_controls(ui, edit, true, false));
+                },
+            );
+        };
+        frame(&mut ws, &mut edit, vec![]);
+        let pt = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("ai-failed-off-rect")))
+            .unwrap()
+            .center();
+        let press = |pressed| Event::PointerButton {
+            pos: pt,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(
+            &mut ws,
+            &mut edit,
+            vec![Event::PointerMoved(pt), press(true)],
+        );
+        frame(&mut ws, &mut edit, vec![press(false)]);
+        assert_eq!(edit.ai_denoise, 0);
+        assert_eq!(edit.ai_last_amount, 65);
+        assert!(ws.ai_error.is_none());
     }
     #[test]
     fn ai_checkbox_off_stays_zero_even_in_same_frame_as_amount() {

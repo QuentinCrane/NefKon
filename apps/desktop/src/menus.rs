@@ -301,23 +301,10 @@ impl Workspace {
             });
         }
         ui.separator();
-        ui.menu_button("调整工具组织", |ui| {
-            motion::popup_entry(ui);
-            for (style, label) in [
-                (crate::AdjustmentLayout::Workshop, "工坊式"),
-                (crate::AdjustmentLayout::Lightroom, "Lightroom 式"),
-            ] {
-                if ui
-                    .selectable_label(self.adjustment_layout == style, label)
-                    .clicked()
-                {
-                    self.set_adjustment_layout(style);
-                    self.inspector = crate::Inspector::Adjust;
-                    self.reveal_inspector(ctx);
-                    ui.close();
-                }
-            }
-        });
+        if ui.button("调整工具组织设置…").clicked() {
+            self.open_settings(ctx);
+            ui.close();
+        }
         ui.weak("界面外观");
         for (style, label) in [
             (Appearance::Reference, "工坊外观"),
