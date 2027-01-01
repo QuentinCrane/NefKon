@@ -1,6 +1,6 @@
 //! Interface scale is relative to the OS display scale. Photo zoom stays in source pixels.
 use super::*;
-use nefkon_core::preferences::{MAX_UI_SCALE, MIN_UI_SCALE, update_ui_scale};
+use nefkon_core::preferences::{DEFAULT_UI_SCALE, MAX_UI_SCALE, MIN_UI_SCALE, update_ui_scale};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FloatingPanel {
@@ -108,8 +108,9 @@ impl Workspace {
             .show(ui, |ui| {
                 for percent in STEPS {
                     let label = match percent {
+                        100 if DEFAULT_UI_SCALE == 100 => "100%    推荐".to_owned(),
                         100 => platform::shortcut("100%    Ctrl+Shift+0").into_owned(),
-                        125 => "125%    推荐".to_owned(),
+                        percent if percent == DEFAULT_UI_SCALE => format!("{percent}%    推荐"),
                         _ => format!("{percent}%"),
                     };
                     let r = ui.selectable_label(percent == self.ui_scale, label);
@@ -136,6 +137,7 @@ mod tests {
         );
         ws.reference_layout = true;
         ws.fixed_zoom_percent = Some(13.);
+        ws.ui_scale = 125;
         for (key, shifted, expected) in [
             (Key::Plus, true, 130),
             (Key::Minus, false, 125),

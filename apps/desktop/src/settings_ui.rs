@@ -651,7 +651,8 @@ impl Workspace {
             motion::probe(ui.ctx(), "settings-page", transition);
             ui.multiply_opacity(0.64 + 0.36 * transition);
             let start = ui.cursor().min.y;
-            ui.label(RichText::new(page.label()).size(17.).strong());
+            let title_size = if cfg!(target_os = "macos") { 15. } else { 17. };
+            ui.label(RichText::new(page.label()).size(title_size).strong());
             if height >= 90. {
                 ui.weak(page.subtitle());
             }
@@ -706,7 +707,10 @@ impl Workspace {
             ui.horizontal_wrapped(|ui| {
                 ui.label("界面比例");
                 self.scale_selector(ui);
-                if ui.small_button("推荐 125%").clicked() {
+                if ui
+                    .small_button(format!("推荐 {}%", preferences::DEFAULT_UI_SCALE))
+                    .clicked()
+                {
                     self.set_ui_scale(ui.ctx(), preferences::DEFAULT_UI_SCALE);
                 }
             });

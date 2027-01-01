@@ -261,6 +261,8 @@ uint8_t nk_settings_page(uint8_t current, bool *save) {
         NSSegmentedControl *pages = [NSSegmentedControl segmentedControlWithLabels:@[@"图库",@"单图",@"对比"]
                          trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(pageAction:)];
         pages.segmentStyle = NSSegmentStyleAutomatic;
+        pages.controlSize = NSControlSizeRegular;
+        pages.font = [NSFont systemFontOfSize:13.0];
         [pages setAccessibilityLabel:@"工作区"];
         NSArray *symbols = @[@"square.grid.2x2", @"photo", @"rectangle.split.2x1"];
         for (NSInteger i=0;i<3;i++) {
@@ -311,7 +313,7 @@ uint8_t nk_settings_page(uint8_t current, bool *save) {
             self.bar.autosavesConfiguration = YES;
             self.bar.delegate = self;
             self.bar.centeredItemIdentifier = @"pages";
-            self.root.toolbarStyle = NSWindowToolbarStyleUnifiedCompact;
+            self.root.toolbarStyle = NSWindowToolbarStyleUnified;
             self.root.toolbar = self.bar;
         }
         BOOL visible = s.toolbar && !s.focus;

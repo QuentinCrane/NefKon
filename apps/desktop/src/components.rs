@@ -145,6 +145,20 @@ pub fn set_mode(ctx: &Context, value: Appearance) {
         v.selection.stroke = Stroke::new(1_f32, accent);
         v.widgets.active.fg_stroke.color = Color32::WHITE;
     }
+    // Match the native AppKit baseline without affecting Windows scaling.
+    // Explicit 100/125/175% zoom still scales the canvas once.
+    #[cfg(target_os = "macos")]
+    {
+        for (text_style, size) in [
+            (egui::TextStyle::Body, 12.),
+            (egui::TextStyle::Button, 12.),
+            (egui::TextStyle::Small, 10.5),
+            (egui::TextStyle::Heading, 15.),
+        ] {
+            s.text_styles
+                .insert(text_style, egui::FontId::proportional(size));
+        }
+    }
     // Appearance changes must not restore a stale animation duration from the base style.
     s.animation_time = ctx.style().animation_time;
     ctx.set_style_of(egui::Theme::Dark, s);

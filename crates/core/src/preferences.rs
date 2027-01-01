@@ -24,6 +24,11 @@ pub enum WorkspaceAppearance {
     Classic,
 }
 
+// Cocoa already uses logical points on Retina displays. A further 125%
+// default enlarged only the custom workspace, not the native toolbar.
+#[cfg(target_os = "macos")]
+pub const DEFAULT_UI_SCALE: u16 = 100;
+#[cfg(not(target_os = "macos"))]
 pub const DEFAULT_UI_SCALE: u16 = 125;
 pub const MIN_UI_SCALE: u16 = 80;
 pub const MAX_UI_SCALE: u16 = 175;
