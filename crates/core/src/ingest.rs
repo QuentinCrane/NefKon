@@ -162,7 +162,7 @@ pub fn copy_with_preset(
         destination,
         recursive,
         TransferMode::Original {
-            adjustments,
+            adjustments: adjustments.as_ref(),
             preset,
         },
         cancelled,
@@ -191,7 +191,7 @@ pub fn copy_library(
 
 enum TransferMode<'a> {
     Original {
-        adjustments: Option<Edits>,
+        adjustments: Option<&'a Edits>,
         preset: Option<&'a crate::xmp::preset::Preset>,
     },
     PreserveRecords,
@@ -209,7 +209,7 @@ fn copy_with_mode(
         TransferMode::Original {
             adjustments,
             preset,
-        } => (adjustments, preset, false),
+        } => (adjustments.copied(), preset, false),
         TransferMode::PreserveRecords => (None, None, true),
     };
     if let Some(preset) = preset {

@@ -61,7 +61,7 @@ function Expect-Target([double[]]$target){
 }
 function Dump($name){@(Get-Controls|ForEach-Object {$_.Current.Name})|Set-Content -LiteralPath (Join-Path $dir "$name.txt") -Encoding utf8}
 function Start-App{
- $script:proc=Start-Process -FilePath $exe -ArgumentList ('--view=single --ui=studio --adjustments=workshop --settings-dir "'+$settings+'" "'+$raw+'"') -PassThru
+ $script:proc=Start-Process -FilePath $exe -ArgumentList ('--engine=rust --view=single --ui=studio --adjustments=workshop --settings-dir "'+$settings+'" "'+$raw+'"') -PassThru
  Wait-ForControl 'RAW 显影*'
  if(!(Find-Control '搜索工具') -and !(Find-Control '搜索调整工具')){Invoke-Control '折叠或展开调整栏'}
  if(!(Find-Control '搜索调整工具')){Invoke-Control '搜索工具'}
@@ -89,6 +89,14 @@ try{
  Await { !(Find-Control '结束工具 (Esc)') } 'Targeted Escape not received; physical keyboard acceptance required' 5
  if((Get-FileHash -LiteralPath $recipe).Hash-ne$before){throw 'Escape changed the recipe'}
  Write-Result 'PASS isolated Escape exits the canvas tool without changing the recipe.'
+ if(!$AllowPhysicalInput){
+  Invoke-Control '撤销'
+  Await {$v=RecipeState; $null-ne$v -and @($v.patches|Where-Object active).Count-eq0} 'Undo did not remove the first clone'
+  Invoke-Control '重做'
+  Expect-Bit $false
+  Await {$v=RecipeState; $null-ne$v -and @($v.patches|Where-Object active).Count-eq1} 'Redo did not restore the clone'
+  Write-Result 'PASS actual UI undo/redo of first clone creation, no physical input.'
+ }
  if($AllowPhysicalInput){
   # A fresh fit image's source-space center is the canvas center. The default
   # clone target is (0.5,0.5). No assumptions about the photo aspect ratio.
@@ -127,7 +135,7 @@ try{
   }else{Write-Result 'Reopened patch UI verified; numeric UIA range not exposed by this control.'}
   Write-Result 'PASS reopening restored the single edited clone and saved target.'
  }else{
-  Write-Result 'SKIPPED physical drag/undo/redo/reopen; use -AllowPhysicalInput only while authorized.'
+  Write-Result 'SKIPPED physical mouse drag and its undo/redo; creation and reopen/export covered without physical input.'
  }
  foreach($i in 2..8){Invoke-Control '添加独立补丁';Wait-ForControl "补丁 $i"}
  Await {$s=RecipeState;$null-ne$s-and @($s.patches|Where-Object active).Count-eq8} 'Eight patches not persisted'
@@ -138,6 +146,37 @@ try{
  Expect-Bit $false
  Write-Result 'PASS eight-patch limit reports feedback without changing recipe.'
  Dump 'eight-patches'
+ Close-Trial
+ Start-App
+ Wait-ForControl '补丁 8'
+ Await {$v=RecipeState; $null-ne$v -and @($v.patches|Where-Object active).Count-eq8} 'Reopen lost patches'
+ if((Get-FileHash -LiteralPath $recipe).Hash-ne$before){throw 'Opening the saved recipe changed its bytes'}
+ Write-Result 'PASS all eight clone patches load after app restart without rewriting recipe.'
+ Invoke-Control '导出'
+ Wait-ForControl '输出色彩空间'
+ $format=@(Get-Controls|Where-Object {$_.Current.Name-eq'TIFF 16 位'})[-1]
+ $p=$null
+ if($format.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern,[ref]$p)){$p.Select()}else{$format.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()}
+ Wait-ForControl 'LZW 压缩'
+ Invoke-Control 'Display P3'
+ Invoke-Control '开始高级导出'
+ Wait-ForControl '高级导出完成：1 张，失败 0 张*'
+ Close-Trial
+ $lab=Join-Path (Split-Path $exe) 'nefkon-lab.exe'
+ $render=Join-Path $dir 'render-current.tif';$untouched=Join-Path $dir 'render-default.tif';$icc=Join-Path $dir 'p3.icc'
+ & $lab render-recipe $raw $render
+ if($LASTEXITCODE){throw 'Failed to render saved local edit'}
+ & $lab render-with rust $raw 0 $untouched
+ if($LASTEXITCODE){throw 'Failed baseline without local edits'}
+ $diag=(& $lab diagnose $untouched $render|Out-String)
+ if($LASTEXITCODE -or $diag -notmatch 'mae:\s*(?:[1-9][0-9]*(?:\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)'){throw "Local edit did not produce verified image changes: $diag"}
+ $diag|Set-Content -LiteralPath (Join-Path $dir 'local-pixel-difference.txt') -Encoding utf8
+ & $lab builtin-icc p3 $icc
+ if($LASTEXITCODE){throw 'Profile generation failed'}
+ $dest=Join-Path $dir ('NefKon Exports\'+[IO.Path]::GetFileNameWithoutExtension($raw)+'_export.tif')
+ & $lab verify-icc $render $icc $dest | Tee-Object -FilePath $log -Append
+ if($LASTEXITCODE){throw 'Exported local-edit pixels or embedded profile differ'}
+ Write-Result 'PASS reopened local recipe actually exported full-size RGB16 Display P3 with pixel-exact conversion from independent rendered recipe.'
  if((Get-FileHash -LiteralPath $raw).Hash-ne$sha -or (Get-FileHash -LiteralPath $src).Hash-ne$sha){throw 'original photo changed'}
  if($AllowPhysicalInput){Write-Result 'ALL_LOCAL_TOOLS_UIA_AND_PHYSICAL_PASS'}
  else{Write-Result 'ALL_LOCAL_TOOLS_UIA_PASS'}
