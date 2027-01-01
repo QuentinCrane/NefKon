@@ -145,7 +145,8 @@ fn validate_info(info: &ProviderInfo) -> Result<()> {
     if info.schema != 1
         || !safe_label(&info.adapter_name)
         || !safe_label(&info.adapter_version)
-        || info.render_protocols != [1, 2]
+        || !(info.render_protocols == [1, 2]
+            || info.render_protocols == [1, 2, 3])
         || !simple_name(&info.runtime_name)
         || !info
             .runtime_name
@@ -620,6 +621,14 @@ mod tests {
             runtime_name: runtime.into(),
             runtime_version: "1.2.3.4".into(),
             required_files: vec![runtime.into(), "resource.bin".into()],
+        }
+    }
+    #[test]
+    fn preview_protocol_negotiation_preserves_legacy_and_rejects_unknown_lists() {
+        let mut p=info();assert!(validate_info(&p).is_ok());
+        p.render_protocols=vec![1,2,3];assert!(validate_info(&p).is_ok());
+        for invalid in [vec![3],vec![1,3],vec![1,2,4],vec![1,2,3,3]] {
+            p.render_protocols=invalid;assert!(validate_info(&p).is_err());
         }
     }
     #[test]

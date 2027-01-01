@@ -1258,6 +1258,8 @@ struct Workspace {
     fixed_zoom_percent: Option<f32>,
     shown_percent: Option<f32>,
     single_fit_percent: Option<f32>,
+    fitted_sdk_edge:u32,
+    fitted_sdk_changed:std::time::Instant,
     zoom_anchor: Option<ZoomAnchor>,
     single_center: Vec2,
     shift_restore: Option<(bool, Option<f32>, f32, Vec2)>,
@@ -2397,6 +2399,8 @@ impl Workspace {
             fixed_zoom_percent: None,
             shown_percent: None,
             single_fit_percent: None,
+            fitted_sdk_edge:2048,
+            fitted_sdk_changed:std::time::Instant::now(),
             zoom_anchor: None,
             single_center: Vec2::splat(0.5),
             shift_restore: None,
@@ -2590,6 +2594,8 @@ impl Workspace {
         self.fixed_zoom_percent = None;
         self.shown_percent = None;
         self.single_fit_percent = None;
+        self.fitted_sdk_edge=2048;
+        self.fitted_sdk_changed=std::time::Instant::now();
         if let Some(v) = self.compare_view.as_mut() {
             let view = v.panes[v.active].view;
             if v.kind == ViewMode::BeforeAfter {
@@ -2731,7 +2737,11 @@ impl Workspace {
                 None
             };
             self.masks_ui.invalidate_preview();
+            let adaptive = !full_pixels && mask_overlay.is_none() && self.current_view()==ViewMode::Single
+                && self.reference.is_none() && self.zoom<=1.001 && self.fixed_zoom_percent.is_none()
+                && !self.loupe.active();
             let _ = self.jobs.preview.send(Request {
+                preview_edge: if adaptive {self.fitted_sdk_edge} else {2048},
                 id: self.id,
                 path,
                 edit,
@@ -3314,6 +3324,7 @@ impl Workspace {
             pane.native_ready = false;
             let _ = self.jobs.comparison.send((
                 Request {
+                preview_edge: 2048,
                     id: pane.request,
                     path,
                     edit: edits,
@@ -8521,6 +8532,21 @@ if !empty&& let Err(e)=self.tool_habits.record(block,&before_block,&edit,self.pr
     }
 }
 
+fn fitted_sdk_preview_edge(drawable:Vec2,source:Vec2)->u32 {
+    if !drawable.x.is_finite() || !drawable.y.is_finite() || !source.x.is_finite() || !source.y.is_finite()
+        || source.min_elem()<=0. || drawable.min_elem()<=0. {return 2048;}
+    let edge=(source.max_elem()*(drawable/source).min_elem().min(1.)).ceil() as u32;
+    // One 256px step above actual fitted pixels; no unnecessary padding
+    // when the physical display region is already an exact step.
+    edge.div_ceil(256).saturating_mul(256).clamp(512,2048)
+}
+#[test]
+fn fitted_sdk_edge_tracks_display_pixels_not_ui_scale() {
+    assert_eq!(fitted_sdk_preview_edge(vec2(580.,400.),vec2(3712.,5568.)),512);
+    assert_eq!(fitted_sdk_preview_edge(vec2(1200.,900.),vec2(3712.,5568.)),1024);
+    assert_eq!(fitted_sdk_preview_edge(vec2(1800.,1340.),vec2(3712.,5568.)),1536);
+    assert_eq!(fitted_sdk_preview_edge(vec2(3000.,2500.),vec2(3712.,5568.)),2048);
+}
 fn alt_pressed(input: &egui::InputState, key: Key) -> bool {
     input.events.iter().any(|event|matches!(event, egui::Event::Key{key:k,pressed:true,modifiers,..} if *k==key && modifiers.alt))
 }
@@ -8958,21 +8984,24 @@ impl eframe::App for Workspace {
                         });
                 }
             }
-            // Native AppKit hides its entire toolbar when collapsed, so retain
-            // the same discoverable, compact restore affordance as the custom chrome.
+            // Match the right-edge native collapse control. In OS fullscreen
+            // AppKit auto-hides its chrome, so use this very same fixed anchor
+            // for both directions instead of moving the user between two sides.
             #[cfg(target_os = "macos")]
-            if native_toolbar && !self.show_toolbar {
+            if native_toolbar && (!self.show_toolbar || ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))) {
                 egui::TopBottomPanel::top("native_toolbar_restore")
                     .frame(egui::Frame::new().fill(PANEL))
                     .show(ctx, |ui| {
-                        let r = chrome::hit(ui, "展开工具栏", vec2(26., 16.), false);
-                        chrome::triangle(ui.painter(), r.rect.center(), true, false,
-                            Color32::from_gray(180));
-                        if r.on_hover_text("展开工具栏  ⌥⌘T").clicked() {
-                            self.show_toolbar = true;
-                            self.save_toolbar_state();
-                            ctx.request_repaint();
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label=if self.show_toolbar {"收起工具栏"} else {"展开工具栏"};
+                            let r=chrome::hit(ui,label,vec2(26.,16.),false);
+                            chrome::triangle(ui.painter(),r.rect.center(),true,self.show_toolbar,Color32::from_gray(180));
+                            if r.on_hover_text(format!("{label}  ⌥⌘T")).clicked() {
+                                self.show_toolbar=!self.show_toolbar;
+                                self.save_toolbar_state();
+                                ctx.request_repaint();
+                            }
+                        });
                     });
             }
             if !in_menu && self.export_width() > 0. {
@@ -9629,6 +9658,27 @@ impl eframe::App for Workspace {
                     let ppp = ctx.pixels_per_point();
                     self.single_fit_percent =
                         source.map(|src| ((available / src).min_elem() * ppp * 100.).min(100.));
+                    // A fitted SDK preview only needs enough genuinely developed
+                    // pixels to cover the drawable area. Quantize to avoid
+                    // re-opening the SDK session for tiny window changes.
+                    let edge=source.map_or(2048,|src|fitted_sdk_preview_edge(available*ppp,src));
+                    if self.fitted_sdk_edge!=edge {
+                        self.fitted_sdk_edge=edge;
+                        self.fitted_sdk_changed=std::time::Instant::now();
+                    }
+                    let native_source=self.shown_source.as_ref().is_some_and(|s|
+                        s.fallback.is_none() && s.provider=="local RGB16 worker");
+                    if native_source && self.preview_state==PreviewState::Ready && !self.native_zoom
+                        && !self.embedded && self.zoom<=1.001 && self.fixed_zoom_percent.is_none()
+                        && edge>size.max_elem() as u32+2 {
+                        let elapsed=self.fitted_sdk_changed.elapsed();
+                        let delay=std::time::Duration::from_millis(180);
+                        if elapsed>=delay {
+                            self.request();
+                        } else {
+                            ctx.request_repaint_after(delay-elapsed);
+                        }
+                    }
                     let shown_size = |ws: &Self| {
                         if ws.native_zoom
                             && ws.preview_state != PreviewState::Failed

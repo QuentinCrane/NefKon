@@ -207,6 +207,7 @@ fn replacement_with_same_size_and_timestamp_evicts_source_and_frame() {
         }
         std::fs::rename(&temp, &path).unwrap();
         let r = Request {
+                preview_edge: 2048,
             mask_overlay: None,
             id: n as u64,
             path: path.clone(),
