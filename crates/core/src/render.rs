@@ -17,7 +17,7 @@ mod monochrome;
 mod raster_fitted;
 mod local_transform;
 pub use local_transform::LocalTransform;
-pub use raster_fitted::fitted_raster_display;
+pub use raster_fitted::{fitted_raster_display, raster_preview_active_fields};
 pub use bayer::develop_owned_profiled;
 pub(crate) use bayer::{StreamingPreview, denoise_raw, develop_owned};
 use rawler::{

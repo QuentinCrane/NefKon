@@ -997,6 +997,7 @@ impl Cache {
             let fast = if !r.full_pixels {
                 mac_raster::preview(&decoded, &r.edit, limit.min(2048))
                     .map(|image| {
+                        preview_trace("fitted-raster-simple", r.id, &r.path, "exact independent channel lookup");
                         let histogram = crate::image_histogram(&image);
                         (image, histogram)
                     })

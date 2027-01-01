@@ -18,6 +18,36 @@ fn spans(input: usize, output: usize) -> Option<Vec<std::ops::Range<usize>>> {
         .collect()
 }
 
+/// Project away authored values that the raster renderer demonstrably does
+/// not use while their corresponding tool is inactive. This is only a
+/// transient eligibility view: never mutate the recipe or undo history.
+pub fn raster_preview_active_fields(mut e: Edits) -> Edits {
+    if !e.monochrome {
+        e.bw_mix = [0.; 8];
+    }
+    if e.grain == 0. {
+        e.grain_seed = 0;
+    }
+    // AI model, detail and prior strength are retained UI preferences when
+    // enhancement is off. An enabled AI request still fails the fast gate.
+    if e.ai_denoise == 0 {
+        e.ai_model = 0;
+        e.ai_detail = 0;
+        e.ai_last_amount = 0;
+    }
+    for p in &mut e.local {
+        if !p.active || (p.ev == 0. && p.saturation == 0.) {
+            *p = crate::catalog::LocalPoint::default();
+        }
+    }
+    for p in &mut e.patches {
+        if !p.active {
+            *p = crate::catalog::ClonePatch::default();
+        }
+    }
+    e
+}
+
 /// Return None for unsupported operations, unusual color metadata, native
 /// dimensions, cancellation or allocation problems; callers keep the ordinary
 /// full-frame pipeline in those cases. This path never performs export.
@@ -28,7 +58,8 @@ pub fn fitted_raster_display(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<DisplayPreview> {
     edit.validate().ok()?;
-    let e = edit.independent_effective().appearance();
+    let authored = edit.independent_effective().appearance();
+    let e = raster_preview_active_fields(authored);
     let allowed = Edits {
         ev: e.ev,
         warmth: e.warmth,
@@ -57,6 +88,9 @@ pub fn fitted_raster_display(
     if e != allowed || (neutral_tone(&e) && e.lch == [0.; 3]) || cancelled() {
         return None;
     }
+    // Eligibility uses the dormant-field projection; color math still sees
+    // the same effective authored values as the ordinary renderer.
+    let e = authored;
     let w = source.width() as usize;
     let h = source.height() as usize;
     if w.min(h) == 0
@@ -294,6 +328,77 @@ mod tests {
     }
 
     #[test]
+    fn dormant_recipe_fields_do_not_block_exact_complex_preview() {
+        let mut edit = edits()[0];
+        edit.bw_mix = [0.25; 8];
+        edit.grain_seed = 812;
+        edit.ai_model = 2;
+        edit.ai_detail = 60;
+        edit.ai_last_amount = 41;
+        edit.local[0] = crate::catalog::LocalPoint {
+            active: false,
+            position: [0.35, 0.65],
+            radius: 0.12,
+            ev: 0.2,
+            saturation: 0.35,
+        };
+        edit.local[1] = crate::catalog::LocalPoint {
+            active: true,
+            position: [0.2, 0.1],
+            radius: 0.1,
+            ev: 0.,
+            saturation: 0.,
+        };
+        edit.patches[0] = crate::catalog::ClonePatch {
+            active: false,
+            source: [0.2, 0.3],
+            target: [0.8, 0.7],
+            radius: 0.09,
+        };
+        assert!(edit.validate().is_ok());
+        let before = edit;
+        for source in [
+            DynamicImage::ImageRgb8(image::RgbImage::from_fn(1045, 1027, |x, y| {
+                image::Rgb([
+                    (x * 17 + y * 31) as u8,
+                    (x * 7 + y * 5) as u8,
+                    (x * 11 + y * 19) as u8,
+                ])
+            })),
+            DynamicImage::ImageRgb16(image::ImageBuffer::from_fn(449, 633, |x, y| {
+                image::Rgb([
+                    (x * 131 + y * 179) as u16,
+                    (x * 67 + y * 103) as u16,
+                    (x * 199 + y * 41) as u16,
+                ])
+            })),
+        ] {
+            let actual = fitted_raster_display(&source, &edit, 256, &|| false).unwrap();
+            assert_eq!(actual, reference(&source, &edit, 256));
+            let mut active_local = edit;
+            active_local.local[0].active = true;
+            let mut active_patch = edit;
+            active_patch.patches[0].active = true;
+            for active in [
+                active_local,
+                active_patch,
+                Edits {
+                    monochrome: true,
+                    ..edit
+                },
+                Edits { grain: 0.2, ..edit },
+                Edits {
+                    ai_denoise: 10,
+                    ..edit
+                },
+            ] {
+                assert!(fitted_raster_display(&source, &active, 256, &|| false).is_none());
+            }
+        }
+        assert_eq!(edit, before);
+    }
+
+    #[test]
     fn fitted_complex_raster_rejects_spatial_geometry_full_and_cancelled() {
         let source = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
             800,
@@ -335,7 +440,10 @@ mod tests {
         let path =
             PathBuf::from(std::env::var_os("NEFKON_FITTED_BENCH_PATH").expect("local copied JPEG"));
         let source = crate::decode::raster(&path, None).unwrap().0;
-        let edit = edits()[0];
+        let edit = std::env::var_os("NEFKON_FITTED_BENCH_RECIPE").map_or_else(
+            || edits()[0],
+            |p| crate::recipe::decode_toml(&std::fs::read(p).unwrap()).unwrap(),
+        );
         let mode = std::env::var("NEFKON_FITTED_BENCH_MODE").unwrap_or_else(|_| "ab".into());
         let mut times = [Vec::new(), Vec::new()];
         let mut hashes = [None, None];

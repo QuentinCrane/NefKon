@@ -17,7 +17,9 @@ pub(super) fn preview(source: &DynamicImage, edits: &Edits, edge: u32) -> Option
     {
         return None;
     }
-    let e = edits.effective().appearance();
+    edits.validate().ok()?;
+    let authored = edits.effective().appearance();
+    let e = render::raster_preview_active_fields(authored);
     // Only operations that transform each channel independently are eligible.
     // New edit fields and all spatial/cross-channel tools use the normal path.
     let independent = Edits {
@@ -41,8 +43,8 @@ pub(super) fn preview(source: &DynamicImage, edits: &Edits, edge: u32) -> Option
     let dim = |n: usize| ((n as f64 * scale).round() as usize).max(1);
     let size = [dim(w), dim(h)];
     match source {
-        DynamicImage::ImageRgb8(p) => downsample::<u8>(p.as_raw(), [w, h], size, &e, 256),
-        DynamicImage::ImageRgb16(p) => downsample::<u16>(p.as_raw(), [w, h], size, &e, 65536),
+        DynamicImage::ImageRgb8(p) => downsample::<u8>(p.as_raw(), [w, h], size, &authored, 256),
+        DynamicImage::ImageRgb16(p) => downsample::<u16>(p.as_raw(), [w, h], size, &authored, 65536),
         _ => None,
     }
 }
@@ -184,6 +186,74 @@ fn matches_full_adjustment_and_box_filter_in_both_precisions() {
             );
         }
     }
+}
+
+#[test]
+fn dormant_recipe_fields_preserve_exact_simple_fitted_path() {
+    let source=DynamicImage::ImageRgb16(nefkon_core::Rgb16::from_fn(449,633,|x,y|image::Rgb([(x*113+y*331) as u16,(x*51+y*65) as u16,(x*y*33) as u16])));
+    let eight=DynamicImage::ImageRgb8(source.to_rgb8());
+    let mut edit=Edits{ev:0.22,warmth:0.14,tint:-0.08,grain_seed:72,bw_mix:[0.2;8],ai_model:2,ai_detail:65,ai_last_amount:45,..Default::default()};
+    edit.local[0]=nefkon_core::catalog::LocalPoint {active:false,position:[0.4,0.5],radius:0.1,ev:0.2,saturation:0.4};
+    edit.local[1]=nefkon_core::catalog::LocalPoint {active:true,position:[0.2,0.1],radius:0.1,ev:0.,saturation:0.};
+    edit.patches[0]=nefkon_core::catalog::ClonePatch {active:false,source:[0.1,0.1],target:[0.2,0.4],radius:0.1};
+    let before=edit;
+    for img in [&source,&eight] {
+        let expected=to_color(&render::adjust_rgb(img.clone(),&edit).unwrap().thumbnail(256,256));
+        let actual=preview(img,&edit,256).unwrap();
+        assert_eq!(actual,expected);
+        let mut active=edit;
+        active.local[0].active=true;
+        assert!(preview(img,&active,256).is_none());
+        active=edit;
+        active.patches[0].active=true;
+        assert!(preview(img,&active,256).is_none());
+        for active in [Edits{monochrome:true,..edit},Edits{grain:0.2,..edit},Edits{ai_denoise:10,..edit}] {
+            assert!(preview(img,&active,256).is_none());
+        }
+    }
+    assert_eq!(edit,before);
+}
+
+#[test]
+fn fully_neutral_dormant_recipe_matches_original_transfer_rounding() {
+    let source=DynamicImage::ImageRgb16(nefkon_core::Rgb16::from_fn(1049,1031,|x,y|image::Rgb([(x*113+y*331) as u16,(x*51+y*65) as u16,(x*y*33) as u16])));
+    let eight=DynamicImage::ImageRgb8(source.to_rgb8());
+    let mut edit=Edits{bw_mix:[0.2;8],grain_seed:22,ai_model:1,ai_detail:70,ai_last_amount:35,..Default::default()};
+    edit.local[0]=nefkon_core::catalog::LocalPoint {active:false,position:[0.1,0.2],radius:0.2,ev:0.2,saturation:0.4};
+    for img in [&source,&eight] {
+        for edge in [512,73] {
+            let expected=to_color(&render::adjust_rgb(img.clone(),&edit).unwrap().thumbnail(edge,edge));
+            let actual=preview(img,&edit,edge).unwrap();
+            assert_eq!(actual,expected);
+        }
+    }
+}
+
+#[test]
+#[ignore = "actual local JPEG and dormant-state simple recipe"]
+fn benchmark_dormant_simple_preview_real() {
+    use std::{path::PathBuf,time::Instant};
+    let path=PathBuf::from(std::env::var_os("NEFKON_FITTED_BENCH_PATH").expect("local copied JPEG"));
+    let recipe=PathBuf::from(std::env::var_os("NEFKON_FITTED_BENCH_RECIPE").expect("local copied recipe"));
+    let edit=nefkon_core::recipe::decode_toml(&std::fs::read(recipe).unwrap()).unwrap();
+    let source=decode::raster(&path,None).unwrap().0;
+    let mut times=[Vec::new(),Vec::new()];
+    let mut expected=None;
+    for n in 0..12 {
+        for i in [n%2,1-n%2]{
+            let now=Instant::now();
+            let image=if i==0 {
+                to_color(&render::adjust_rgb(editing_input(&source,&edit),&edit).unwrap().thumbnail(2048,2048))
+            }else{preview(&source,&edit,2048).unwrap()};
+            let hist=crate::image_histogram(&image);
+            if n>=2{times[i].push(now.elapsed().as_secs_f64()*1000.);}
+            let actual=(image,hist);
+            if let Some(old)=&expected {assert_eq!(&actual,old);}
+            else{expected=Some(actual);}
+        }
+    }
+    for t in &mut times{t.sort_by(f64::total_cmp);}
+    println!("dormant simple actual JPEG full={:.3}ms fitted={:.3}ms exact RGB8 and histogram",times[0][5],times[1][5]);
 }
 
 #[test]
