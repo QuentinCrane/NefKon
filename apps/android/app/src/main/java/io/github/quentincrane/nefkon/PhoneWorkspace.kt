@@ -119,11 +119,11 @@ internal fun PhoneInspector(
                             if (edit.bypass) {
                                 DeskButton("当前已暂停全部调整 · 点击恢复", active = true) { change(edit.copy(bypass = false), null) }
                             }
-                            NativeParametersCard(edit, active) { change(it, null) }
+                            if (p.raw) NativeParametersCard(edit, active) { change(it, null) }
                             when (currentGroup) {
                                 "光影" -> {
                                     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                                        DeskButton("自动影调", enabled = active) {
+                                        DeskButton(PhotoEditCapability.of(p.raw).autoToneLabel, enabled = active) {
                                             scope.launch {
                                                 val tone = lib.studio.analyzeTone(p, edit, lib.developMode.value)
                                                 if (tone != null) {
@@ -132,7 +132,7 @@ internal fun PhoneInspector(
                                                             ev = (edit.ev + tone.suggestedEv).coerceIn(-5f, 5f),
                                                             highlights = if (tone.suggestedHighlights != 0f) tone.suggestedHighlights else edit.highlights,
                                                             shadows = if (tone.suggestedShadows != 0f) tone.suggestedShadows else edit.shadows
-                                                        ),
+                                                        ).setGroupEnabled(GROUP_EXPOSURE,true),
                                                         null
                                                     )
                                                     lib.notice("已套用自动影调建议")
@@ -145,7 +145,8 @@ internal fun PhoneInspector(
                                             }
                                         }
                                     }
-                                    FloatParam("曝光", edit.ev, -5f..5f, 0.01f, 2, " EV", rowHeight, enabled = active) { change(edit.copy(ev = it), "ev") }
+                                    if (!edit.isGroupEnabled(GROUP_EXPOSURE)) DeskButton(PhotoEditCapability.of(p.raw).exposureEnable, enabled = active) { change(edit.setGroupEnabled(GROUP_EXPOSURE, true), null) }
+                                    FloatParam(PhotoEditCapability.of(p.raw).exposureLabel, edit.ev, -5f..5f, 0.01f, 2, PhotoEditCapability.of(p.raw).exposureUnit, rowHeight, enabled = active && edit.isGroupEnabled(GROUP_EXPOSURE)) { change(PhotoEditCapability.of(p.raw).setExposure(edit,it), "ev") }
                                     FloatParam("阴影", edit.shadows * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(shadows = it / 100f), "shadows") }
                                     FloatParam("高光", edit.highlights * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(highlights = it / 100f), "highlights") }
                                     FloatParam("对比度", edit.contrast * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(contrast = it / 100f), "contrast") }
@@ -159,7 +160,8 @@ internal fun PhoneInspector(
                                     FloatParam("动态范围", edit.dynamicTone * 100f, 0f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(dynamicTone = it / 100f), "dynamic_tone") }
                                 }
                                 "色彩" -> {
-                                    WhiteBalanceControls(edit, active, canvasTool, onCanvasTool, {
+                                    if (!edit.isGroupEnabled(GROUP_WB)) DeskButton(if(p.raw) "启用白平衡" else "启用后期色彩", enabled=active) { change(edit.setGroupEnabled(GROUP_WB,true),null) }
+                                    WhiteBalanceControls(edit, active && edit.isGroupEnabled(GROUP_WB), p.raw, canvasTool, onCanvasTool, {
                                         scope.launch {
                                             val est = lib.studio.estimateAwb(p, lib.developMode.value)
                                             if (est != null) change(edit.copy(wbPreset = 1, wbKelvin = est.kelvin, warmth = est.warmth, tint = est.tint), null)
@@ -209,7 +211,7 @@ internal fun PhoneInspector(
                                 "局部" -> {
                                     SmartMaskPanel(p, lib, edit, change)
                                     LocalRetouchPanel(
-                                        edit, canvasTool, onCanvasTool, activeLocal, onSelectLocal,
+                                        edit, p.raw, canvasTool, onCanvasTool, activeLocal, onSelectLocal,
                                         activePatch, onSelectPatch, showLocalMask, onToggleLocalMask
                                     ) { change(it, null) }
                                 }

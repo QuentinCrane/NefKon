@@ -468,7 +468,7 @@ internal fun Inspector(
             2 -> XmpPanel(p, lib)
             else -> {
                 edit.desktopRenderNotice()?.let { Text(it, Modifier.padding(horizontal = 8.dp, vertical = 3.dp), color = muted, fontSize = 11.sp) }
-                NativeParametersCard(edit, !edit.bypass) { change(it, null) }
+                if (p.raw) NativeParametersCard(edit, !edit.bypass) { change(it, null) }
                 val compact = layout == AdjustmentLayout.Lightroom
                 val searching = toolQuery.isNotBlank()
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.SpaceEvenly) {
@@ -641,7 +641,7 @@ internal fun Inspector(
                                                 null
                                             )
                                             lib.notice(
-                                                "自动影调：EV %+.2f · 高光 %.0f%% · 阴影 %.0f%%（高光溢出 %.1f%%）".format(
+                                                (if (p.raw) "自动影调：EV %+.2f · 高光 %.0f%% · 阴影 %.0f%%（高光剪切 %.1f%%）" else "自动亮度：调整 %+.2f · 高光 %.0f%% · 阴影 %.0f%%（高光剪切 %.1f%%）").format(
                                                     tone.suggestedEv, tone.suggestedHighlights * 100f, tone.suggestedShadows * 100f, tone.highlightClipPct
                                                 )
                                             )
@@ -737,11 +737,12 @@ internal fun ToolBlockBody(
     onAutoTone: () -> Unit
 ) {
     val active = !edit.bypass
+    val capability = PhotoEditCapability.of(p.raw)
     when (block) {
         ToolBlock.Basic -> {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                DeskButton("自动影调", active = false, enabled = active, click = onAutoTone)
-                DeskButton("自动白平衡", active = false, enabled = active, click = onAutoWb)
+                DeskButton(capability.autoToneLabel, active = false, enabled = active, click = onAutoTone)
+                if (capability.rawControls) DeskButton("自动白平衡", active = false, enabled = active, click = onAutoWb)
             }
             if (compact) {
                 val styleEnabled = active && edit.isGroupEnabled(GROUP_STYLE)
@@ -749,13 +750,13 @@ internal fun ToolBlockBody(
                 val evEnabled = active && edit.isGroupEnabled(GROUP_EXPOSURE)
                 if (!edit.isGroupEnabled(GROUP_STYLE)) DeskButton("启用独立优化") { change(edit.setGroupEnabled(GROUP_STYLE, true), null) }
                 if (!edit.isGroupEnabled(GROUP_WB)) DeskButton("启用白平衡") { change(edit.setGroupEnabled(GROUP_WB, true), null) }
-                if (!edit.isGroupEnabled(GROUP_EXPOSURE)) DeskButton("启用曝光补偿") { change(edit.setGroupEnabled(GROUP_EXPOSURE, true), null) }
+                if (!edit.isGroupEnabled(GROUP_EXPOSURE)) DeskButton(capability.exposureEnable) { change(edit.setGroupEnabled(GROUP_EXPOSURE, true), null) }
                 Text("色彩风格", fontSize = 12.sp, color = muted)
                 DeskMenu(looks[edit.style], looks, edit.style, field = true) { change(edit.copy(style = it), null) }
                 HorizontalDivider(color = rule, modifier = Modifier.padding(vertical = 4.dp))
-                WhiteBalanceControls(edit, wbEnabled, canvasTool, onCanvasTool, onAutoWb) { r, k -> change(r, k) }
+                WhiteBalanceControls(edit, wbEnabled, p.raw, canvasTool, onCanvasTool, onAutoWb) { r, k -> change(r, k) }
                 HorizontalDivider(color = rule, modifier = Modifier.padding(vertical = 4.dp))
-                FloatParam("曝光度", edit.ev, -5f..5f, 0.01f, 2, " EV", enabled = evEnabled) { change(edit.copy(ev = it), "ev") }
+                FloatParam(capability.exposureLabel, edit.ev, -5f..5f, 0.01f, 2, capability.exposureUnit, enabled = evEnabled) { change(capability.setExposure(edit, it), "ev") }
                 FloatParam("对比度", edit.contrast * 100f, -100f..100f, 1f, 0, "%", enabled = styleEnabled) { change(edit.copy(contrast = it / 100f), "contrast") }
                 FloatParam("高光", edit.highlights * 100f, -100f..100f, 1f, 0, "%", enabled = styleEnabled) { change(edit.copy(highlights = it / 100f), "highlights") }
                 FloatParam("阴影", edit.shadows * 100f, -100f..100f, 1f, 0, "%", enabled = styleEnabled) { change(edit.copy(shadows = it / 100f), "shadows") }
@@ -772,17 +773,17 @@ internal fun ToolBlockBody(
                 FloatParam("鲜艳度", edit.colorBoost * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(colorBoost = it / 100f), "color_boost") }
                 FloatParam("饱和度", edit.saturation * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(saturation = it / 100f), "saturation") }
             } else {
-                CheckRow("启用曝光补偿", edit.isGroupEnabled(GROUP_EXPOSURE), active) {
+                CheckRow(capability.exposureToggle, edit.isGroupEnabled(GROUP_EXPOSURE), active) {
                     change(edit.setGroupEnabled(GROUP_EXPOSURE, it), null)
                 }
-                FloatParam("EV", edit.ev, -5f..5f, 0.01f, 2, " EV", enabled = active && edit.isGroupEnabled(GROUP_EXPOSURE)) {
-                    change(edit.copy(ev = it), "ev")
+                FloatParam(capability.exposureLabel, edit.ev, -5f..5f, 0.01f, 2, capability.exposureUnit, enabled = active && edit.isGroupEnabled(GROUP_EXPOSURE)) {
+                    change(capability.setExposure(edit, it), "ev")
                 }
                 HorizontalDivider(color = rule, modifier = Modifier.padding(vertical = 4.dp))
                 CheckRow("启用白平衡", edit.isGroupEnabled(GROUP_WB), active) {
                     change(edit.setGroupEnabled(GROUP_WB, it), null)
                 }
-                WhiteBalanceControls(edit, active && edit.isGroupEnabled(GROUP_WB), canvasTool, onCanvasTool, onAutoWb) { r, k -> change(r, k) }
+                WhiteBalanceControls(edit, active && edit.isGroupEnabled(GROUP_WB), p.raw, canvasTool, onCanvasTool, onAutoWb) { r, k -> change(r, k) }
             }
         }
         ToolBlock.Picture -> {
@@ -880,7 +881,7 @@ internal fun ToolBlockBody(
         ToolBlock.Local -> {
             SmartMaskPanel(p, lib, edit, change)
             LocalRetouchPanel(
-                edit, canvasTool, onCanvasTool, activeLocal, onSelectLocal,
+                edit, p.raw, canvasTool, onCanvasTool, activeLocal, onSelectLocal,
                 activePatch, onSelectPatch, showLocalMask, onToggleLocalMask
             ) { change(it, null) }
         }
@@ -942,6 +943,7 @@ internal fun ToolBlockBody(
 internal fun WhiteBalanceControls(
     edit: Recipe,
     enabled: Boolean,
+    raw: Boolean,
     canvasTool: CanvasTool,
     onCanvasTool: (CanvasTool) -> Unit,
     onAutoWb: () -> Unit,
@@ -956,7 +958,7 @@ internal fun WhiteBalanceControls(
         ) {
             onCanvasTool(if (canvasTool == CanvasTool.GrayPipette) CanvasTool.None else CanvasTool.GrayPipette)
         }
-        Box(Modifier.weight(1f)) {
+        if (raw && enabled) Box(Modifier.weight(1f)) {
             DeskMenu(wbPresets[edit.wbPreset.coerceIn(0, 7)].first, wbPresets.map { it.first }, edit.wbPreset, field = true) { idx ->
                 if (idx == 1) {
                     onAutoWb()
@@ -966,15 +968,15 @@ internal fun WhiteBalanceControls(
             }
         }
     }
-    if (edit.wbKelvin > 0) {
+    if (raw && edit.wbKelvin > 0) {
         FloatParam("色温 K", edit.wbKelvin.toFloat(), 2500f..10000f, 50f, 0, "K", enabled = enabled, resetValue = 5500f) {
             change(edit.copy(wbKelvin = it.toInt().coerceIn(2500, 10000)), "wb_kelvin")
         }
     }
-    FloatParam("色温", edit.warmth * 100f, -100f..100f, 1f, 0, "%", rail = SliderRail.Temperature, enabled = enabled) {
+    FloatParam(if(raw) "色温" else "后期色温", edit.warmth * 100f, -100f..100f, 1f, 0, "%", rail = SliderRail.Temperature, enabled = enabled) {
         change(edit.copy(warmth = it / 100f), "warmth")
     }
-    FloatParam("色调", edit.tint * 100f, -100f..100f, 1f, 0, "%", rail = SliderRail.Tint, enabled = enabled) {
+    FloatParam(if(raw) "色调" else "后期色调", edit.tint * 100f, -100f..100f, 1f, 0, "%", rail = SliderRail.Tint, enabled = enabled) {
         change(edit.copy(tint = it / 100f), "tint")
     }
     DeskButton("重设白平衡", enabled = enabled) {

@@ -21,6 +21,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.collect
 
 // Exact Windows 11 sorts + directory / edited orders (crates/core/src/catalog.rs::Sort).
 internal val sortNames = listOf(
@@ -431,50 +433,78 @@ internal fun StudioWorkspace(
         info = latest
     }
 
-    LaunchedEffect(focus, proof, p == null, retry, developMode, previewColorSpace, renderBudget.previewEdge) {
+    // One in-flight preview per photo/context. Conflation retains the newest
+    // draft during a drag; an absolute rate deadline does not restart on input.
+    val latestProof by rememberUpdatedState(proof)
+    val latestDirty by rememberUpdatedState(dirty)
+    val latestPreviewBudget by rememberUpdatedState(renderBudget)
+    LaunchedEffect(focus, p == null, retry, developMode, previewColorSpace, renderBudget.previewEdge) {
         ready = false
         failure = ""
-        if (focus == null) return@LaunchedEffect
-        try {
-            val frame = when {
-                proof == null || p == null -> null
-                dirty -> {
-                    val waitMs = if (proof.rawDenoise != rendered?.rawDenoise) 110L else renderBudget.debounceMs
-                    delay(waitMs)
-                    lib.studio.previewFrame(
-                        focus,
-                        proof,
-                        mode = developMode,
-                        maxEdge = renderBudget.previewEdge,
-                        colorSpaceWire = previewColorSpace,
-                        lruSlots = renderBudget.nativeLruSlots
-                    )
+        val selected = focus ?: return@LaunchedEffect
+        val pace = PreviewPacer()
+        var completed = false
+        var lastRecipe: Recipe? = null
+        snapshotFlow { latestProof }.conflate().collect {
+            val incoming=latestProof
+            val heavy=incoming?.rawDenoise?.let { it!=rendered?.rawDenoise && it>0 }==true
+            val wait=pace.waitMs(android.os.SystemClock.elapsedRealtime(),if(heavy) 110L else latestPreviewBudget.debounceMs)
+            if(wait>0) delay(wait)
+            val requested=latestProof
+            if(completed && lastRecipe==requested) {
+                ready=true
+                return@collect
+            }
+            ready=false
+            failure=""
+            pace.started(android.os.SystemClock.elapsedRealtime())
+            var attempts=0
+            while(true) {
+                try {
+                    val frame=when {
+                        requested==null || p==null -> null
+                        latestDirty -> lib.studio.previewFrame(selected,requested,mode=developMode,
+                            maxEdge=latestPreviewBudget.previewEdge,colorSpaceWire=previewColorSpace,
+                            lruSlots=latestPreviewBudget.nativeLruSlots)
+                        else -> lib.proofFrame(selected,requested,developMode,previewColorSpace)
+                    }
+                    val result=frame?.bitmap ?: lib.load(selected,if(p==null) 0 else 1)
+                    ensureActive()
+                    image=checkNotNull(result) { "缺少预览，请检查原片" }
+                    rendered=requested
+                    renderedMode=developMode
+                    renderedStatus=frame?.status
+                    completed=true;lastRecipe=requested
+                    // Intermediate same-photo frames are useful while adjusting;
+                    // only the exact latest recipe is marked ready/saveable.
+                    ready=latestProof==requested
+                    if(ready && denoiseTx.inProgress) {
+                        denoiseTx.commit(denoiseTxSeq)
+                        denoiseBusy=false
+                    }
+                    break
+                } catch(e: CancellationException) {
+                    ensureActive() // real context/selection cancellation must exit
+                    if(latestProof!=requested) break // pending latest draft follows
+                    if(attempts++==0) { delay(12);continue }
+                    failure="预览已中断，请重试"
+                    break
+                } catch(e: Exception) {
+                    // Never roll back a newer edit because an older frame failed.
+                    if(latestProof==requested) {
+                        if(denoiseTx.inProgress) {
+                            val rollback=denoiseTx.cancel(denoiseTxSeq)
+                            denoiseBusy=false
+                            if(rollback!=null && p!=null) {
+                                lib.updateDraft(p, mark.recipe, rollback, null)
+                                lib.notice("降噪渲染失败，已恢复修改前配方")
+                            }
+                        }
+                        failure=e.message ?: "读取失败"
+                    }
+                    break
                 }
-                else -> lib.proofFrame(focus, proof, developMode, previewColorSpace)
             }
-            val result = frame?.bitmap ?: lib.load(focus, if (p == null) 0 else 1)
-            ensureActive()
-            image = checkNotNull(result) { "暂无预览，请检查原片" }
-            rendered = proof
-            renderedMode = developMode
-            renderedStatus = frame?.status
-            ready = true
-            if (denoiseTx.inProgress) {
-                denoiseTx.commit(denoiseTxSeq)
-                denoiseBusy = false
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (denoiseTx.inProgress) {
-                val rollback = denoiseTx.cancel(denoiseTxSeq)
-                denoiseBusy = false
-                if (rollback != null && p != null) {
-                    lib.updateDraft(p, mark.recipe, rollback, null)
-                    lib.notice("降噪渲染失败，已安全还原至修改前配方")
-                }
-            }
-            failure = e.message ?: "读取失败"
         }
     }
 
@@ -507,6 +537,7 @@ internal fun StudioWorkspace(
         if (!saving && p != null) {
             original = false
             comparedVersionRecipe = null
+            if (recipe.rawDenoise != edit.rawDenoise && denoiseTx.inProgress) lib.studio.cancelActiveRender()
             if (recipe.rawDenoise != edit.rawDenoise && recipe.rawDenoise > 0) {
                 if (!denoiseTx.inProgress) {
                     denoiseTxSeq++
@@ -808,7 +839,7 @@ internal fun StudioWorkspace(
                         if (focus?.raw == true) add(PhoneCommand(if (developMode == DevelopMode.CameraMatched) "切换至独立显影" else "切换至机内基准") {
                             lib.setDevelopMode(if (developMode == DevelopMode.CameraMatched) DevelopMode.Independent else DevelopMode.CameraMatched)
                         })
-                        if (dirty || mark.edited) add(PhoneCommand(if (beforeAfter) "关闭前后对照" else "调整前后对照") {
+                        add(PhoneCommand(if (beforeAfter) "关闭前后对照" else "调整前后对照") {
                             original = false; pinnedSnapshot = null; comparedVersionRecipe = null; beforeAfter = !beforeAfter
                         })
                         add(PhoneCommand(if (pinnedSnapshot != null) "退出固定对比" else "固定当前画面对比", image != null) {
@@ -974,7 +1005,7 @@ internal fun StudioWorkspace(
                                     DeskButton(if (original) "看调整" else "看原图", active = original) { original = !original }
                                 } else {
                                     DeskButton(if (original) "看调整" else "看原图", active = original) { original = !original }
-                                    if (dirty || mark.edited) DeskButton("前后", active = beforeAfter) {
+                                    DeskButton("前后", active = beforeAfter) {
                                         original = false; pinnedSnapshot = null; comparedVersionRecipe = null; beforeAfter = !beforeAfter
                                     }
                                     DeskButton(if (pinnedSnapshot != null) "退出固定" else "固定对比", active = pinnedSnapshot != null, enabled = image != null) {
@@ -1031,22 +1062,22 @@ internal fun StudioWorkspace(
                                 val current = image
                                 if (current != null && comparedVersionRecipe != null) {
                                     val pair: @Composable (Modifier) -> Unit = { mod ->
-                                        CanvasPhoto(mod, lib, p, view, { view = it }, {}, { comparedVersionRecipe = null }, "对比版本（点按退出）", comparedVersionRecipe, colorSpaceWire = previewColorSpace)
-                                        CanvasPhoto(mod, lib, p, view, { view = it }, move, { hidden = !hidden }, "当前画面", null, current, showClipping = showClipping, colorSpaceWire = previewColorSpace)
+                                        CanvasPhoto(mod, lib, p, view, { view = it }, {}, { comparedVersionRecipe = null }, "对比版本", comparedVersionRecipe, colorSpaceWire = previewColorSpace, tapToZoom = true)
+                                        CanvasPhoto(mod, lib, p, view, { view = it }, move, { hidden = !hidden }, "当前画面", null, current, showClipping = showClipping, colorSpaceWire = previewColorSpace, tapToZoom = true)
                                     }
                                     if (portrait) Column { pair(Modifier.weight(1f).fillMaxWidth()) }
                                     else Row { pair(Modifier.weight(1f)) }
                                 } else if (current != null && pinnedSnapshot != null) {
                                     val pair: @Composable (Modifier) -> Unit = { mod ->
-                                        CanvasPhoto(mod, lib, p, view, { view = it }, {}, { hidden = !hidden }, "固定快照", null, pinnedSnapshot, colorSpaceWire = previewColorSpace)
-                                        CanvasPhoto(mod, lib, p, view, { view = it }, move, { hidden = !hidden }, "当前画面", null, current, showClipping = showClipping, colorSpaceWire = previewColorSpace)
+                                        CanvasPhoto(mod, lib, p, view, { view = it }, {}, { hidden = !hidden }, "固定快照", null, pinnedSnapshot, colorSpaceWire = previewColorSpace, tapToZoom = true)
+                                        CanvasPhoto(mod, lib, p, view, { view = it }, move, { hidden = !hidden }, "当前画面", null, current, showClipping = showClipping, colorSpaceWire = previewColorSpace, tapToZoom = true)
                                     }
                                     if (portrait) Column { pair(Modifier.weight(1f).fillMaxWidth()) }
                                     else Row { pair(Modifier.weight(1f)) }
-                                } else if (current != null && beforeAfter && !original && (dirty || mark.edited)) {
+                                } else if (current != null && beforeAfter && !original) {
                                     val pair: @Composable (Modifier) -> Unit = { mod ->
-                                        CanvasPhoto(mod, lib, p, view, { view = it }, {}, { hidden = !hidden }, "调整前", Recipe(), colorSpaceWire = previewColorSpace)
-                                        CanvasPhoto(mod, lib, p, view, { view = it }, move, { hidden = !hidden }, "调整后", null, current, showClipping = showClipping, colorSpaceWire = previewColorSpace)
+                                        CanvasPhoto(mod, lib, p, view, { view = it }, {}, { hidden = !hidden }, "调整前", Recipe(), colorSpaceWire = previewColorSpace, tapToZoom = true)
+                                        CanvasPhoto(mod, lib, p, view, { view = it }, move, { hidden = !hidden }, "调整后", null, current, showClipping = showClipping, colorSpaceWire = previewColorSpace, tapToZoom = true)
                                     }
                                     if (portrait) Column { pair(Modifier.weight(1f).fillMaxWidth()) }
                                     else Row { pair(Modifier.weight(1f)) }
