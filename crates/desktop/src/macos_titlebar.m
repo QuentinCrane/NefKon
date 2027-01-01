@@ -19,6 +19,13 @@ typedef struct {
 @end
 static NKWorkspace *workspace;
 
+// App-local policy, before winit creates its very first window. Setting
+// tabbingMode after creation is too late inside a fullscreen workspace:
+// AppKit can already have merged the new preference window into a tab.
+void nk_disable_automatic_window_tabbing(void) {
+    if (NSThread.isMainThread) NSWindow.allowsAutomaticWindowTabbing = NO;
+}
+
 // Status, document editing history, count labels and menu checkmarks are
 // independent of the native toolbar. Updating them must not invalidate the
 // NSView hierarchy or rewrite all toolbar item state during a slider gesture.
@@ -81,6 +88,7 @@ static NKSettings *settings;
         window.hidesOnDeactivate = NO;
         window.excludedFromWindowsMenu = NO;
         window.tabbingMode = NSWindowTabbingModeDisallowed;
+        window.tabbingIdentifier = @"NefKon.Settings";
         window.collectionBehavior = (window.collectionBehavior & ~(NSWindowCollectionBehaviorFullScreenPrimary |
             NSWindowCollectionBehaviorFullScreenNone | NSWindowCollectionBehaviorCanJoinAllSpaces)) |
             NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorMoveToActiveSpace;
@@ -398,6 +406,8 @@ uint8_t nk_settings_page(uint8_t current, bool *save) {
             @"menus":@[@"完整菜单栏",@"ellipsis.circle"], @"right":@[@"检查器",@"sidebar.right"], @"toolbar":@[@"收起工具栏",@"chevron.up.square"]};
         window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
         window.titleVisibility = NSWindowTitleVisible;
+        window.tabbingMode = NSWindowTabbingModeDisallowed;
+        window.tabbingIdentifier = @"NefKon.Workspace";
         window.movableByWindowBackground = NO;
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(resizedWorkspace:)
             name:NSWindowDidResizeNotification object:window];

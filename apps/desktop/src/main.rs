@@ -238,6 +238,8 @@ const WORKSPACE_TITLE: &str = "NefKon";
 const WORKSPACE_TITLE: &str = "NefKon   /   影像工作区";
 
 fn main() -> eframe::Result {
+    #[cfg(target_os = "macos")]
+    nefkon_desktop::Titlebar::disable_automatic_window_tabbing();
     startup_trace("process entry");
     let preferred_dx12 = cfg!(target_os = "windows")
         && std::env::var_os("WGPU_BACKEND").is_none()

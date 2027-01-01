@@ -106,6 +106,16 @@ pub struct Titlebar {
     status: String,
 }
 impl Titlebar {
+    /// Must run on the UI thread before the first native viewport is created.
+    /// Changes only this application's AppKit automatic tab policy.
+    pub fn disable_automatic_window_tabbing() {
+        unsafe extern "C" {
+            fn nk_disable_automatic_window_tabbing();
+        }
+        // SAFETY: no raw arguments; the native bridge checks the main thread.
+        unsafe { nk_disable_automatic_window_tabbing() }
+    }
+
     pub fn separate_settings(&self) -> bool {
         unsafe extern "C" {
             fn nk_separate_settings() -> bool;
