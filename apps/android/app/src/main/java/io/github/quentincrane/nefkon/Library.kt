@@ -242,6 +242,7 @@ class Library(app: Application) : AndroidViewModel(app) {
 
     fun updateDraft(p: Photo, savedRecipe: Recipe, next: Recipe, coalesceKey: String? = null) {
         if (draftOwnerKey != p.key) bindDraftPhoto(p, savedRecipe)
+        if(next!=editHistory.current)cancelNeighborPrefetch()
         editHistory.record(next, coalesceKey)
         val dirty = editHistory.current != savedRecipe
         liveDraftKey.value = if (dirty) p.key else null
@@ -253,6 +254,7 @@ class Library(app: Application) : AndroidViewModel(app) {
     fun undoDraft(p: Photo, savedRecipe: Recipe): Boolean {
         if (draftOwnerKey != p.key || !editHistory.canUndo) return false
         val next = editHistory.undo() ?: return false
+        cancelNeighborPrefetch()
         val dirty = next != savedRecipe
         liveDraftKey.value = if (dirty) p.key else null
         liveDraft.value = if (dirty) next else null
@@ -264,6 +266,7 @@ class Library(app: Application) : AndroidViewModel(app) {
     fun redoDraft(p: Photo, savedRecipe: Recipe): Boolean {
         if (draftOwnerKey != p.key || !editHistory.canRedo) return false
         val next = editHistory.redo() ?: return false
+        cancelNeighborPrefetch()
         val dirty = next != savedRecipe
         liveDraftKey.value = if (dirty) p.key else null
         liveDraft.value = if (dirty) next else null
@@ -305,12 +308,15 @@ class Library(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun putVisual(key: String, bitmap: Bitmap, status: DevelopStatus? = null): Unit =
+    /** False means a new album owns the cache; fresh unpublished caller owns disposal. */
+    private fun putVisual(key: String, bitmap: Bitmap, status: DevelopStatus? = null, generation:Long?=null,wanted:()->Boolean={true}): Boolean =
         synchronized(cache) {
+            if((generation!=null && state.value.generation!=generation)||!wanted())return@synchronized false
             if (!visualCacheHidden && !VisualPreviewSpec.exceedsDetailBudget(key,renderBudget.value.detailZoomLimit)) {
                 cache.put(key, bitmap)
                 status?.let { proofStatus.put(key, it) }
             }
+            true
         }
 
     @Suppress("DEPRECATION")
@@ -324,7 +330,7 @@ class Library(app: Application) : AndroidViewModel(app) {
             proofStatus.evictAll()
         }
         infoCache.trimToSize(32)
-        prefetchJob?.cancel()
+        cancelNeighborPrefetch()
         nativeTrim?.cancel()
         nativeTrim = viewModelScope.launch(Dispatchers.IO) { studio.trimPreparedPreview() }
     }
@@ -472,9 +478,11 @@ class Library(app: Application) : AndroidViewModel(app) {
 
     fun open(uri: Uri?) {
         scan?.cancel()
-        prefetchJob?.cancel()
-        cache.evictAll()
-        proofStatus.evictAll()
+        cancelNeighborPrefetch()
+        // Change generation and clear derived cache under the same publication
+        // lock, so decode finishing during folder switch cannot repopulate it.
+        val tree = uri?.toString()
+        val generation = state.value.generation + 1
         infoCache.evictAll()
         batchGradeUndo = null
         canUndoBatchGrade.value = false
@@ -482,9 +490,11 @@ class Library(app: Application) : AndroidViewModel(app) {
         groupRedo.clear()
         canUndoGroupTweak.value = false
         canRedoGroupTweak.value = false
-        val tree = uri?.toString()
-        val generation = state.value.generation + 1
-        state.value = Album(message = "正在读取…", scanning = true, tree = tree, generation = generation)
+        synchronized(cache){
+            state.value = Album(message = "正在读取…", scanning = true, tree = tree, generation = generation)
+            cache.evictAll()
+            proofStatus.evictAll()
+        }
         viewModelScope.launch(storage) { undo.clear(); redo.clear(); history.value = 0; redoCount.value = 0 }
         scan = viewModelScope.launch(Dispatchers.IO) {
             fun publish(shelf: Shelf, message: String, scanning: Boolean, restoreSession: Boolean = false) {
@@ -754,34 +764,41 @@ class Library(app: Application) : AndroidViewModel(app) {
     }
 
     fun select(p: Photo?) {
+        if(state.value.selected?.key!=p?.key)cancelNeighborPrefetch()
         state.update { it.copy(selected = p, base = if (p == null) null else it.base) }
         SessionRecovery.saveSelection(prefs, state.value.tree, p?.key, if (p == null) null else state.value.base?.key)
     }
 
     fun compare(base: Photo?, candidate: Photo) {
+        cancelNeighborPrefetch()
         state.update { it.copy(base = base, selected = candidate) }
         SessionRecovery.saveSelection(prefs, state.value.tree, candidate.key, base?.key)
     }
 
-    /** Prefetch immediate neighbor previews when thermal/memory budget allows. */
-    fun prefetchAround(sequence: List<Photo>, current: Photo) {
-        prefetchJob?.cancel()
-        val count = renderBudget.value.prefetchNeighbors
-        if (count <= 0) return
-        val idx = sequence.indexOf(current)
-        if (idx < 0) return
-        val targets = buildList {
-            sequence.getOrNull(idx + 1)?.let(::add)
-            if (count >= 2) sequence.getOrNull(idx - 1)?.let(::add)
+    fun cancelNeighborPrefetch() { prefetchJob?.cancel();prefetchJob=null }
+
+    /** Best-effort background embedded previews only while the same demand is live. */
+    fun prefetchAround(sequence: List<Photo>, current: Photo,index:Int) {
+        cancelNeighborPrefetch()
+        val count=renderBudget.value.prefetchNeighbors
+        if(index !in sequence.indices || sequence[index].key!=current.key)return
+        val targets=NeighborPrefetchPolicy.targets(sequence,index,count)
+        if(targets.isEmpty())return
+        val demand=NeighborPrefetchDemand(state.value.generation,current.key)
+        fun wanted(ordinal:Int):Boolean {
+            val album=state.value
+            val visible=synchronized(cache){!visualCacheHidden}
+            return liveDraftKey.value!=current.key && demand.allows(album.generation,album.selected?.key,album.base?.key,
+                renderBudget.value.prefetchNeighbors,ordinal,visible)
         }
-        if (targets.isEmpty()) return
-        prefetchJob = viewModelScope.launch(Dispatchers.IO) {
+        prefetchJob=viewModelScope.launch(Dispatchers.IO) {
             delay(220)
-            for (nextPhoto in targets) {
+            for((ordinal,nextPhoto) in targets.withIndex()) {
                 ensureActive()
-                if (renderBudget.value.prefetchNeighbors <= 0) break
-                val key = "${nextPhoto.key}:1"
-                if (cache[key] == null) load(nextPhoto, 1)
+                if(!wanted(ordinal))break
+                val spec=VisualPreviewSpec.of(1,renderBudget.value.detailZoomLimit)
+                if(cache[spec.cacheKey(nextPhoto.key)]==null)
+                    load(nextPhoto,spec,demand.generation){wanted(ordinal)}
             }
         }
     }
@@ -866,7 +883,10 @@ class Library(app: Application) : AndroidViewModel(app) {
                     throw CancellationException("album changed")
                 }
                 val resolvedKey=proofKeyFromDigest(p.key,recipeDigest,mode,generation,it.sourceHash)+suffix
-                putVisual(resolvedKey,it.bitmap,it.status)
+                if(!putVisual(resolvedKey,it.bitmap,it.status,generation)){
+                    if(!it.bitmap.isRecycled)it.bitmap.recycle()
+                    throw CancellationException("album changed before preview publication")
+                }
             }
         }
     }
@@ -879,14 +899,15 @@ class Library(app: Application) : AndroidViewModel(app) {
         status: DevelopStatus? = null,
         colorSpaceWire: Int = 0
     ): Boolean = withContext(storage) {
+        val generation=state.value.generation
         val before = state.value.mark(p)
         val ok = save(p, before.copy(recipe = recipe, edited = recipe != Recipe()))
-        if (ok) {
+        if (ok && state.value.generation==generation) {
             if (bitmap != null && status != null) {
                 val budget = renderBudget.value
-                val key = proofKey(p.key, recipe, mode, state.value.generation, db.hash(p)) +
+                val key = proofKey(p.key, recipe, mode, generation, db.hash(p)) +
                     ":e${budget.previewEdge}:c$colorSpaceWire"
-                putVisual(key, bitmap, status)
+                putVisual(key, bitmap, status,generation)
             }
             recordStep(listOf(p to before))
         }
@@ -1299,13 +1320,15 @@ class Library(app: Application) : AndroidViewModel(app) {
 
     suspend fun load(p:Photo,mode:Int):Bitmap?=load(p,VisualPreviewSpec.of(mode,renderBudget.value.detailZoomLimit))
 
-    internal suspend fun load(p:Photo,spec:VisualPreviewSpec):Bitmap?=withContext(Dispatchers.IO) {
+    internal suspend fun load(p:Photo,spec:VisualPreviewSpec,
+        generation:Long=state.value.generation,stillWanted:()->Boolean={true}):Bitmap?=withContext(Dispatchers.IO) {
         val mode=spec.mode
         val key=spec.cacheKey(p.key)
-        if(!spec.allowedBy(renderBudget.value.detailZoomLimit))return@withContext null
+        fun valid()=state.value.generation==generation && stillWanted() && spec.allowedBy(renderBudget.value.detailZoomLimit)
+        if(!valid())return@withContext null
         cache[key]?.let { return@withContext it }
         (if (mode == 0) thumbnails else previews).withPermit {
-            if(!spec.allowedBy(renderBudget.value.detailZoomLimit))return@withPermit null
+            if(!valid())return@withPermit null
             cache[key]?.let { return@withPermit it }
             try {
                 val uri = studio.source(p)
@@ -1335,12 +1358,9 @@ class Library(app: Application) : AndroidViewModel(app) {
                     }
                 }?:return@withPermit null
                 checkExclusiveResult(image,{ensureActive()},{it.recycle()})
-                if(!spec.allowedBy(renderBudget.value.detailZoomLimit)){
-                    image.recycle()
-                    return@withPermit null
+                publishExclusiveVisual(image,{it.recycle()}){
+                    valid() && putVisual(key,it,generation=generation,wanted=stillWanted)
                 }
-                putVisual(key,image)
-                image
             } catch(e:CancellationException){throw e}
             catch(_:OutOfMemoryError){null}
             catch(_:Exception){null}

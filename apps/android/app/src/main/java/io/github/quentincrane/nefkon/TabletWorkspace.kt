@@ -348,7 +348,7 @@ internal fun StudioWorkspace(
     val focus = p ?: remember(sequence, selected, last) {
         sequence.firstOrNull { it.key in selected } ?: sequence.firstOrNull { it.key == last } ?: sequence.firstOrNull()
     }
-    val index = sequence.indexOf(focus)
+    val index = remember(sequence,focus?.key) { sequence.indexOf(focus) }
     val previousRecipe = remember(sequence, index, a.marks) {
         if (index > 0) a.mark(sequence[index - 1]).recipe else null
     }
@@ -506,10 +506,15 @@ internal fun StudioWorkspace(
         }
     }
 
-    // Neighbor preview prefetch when thermal & memory budget allow
-    LaunchedEffect(p?.key, sequence) {
-        if (p != null && base == null) lib.prefetchAround(sequence, p)
+    // Never let speculative neighbor I/O compete with a pending foreground
+    // frame, active edits, detail inspection or an isolated comparison.
+    val neighborEligible=NeighborPrefetchPolicy.eligible(ready && renderedMode==developMode && renderedColor==previewColorSpace && renderedEdge==renderBudget.previewEdge,dirty,p!=null && base==null &&
+        !beforeAfter && !original && pinnedSnapshot==null && comparedVersionRecipe==null && maskOverlayLayer==null && canvasTool==CanvasTool.None,detail,renderBudget.prefetchNeighbors)
+    LaunchedEffect(p?.key,base?.key,a.generation,sequence,index,neighborEligible,renderBudget.prefetchNeighbors) {
+        if(neighborEligible && p!=null) lib.prefetchAround(sequence,p,index)
+        else lib.cancelNeighborPrefetch()
     }
+    DisposableEffect(lib){onDispose{lib.cancelNeighborPrefetch()}}
 
     LaunchedEffect(focus, edit.turns, edit.straighten, edit.crop, edit.distortion, edit.perspective) {
         if (info != null) delay(65)

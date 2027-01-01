@@ -19,6 +19,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.net.toUri
 import kotlinx.coroutines.ensureActive
 
 private val exportFormats=listOf("JPEG","TIFF 16 位 (LZW)","TIFF 8 位 (LZW)","TIFF 16 位 (无压缩)","TIFF 8 位 (无压缩)")
@@ -72,7 +73,7 @@ internal fun ExportDialogContent(
     }
     LaunchedEffect(request,form.space){
         if(form.space==OutputColorSpace.CustomIcc && request.uri.isNotBlank() && validation?.matches(request)!=true) {
-            val result=validateIcc(Uri.parse(request.uri))
+            val result=validateIcc(request.uri.toUri())
             kotlin.coroutines.coroutineContext.ensureActive()
             if(latestRequest==request)validation=ExportIccResult(request,result)
         }
