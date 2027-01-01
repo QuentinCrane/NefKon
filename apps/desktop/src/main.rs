@@ -16,6 +16,7 @@ mod gallery_ui;
 mod grade;
 mod jobs;
 mod lightroom;
+mod auto_tone_ui;
 mod input_edit;
 mod exposure_feedback;
 mod local_tools;
@@ -1271,6 +1272,7 @@ struct Workspace {
     canvas_native: bool,
     preview_state: PreviewState,
     ai_pending: Option<PendingAi>,
+    auto_tone: auto_tone_ui::State,
     ai_progress: Option<(u64, nefkon_core::engine::AiProgress)>,
     ai_error: Option<(PathBuf, Edits, String)>,
     histogram: [[u32; 256]; 3],
@@ -2413,6 +2415,7 @@ impl Workspace {
             canvas_native: false,
             preview_state: PreviewState::Loading,
             ai_pending: None,
+            auto_tone: Default::default(),
             ai_progress: None,
             ai_error: None,
             histogram: [[0; 256]; 3],
@@ -2651,6 +2654,8 @@ impl Workspace {
 
     fn select(&mut self, path: Option<PathBuf>) {
         if self.selected != path {
+            if self.auto_tone.busy() && self.status == "正在自动分析照片…" { self.status.clear(); }
+            self.auto_tone.cancel();
             self.masks_ui.photo_changed();
             self.ai_pending = None;
             self.ai_progress = None;
@@ -7584,6 +7589,7 @@ impl Workspace {
                 });
             });
         }
+        self.quick_treatments(ui, &mut edit, raw, empty);
         if raw && self.ai_initial_busy() && !components::visible(ui, Module::Detail) {
             self.ai_denoise_controls(ui, &mut edit, raw, empty);
         }
@@ -8098,27 +8104,31 @@ tool_order::Block::Dynamic=>{
                     });
                 }
                 if native_present {section(ui,Module::Dynamic,|ui|native_controls::dynamic(ui,&mut edit,&native_view));}
-                lightroom::group(ui,compact,Module::Dynamic,if compact {"亮度与动态范围"} else {"动态 D-Lighting"},|ui| {
+                lightroom::group(ui,compact,Module::Dynamic,if compact {"亮暗平衡"} else {"独立亮暗平衡"},|ui| {
                         if inline_basic {nx_slider(ui,"亮度","亮度",&mut edit.brightness,-100.,100.,100.,1.);}
+                        let dynamic_before = edit.dynamic_tone;
                         egui::ComboBox::from_id_salt("independent_dynamic_level")
                             .width(ui.available_width())
                             .selected_text(nefkon_core::looks::dynamic_level_name(edit.dynamic_tone))
                             .show_ui(ui, |ui| {
                                 for (name, value) in nefkon_core::looks::DYNAMIC_LEVELS {
-                                    ui.selectable_value(&mut edit.dynamic_tone, value, name);
+                                    if ui.selectable_value(&mut edit.dynamic_tone, value, name).clicked() {
+                                        edit.dynamic_tone_explicit = true;
+                                    }
                                 }
                             });
                         nx_slider(
                             ui,
-                            "独立动态范围",
-                            "独立动态范围",
+                            "亮暗平衡",
+                            "亮暗平衡",
                             &mut edit.dynamic_tone,
                             0.,
                             100.,
                             100.,
                             1.,
                         );
-                        ui.weak("独立明暗部压缩与提升，不是原厂动态D-Lighting或HDR恢复。");
+                        if dynamic_before != edit.dynamic_tone { edit.dynamic_tone_explicit = true; }
+                        ui.weak("提亮暗部、压低亮部，无需 HDR。");
                 });
 },
 tool_order::Block::Color=>{
@@ -8647,9 +8657,7 @@ if !empty&& let Err(e)=self.tool_habits.record(block,&before_block,&edit,self.pr
             edit.native_pc_mid_sharp = None;
             nefkon_core::flexible_color::clear(&mut edit);
         }
-        if before.native_adl == edit.native_adl && before.dynamic_tone != edit.dynamic_tone {
-            edit.native_adl = 0;
-        }
+
         if before.native_nr == edit.native_nr && before.denoise != edit.denoise {
             edit.native_nr = 0;
         }
@@ -8764,6 +8772,7 @@ impl eframe::App for Workspace {
         self.poll_open(ctx);
         self.folder_wait_ui(ctx);
         self.poll_subfolders();
+        self.poll_auto_tone(ctx);
         if self.capture.is_some() && self.capture_sent {
             let shot = ctx.input(|i| {
                 i.events.iter().find_map(|e| match e {

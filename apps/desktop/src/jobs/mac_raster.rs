@@ -337,3 +337,135 @@ fn macos_interim_preview() {
     mac.sort();
     println!("embedded n=5 original={:?} macOS={:?}", rust[2], mac[2]);
 }
+
+
+/// Prepare an owned edited input from a source retained by the preview cache.
+/// The normal non-neutral raster renderer immediately converts RGB8 into RGB16.
+/// Borrow that conversion directly instead of allocating and copying the entire
+/// RGB8 camera image just to discard the copy after conversion. The neutral
+/// path preserves the original precision (its thumbnail rounding differs);
+/// uncommon formats and color spaces keep their existing clone behavior.
+pub(super) fn editing_input(source: &DynamicImage, edits: &Edits) -> DynamicImage {
+    if matches!(source, DynamicImage::ImageRgb8(_))
+        && source.color_space() == image::metadata::Cicp::SRGB
+        && edits.independent_effective().appearance() != Edits::default()
+    {
+        DynamicImage::ImageRgb16(source.to_rgb16())
+    } else {
+        source.clone()
+    }
+}
+
+#[test]
+fn retained_rgb8_input_preserves_exact_render_and_neutral_precision() {
+    let source = DynamicImage::ImageRgb8(image::RgbImage::from_fn(257, 133, |x, y| {
+        image::Rgb([
+            (x * 11 + y * 17) as u8,
+            (x * 3 + y * 5) as u8,
+            (x * y) as u8,
+        ])
+    }));
+    let before = source.clone();
+    for edit in [
+        Edits::default(),
+        Edits {
+            ev: 0.3,
+            contrast: 0.24,
+            shadows: 0.37,
+            color_boost: 0.25,
+            ..Edits::default()
+        },
+        Edits {
+            monochrome: true,
+            bw_mix: [0.2, -0.3, 0., 0., 0.7, 0., 0., 0.],
+            ..Edits::default()
+        },
+        Edits {
+            turns: 1,
+            straighten: 0.6,
+            ..Edits::default()
+        },
+        Edits {
+            ev: 2.,
+            bypass: true,
+            ..Edits::default()
+        },
+    ] {
+        let input = editing_input(&source, &edit);
+        let neutral = edit.independent_effective().appearance() == Edits::default();
+        if neutral {
+            assert!(matches!(&input, DynamicImage::ImageRgb8(_)));
+        } else {
+            assert!(matches!(&input, DynamicImage::ImageRgb16(_)));
+        }
+        let old = render::adjust_rgb(source.clone(), &edit).unwrap();
+        let new = render::adjust_rgb(input, &edit).unwrap();
+        assert_eq!(old.color(), new.color());
+        assert_eq!(old.color_space(), new.color_space());
+        assert_eq!(old.as_bytes(), new.as_bytes());
+        assert_eq!(old.thumbnail(127, 127), new.thumbnail(127, 127));
+    }
+    assert_eq!(source, before);
+    let sixteen = DynamicImage::ImageRgb16(source.to_rgb16());
+    assert_eq!(editing_input(&sixteen, &Edits::default()), sixteen);
+}
+
+#[test]
+#[ignore = "local representative JPEG and release memory/timing diagnostic"]
+fn benchmark_retained_raster_input() {
+    use std::{path::PathBuf, time::Instant};
+    let path = PathBuf::from(std::env::var_os("NEFKON_RASTER_BENCH_PATH").expect("copy path"));
+    let source = decode::raster(&path, None).unwrap().0;
+    assert!(matches!(&source, DynamicImage::ImageRgb8(_)));
+    let edit = Edits {
+        ev: 0.3,
+        contrast: 0.23,
+        shadows: 0.37,
+        color_boost: 0.25,
+        ..Edits::default()
+    };
+    let mode = std::env::var("NEFKON_RASTER_BENCH_MODE").unwrap_or_else(|_| "ab".into());
+    let mut times = [Vec::new(), Vec::new()];
+    let mut hashes = [None, None];
+    for n in 0..12 {
+        for which in [n % 2, 1 - n % 2] {
+            if (mode == "old" && which == 1) || (mode == "new" && which == 0) {
+                continue;
+            }
+            let t = Instant::now();
+            let input = if which == 0 {
+                source.clone()
+            } else {
+                editing_input(&source, &edit)
+            };
+            let actual = render::adjust_rgb(input, &edit).unwrap();
+            times[which].push(t.elapsed().as_secs_f64() * 1000.);
+            assert!(matches!(&actual, DynamicImage::ImageRgb16(_)));
+            let hash = {
+                use sha2::{Digest, Sha256};
+                format!("{:x}", Sha256::digest(actual.as_bytes()))
+            };
+            if let Some(old) = hashes[which].as_ref() {
+                assert_eq!(old, &hash);
+            }
+            hashes[which] = Some(hash);
+        }
+    }
+    if let (Some(a), Some(b)) = (&hashes[0], &hashes[1]) {
+        assert_eq!(a, b);
+    }
+    for i in 0..2 {
+        let t = &mut times[i];
+        if !t.is_empty() {
+            t.sort_by(f64::total_cmp);
+            println!(
+                "retained-raster {} n={} p50_ms={:.3} source_bytes={} hash={:?}",
+                if i == 0 { "old" } else { "direct" },
+                t.len(),
+                t[t.len() / 2],
+                source.as_bytes().len(),
+                hashes[i]
+            );
+        }
+    }
+}

@@ -36,6 +36,43 @@ pub struct Request {
     pub mask_overlay: Option<MaskOverlayRequest>,
 }
 
+/// A tone-analysis request rides the existing preview worker, never a second
+/// concurrent source decoder. Its ticket and preview generation cancel stale work.
+pub(super) struct AutoRequest {
+    pub generation: u64,
+    pub path: PathBuf,
+    pub edit: Edits,
+    pub mode: Mode,
+    pub preview_edge: u32,
+    pub ticket: std::sync::Weak<()>,
+    pub result: Sender<std::result::Result<AutoResult, String>>,
+}
+pub(super) struct AutoResult {
+    pub tone: nefkon_core::auto_tone::AutoTone,
+    pub stamp: Option<FileStamp>,
+    #[cfg(test)]
+    pub reused: bool,
+}
+impl AutoRequest {
+    fn cancelled(&self, active: &AtomicU64) -> bool {
+        self.ticket.strong_count() == 0 || active.load(Ordering::Acquire) != self.generation
+    }
+}
+
+enum PreviewMessage {
+    Render(Request),
+    Auto(AutoRequest),
+}
+pub struct PreviewSender(Sender<PreviewMessage>);
+impl PreviewSender {
+    pub fn send(&self, request: Request) -> std::result::Result<(), &'static str> {
+        self.0.send(PreviewMessage::Render(request)).map_err(|_| "preview worker closed")
+    }
+    pub(super) fn auto(&self, request: AutoRequest) -> bool {
+        self.0.send(PreviewMessage::Auto(request)).is_ok()
+    }
+}
+
 #[derive(Clone)]
 pub struct Frame {
     pub image: Arc<ColorImage>,
@@ -233,7 +270,7 @@ pub struct Jobs {
     ahead: Sender<Option<mac_ahead::Plan>>,
     pub events: Receiver<Event>,
     pub generation: Arc<AtomicU64>,
-    pub preview: Sender<Request>,
+    pub preview: PreviewSender,
     pub interim: Sender<(u64, PathBuf)>,
     pub comparison: Sender<(Request, std::sync::Weak<()>)>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -716,6 +753,68 @@ fn verify_source_stamp(path: &Path, expected: Option<FileStamp>) -> Result<()> {
     Ok(())
 }
 impl Cache {
+    fn recommend_auto(
+        &self,
+        request: &AutoRequest,
+        active: &AtomicU64,
+        engines: &Registry,
+    ) -> Result<AutoResult> {
+        use nefkon_core::auto_tone;
+        let cancelled = || request.cancelled(active);
+        if cancelled() || !auto_tone::can_apply(&request.edit) {
+            return Err("自动分析已取消".into());
+        }
+        request.edit.validate()?;
+        let started = std::time::Instant::now();
+        let stamp = FileStamp::read(&request.path);
+        let same_source = stamp.is_some() && self.source_info == stamp && self.file == request.path;
+        let neutral = auto_tone::analysis_recipe(request.edit);
+        let edge = request.preview_edge.clamp(512, 1280);
+        let assets = nefkon_core::mask_assets::MaskAssets::default();
+        let (rgb, reused) = if decode::is_raw(&request.path) {
+            if request.mode == Mode::AlternateRequired {
+                return Err("严格原厂模式不支持独立自动调整".into());
+            }
+            let choice = engines.select(request.mode, &request.path, &neutral)?;
+            let settings = neutral.effective();
+            let cached = self.data.as_ref().filter(|_| {
+                same_source && !self.full_pixels && self.preview_edge <= 2048
+                    && self.mode == request.mode && self.provider == Some(choice.source.provider)
+                    && self.raw_denoise == settings.raw_denoise && self.ai_denoise == settings.ai_denoise
+                    && self.ai_model == settings.ai_model && self.ai_detail == settings.ai_detail
+            });
+            if let Some(prepared) = cached {
+                (prepared.render_controlled_with_assets(&neutral, &assets, &cancelled)?, true)
+            } else {
+                let prepared = choice.prepare_for_view_controlled(
+                    &request.path, Quality::Preview(edge),
+                    &engine::AiControl { cancelled: &cancelled, progress: &|_| {} },
+                )?;
+                if cancelled() { return Err("自动分析已取消".into()); }
+                (prepared.render_controlled_with_assets(&neutral, &assets, &cancelled)?, false)
+            }
+        } else {
+            // Reuse the decoded working-space source, but never copy a full
+            // 24MP RGB buffer merely to analyze a set of ordinary sliders.
+            let (image, reused) = if let Some((decoded, _)) = self.raster.as_ref().filter(|_| same_source) {
+                (if decoded.width().max(decoded.height())<=edge { decoded.clone() } else { decoded.thumbnail(edge, edge) }, true)
+            } else {
+                let (decoded, _) = decode::raster(&request.path, None)?;
+                (if decoded.width().max(decoded.height())<=edge { decoded } else { decoded.thumbnail(edge, edge) }, false)
+            };
+            if cancelled() { return Err("自动分析已取消".into()); }
+            (render::adjust_rgb_with_assets(image, &neutral, &assets)?.into_rgb16(), reused)
+        };
+        if cancelled() { return Err("自动分析已取消".into()); }
+        let tone = auto_tone::recommend(rgb.as_raw().as_chunks::<3>().0).ok_or("无法分析照片")?;
+        let size = rgb.dimensions();
+        drop(rgb);
+        verify_source_stamp(&request.path, stamp)?;
+        if cancelled() { return Err("自动分析已取消".into()); }
+        preview_trace("auto-ready", request.generation, &request.path, &format!("reuse={reused} {}x{} elapsed_ms={:.1}",size.0,size.1,started.elapsed().as_secs_f64()*1000.));
+        Ok(AutoResult { tone, stamp, #[cfg(test)] reused })
+    }
+
     fn verify_publish(&mut self, path: &Path, stamp: Option<FileStamp>) -> Result<()> {
         #[cfg(test)]
         if let Some(action) = self.before_publish.take() {
@@ -960,12 +1059,16 @@ impl Cache {
                 }
                 // Keep the source for unsupported LUT operations as well, but cap
                 // duplicate source storage and do not retain on native/full view.
-                if !r.full_pixels
+                let decoded = if !r.full_pixels
                     && fingerprint.is_some()
                     && decoded.as_bytes().len() <= mac_raster::CACHE_BYTES
                 {
-                    retain_source(decoded.clone());
-                }
+                    let input = mac_raster::editing_input(&decoded, &r.edit);
+                    retain_source(decoded);
+                    input
+                } else {
+                    decoded
+                };
                 let img = if let Some(request) = combined {
                     let cancelled = || active.load(Ordering::Acquire) != r.id;
                     match mask_preview::combined_raster(
@@ -1323,7 +1426,7 @@ impl Jobs {
 
     pub fn start(context: &Context, engines: Registry) -> Self {
         let (send, events) = mpsc::channel();
-        let (preview, requests) = mpsc::channel::<Request>();
+        let (preview, requests) = mpsc::channel::<PreviewMessage>();
         let generation = Arc::new(AtomicU64::new(0));
         let finished = Arc::new(AtomicU64::new(0));
         let (interim, intake) = mpsc::channel::<(u64, PathBuf)>();
@@ -1393,19 +1496,41 @@ impl Jobs {
             };
             let mut cache = new_cache();
             let mut coalesce_sdk = false;
-            while let Ok(mut r) = requests.recv() {
+            let mut buffered = None;
+            while let Some(message) = buffered.take().or_else(|| requests.recv().ok()) {
+                let mut r = match message {
+                    PreviewMessage::Render(request) => request,
+                    PreviewMessage::Auto(request) => {
+                        coalesce_sdk = false;
+                        if !request.cancelled(&active) {
+                            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+                                cache.recommend_auto(&request, &active, &preview_engines)
+                            ));
+                            let result = match result {
+                                Ok(value) => value.map_err(|e| e.to_string()),
+                                Err(_) => {cache = new_cache();Err("自动分析失败".into())}
+                            };
+                            if !request.cancelled(&active) && request.result.send(result).is_ok() {
+                                ctx.request_repaint();
+                            }
+                        }
+                        continue;
+                    }
+                };
                 // A cancelled external render is much slower than a slider tick.
-                // Drain only that burst. Never delay a fitted brush stroke or
-                // eyedropper update, which can reuse the RGB16 preview cache.
+                // Drain only that burst. Never swallow a distinct Auto command
+                // or delay fitted brush/eyedropper work.
                 if coalesce_sdk {
                     while !r.embedded
                         && (r.full_pixels || r.mask_overlay.is_none())
                         && matches!(r.mode, Mode::Auto | Mode::AlternateRequired)
                         && decode::is_raw(&r.path)
-                        && let Ok(newer) =
-                            requests.recv_timeout(std::time::Duration::from_millis(35))
                     {
-                        r = newer;
+                        match requests.recv_timeout(std::time::Duration::from_millis(35)) {
+                            Ok(PreviewMessage::Render(newer)) => r = newer,
+                            Ok(other) => {buffered = Some(other);break;}
+                            Err(_) => break,
+                        }
                     }
                 }
                 if r.id != active.load(Ordering::Acquire) {
@@ -1650,7 +1775,7 @@ impl Jobs {
             events,
             ahead,
             generation,
-            preview,
+            preview: PreviewSender(preview),
             interim,
             comparison,
             cancel,
@@ -2068,4 +2193,29 @@ fn macos_sdk_edit_cost() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn auto_worker_reuses_actual_raster_source_and_cancels_obsolete_generation() {
+    let root=tempfile::tempdir().unwrap();
+    let path=root.path().join("sample.png");
+    image::RgbImage::from_fn(128,96,|x,y|image::Rgb([(x as u8).saturating_add(20),(y as u8).saturating_add(10),55])).save(&path).unwrap();
+    let ctx=Context::default();let jobs=Jobs::start(&ctx,Registry::default());
+    let edit=Edits{ev:-0.5,..Default::default()};
+    jobs.generation.store(15,Ordering::Release);
+    jobs.preview.send(Request{id:15,path:path.clone(),edit,embedded:false,full_pixels:false,preview_edge:1024,mode:Mode::Independent,mask_overlay:None}).unwrap();
+    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(6);
+    loop{let event=jobs.events.recv_timeout(std::time::Duration::from_millis(500));if matches!(event,Ok(Event::Preview(15,_,_,_,PreviewState::Ready))){break;}assert!(std::time::Instant::now()<deadline);}
+    let ticket=Arc::new(());let (send,recv)=mpsc::channel();
+    let request=AutoRequest{generation:15,path:path.clone(),edit,mode:Mode::Independent,preview_edge:1024,ticket:Arc::downgrade(&ticket),result:send};
+    assert!(jobs.preview.auto(request));
+    let result=recv.recv_timeout(std::time::Duration::from_secs(6)).unwrap().unwrap();
+    assert!(result.reused);
+    assert_eq!(result.stamp,FileStamp::read(&path));
+    let expected=decode::raster(&path,None).unwrap().0.into_rgb16();
+    assert_eq!(result.tone,nefkon_core::auto_tone::recommend(expected.as_raw().as_chunks::<3>().0).unwrap());
+    jobs.generation.store(16,Ordering::Release);
+    let (send,recv)=mpsc::channel();
+    assert!(jobs.preview.auto(AutoRequest{generation:15,path,edit,mode:Mode::Independent,preview_edge:1024,ticket:Arc::downgrade(&ticket),result:send}));
+    assert!(recv.recv_timeout(std::time::Duration::from_secs(6)).is_err());
 }

@@ -444,8 +444,10 @@ impl MaskStack {
                 }
             })
             .collect::<Option<Vec<_>>>()?;
+        let needs_rgb = components_need_rgb(&components);
         Some(MaskSampler {
             components,
+            needs_rgb,
             invert: mask.invert,
             sx: aspect.max(1.),
             sy: (1. / aspect).max(1.),
@@ -468,8 +470,10 @@ impl MaskStack {
             .filter(|c| c.layer as usize == layer)
             .map(|c| resolve(c, assets))
             .collect::<Result<Vec<_>>>()?;
+        let needs_rgb = components_need_rgb(&components);
         Ok(Some(MaskSampler {
             components,
+            needs_rgb,
             invert: mask.invert,
             sx: aspect.max(1.),
             sy: (1. / aspect).max(1.),
@@ -499,8 +503,15 @@ fn resolve<'a>(
     Ok(ResolvedComponent { component, raster })
 }
 
+fn components_need_rgb(components: &[ResolvedComponent<'_>]) -> bool {
+    components.iter().any(|c| {
+        matches!(c.component.shape, MaskShape::Luminance { .. } | MaskShape::Color { .. })
+    })
+}
+
 pub struct MaskSampler<'a> {
     components: Vec<ResolvedComponent<'a>>,
+    needs_rgb: bool,
     invert: bool,
     sx: f32,
     sy: f32,
@@ -510,6 +521,10 @@ impl MaskSampler<'_> {
         if !point_valid(point) || !rgb.into_iter().all(unit) {
             return 0.;
         }
+        self.weight_known(point, rgb)
+    }
+    #[inline]
+    fn weight_known(&self, point: [f32; 2], rgb: [f32; 3]) -> f32 {
         combine(
             self.components.iter().copied(),
             self.invert,
@@ -518,6 +533,25 @@ impl MaskSampler<'_> {
             self.sx,
             self.sy,
         )
+    }
+
+    /// Internal image traversal already owns validated geometry, normalized
+    /// coordinates, and u16 working colors. Spatial and source-bound raster
+    /// masks never read color: keep the pixel access lazy. The public weight()
+    /// remains checked for arbitrary coordinates/RGB from callers.
+    #[inline]
+    fn alpha_code<const FAST: bool>(&self, p: [f32; 2], pixel: impl FnOnce() -> [u16; 3]) -> u16 {
+        let base = if FAST && !self.needs_rgb {
+            [0.; 3]
+        } else {
+            pixel().map(|v| v as f32 / 65535.)
+        };
+        let weight = if FAST {
+            self.weight_known(p, base)
+        } else {
+            self.weight(p, base)
+        };
+        (weight * 65535.).round() as u16
     }
 }
 fn combine<'a>(
@@ -553,6 +587,15 @@ fn combine<'a>(
 /// sample to u16 *before* averaging. No full-sized alpha plane is allocated.
 /// Degenerate boxes use the standard renderer and its fractional sampling.
 pub(crate) fn alpha_thumbnail(
+    img: &Rgb16,
+    stack: &MaskStack,
+    layer: usize,
+    assets: &MaskAssets,
+    edge: u32,
+) -> Option<Rgb16> {
+    alpha_thumbnail_impl::<true>(img, stack, layer, assets, edge)
+}
+fn alpha_thumbnail_impl<const FAST: bool>(
     img: &Rgb16,
     stack: &MaskStack,
     layer: usize,
@@ -600,8 +643,7 @@ pub(crate) fn alpha_thumbnail(
                     let offset = y as usize * w as usize;
                     for x in xr.clone() {
                         let p = [(x as f32 * dx).min(1.), (y as f32 * dy).min(1.)];
-                        let base = src[offset + x as usize].map(|v| v as f32 / 65535.);
-                        total += (sampler.weight(p, base) * 65535.).round() as u16 as u64;
+                        total += u64::from(sampler.alpha_code::<FAST>(p, || src[offset + x as usize]));
                     }
                 }
                 *dst = [(total / n) as u16; 3];
@@ -612,6 +654,14 @@ pub(crate) fn alpha_thumbnail(
 
 /// Produce the exact selected layer alpha from the same pre-mask base pixels.
 pub(crate) fn write_alpha_with_assets(
+    img: &mut Rgb16,
+    stack: &MaskStack,
+    layer: usize,
+    assets: &MaskAssets,
+) -> Result<()> {
+    write_alpha_impl::<true>(img, stack, layer, assets)
+}
+fn write_alpha_impl<const FAST: bool>(
     img: &mut Rgb16,
     stack: &MaskStack,
     layer: usize,
@@ -631,8 +681,7 @@ pub(crate) fn write_alpha_with_assets(
     let row = |y: usize, row: &mut [u16]| {
         for (x, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             let p = [(x as f32 * dx).min(1.), (y as f32 * dy).min(1.)];
-            let base = pixel.map(|v| v as f32 / 65535.);
-            let alpha = (sampler.weight(p, base) * 65535.).round() as u16;
+            let alpha = sampler.alpha_code::<FAST>(p, || *pixel);
             *pixel = [alpha; 3];
         }
     };
@@ -1410,5 +1459,206 @@ mod tests {
         s.layers[0].adjustments.warmth = 0.;
         s.count = 255;
         assert!(!s.valid());
+    }
+}
+
+
+#[cfg(test)]
+mod validated_alpha_tests {
+    use super::*;
+    use crate::mask_assets::{self, MaskMetadata};
+    use sha2::{Digest, Sha256};
+
+    fn stack(shape: MaskShape) -> MaskStack {
+        let mut stack = MaskStack::default();
+        let layer = stack.add_layer().unwrap();
+        stack.push_component(layer, MaskOp::Add, shape).unwrap();
+        stack
+    }
+
+    fn raster_fixture(path: &std::path::Path, dim: (u32, u32)) -> (MaskShape, MaskAssets) {
+        let (w, h) = (71, 43);
+        let bytes = (0..w * h)
+            .map(|i| ((i * 29 + i / 11) % 256) as u8)
+            .collect::<Vec<_>>();
+        let metadata = MaskMetadata {
+            source_sha256: mask_assets::sha256_file(path).unwrap(),
+            model_sha256: [17; 32],
+            model_id: "synthetic alpha fixture".into(),
+            model_version: "1".into(),
+            label: "test region".into(),
+            preprocess: "generated deterministic probability plane, no inference".into(),
+            source_width: dim.0,
+            source_height: dim.1,
+            width: w,
+            height: h,
+        };
+        let id = mask_assets::store(path, &metadata, &bytes).unwrap();
+        let assets = MaskAssets::load_ids(path, [id]).unwrap();
+        (MaskShape::Raster { content_sha256: id }, assets)
+    }
+
+    fn cases(raster: MaskShape) -> Vec<(&'static str, MaskStack)> {
+        let linear = MaskShape::Linear {
+            start: [0.12, 0.23],
+            end: [0.86, 0.69],
+        };
+        let radial = MaskShape::Radial {
+            center: [0.45, 0.51],
+            radii: [0.33, 0.42],
+            feather: 0.61,
+        };
+        let brush = MaskShape::Brush {
+            start: [0.17, 0.22],
+            end: [0.82, 0.72],
+            radius: 0.17,
+            feather: 0.37,
+            flow: 0.66,
+        };
+        let luma = MaskShape::Luminance {
+            low: 0.22,
+            high: 0.68,
+            feather: 0.11,
+        };
+        let color = MaskShape::Color {
+            target: [0.21, 0.47, 0.67],
+            tolerance: 0.21,
+            feather: 0.61,
+        };
+        let mut mixed = stack(linear);
+        mixed.push_component(0, MaskOp::Subtract, brush).unwrap();
+        mixed.push_component(0, MaskOp::Intersect, luma).unwrap();
+        mixed.push_component(0, MaskOp::Add, raster).unwrap();
+        mixed.layers[0].invert = true;
+        vec![
+            ("linear", stack(linear)),
+            ("radial", stack(radial)),
+            ("brush", stack(brush)),
+            ("luminance", stack(luma)),
+            ("color", stack(color)),
+            ("raster", stack(raster)),
+            ("mixed", mixed),
+        ]
+    }
+
+    #[test]
+    fn validated_alpha_compares_exact_full_and_thumbnail_on_all_shapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.png");
+        let source = Rgb16::from_fn(251, 163, |x, y| {
+            image::Rgb([
+                (x * 113 + y * 331) as u16,
+                (x * 517 + y * 43) as u16,
+                (x * y * 711) as u16,
+            ])
+        });
+        source.save(&path).unwrap();
+        let (raster, assets) = raster_fixture(&path, source.dimensions());
+        for (name, stack) in cases(raster) {
+            let sampler = stack
+                .sampler_with_assets(0, 251. / 163., &assets)
+                .unwrap()
+                .unwrap();
+            assert_eq!(sampler.weight([f32::NAN, 0.5], [0.; 3]), 0.);
+            assert_eq!(sampler.weight([0.5, 0.5], [0.3, f32::NAN, 0.9]), 0.);
+            assert_eq!(
+                sampler.needs_rgb,
+                matches!(name, "luminance" | "color" | "mixed")
+            );
+            let mut old = source.clone();
+            let mut new = source.clone();
+            write_alpha_impl::<false>(&mut old, &stack, 0, &assets).unwrap();
+            write_alpha_impl::<true>(&mut new, &stack, 0, &assets).unwrap();
+            assert_eq!(old, new, "{name} full alpha differed");
+            for edge in [17, 64, 127, 250, 400] {
+                assert_eq!(
+                    alpha_thumbnail_impl::<false>(&source, &stack, 0, &assets, edge),
+                    alpha_thumbnail_impl::<true>(&source, &stack, 0, &assets, edge),
+                    "{name} thumbnail {edge}"
+                );
+            }
+        }
+        // A one-pixel-wide source still has finite normalized coordinates.
+        let thin = Rgb16::from_pixel(1, 19, image::Rgb([0, 32768, 65535]));
+        let stack = stack(MaskShape::Linear {
+            start: [0., 0.],
+            end: [0., 1.],
+        });
+        let mut old = thin.clone();
+        let mut new = thin.clone();
+        write_alpha_impl::<false>(&mut old, &stack, 0, &MaskAssets::default()).unwrap();
+        write_alpha_impl::<true>(&mut new, &stack, 0, &MaskAssets::default()).unwrap();
+        assert_eq!(old, new);
+    }
+
+    fn hash(img: Rgb16) -> String {
+        format!(
+            "{:x}",
+            Sha256::digest(image::DynamicImage::ImageRgb16(img).as_bytes())
+        )
+    }
+
+    #[test]
+    #[ignore = "requires isolated real photo; synthetic raster probability asset, no model"]
+    fn benchmark_alpha_validated_real() {
+        use std::{path::PathBuf, time::Instant};
+        let path =
+            PathBuf::from(std::env::var_os("NEFKON_ALPHA_BENCH_PATH").expect("local copied JPEG"));
+        let source = crate::decode::raster(&path, None).unwrap().0.into_rgb16();
+        let (raster, assets) = raster_fixture(&path, source.dimensions());
+        for (name, stack) in cases(raster) {
+            let mut full = [Vec::new(), Vec::new()];
+            let mut thumb = [Vec::new(), Vec::new()];
+            let (mut full_hash, mut thumb_hash) = (None, None);
+            for n in 0..7 {
+                for which in [n % 2, 1 - n % 2] {
+                    let mut image = source.clone();
+                    let now = Instant::now();
+                    if which == 0 {
+                        write_alpha_impl::<false>(&mut image, &stack, 0, &assets).unwrap();
+                    } else {
+                        write_alpha_impl::<true>(&mut image, &stack, 0, &assets).unwrap();
+                    }
+                    if n >= 2 {
+                        full[which].push(now.elapsed().as_secs_f64() * 1000.);
+                    }
+                    let h = hash(image);
+                    if let Some(old) = full_hash.as_ref() {
+                        assert_eq!(&h, old);
+                    } else {
+                        full_hash = Some(h);
+                    }
+                    let now = Instant::now();
+                    let image = if which == 0 {
+                        alpha_thumbnail_impl::<false>(&source, &stack, 0, &assets, 768)
+                    } else {
+                        alpha_thumbnail_impl::<true>(&source, &stack, 0, &assets, 768)
+                    }
+                    .unwrap();
+                    if n >= 2 {
+                        thumb[which].push(now.elapsed().as_secs_f64() * 1000.);
+                    }
+                    let h = hash(image);
+                    if let Some(old) = thumb_hash.as_ref() {
+                        assert_eq!(&h, old);
+                    } else {
+                        thumb_hash = Some(h);
+                    }
+                }
+            }
+            for times in full.iter_mut().chain(thumb.iter_mut()) {
+                times.sort_by(f64::total_cmp);
+            }
+            println!(
+                "alpha {:?} {name} n=5 full {:.3}->{:.3}ms thumbnail {:.3}->{:.3}ms sha_full={:?} sha_thumb={:?}",
+                source.dimensions(),
+                full[0][2],
+                full[1][2],
+                thumb[0][2],
+                thumb[1][2],
+                full_hash,
+                thumb_hash
+            );
+        }
     }
 }

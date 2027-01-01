@@ -331,8 +331,8 @@ pub(super) fn dynamic(ui: &mut egui::Ui, edit: &mut Edits, view: &View) {
         &mut edit.native_adl,
         &ADL.map(|x| x.0),
         |_| can,
-    ) {
-        edit.dynamic_tone = 0.;
+    ) && edit.dynamic_tone != 0. {
+        edit.dynamic_tone_explicit = true;
     }
 }
 pub(super) fn details(ui: &mut egui::Ui, edit: &mut Edits, view: &View) {
