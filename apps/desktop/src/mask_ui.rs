@@ -1302,6 +1302,10 @@ impl State {
             return None;
         }
         let clip = ui.clip_rect();
+        let Some(geometry) = local_tools::CanvasGeometry::new(&shown, rect) else {
+            self.draft = None;
+            return None;
+        };
         let primary = egui::PointerButton::Primary;
         if self.picking {
             self.draw_preview(ui, rect);
@@ -1331,7 +1335,7 @@ impl State {
         if response.drag_started_by(primary)
             && let Some((start, screen_start)) = ui
                 .input(|i| i.pointer.press_origin())
-                .and_then(|p| local_tools::to_source(p, &shown, rect, clip).map(|source|(source,p)))
+                .and_then(|p| geometry.to_source(p, clip).map(|source|(source,p)))
         {
             started = true;
             self.draft = Some(Draft {
@@ -1349,7 +1353,7 @@ impl State {
             && self.tool == Tool::Brush
             && let Some(position) = response
                 .interact_pointer_pos()
-                .and_then(|p| local_tools::to_source(p, &shown, rect, clip))
+                .and_then(|p| geometry.to_source(p, clip))
         {
             let mut after = edit;
             if let Some(p) = quantize_stroke_point(position)
@@ -1380,7 +1384,7 @@ impl State {
             }));
             let point_and_screen = release_pos.or_else(|| response.interact_pointer_pos())
                 .or_else(|| ui.input(|i| i.pointer.latest_pos()))
-                .and_then(|p| local_tools::to_source(p, &shown, rect, clip).map(|source|(source,p)));
+                .and_then(|p| geometry.to_source(p, clip).map(|source|(source,p)));
             let point = point_and_screen.map(|(source,_)|source);
             if let Some((point,screen)) = point_and_screen {
                 if draft.tool == Tool::Brush {
@@ -1395,7 +1399,7 @@ impl State {
                                 if let egui::Event::PointerMoved(p) = e { Some(*p) } else { None }
                             }).collect::<Vec<_>>()
                     });
-                    for (p,screen) in motion.into_iter().filter_map(|p| local_tools::to_source(p, &shown, rect, clip).map(|source|(source,p))).chain(std::iter::once((point,screen))) {
+                    for (p,screen) in motion.into_iter().filter_map(|p| geometry.to_source(p, clip).map(|source|(source,p))).chain(std::iter::once((point,screen))) {
                         // One extra entry is an explicit overflow sentinel, not a
                         // silently truncated stroke.
                         if draft.points.len() > MAX_RAW_STROKE_POINTS { break; }
@@ -1417,7 +1421,7 @@ impl State {
             // postpone the full RDP/stack work until release in those cases.
             let previewable = self.overlay && !has_range(&draft.before.masks, self.selected);
             if (complete || previewable)
-                && let Some((stack, index)) = draft_stack(&draft, self.radius, self.feather, self.flow)
+                && let Some((stack, index)) = draft_stack(&draft, self.radius, self.feather, self.flow, geometry.source_aspect())
             {
                 if previewable { paint = Some(stack); }
                 if complete && point.is_some() {
@@ -1440,7 +1444,7 @@ impl State {
         }
         if self.overlay {
             if let Some(paint) = paint.filter(|p| !has_range(p, self.selected)) {
-                paint_overlay(ui, rect, &shown, &paint, self.selected);
+                paint_overlay(ui, rect, &geometry, &paint, self.selected);
             } else {
                 self.draw_preview(ui, rect);
             }
@@ -1449,7 +1453,7 @@ impl State {
             let path = self.draft.as_ref().map_or(&[][..], |draft| draft.screen_points.as_slice());
             let cursor = (response.hovered() || response.dragged_by(primary))
                 .then(||ui.input(|i|i.pointer.hover_pos())).flatten();
-            brush_guide::draw(ui,rect,&shown,brush_guide::Guide {
+            brush_guide::draw(ui,rect,&geometry,brush_guide::Guide {
                 radius:self.radius,feather:self.feather,op:self.operation,path,cursor
             });
         }
@@ -1502,7 +1506,7 @@ fn has_range(stack: &MaskStack, layer: usize) -> bool {
             )
     })
 }
-fn draft_stack(d: &Draft, radius: f32, feather: f32, flow: f32) -> Option<(MaskStack, usize)> {
+fn draft_stack(d: &Draft, radius: f32, feather: f32, flow: f32, aspect: f32) -> Option<(MaskStack, usize)> {
     let mut stack = d.before.masks;
     let start = d.points[0];
     let end = *d.points.last()?;
@@ -1531,30 +1535,22 @@ fn draft_stack(d: &Draft, radius: f32, feather: f32, flow: f32) -> Option<(MaskS
         Tool::Brush => {
             if d.points.len() > MAX_RAW_STROKE_POINTS { return None; }
             let points = d.points.iter().copied().map(quantize_stroke_point).collect::<Option<Vec<_>>>()?;
-            let aspect = source_aspect(d.rect, &d.shown);
             let points = simplify_stroke_points(&points, aspect, radius, MAX_POOL_POINTS - stack.stroke_pool.len())?;
             stack.push_stroke(d.layer, d.op, &points, radius, feather, flow)?
         }
     };
     Some((stack, index))
 }
-fn source_aspect(rect: Rect, shown: &Edits) -> f32 {
-    let effective = shown.independent_effective();
-    let [l, t, r, b] = effective.crop;
-    let post = rect.width() / rect.height() * (1. - t - b) / (1. - l - r);
-    if effective.turns.is_multiple_of(2) { post } else { 1. / post }
-}
-fn paint_overlay(ui: &Ui, rect: Rect, shown: &Edits, stack: &MaskStack, layer: usize) {
+fn paint_overlay(ui: &Ui, rect: Rect, geometry: &local_tools::CanvasGeometry, stack: &MaskStack, layer: usize) {
     let clip = rect.intersect(ui.clip_rect());
-    if !clip.is_positive() {
-        return;
-    }
-    let aspect = source_aspect(rect, shown);
-    // Vertex colors interpolate the exact analytical geometric mask. A small
-    // mesh stays bounded even at very high zoom, with no CPU image copy.
-    let Some(sampler) = stack.sampler(layer, aspect) else {
-        return;
-    };
+    if !clip.is_positive() { return; }
+    let Some(sampler) = stack.sampler(layer, geometry.source_aspect()) else { return; };
+    let mesh = overlay_mesh(clip, &sampler, |pos| geometry.to_source(pos, clip));
+    ui.painter().with_clip_rect(clip).add(egui::Shape::mesh(mesh));
+}
+
+// Same analytical alpha mesh, with an explicit prepared-coordinate service.
+fn overlay_mesh(clip: Rect, sampler: &nefkon_core::masks::MaskSampler<'_>, map: impl Fn(Pos2)->Option<[f32;2]>) -> egui::Mesh {
     const N: usize = 40;
     let mut mesh = egui::Mesh::default();
     for y in 0..=N {
@@ -1563,7 +1559,7 @@ fn paint_overlay(ui: &Ui, rect: Rect, shown: &Edits, stack: &MaskStack, layer: u
                 clip.left() + clip.width() * x as f32 / N as f32,
                 clip.top() + clip.height() * y as f32 / N as f32,
             );
-            let weight = local_tools::to_source(pos, shown, rect, ui.clip_rect())
+            let weight = map(pos)
                 .map_or(0., |p| sampler.weight(p, [0.; 3]));
             mesh.colored_vertex(
                 pos,
@@ -1585,9 +1581,7 @@ fn paint_overlay(ui: &Ui, rect: Rect, shown: &Edits, stack: &MaskStack, layer: u
             mesh.add_triangle(b, c + 1, c);
         }
     }
-    ui.painter()
-        .with_clip_rect(clip)
-        .add(egui::Shape::mesh(mesh));
+    mesh
 }
 
 #[cfg(test)]
@@ -1614,7 +1608,7 @@ mod tests {
             MaskOp::Add,
             vec![[0.1, 0.1], [0.2, 0.2], [0.3, 0.3]],
         );
-        let (after, last) = draft_stack(&draft, 0.05, 0.5, 0.9).unwrap();
+        let (after, last) = draft_stack(&draft, 0.05, 0.5, 0.9, 1.).unwrap();
         assert_eq!(last, 0);
         assert_eq!(after.count, 1);
         assert_eq!(after.stroke_pool.len(), 2);
@@ -1625,10 +1619,10 @@ mod tests {
             MaskOp::Subtract,
             (0..34).map(|i| [i as f32 / 35., 0.1]).collect(),
         );
-        assert_eq!(draft_stack(&over, 0.05, 0.5, 1.).unwrap().0.count, 1);
+        assert_eq!(draft_stack(&over, 0.05, 0.5, 1., 1.).unwrap().0.count, 1);
         let too_complex = initial_draft(Tool::Brush, MaskOp::Intersect,
             (0..500).map(|i| [i as f32 / 500., if i%2==0 {0.1} else {0.9}]).collect());
-        assert!(draft_stack(&too_complex, 0.01, 0.5, 1.).is_none());
+        assert!(draft_stack(&too_complex, 0.01, 0.5, 1., 1.).is_none());
         assert_eq!(over.before.masks.count, 0);
     }
 
@@ -1680,9 +1674,57 @@ mod tests {
     }
 
     #[test]
+    fn prepared_overlay_mesh_matches_single_point_mapping() {
+        let mut edit=Edits {crop:[0.10,0.04,0.02,0.08],turns:1,straighten:3.1,perspective:[0.12,-0.09],distortion:0.07,..Default::default()};
+        let layer=edit.masks.add_layer().unwrap();
+        edit.masks.layers[layer].adjustments.ev=0.5;
+        let points:Vec<_>=(0..28u16).map(|i|[6000+i*1900,22000+(i%9)*2500]).collect();
+        edit.masks.push_stroke(layer,MaskOp::Add,&points,0.06,0.5,0.85).unwrap();
+        let rect=Rect::from_min_size(Pos2::new(-17.,8.),egui::vec2(650.,440.));
+        let clip=rect.intersect(Rect::from_min_size(Pos2::new(0.,0.),egui::vec2(500.,380.)));
+        let g=local_tools::CanvasGeometry::new(&edit,rect).unwrap();
+        let sampler=edit.masks.sampler(layer,g.source_aspect()).unwrap();
+        let old=overlay_mesh(clip,&sampler,|p|local_tools::to_source(p,&edit,rect,clip));
+        let new=overlay_mesh(clip,&sampler,|p|g.to_source(p,clip));
+        assert_eq!(old,new);
+        assert_eq!(new.vertices.len(),1681);
+    }
+
+    #[test]
+    #[ignore = "release diagnostic: actual overlay mesh construction, CPU only"]
+    fn benchmark_prepared_overlay_mesh() {
+        use std::{hint::black_box,time::Instant};
+        let mut edit=Edits::default();
+        let l=edit.masks.add_layer().unwrap();
+        edit.masks.layers[l].adjustments.ev=0.75;
+        let points:Vec<_>=(0..96u16).map(|i|[3000+i*600,18000+(i%24)*1300]).collect();
+        edit.masks.push_stroke(l,MaskOp::Add,&points,0.025,0.5,0.8).unwrap();
+        let rect=Rect::from_min_size(Pos2::ZERO,egui::vec2(700.,470.));
+        for (name,edit) in [("straight",edit),("warped",Edits{turns:1,crop:[0.04,0.06,0.08,0.02],straighten:3.2,perspective:[0.12,-0.09],distortion:0.12,..edit})] {
+            let create=|prepared:bool| {
+                let g=local_tools::CanvasGeometry::new(&edit,rect).unwrap();
+                let sampler=edit.masks.sampler(l,g.source_aspect()).unwrap();
+                if prepared {overlay_mesh(rect,&sampler,|p|g.to_source(p,rect))}
+                else {overlay_mesh(rect,&sampler,|p|local_tools::to_source(p,&edit,rect,rect))}
+            };
+            assert_eq!(create(false),create(true));
+            let mut times=[Vec::new(),Vec::new()];
+            for n in 0..14 {
+                for i in [n%2,1-n%2]{
+                    let now=Instant::now();
+                    for _ in 0..20 {black_box(create(i==1));}
+                    if n>=2{times[i].push(now.elapsed().as_secs_f64()*1000./20.);}
+                }
+            }
+            for t in &mut times {t.sort_by(f64::total_cmp);}
+            println!("{name} complete overlay CPU old={:.6} ms prepared={:.6} ms exact 1681 vertices",times[0][6],times[1][6]);
+        }
+    }
+
+    #[test]
     fn source_geometry_and_range_request_are_explicit() {
         let d = initial_draft(Tool::Radial, MaskOp::Add, vec![[0.4, 0.4], [0.7, 0.6]]);
-        let (m, _) = draft_stack(&d, 0.05, 0.5, 1.).unwrap();
+        let (m, _) = draft_stack(&d, 0.05, 0.5, 1., 1.).unwrap();
         match m.components[0].shape {
             MaskShape::Radial { center, radii, .. } => {
                 assert_eq!(center, [0.4, 0.4]);

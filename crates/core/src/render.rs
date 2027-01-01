@@ -15,6 +15,8 @@ pub use spline::NaturalCurve;
 mod transfer;
 mod monochrome;
 mod raster_fitted;
+mod local_transform;
+pub use local_transform::LocalTransform;
 pub use raster_fitted::fitted_raster_display;
 pub use bayer::develop_owned_profiled;
 pub(crate) use bayer::{StreamingPreview, denoise_raw, develop_owned};
@@ -1114,44 +1116,9 @@ pub fn local_position(
     display_aspect: f32,
     inverse: bool,
 ) -> Option<[f32; 2]> {
-    let e = edits.independent_effective();
-    if !display_aspect.is_finite() || display_aspect <= 0. {
-        return None;
-    }
-    let [l, t, r, b] = e.crop;
-    let cw = 1. - l - r;
-    let ch = 1. - t - b;
-    let fw = display_aspect * ch / cw;
-    let fh = 1.;
-    let (s, c) = e.straighten.to_radians().sin_cos();
-    let (mut u, mut v) = (point[0], point[1]);
-    if inverse {
-        u = l + u * cw;
-        v = t + v * ch;
-        [u, v] = crate::photo::manual_geometry([u, v], &e, true);
-        let x = (u - 0.5) * fw;
-        let y = (v - 0.5) * fh;
-        u = (c * x + s * y) / fw + 0.5;
-        v = (-s * x + c * y) / fh + 0.5;
-        for _ in 0..e.turns {
-            (u, v) = (v, 1. - u);
-        }
-    } else {
-        for _ in 0..e.turns {
-            (u, v) = (1. - v, u);
-        }
-        let x = (u - 0.5) * fw;
-        let y = (v - 0.5) * fh;
-        [u, v] = crate::photo::manual_geometry(
-            [(c * x - s * y) / fw + 0.5, (s * x + c * y) / fh + 0.5],
-            &e,
-            false,
-        );
-        u = (u - l) / cw;
-        v = (v - t) / ch;
-    }
-    ((0.0..=1.).contains(&u) && (0.0..=1.).contains(&v)).then_some([u, v])
+    LocalTransform::new(edits, display_aspect)?.map(point, inverse)
 }
+
 fn local_color(img: &mut Rgb16, e: &Edits) {
     use rayon::prelude::*;
     let (w, h) = img.dimensions();

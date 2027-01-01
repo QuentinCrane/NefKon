@@ -1,7 +1,7 @@
 //! Brush cursor and gesture guide. Visual affordance only; authoritative alpha
 //! remains the analytical mask overlay/renderer. No recipe or render requests.
 use eframe::egui::{Color32, Pos2, Rect, Shape, Stroke, Ui};
-use nefkon_core::{catalog::Edits, masks::MaskOp};
+use nefkon_core::masks::MaskOp;
 
 use crate::local_tools;
 
@@ -37,8 +37,7 @@ fn ring_paths(
     center: [f32; 2],
     radius: f32,
     aspect: f32,
-    shown: &Edits,
-    rect: Rect,
+    geometry: &local_tools::CanvasGeometry,
 ) -> Vec<Vec<Pos2>> {
     if !radius.is_finite() || radius <= 0. || !aspect.is_finite() || aspect <= 0. {
         return vec![];
@@ -54,7 +53,7 @@ fn ring_paths(
         let screen = p
             .into_iter()
             .all(|v| (0.0..=1.).contains(&v))
-            .then(|| local_tools::to_screen(p, shown, rect))
+            .then(|| geometry.to_screen(p))
             .flatten();
         if let Some(screen) = screen {
             current.push(screen);
@@ -70,7 +69,7 @@ fn ring_paths(
     paths
 }
 
-pub(super) fn draw(ui: &Ui, rect: Rect, shown: &Edits, guide: Guide<'_>) {
+pub(super) fn draw(ui: &Ui, rect: Rect, geometry: &local_tools::CanvasGeometry, guide: Guide<'_>) {
     let clip = rect.intersect(ui.clip_rect());
     if !clip.is_positive() {
         return;
@@ -93,11 +92,11 @@ pub(super) fn draw(ui: &Ui, rect: Rect, shown: &Edits, guide: Guide<'_>) {
     let Some(cursor) = guide.cursor.filter(|p| clip.contains(*p)) else {
         return;
     };
-    let Some(center) = local_tools::to_source(cursor, shown, rect, clip) else {
+    let Some(center) = geometry.to_source(cursor, clip) else {
         return;
     };
-    let aspect = super::source_aspect(rect, shown);
-    let paths = ring_paths(center, guide.radius, aspect, shown, rect);
+    let aspect = geometry.source_aspect();
+    let paths = ring_paths(center, guide.radius, aspect, geometry);
     let apparent = paths.iter().flatten().fold(Rect::NOTHING, |mut r, &p| {
         r.extend_with(p);
         r
@@ -109,7 +108,7 @@ pub(super) fn draw(ui: &Ui, rect: Rect, shown: &Edits, guide: Guide<'_>) {
     if apparent.is_positive() && apparent.width().min(apparent.height()) > 24. {
         // The inner solid-coverage ring only when clearly distinguishable.
         if guide.feather > 0.15 && guide.feather < 0.85 {
-            for path in ring_paths(center, inner, aspect, shown, rect) {
+            for path in ring_paths(center, inner, aspect, geometry) {
                 painter.add(Shape::line(
                     path,
                     Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 150)),
@@ -139,7 +138,9 @@ mod tests {
     #[test]
     fn tiny_brush_projects_short_axis_radius_and_keeps_centerline_visible() {
         let rect = Rect::from_min_size(Pos2::new(10., 20.), eframe::egui::vec2(400., 300.));
-        let paths = ring_paths([0.5, 0.5], 0.01, 4. / 3., &Edits::default(), rect);
+        let edit = nefkon_core::catalog::Edits::default();
+        let geometry = local_tools::CanvasGeometry::new(&edit, rect).unwrap();
+        let paths = ring_paths([0.5, 0.5], 0.01, 4. / 3., &geometry);
         assert_eq!(paths.len(), 1);
         assert_eq!(paths[0].len(), RING_SEGMENTS + 1);
         let b = paths[0].iter().fold(Rect::NOTHING, |mut r, &p| {
@@ -149,7 +150,7 @@ mod tests {
         assert!((b.width() - 6.).abs() < 0.01);
         assert!((b.height() - 6.).abs() < 0.01);
         // Source edge clipping never joins invisible arcs.
-        let edge = ring_paths([0.001, 0.001], 0.02, 4. / 3., &Edits::default(), rect);
+        let edge = ring_paths([0.001, 0.001], 0.02, 4. / 3., &geometry);
         assert!(
             edge.iter()
                 .all(|p| p.len() > 1 && p.iter().all(|&p| rect.contains(p)))
