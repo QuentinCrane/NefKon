@@ -16,6 +16,31 @@ pub(super) struct Browser {
 
 pub(super) type FolderContents = (PathBuf, Vec<PathBuf>, Option<PathBuf>);
 
+// Filtering automatic discovery must never discard an explicitly open photo.
+// Check it on the background listing thread and do not traverse hidden folders
+// or follow links just because they happen to be listed in the previous view.
+pub(super) fn include_explicit_dot_photos(
+    root: &Path,
+    files: &mut Vec<PathBuf>,
+    explicit: impl IntoIterator<Item = PathBuf>,
+) {
+    let mut added = false;
+    for path in explicit {
+        if path.parent() == Some(root)
+            && path.file_name().is_some_and(catalog::is_dot_hidden_name)
+            && catalog::is_photo(&path)
+            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+            && !files.contains(&path)
+        {
+            files.push(path);
+            added = true;
+        }
+    }
+    if added {
+        files.sort();
+    }
+}
+
 struct Listing {
     dir: PathBuf,
     receiver: mpsc::Receiver<std::result::Result<FolderContents, (String, bool)>>,
@@ -56,7 +81,105 @@ impl Photos {
 
     fn load(
         paths: Vec<PathBuf>,
-        cancelled: impl Fn() -> bool,
+        cancelled: impl Fn() -> bool + Sync,
+        progress: Option<&AtomicUsize>,
+    ) -> Option<Self> {
+        #[cfg(windows)]
+        if paths.len() >= 128
+            && !cancelled()
+            && Self::has_sidecars(&paths, &cancelled)
+            && let Some(pool) = Self::inventory_pool()
+        {
+            return Self::load_parallel(paths, &cancelled, progress, pool);
+        }
+        let mut result = Self::load_serial(&paths, &cancelled, progress)?;
+        result.paths = paths;
+        Some(result)
+    }
+
+    #[cfg(windows)]
+    fn has_sidecars(paths: &[PathBuf], cancelled: &impl Fn() -> bool) -> bool {
+        let mut folders = HashSet::new();
+        let mut previous = None;
+        for (index, path) in paths.iter().enumerate() {
+            if index.is_multiple_of(32) && cancelled() {
+                return false;
+            }
+            let parent = path.parent().unwrap_or(Path::new(""));
+            if previous == Some(parent) {
+                continue;
+            }
+            previous = Some(parent);
+            if folders.insert(parent)
+                && ["NefKon Edits", "NKSC_PARAM"]
+                    .iter()
+                    .any(|name| parent.join(name).try_exists().unwrap_or(true))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(windows)]
+    fn inventory_pool() -> Option<&'static rayon::ThreadPool> {
+        static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let threads = std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(3);
+            (threads > 1)
+                .then(|| {
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(threads)
+                        .thread_name(|i| format!("nefkon-catalog-{i}"))
+                        .build()
+                        .ok()
+                })
+                .flatten()
+        })
+        .as_ref()
+    }
+
+    #[cfg(windows)]
+    fn load_parallel(
+        paths: Vec<PathBuf>,
+        cancelled: &(impl Fn() -> bool + Sync),
+        progress: Option<&AtomicUsize>,
+        pool: &rayon::ThreadPool,
+    ) -> Option<Self> {
+        use rayon::prelude::*;
+        let parts = pool.install(|| {
+            paths
+                .par_chunks(64)
+                .map(|chunk| {
+                    let result = Self::load_serial(chunk, cancelled, None)?;
+                    if let Some(done) = progress {
+                        done.fetch_add(chunk.len(), Ordering::Relaxed);
+                    }
+                    Some(result)
+                })
+                .collect::<Vec<_>>()
+        });
+        if cancelled() {
+            return None;
+        }
+        let mut result = Self::default();
+        for part in parts {
+            let part = part?;
+            result.edits.extend(part.edits);
+            result.snapshots.extend(part.snapshots);
+            result.read += part.read;
+            result.failed += part.failed;
+            result.errors.extend(part.errors);
+        }
+        result.paths = paths;
+        Some(result)
+    }
+
+    fn load_serial(
+        paths: &[PathBuf],
+        cancelled: &impl Fn() -> bool,
         progress: Option<&AtomicUsize>,
     ) -> Option<Self> {
         let mut result = Self::default();
@@ -124,7 +247,6 @@ impl Photos {
                 Err(e) => result.errors.push(format!("{}: {e}", path.display())),
             }
         }
-        result.paths = paths;
         Some(result)
     }
 
@@ -289,6 +411,17 @@ impl Workspace {
         self.fixed_zoom_percent = zoom;
     }
 
+    pub(super) fn opened_dot_photos(&self) -> Vec<PathBuf> {
+        self.files
+            .iter()
+            .filter(|path| {
+                path.parent() == Some(self.current_dir.as_path())
+                    && path.file_name().is_some_and(catalog::is_dot_hidden_name)
+            })
+            .cloned()
+            .collect()
+    }
+
     pub(super) fn start_subfolders(&mut self, ctx: &Context, reload: bool) {
         if self.browser.opening()
             || self.active_album.is_some()
@@ -297,6 +430,11 @@ impl Workspace {
             return;
         }
         let root = self.current_dir.clone();
+        let preserved = if reload {
+            self.opened_dot_photos()
+        } else {
+            Vec::new()
+        };
         let ticket = Arc::new(());
         let weak = Arc::downgrade(&ticket);
         let (sender, receiver) = mpsc::channel();
@@ -317,11 +455,12 @@ impl Workspace {
                     (error.to_string(), missing)
                 })
                 .and_then(|paths| {
-                    let files = paths
+                    let mut files = paths
                         .into_iter()
                         .filter(|p| reload || p.components().count() > 1)
                         .map(|p| root.join(p))
                         .collect();
+                    include_explicit_dot_photos(&root, &mut files, preserved);
                     Photos::load(files, cancelled, None).ok_or_else(|| ("已取消".into(), false))
                 });
             if sender.send(result).is_ok() {
@@ -638,6 +777,15 @@ fn large_folder_open_is_cancellable_and_preserves_focus_filter_and_selection() {
 // Keep even the first stat and directory listing off the GUI thread.
 impl Workspace {
     pub(super) fn list_directory(&mut self, dir: PathBuf, history: Option<bool>) {
+        self.list_directory_preserving(dir, history, Vec::new());
+    }
+
+    pub(super) fn list_directory_preserving(
+        &mut self,
+        dir: PathBuf,
+        history: Option<bool>,
+        preserved: Vec<PathBuf>,
+    ) {
         let (tx, receiver) = mpsc::channel();
         self.browser.opening = None;
         self.browser.scan = None;
@@ -650,7 +798,11 @@ impl Workspace {
         });
         let repaint = self.browser.repaint.clone();
         std::thread::spawn(move || {
-            if tx.send(Self::scan_folder_checked(dir)).is_ok() {
+            let result = Self::scan_folder_checked(dir).map(|(root, mut files, focus)| {
+                include_explicit_dot_photos(&root, &mut files, preserved);
+                (root, files, focus)
+            });
+            if tx.send(result).is_ok() {
                 repaint.request_repaint();
             }
         });
@@ -997,4 +1149,214 @@ fn stopping_subfolders_evicts_child_thumbnails_while_keeping_root_thumbnails() {
         ws.thumbs.get(&child_img).is_none(),
         "subfolder thumbnail must be released when leaving recursive view"
     );
+}
+
+#[cfg(all(test, windows))]
+fn catalog_fixture(root: &Path, count: usize, stride: usize) -> Vec<PathBuf> {
+    std::fs::create_dir_all(root).unwrap();
+    let recipe_dir = root.join("NefKon Edits");
+    if stride > 0 {
+        std::fs::create_dir(&recipe_dir).unwrap();
+    }
+    let encoded: Vec<_> = (0..5)
+        .map(|rating| {
+            recipe::encode_toml(Edits {
+                rating,
+                ev: rating as f32 * 0.25,
+                ..Default::default()
+            })
+            .unwrap()
+        })
+        .collect();
+    let png = image::RgbImage::from_pixel(8, 8, image::Rgb([90, 120, 180]));
+    let source = root.join("base.png");
+    png.save(&source).unwrap();
+    (0..count)
+        .map(|i| {
+            let photo = root.join(format!("photo-{i:05}.png"));
+            std::fs::hard_link(&source, &photo).unwrap();
+            if stride > 0 && i.is_multiple_of(stride) {
+                std::fs::write(
+                    recipe::path_for(&photo).unwrap(),
+                    &encoded[i % encoded.len()],
+                )
+                .unwrap();
+            }
+            photo
+        })
+        .collect()
+}
+
+#[cfg(all(test, windows))]
+fn assert_catalog_equivalent(paths: &[PathBuf], a: &Photos, b: &Photos) {
+    assert_eq!(a.edits, b.edits);
+    assert_eq!(a.read, b.read);
+    assert_eq!(a.failed, b.failed);
+    assert_eq!(a.errors, b.errors);
+    assert_eq!(b.paths, paths);
+    assert_eq!(a.snapshots.len(), b.snapshots.len());
+    for path in paths {
+        assert_eq!(
+            a.snapshots.contains_key(path),
+            b.snapshots.contains_key(path)
+        );
+        if let Some(snapshot) = a.snapshots.get(path) {
+            assert!(snapshot.verify(path).is_ok());
+            assert!(b.snapshots[path].verify(path).is_ok());
+        }
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn ordered_parallel_inventory_preserves_recipes_errors_and_cancellation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut paths = catalog_fixture(&tmp.path().join("dense"), 144, 1);
+    paths.extend(catalog_fixture(&tmp.path().join("sparse"), 144, 73));
+    paths.extend(catalog_fixture(&tmp.path().join("fresh"), 144, 0));
+    for i in [5, 70, 140] {
+        std::fs::write(recipe::path_for(&paths[i]).unwrap(), b"invalid TOML !").unwrap();
+    }
+    let nikon_dir = tmp.path().join("dense").join("NKSC_PARAM");
+    std::fs::create_dir(&nikon_dir).unwrap();
+    let nikon = r#"<x xmlns:a="http://ns.nikon.com/asteroid/1.0/" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><a:XMLPackets><rdf:value>PHggeG1sbnM6eG1wPSJodHRwOi8vbnMuYWRvYmUuY29tL3hhcC8xLjAvIiB4bXA6UmF0aW5nPSI1IiB4bXA6TGFiZWw9IkJsdWUiLz4=</rdf:value></a:XMLPackets></x>"#;
+    for i in [5, 6] {
+        std::fs::write(nikon::sidecar_for(&paths[i]).unwrap(), nikon).unwrap();
+    }
+    std::fs::write(nikon::sidecar_for(&paths[7]).unwrap(), b"invalid XML").unwrap();
+    let corrupt = paths[5].clone();
+    let overridden = paths[6].clone();
+    paths.reverse();
+    paths.push(paths[10].clone());
+    let serial = Photos::load_serial(&paths, &|| false, None).unwrap();
+    assert_eq!(serial.read, 2);
+    assert_eq!(serial.failed, 1);
+    assert_eq!(serial.edits[&corrupt].rating, 5);
+    assert_eq!(serial.edits[&corrupt].label, 6);
+    assert_eq!(serial.edits[&overridden].rating, 1);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    let progress = AtomicUsize::new(0);
+    let parallel = Photos::load_parallel(paths.clone(), &|| false, Some(&progress), &pool).unwrap();
+    assert_eq!(progress.load(Ordering::Relaxed), paths.len());
+    assert_catalog_equivalent(&paths, &serial, &parallel);
+    let checks = AtomicUsize::new(0);
+    assert!(
+        Photos::load_parallel(
+            paths.clone(),
+            &|| checks.fetch_add(1, Ordering::Relaxed) > 10,
+            None,
+            &pool
+        )
+        .is_none()
+    );
+    assert!(Photos::load(paths, || true, None).is_none());
+}
+
+#[test]
+#[ignore = "local filesystem benchmark"]
+#[cfg(windows)]
+fn benchmark_catalog_inventory_file_io() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (name, stride) in [("dense", 1), ("sparse", 100), ("fresh", 0)] {
+        let paths = catalog_fixture(&tmp.path().join(name), 1000, stride);
+        let a = Photos::load_serial(&paths, &|| false, None).unwrap();
+        let b = Photos::load(paths.clone(), || false, None).unwrap();
+        assert_catalog_equivalent(&paths, &a, &b);
+        let mut serial = Vec::new();
+        let mut optimized = Vec::new();
+        for i in 0..6 {
+            for parallel in [i % 2 == 0, i % 2 != 0] {
+                let input = paths.clone();
+                let start = std::time::Instant::now();
+                let out = if parallel {
+                    Photos::load(input, || false, None).unwrap()
+                } else {
+                    let mut photos = Photos::load_serial(&input, &|| false, None).unwrap();
+                    photos.paths = input;
+                    photos
+                };
+                let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(out.edits, a.edits);
+                if parallel {
+                    optimized.push(elapsed);
+                } else {
+                    serial.push(elapsed);
+                }
+            }
+        }
+        println!("catalog {name} serial_ms={serial:?} optimized_ms={optimized:?}");
+    }
+}
+
+#[test]
+fn dot_hidden_explicit_photo_survives_gallery_and_recursive_reload() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".explicit-root");
+    std::fs::create_dir_all(root.join("child")).unwrap();
+    std::fs::create_dir_all(root.join(".hidden-directory")).unwrap();
+    let normal = root.join("可见.png");
+    let explicit = root.join(".chosen.png");
+    let hidden = root.join(".other.png");
+    let child = root.join("child/visible.png");
+    let hidden_child = root.join(".hidden-directory/ghost.png");
+    let image = image::RgbImage::from_pixel(16, 12, image::Rgb([90, 120, 180]));
+    for p in [&normal, &explicit, &hidden, &child, &hidden_child] {
+        image.save(p).unwrap();
+    }
+    let (_, files, focus) = Workspace::scan_folder(root.clone()).unwrap();
+    assert_eq!(files.as_slice(), std::slice::from_ref(&normal));
+    assert!(focus.is_none());
+    let (_, files, focus) = Workspace::scan_folder(explicit.clone()).unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(files.contains(&explicit));
+    assert_eq!(focus, Some(explicit.clone()));
+    let saved = Edits {
+        rating: 4,
+        ..Default::default()
+    };
+    recipe::save(&explicit, &Default::default(), saved).unwrap();
+    let ctx = Context::default();
+    let mut ws = Workspace::new(&ctx, explicit.clone(), Mode::Independent, None);
+    let wait_open = |ws: &mut Workspace| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while ws.browser.opening() {
+            ws.poll_open(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    };
+    let wait_scan = |ws: &mut Workspace| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while ws.browser.scanning() {
+            ws.poll_subfolders();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    };
+    wait_open(&mut ws);
+    assert_eq!(ws.selected.as_ref(), Some(&explicit));
+    assert_eq!(ws.edits[&explicit], saved);
+    ws.select(Some(normal.clone()));
+    ws.reload_gallery(&ctx);
+    wait_open(&mut ws);
+    assert_eq!(ws.selected.as_ref(), Some(&normal));
+    assert!(ws.files.contains(&explicit));
+    assert_eq!(ws.edits[&explicit], saved);
+    ws.start_subfolders(&ctx, false);
+    wait_scan(&mut ws);
+    assert!(ws.files.contains(&child));
+    assert!(!ws.files.contains(&hidden_child));
+    ws.reload_gallery(&ctx);
+    wait_scan(&mut ws);
+    assert!(ws.files.contains(&explicit));
+    assert_eq!(ws.edits[&explicit], saved);
+    assert!(!ws.files.contains(&hidden));
+    assert!(!ws.files.contains(&hidden_child));
+    assert!(recipe::load(&explicit).unwrap().0.verify(&explicit).is_ok());
+    for p in [&normal, &explicit, &hidden, &child, &hidden_child] {
+        assert_eq!(image::open(p).unwrap().into_rgb8(), image);
+    }
 }

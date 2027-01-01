@@ -90,7 +90,7 @@ try{
     Invoke-Control '收起工具栏'
     Wait-ForControl '展开工具栏'
     Invoke-Control '编辑(E)'
-    Invoke-Control '选项 Ctrl+K'
+    Invoke-Control '设置 Ctrl+K'
     Invoke-Control '保存独立设置'
     Wait-ForControl '已保存独立设置*'
     Close-Trial

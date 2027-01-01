@@ -27,14 +27,14 @@ function startapp{$script:proc=Start-Process -FilePath $exe -ArgumentList ('--se
 function stopapp{if(!$proc.HasExited){[void]$proc.CloseMainWindow();[void]$proc.WaitForExit(8000)}}
 try{
  startapp
- click '编辑(E)';click '选项 Ctrl+K';waitfor {find '保存焦点显示'} 'preferences'
+ click '编辑(E)';click '设置 Ctrl+K';waitfor {find '保存焦点显示'} 'preferences'
  $initial=(find '保存焦点显示').GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Current.ToggleState.ToString()
  $wanted=if($initial -eq 'On'){'Off'}else{'On'}
  $saved=if($wanted -eq 'On'){'true'}else{'false'}
  click '保存焦点显示';click '保存独立设置';waitfor {matching '已保存独立设置*'} 'save'
  $config=Join-Path $settings 'preferences.toml';if((Get-Content $config -Raw)-notmatch "(?m)^show_focus = $saved\s*$"){throw 'preference not persisted'}
  stopapp;startapp
- click '编辑(E)';click '选项 Ctrl+K';waitfor {find '保存焦点显示'} 'preferences restarted'
+ click '编辑(E)';click '设置 Ctrl+K';waitfor {find '保存焦点显示'} 'preferences restarted'
  if((find '保存焦点显示').GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Current.ToggleState.ToString()-ne$wanted){throw 'preference restart mismatch'}
  note 'PASS: isolated independent settings persist over real application restart.'
  stopapp;startapp

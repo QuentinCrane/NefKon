@@ -13,6 +13,7 @@ mod denoise;
 mod spline;
 pub use spline::NaturalCurve;
 mod transfer;
+mod monochrome;
 pub use bayer::develop_owned_profiled;
 pub(crate) use bayer::{StreamingPreview, denoise_raw, develop_owned};
 use rawler::{
@@ -1745,6 +1746,7 @@ impl LinearRgb {
             && effective.mid == 0.
             && effective.lch == [0.; 3]
             && neutral_tone(&effective)
+            && !effective.monochrome
             && !effective.patches.iter().any(|p| p.active)
             && effective.skin_softness == 0.
             && effective.skin_tone == 0.
@@ -2345,6 +2347,9 @@ fn render_into(
                 report(Progress::Grain);
             }
             film_grain(&mut img, e);
+            if e.monochrome {
+                monochrome::apply(&mut img, e.bw_mix);
+            }
             img
         }
     };

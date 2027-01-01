@@ -31,6 +31,8 @@ mod monitors;
 mod motion;
 mod native_controls;
 mod platform;
+#[cfg(windows)]
+mod display_backend;
 #[cfg(any(windows, target_os = "macos"))]
 mod provider_ui;
 mod quick_export;
@@ -237,13 +239,26 @@ const WORKSPACE_TITLE: &str = "NefKon";
 #[cfg(not(target_os = "macos"))]
 const WORKSPACE_TITLE: &str = "NefKon   /   影像工作区";
 
+fn valid_requested_window_size((w, h): (f32, f32)) -> bool {
+    w.is_finite() && h.is_finite() && (640. ..=3840.).contains(&w) && (360. ..=2160.).contains(&h)
+}
+
+#[test]
+fn startup_window_size_accepts_compact_physical_measurements() {
+    for size in [(800., 600.), (940., 625.), (1280., 720.), (640., 360.)] {
+        assert!(valid_requested_window_size(size));
+    }
+    for size in [(639., 600.), (800., 359.), (f32::NAN, 600.), (f32::INFINITY, 600.)] {
+        assert!(!valid_requested_window_size(size));
+    }
+}
+
 fn main() -> eframe::Result {
     #[cfg(target_os = "macos")]
     nefkon_desktop::Titlebar::disable_automatic_window_tabbing();
     startup_trace("process entry");
-    let preferred_dx12 = cfg!(target_os = "windows")
-        && std::env::var_os("WGPU_BACKEND").is_none()
-        && std::env::var_os("NEFKON_WGPU_FALLBACK").is_none();
+    #[cfg(windows)]
+    let display_plan = display_backend::startup_plan();
     let constructed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let creator_flag = constructed.clone();
     let opts = eframe::NativeOptions {
@@ -276,9 +291,13 @@ fn main() -> eframe::Result {
         let mut opts = opts;
         // The default 8192 limit downsamples 8256-wide Nikon originals at 1:1.
         if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut opts.wgpu_options.wgpu_setup {
-            if preferred_dx12 {
-                setup.instance_descriptor.backends = wgpu::Backends::DX12;
-                startup_trace("DX12 preferred");
+            #[cfg(windows)]
+            if let Some(backends) = display_plan.backends() {
+                setup.instance_descriptor.backends = backends;
+                startup_trace(match display_plan {
+                    display_backend::Plan::Vulkan => "Vulkan preferred",
+                    _ => "DX12 preferred",
+                });
             }
             let default_descriptor = setup.device_descriptor.clone();
             setup.device_descriptor = Arc::new(move |adapter| {
@@ -299,6 +318,8 @@ fn main() -> eframe::Result {
             let ctx = &cc.egui_ctx;
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             if let Some(state) = &cc.wgpu_render_state {
+                #[cfg(windows)]
+                display_backend::record_active(ctx, &state.adapter);
                 // The first viewer request can precede winit's first input event.
                 ctx.input_mut(|i| {
                     i.max_texture_side = state.device.limits().max_texture_dimension_2d as usize
@@ -473,7 +494,7 @@ fn main() -> eframe::Result {
                 .unwrap_or_else(platform::start_folder);
             let requested_window_size = window_size
                 .or(capture_size)
-                .filter(|(w, h)| *w >= 920. && *h >= 620. && *w <= 3840. && *h <= 2160.);
+                .filter(|size| valid_requested_window_size(*size));
             if workshop_menus {
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new("workshop-menus"), true));
             }
@@ -580,7 +601,7 @@ fn main() -> eframe::Result {
                 workspace.source_zoom(pct);
             }
             workspace.startup_full = full;
-            if startup_settings && workspace.capture.is_none() {
+            if startup_settings && (workspace.capture.is_none() || cfg!(windows)) {
                 workspace.open_settings(ctx);
             }
             Ok({
@@ -592,15 +613,21 @@ fn main() -> eframe::Result {
             })
         }),
     );
-    // Winit cannot safely create another event loop in the same process.
-    // Only a pre-creator graphics initialization failure may relaunch once;
-    // preserve arguments, avoid touching preferences or restarting an active edit.
-    if preferred_dx12 && result.is_err() && !constructed.load(Ordering::Acquire) {
-        startup_trace("DX12 initialization failed; fallback relaunch");
+    // Winit cannot safely recreate the event loop in the same process.
+    // Before the workspace creator only, try Vulkan → DX12 → normal WGPU
+    // selection. Do not restart active edits or override explicit WGPU_BACKEND.
+    #[cfg(windows)]
+    if result.is_err() && !constructed.load(Ordering::Acquire)
+        && let Some(fallback) = display_plan.fallback()
+    {
+        startup_trace(match display_plan {
+            display_backend::Plan::Vulkan => "Vulkan initialization failed; DX12 relaunch",
+            _ => "DX12 initialization failed; fallback relaunch",
+        });
         if let Ok(exe) = std::env::current_exe()
             && std::process::Command::new(exe)
                 .args(std::env::args_os().skip(1))
-                .env("NEFKON_WGPU_FALLBACK", "1")
+                .env("NEFKON_WGPU_FALLBACK", fallback)
                 .spawn()
                 .is_ok()
         {
@@ -2558,8 +2585,9 @@ impl Workspace {
         } else {
             std::env::current_dir().unwrap_or_default().join(dir)
         };
-        let files = catalog::scan(&expanded)?;
+        let mut files = catalog::scan(&expanded)?;
         let focus = file.map(|n| expanded.join(n));
+        browser::include_explicit_dot_photos(&expanded, &mut files, focus.iter().cloned());
         Ok((expanded, files, focus))
     }
 
@@ -8700,7 +8728,10 @@ impl eframe::App for Workspace {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(w / dpi, h / dpi)));
         }
         #[cfg(windows)]
-        updates::poll(ctx);
+        {
+            platform::sync_windows_minimum(ctx);
+            updates::poll(ctx);
+        }
         self.thumbs.begin_frame();
         if let Some(err) = self.tool_habits.poll_error() {
             self.status = format!("工具推荐保存失败：{err}");

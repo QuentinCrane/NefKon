@@ -41,8 +41,13 @@ def read_rgb_png(path,short,long):
   scale=min(short/min(source_w,source_h),long/max(source_w,source_h))
   w,h=max(1,round(source_w*scale)),max(1,round(source_h*scale))
   if w*h>MAX_OUTPUT_PIXELS:raise ValueError('working canvas exceeds pixel cap')
-  scaled=np.asarray(image.resize((w,h),Image.Resampling.BILINEAR),np.float32)/255.
-  x=np.ascontiguousarray(((scaled-MEAN)/STD).transpose(2,0,1)[None])
+  # Make the model's final contiguous CHW array directly. Normalize in place
+  # in precisely the old float32 operation order; no intermediate HWC float
+  # arrays and no final float transpose/copy.
+  x=np.ascontiguousarray(np.asarray(image.resize((w,h),Image.Resampling.BILINEAR)).transpose(2,0,1),dtype=np.float32)[None]
+  np.divide(x,255.,out=x)
+  np.subtract(x,MEAN[None,:,None,None],out=x)
+  np.divide(x,STD[None,:,None,None],out=x)
  return (source_w,source_h),x
 
 def resize_probability(mask,w,h):

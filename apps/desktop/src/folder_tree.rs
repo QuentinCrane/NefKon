@@ -15,8 +15,7 @@ fn list(path: &Path) -> Listing {
         .map_err(|error| error.to_string())?
         .flatten()
     {
-        #[cfg(target_os = "macos")]
-        if entry.file_name().as_encoded_bytes().starts_with(b".") {
+        if nefkon_core::catalog::is_dot_hidden_name(&entry.file_name()) {
             continue;
         }
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
@@ -628,5 +627,25 @@ mod tests {
         tree.expanded.insert(current.clone());
         tree.rebuild(&current);
         assert_eq!(tree.rows.last().unwrap().0, current.join("新增"));
+    }
+    #[test]
+    fn dot_hidden_tree_children_are_omitted_but_direct_route_remains() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let ordinary = root.join("相片");
+        let hidden = root.join(".隐藏");
+        let explicit = hidden.join("album");
+        std::fs::create_dir_all(&ordinary).unwrap();
+        std::fs::create_dir_all(&explicit).unwrap();
+        assert_eq!(list(root).unwrap(), [ordinary]);
+        assert_eq!(list(&hidden).unwrap().as_slice(), std::slice::from_ref(&explicit));
+        let mut tree = Branches::default();
+        tree.expanded
+            .extend(explicit.ancestors().map(Path::to_owned));
+        tree.listings.insert(root.to_owned(), list(root));
+        tree.listings.insert(hidden.clone(), list(&hidden));
+        tree.rebuild(&explicit);
+        assert!(tree.rows.iter().any(|(path, _)| path == &hidden));
+        assert!(tree.rows.iter().any(|(path, _)| path == &explicit));
     }
 }

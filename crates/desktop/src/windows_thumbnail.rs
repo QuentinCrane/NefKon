@@ -116,6 +116,9 @@ fn jpeg_meta(mut r: impl Read) -> Option<u8> {
     let mut orientation = None;
     let mut jfif = false;
     let mut baseline = false;
+    // Naked baseline YCbCr has the same untagged sRGB working interpretation
+    // as the ordinary raster path. Never infer this for an unknown APP segment.
+    let mut bare = true;
     let mut bytes = 2usize;
     for _ in 0..1024 {
         if byte(&mut r)? != 0xff {
@@ -130,7 +133,7 @@ fn jpeg_meta(mut r: impl Read) -> Option<u8> {
             m = byte(&mut r)?;
         }
         if m == 0xda {
-            return if baseline && (jfif || orientation.is_some()) {
+            return if baseline && (jfif || orientation.is_some() || bare) {
                 Some(orientation.unwrap_or(1))
             } else {
                 None
@@ -148,6 +151,9 @@ fn jpeg_meta(mut r: impl Read) -> Option<u8> {
         }
         let mut segment = vec![0; len];
         r.read_exact(&mut segment).ok()?;
+        if !matches!(m, 0xdb | 0xc4 | 0xdd | 0xc0) {
+            bare = false;
+        }
         match m {
             0xe0 => {
                 if segment.starts_with(b"JFIF\0") {
@@ -167,6 +173,7 @@ fn jpeg_meta(mut r: impl Read) -> Option<u8> {
                 if baseline || segment.len() != 15 || segment[0] != 8 || segment[5] != 3 {
                     return None;
                 }
+                bare &= [segment[6], segment[9], segment[12]] == [1, 2, 3];
                 baseline = true;
             }
             0xc1..=0xcf if !matches!(m, 0xc4 | 0xc8 | 0xcc) => return None,
@@ -223,7 +230,8 @@ fn orient_bgr(input: &[u8], w: u32, h: u32, o: u8) -> Option<([usize; 2], Vec<u8
     Some(([dw as usize, dh as usize], out))
 }
 
-/// JPEG-only native scaled decode, strict sRGB-or-untagged JFIF cases. All
+/// JPEG-only native scaled decode: explicit sRGB, JFIF, or unmarked baseline
+/// YCbCr with conventional component IDs. All
 /// other formats, ICC-tagged/ambiguous metadata, unsupported transforms and
 /// errors return None. Caller must fall back to its regular decoder.
 pub fn raster_thumbnail(path: &Path, max: [u32; 2]) -> Option<([usize; 2], Vec<u8>)> {
@@ -408,6 +416,24 @@ mod tests {
         let ([w, h], rgba) = raster_thumbnail(&p, [200, 140]).expect("WIC native untagged JPEG");
         assert_eq!([w, h], [200, 133]);
         assert_eq!(rgba.len(), w * h * 4);
+        if jpeg.get(2..4) == Some(&[0xff, 0xe0]) {
+            // Strip only JFIF, preserving the encoded coefficients and all
+            // actual image data. The native result must be exactly identical.
+            let length = u16::from_be_bytes(jpeg[4..6].try_into().unwrap()) as usize;
+            assert!(jpeg[6..].starts_with(b"JFIF\0"));
+            let mut naked = jpeg[..2].to_vec();
+            naked.extend(&jpeg[4 + length..]);
+            assert_eq!(jpeg_meta(naked.as_slice()), Some(1));
+            std::fs::write(&p, &naked).unwrap();
+            assert_eq!(
+                raster_thumbnail(&p, [200, 140]),
+                Some(([w, h], rgba.clone()))
+            );
+            std::fs::write(&p, app(&naked, 0xe3, b"unknown marker")).unwrap();
+            assert!(raster_thumbnail(&p, [200, 140]).is_none());
+        } else {
+            panic!("fixture JPEG must include JFIF to test stripping");
+        }
         let color = |data: &[u8], w: usize, x: usize, y: usize| {
             data[(y * w + x) * 4..(y * w + x) * 4 + 4].to_vec()
         };
@@ -536,5 +562,23 @@ mod tests {
             );
         }
         std::fs::remove_file(p).unwrap();
+    }
+    #[test]
+    fn naked_baseline_jpeg_requires_standard_components_and_no_unknown_metadata() {
+        // SOI, DQT, conventional baseline SOF0, SOS are sufficient for the
+        // header guard; actual pixel validity is still checked by WIC.
+        let mut raw = vec![0xff, 0xd8, 0xff, 0xdb, 0, 3, 0];
+        raw.extend([
+            0xff, 0xc0, 0, 17, 8, 0, 16, 0, 16, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 0xff, 0xda,
+        ]);
+        assert_eq!(jpeg_meta(raw.as_slice()), Some(1));
+        assert!(jpeg_meta(app(&raw, 0xe3, b"unknown profile").as_slice()).is_none());
+        assert!(jpeg_meta(app(&raw, 0xe2, b"ICC_PROFILE\0").as_slice()).is_none());
+        assert!(jpeg_meta(app(&raw, 0xee, b"Adobe").as_slice()).is_none());
+        let sof = 7 + 4;
+        raw[sof + 6] = b'R';
+        raw[sof + 9] = b'G';
+        raw[sof + 12] = b'B';
+        assert!(jpeg_meta(raw.as_slice()).is_none());
     }
 }

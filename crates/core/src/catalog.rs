@@ -107,6 +107,12 @@ pub struct Edits {
     pub disabled_groups: u8,
     /// Stable independent style ID; see looks::LOOKS. Existing 0..=3 never change.
     pub style: u8,
+    /// Independent black-and-white treatment, separate from the authored look.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub monochrome: bool,
+    /// Red, orange, yellow, green, aqua, blue, purple, magenta luminance mix.
+    #[serde(default, skip_serializing_if = "no_bw_mix")]
+    pub bw_mix: [f32; 8],
     /// Explicit native RAW controls; distinct from independent effects.
     #[serde(default, skip_serializing_if = "crate::native_raw::zero_u8")]
     pub native_wb: u8,
@@ -174,6 +180,10 @@ pub struct Edits {
     pub mid_sharp: f32,
     pub clarity: f32,
     pub dynamic_tone: f32,
+    /// True if the independent balance was deliberately set separately from ADL.
+    /// Missing in old recipes preserves their original fallback precedence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dynamic_tone_explicit: bool,
     pub grain: f32,
     pub grain_seed: u32,
     pub negative: bool,
@@ -279,6 +289,7 @@ impl PasteFields {
             skin_softness,
             skin_tone,
             dynamic_tone,
+            dynamic_tone_explicit,
             native_adl,
             native_dehaze,
             native_portrait,
@@ -288,6 +299,8 @@ impl PasteFields {
             self.style,
             1,
             style,
+            monochrome,
+            bw_mix,
             native_picture,
             native_process,
             native_pc_contrast,
@@ -399,6 +412,7 @@ impl Edits {
             .any(|v| !(-1.0..=1.0).contains(v))
             || !(-1.0..=3.0).contains(&self.sharpness)
             || self.tone_ends.iter().any(|v| !(-1.0..=1.0).contains(v))
+            || self.bw_mix.iter().any(|v| !(-1.0..=1.0).contains(v))
             || self.disabled_groups & !63 != 0
             || !(0.0..=1.).contains(&self.dynamic_tone)
             || !(0.0..=1.).contains(&self.grain)
@@ -466,6 +480,12 @@ impl Edits {
             }
         } else {
             let mut e = *self;
+            if e.native_adl == 0 || e.dynamic_tone == 0. {
+                e.dynamic_tone_explicit = false;
+            }
+            if !e.monochrome {
+                e.bw_mix = [0.; 8];
+            }
             if e.disabled_groups & 1 != 0 {
                 e.style = 0;
                 e.native_picture = 0;
@@ -649,11 +669,17 @@ pub struct Item {
     pub jpeg: Option<PathBuf>,
 }
 
+/// Dot-prefixed basenames are hidden during automatic discovery on every OS.
+/// Explicit roots and explicitly chosen photos are not subject to this rule.
+pub fn is_dot_hidden_name(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b".")
+}
+
 pub fn scan(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
-        if !entry.file_type()?.is_file() {
+        if is_dot_hidden_name(&entry.file_name()) || !entry.file_type()?.is_file() {
             continue;
         }
         let path = entry.path();
@@ -1149,6 +1175,9 @@ fn compare_gallery_pairing_cost() {
         );
     }
 }
+fn no_bw_mix(v: &[f32; 8]) -> bool {
+    *v == [0.; 8]
+}
 fn no_raw_denoise(v: &u8) -> bool {
     *v == 0
 }
@@ -1381,6 +1410,8 @@ mod tests {
             bypass: true,
             disabled_groups: 0b010101,
             style: 2,
+            monochrome: true,
+            bw_mix: [0.15, -0.2, 0., 0.1, 0., 0.3, 0., -0.1],
             native_wb: 3,
             native_kelvin: 6000,
             native_picture: 3,
@@ -1435,6 +1466,7 @@ mod tests {
             mid_sharp: -0.1,
             clarity: 0.35,
             dynamic_tone: 0.6,
+            dynamic_tone_explicit: true,
             grain: 0.25,
             grain_seed: 42,
             negative: true,
@@ -1502,6 +1534,8 @@ mod tests {
             bypass: false,
             disabled_groups: 0b101010,
             style: 1,
+            monochrome: false,
+            bw_mix: [0.; 8],
             native_wb: 1,
             native_kelvin: 4500,
             native_picture: 5,
@@ -1542,6 +1576,7 @@ mod tests {
             mid_sharp: 0.4,
             clarity: -0.15,
             dynamic_tone: 0.1,
+            dynamic_tone_explicit: false,
             grain: 0.05,
             grain_seed: 99,
             negative: false,
@@ -1590,6 +1625,8 @@ mod tests {
             saturation,
             disabled_groups,
             style,
+            monochrome,
+            bw_mix,
             native_wb,
             native_kelvin,
             native_picture,
@@ -1630,6 +1667,7 @@ mod tests {
             mid_sharp,
             clarity,
             dynamic_tone,
+            dynamic_tone_explicit,
             grain,
             grain_seed,
             negative,
@@ -1666,6 +1704,8 @@ mod tests {
         assert_eq!(saturation, source.saturation);
         assert_eq!(disabled_groups, source.disabled_groups);
         assert_eq!(style, source.style);
+        assert_eq!(monochrome, source.monochrome);
+        assert_eq!(bw_mix, source.bw_mix);
         assert_eq!(native_wb, source.native_wb);
         assert_eq!(native_kelvin, source.native_kelvin);
         assert_eq!(native_picture, source.native_picture);
@@ -1707,6 +1747,7 @@ mod tests {
         assert_eq!(mid_sharp, source.mid_sharp);
         assert_eq!(clarity, source.clarity);
         assert_eq!(dynamic_tone, source.dynamic_tone);
+        assert_eq!(dynamic_tone_explicit, source.dynamic_tone_explicit);
         assert_eq!(grain, source.grain);
         assert_eq!(grain_seed, source.grain_seed);
         assert_eq!(negative, source.negative);
@@ -1801,4 +1842,82 @@ fn apple_double_files_are_not_photos_or_import_candidates() {
         crate::ingest::inventory(dir.path(), true).unwrap(),
         [PathBuf::from("IMG.NEF")]
     );
+}
+
+#[test]
+fn dot_hidden_discovery_ignores_files_and_descendants_not_explicit_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join(".chosen-root");
+    for child in ["visible", ".hidden", "visible/.nested", ".hidden/visible"] {
+        std::fs::create_dir_all(root.join(child)).unwrap();
+    }
+    for name in [
+        "visible.JPG",
+        "照片.PNG",
+        ".thumb.NEF",
+        ".隐藏.JPG",
+        "._sidecar.NEF",
+        ".DS_Store",
+        "visible/real.NEF",
+        "visible/.secret.PNG",
+        "visible/.nested/ghost.JPG",
+        ".hidden/inside.JPG",
+        ".hidden/visible/explicit.PNG",
+    ] {
+        std::fs::write(root.join(name), name.as_bytes()).unwrap();
+    }
+    let mut expected = vec![root.join("visible.JPG"), root.join("照片.PNG")];
+    expected.sort();
+    assert_eq!(scan(&root).unwrap(), expected);
+    let mut recursive = vec![
+        PathBuf::from("visible.JPG"),
+        PathBuf::from("照片.PNG"),
+        PathBuf::from("visible/real.NEF"),
+    ];
+    recursive.sort();
+    assert_eq!(crate::ingest::inventory(&root, true).unwrap(), recursive);
+    assert_eq!(
+        crate::ingest::inventory(&root, false).unwrap(),
+        expected
+            .iter()
+            .map(|p| p.strip_prefix(&root).unwrap().to_owned())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        scan(&root.join(".hidden")).unwrap(),
+        [root.join(".hidden/inside.JPG")]
+    );
+    let mut explicit = vec![
+        PathBuf::from("inside.JPG"),
+        PathBuf::from("visible/explicit.PNG"),
+    ];
+    explicit.sort();
+    assert_eq!(
+        crate::ingest::inventory(&root.join(".hidden"), true).unwrap(),
+        explicit
+    );
+    assert!(is_photo(&root.join(".thumb.NEF"))); // Explicitly selected genuine image.
+    assert!(!is_photo(&root.join("._sidecar.NEF"))); // AppleDouble remains unsupported.
+    let out = tempfile::tempdir().unwrap();
+    let copied = crate::ingest::copy_directory(&root, out.path(), true, |_, _, _| {}).unwrap();
+    assert_eq!(copied.copied, recursive.len());
+    assert!(copied.errors.is_empty());
+    for rel in recursive {
+        assert_eq!(
+            std::fs::read(root.join(&rel)).unwrap(),
+            std::fs::read(out.path().join(&rel)).unwrap()
+        );
+    }
+    for name in [
+        ".thumb.NEF",
+        ".隐藏.JPG",
+        "._sidecar.NEF",
+        ".DS_Store",
+        "visible/.secret.PNG",
+        "visible/.nested/ghost.JPG",
+        ".hidden/inside.JPG",
+    ] {
+        assert_eq!(std::fs::read(root.join(name)).unwrap(), name.as_bytes());
+        assert!(!out.path().join(name).exists());
+    }
 }

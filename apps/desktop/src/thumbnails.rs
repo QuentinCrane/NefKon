@@ -938,3 +938,105 @@ mod mac_tests {
         );
     }
 }
+
+#[test]
+#[ignore = "local Windows project JPEGs, native vs existing thumbnail"]
+#[cfg(windows)]
+fn windows_bare_jpeg_real_ab() {
+    let root =
+        PathBuf::from(std::env::var_os("NEFKON_JPEG_BENCH_DIR").expect("local copied JPEGs"));
+    let mut paths: Vec<_> = std::fs::read_dir(root)
+        .unwrap()
+        .map(|p| p.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|v| v.eq_ignore_ascii_case("jpg")))
+        .collect();
+    paths.sort();
+    let mut old = Vec::new();
+    let mut new = Vec::new();
+    let mut native_count = 0;
+    for path in paths {
+        let Some((size, rgba)) = nefkon_desktop::raster_thumbnail(&path, [200, 140]) else {
+            println!(
+                "JPEG {} fallback",
+                path.file_name().unwrap().to_string_lossy()
+            );
+            continue;
+        };
+        native_count += 1;
+        let expected = super::jobs::to_color(&nefkon_core::decode::thumbnail(&path).unwrap());
+        let actual = egui::ColorImage::from_rgba_premultiplied(size, &rgba);
+        assert_eq!(expected.size, actual.size);
+        let channels = (0..expected.pixels.len())
+            .flat_map(|i| {
+                let a = expected.pixels[i].to_array();
+                let b = actual.pixels[i].to_array();
+                assert_eq!(a[3], b[3]);
+                [
+                    a[0].abs_diff(b[0]),
+                    a[1].abs_diff(b[1]),
+                    a[2].abs_diff(b[2]),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let mae = channels.iter().map(|&x| f64::from(x)).sum::<f64>() / channels.len() as f64;
+        let mse =
+            channels.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / channels.len() as f64;
+        let psnr = 10.0 * (255.0f64.powi(2) / mse.max(1e-12)).log10();
+        println!(
+            "JPEG {} size={size:?} mae={mae:.4} psnr={psnr:.2} max={}",
+            path.file_name().unwrap().to_string_lossy(),
+            channels.iter().max().unwrap()
+        );
+        for i in 0..4 {
+            for native in [i % 2 == 0, i % 2 != 0] {
+                let t = std::time::Instant::now();
+                let image = if native {
+                    gallery_image(&path).unwrap()
+                } else {
+                    super::jobs::to_color(&nefkon_core::decode::thumbnail(&path).unwrap())
+                };
+                let dt = t.elapsed().as_secs_f64() * 1000.;
+                assert_eq!(image, if native { &actual } else { &expected }.clone());
+                if native { new.push(dt) } else { old.push(dt) }
+            }
+        }
+    }
+    assert!(native_count > 0);
+    println!("JPEG native_count={native_count} baseline_ms={old:?} native_ms={new:?}");
+}
+
+#[test]
+#[ignore = "isolated local JPEG thumbnail worker RSS probe"]
+#[cfg(windows)]
+fn windows_bare_jpeg_worker_memory_probe() {
+    let root =
+        PathBuf::from(std::env::var_os("NEFKON_JPEG_BENCH_DIR").expect("local copied JPEGs"));
+    let mode = std::env::var("NEFKON_JPEG_BENCH_MODE").unwrap();
+    let mut paths: Vec<_> = std::fs::read_dir(root)
+        .unwrap()
+        .map(|p| p.unwrap().path())
+        .filter(|p| {
+            p.extension().is_some_and(|v| v.eq_ignore_ascii_case("jpg"))
+                && p.file_name().is_some_and(|v| v != "DSC_4305.JPG")
+        })
+        .collect();
+    paths.sort();
+    assert_eq!(paths.len(), 10);
+    let start = std::time::Instant::now();
+    for _ in 0..4 {
+        for path in &paths {
+            let result = if mode == "native" {
+                gallery_image(path).unwrap()
+            } else {
+                assert_eq!(mode, "fallback");
+                super::jobs::to_color(&nefkon_core::decode::thumbnail(path).unwrap())
+            };
+            assert_eq!(result.size, [200, 133]);
+            std::hint::black_box(result);
+        }
+    }
+    println!(
+        "JPEG mode={mode} images=40 elapsed_ms={:.2}",
+        start.elapsed().as_secs_f64() * 1000.
+    );
+}

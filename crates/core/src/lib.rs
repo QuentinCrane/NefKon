@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod albums;
+pub mod auto_tone;
 pub mod calibration;
 pub mod catalog;
 pub mod color;

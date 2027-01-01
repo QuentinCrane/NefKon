@@ -111,6 +111,47 @@ fn caption(name: &str) -> &str {
     name
 }
 
+fn menu_body(ui: &mut Ui, modern: bool, body: &mut dyn FnMut(&mut Ui)) {
+    super::motion::popup_entry(ui);
+    if modern {
+        let height = ui.ctx().content_rect().height();
+        ui.set_min_width(220.);
+        if height < 530. {
+            ui.spacing_mut().interact_size.y = 21.;
+            ui.spacing_mut().button_padding.y = 0.;
+        }
+        if height < 450. {
+            ui.set_width(264.);
+            egui::ScrollArea::vertical()
+                .max_height((height - 48.).max(96.))
+                .auto_shrink([false, true])
+                .show(ui, body);
+            return;
+        }
+    }
+    body(ui);
+}
+
+/// A compact caption exposes the same live menus under a single root. The
+/// nested categories must not overwrite the horizontal active-root group.
+pub(super) fn compact_category(
+    ui: &mut Ui,
+    label: &str,
+    modern: bool,
+    reference: bool,
+    body: &mut dyn FnMut(&mut Ui),
+) -> egui::Response {
+    let mut title = RichText::new(if modern { caption(label) } else { label });
+    if reference {
+        title = title.size(13.5);
+    }
+    let result = ui.menu_button(title, |ui| menu_body(ui, modern, body));
+    result.response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    result.response
+}
+
 pub(super) fn root(
     ui: &mut Ui,
     label: &str,
@@ -122,27 +163,7 @@ pub(super) fn root(
     if reference {
         title = title.size(13.5);
     }
-    let result = ui.menu_button(title, |ui| {
-        super::motion::popup_entry(ui);
-        if modern {
-            let height = ui.ctx().content_rect().height();
-            ui.set_min_width(220.);
-            if height < 530. {
-                ui.spacing_mut().interact_size.y = 21.;
-                ui.spacing_mut().button_padding.y = 0.;
-            }
-            // On short viewports leave room for the menu bar and popup frame.
-            if height < 450. {
-                ui.set_width(264.);
-                egui::ScrollArea::vertical()
-                    .max_height((height - 48.).max(96.))
-                    .auto_shrink([false, true])
-                    .show(ui, body);
-                return;
-            }
-        }
-        body(ui);
-    });
+    let result = ui.menu_button(title, |ui| menu_body(ui, modern, body));
     if modern {
         let response = &result.response;
         // Switch only between open roots, never pull focus from a context menu.
