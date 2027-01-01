@@ -148,20 +148,31 @@ pub fn default_path() -> Option<PathBuf> {
         .map(PathBuf::from);
     root.map(|p| p.join("NefKon").join("preferences.toml"))
 }
-pub fn load(path: &Path) -> Result<Preferences> {
+fn read_snapshot(path: &Path) -> Result<Option<Vec<u8>>> {
     let f = match File::open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Preferences::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let mut data = String::new();
-    f.take(256 * 1024 + 1).read_to_string(&mut data)?;
+    let mut data = Vec::new();
+    f.take(256 * 1024 + 1).read_to_end(&mut data)?;
     if data.len() > 256 * 1024 {
         return Err("preference file too large".into());
     }
-    let p: Preferences = toml::from_str(&data)?;
+    Ok(Some(data))
+}
+
+fn decode_snapshot(data: Option<&[u8]>) -> Result<Preferences> {
+    let Some(data) = data else {
+        return Ok(Preferences::default());
+    };
+    let p: Preferences = toml::from_str(std::str::from_utf8(data)?)?;
     p.validate()?;
     Ok(p)
+}
+
+pub fn load(path: &Path) -> Result<Preferences> {
+    decode_snapshot(read_snapshot(path)?.as_deref())
 }
 pub fn save(path: &Path, p: &Preferences) -> Result<()> {
     write_preferences(path, |_| p.clone()).map(|_| ())
@@ -302,7 +313,8 @@ fn write_preferences(
         .truncate(false)
         .open(path.with_extension("lock"))?;
     lock.try_lock().map_err(|_| "preferences busy")?;
-    let p = update(load(path)?);
+    let original = read_snapshot(path)?;
+    let p = update(decode_snapshot(original.as_deref())?);
     p.validate()?;
     let data = toml::to_string_pretty(&p)?;
     if data.len() > 256 * 1024 {
@@ -311,11 +323,12 @@ fn write_preferences(
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(data.as_bytes())?;
     tmp.as_file().sync_all()?;
-    if path.exists() {
-        tmp.persist(path)?;
-    } else {
-        tmp.persist_noclobber(path)?;
-    }
+    crate::atomic_save::publish(tmp, path, original.is_some(), || {
+        if read_snapshot(path)? != original {
+            return Err("设置已被其他程序修改，请重新打开设置".into());
+        }
+        Ok(())
+    })?;
     Ok(p)
 }
 #[cfg(test)]
