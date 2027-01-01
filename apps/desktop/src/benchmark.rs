@@ -162,6 +162,68 @@ fn exposure_drag_latency() {
 }
 
 #[test]
+#[ignore = "requires a registered local SDK, real RAW compare A/B; GPU upload excluded"]
+fn identical_sdk_comparison_reuses_exact_full_frame() {
+    let input = PathBuf::from(std::env::var_os("NEFKON_BENCH_INPUT").unwrap());
+    let prefs = PathBuf::from(std::env::var_os("NEFKON_BENCH_SDK_PREF").unwrap());
+    let registry = match nefkon_core::local_provider::load(Some(&prefs), None) {
+        nefkon_core::local_provider::State::Ready(p) => Registry::with_local_provider(p).unwrap(),
+        _ => panic!("SDK not enrolled"),
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("comparison.NEF");
+    std::fs::copy(&input, &path).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let mut expected = None;
+    for i in 0..4 {
+        for reuse in if i % 2 == 0 { [false, true] } else { [true, false] } {
+            let ctx = Context::default();
+            ctx.input_mut(|i| i.max_texture_side = 16384);
+            let mut ws = Workspace::new_with_registry(&ctx, path.clone(), Mode::AlternateRequired, None, registry.clone());
+            await_frame(&ctx, &mut ws, Edits::default());
+            ws.set_view(ViewMode::BeforeAfter);
+            let started = Instant::now();
+            ws.native_view();
+            loop {
+                ws.comparison_update_with_reuse(&ctx, reuse);
+                ws.receive(&ctx);
+                let left = &ws.compare_view.as_ref().unwrap().panes[0];
+                if ws.preview_state == PreviewState::Ready && ws.canvas_native && left.native_ready
+                    && let Some(left_texture) = &left.texture
+                {
+                    assert_eq!(left.histogram.as_deref(), Some(&ws.histogram));
+                    let same_texture = left_texture.id() == ws.canvas.as_ref().unwrap().id();
+                    assert_eq!(same_texture, reuse);
+                    if let Some(hist) = expected {
+                        assert_eq!(hist, ws.histogram);
+                    } else {
+                        expected = Some(ws.histogram);
+                    }
+                    println!("COMPARE_REUSE round={i} reuse={reuse} both_ready_ms={:.3} same_texture={same_texture}", started.elapsed().as_secs_f64()*1000.);
+                    break;
+                }
+                assert!(started.elapsed()<Duration::from_secs(60), "compare failed {} {}",ws.info,left.label);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if i==3 && reuse {
+                let left = ws.compare_view.as_ref().unwrap().panes[0].texture.as_ref().unwrap().id();
+                let left_hist = ws.histogram;
+                ws.change_edit(&ctx, Edits { ev: 0.3, ..Edits::default() });
+                await_frame(&ctx, &mut ws, Edits { ev: 0.3, ..Edits::default() });
+                ws.comparison_update(&ctx);
+                let pane = &ws.compare_view.as_ref().unwrap().panes[0];
+                assert_eq!(pane.texture.as_ref().unwrap().id(), left);
+                assert_eq!(pane.histogram.as_deref(), Some(&left_hist));
+                assert_ne!(ws.canvas.as_ref().unwrap().id(), left);
+                assert_ne!(ws.histogram, left_hist);
+            }
+            drop(ws);
+        }
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
 #[ignore = "real RAW non-destructive before/after and histogram ownership"]
 fn compare_baseline_changes_only_left_frame_and_preserves_saved_recipe() {
     let input = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../samples/DSC_4405.NEF");

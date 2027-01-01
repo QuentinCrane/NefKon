@@ -755,6 +755,46 @@ struct CompareStamp {
     embedded: bool,
     full_pixels: bool,
 }
+// Only share an exact, source-bound result. AI and raster mask assets require
+// their own cryptographic validation; SDK grain may be stochastic.
+#[derive(Clone)]
+struct CompareMainFrame {
+    request: CompareStamp,
+    source: Option<jobs::FileStamp>,
+}
+impl CompareMainFrame {
+    fn eligible(edit: &Edits) -> bool {
+        let effective = edit.effective();
+        !edit.masks.contains_raster()
+            && effective.ai_denoise == 0
+            && effective.native_grain.is_none()
+    }
+    fn matches(&self, requested: &CompareStamp) -> bool {
+        self.request == *requested
+    }
+    fn current_source(&self) -> bool {
+        self.source.is_some() && jobs::FileStamp::read(&self.request.path) == self.source
+    }
+}
+#[test]
+fn comparison_exact_frame_identity_rejects_different_quality_and_replaced_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("comparison.NEF");
+    std::fs::write(&path, b"original sample").unwrap();
+    let request = CompareStamp {
+        path: path.clone(), edits: Edits::default(), mode: Mode::AlternateRequired,
+        embedded: false, full_pixels: true,
+    };
+    let main = CompareMainFrame { request: request.clone(), source: jobs::FileStamp::read(&path) };
+    assert!(main.matches(&request));
+    assert!(main.current_source());
+    assert!(!main.matches(&CompareStamp { full_pixels: false, ..request.clone() }));
+    assert!(!main.matches(&CompareStamp { edits: Edits { ev: 1., ..Edits::default() }, ..request.clone() }));
+    assert!(!CompareMainFrame::eligible(&Edits { ai_denoise: 10, ..Edits::default() }));
+    assert!(!CompareMainFrame::eligible(&Edits { native_grain: Some([2, 0]), ..Edits::default() }));
+    std::fs::write(&path, b"changed source and length").unwrap();
+    assert!(!main.current_source());
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PaneView {
     native: bool,
@@ -839,6 +879,7 @@ struct ComparePane {
     path: Option<PathBuf>,
     meta: Option<nefkon_core::photo::Photo>,
     stamp: Option<CompareStamp>,
+    waiting_main: Option<CompareStamp>,
     request: u64,
     ticket: Arc<()>,
     texture: Option<TextureHandle>,
@@ -1179,6 +1220,7 @@ struct Workspace {
     meta: Option<nefkon_core::photo::Photo>,
     show_focus: bool,
     shown_edits: Edits,
+    compare_main_frame: Option<CompareMainFrame>,
     preview_pixels: Option<Arc<egui::ColorImage>>,
     exposure_feedback: Option<(u64, TextureHandle)>,
     show_grid: bool,
@@ -2320,6 +2362,7 @@ impl Workspace {
             meta: None,
             show_focus: !components::modern(ctx),
             shown_edits: Edits::default(),
+            compare_main_frame: None,
             preview_pixels: None,
             exposure_feedback: None,
             show_grid: false,
@@ -2715,6 +2758,7 @@ impl Workspace {
     }
     fn request_render(&mut self, override_edit: Option<Edits>) {
         self.id += 1;
+        self.compare_main_frame = None;
         let full_pixels = self.native_zoom || self.loupe.detail_full_pixels();
         self.canvas_native &= self.canvas.is_some() && full_pixels;
         self.preview_state = PreviewState::Loading;
@@ -2748,8 +2792,21 @@ impl Workspace {
             let adaptive = !full_pixels && mask_overlay.is_none() && self.current_view()==ViewMode::Single
                 && self.reference.is_none() && self.zoom<=1.001 && self.fixed_zoom_percent.is_none()
                 && !self.loupe.active();
+            let preview_edge = if adaptive { self.fitted_sdk_edge } else { 2048 };
+            if (full_pixels || preview_edge == 2048)
+                && mask_overlay.is_none()
+                && CompareMainFrame::eligible(&edit)
+            {
+                self.compare_main_frame = Some(CompareMainFrame {
+                    request: CompareStamp {
+                        path: path.clone(), edits: edit.appearance(), mode: self.mode,
+                        embedded: self.embedded, full_pixels,
+                    },
+                    source: None,
+                });
+            }
             let _ = self.jobs.preview.send(Request {
-                preview_edge: if adaptive {self.fitted_sdk_edge} else {2048},
+                preview_edge,
                 id: self.id,
                 path,
                 edit,
@@ -2970,6 +3027,11 @@ impl Workspace {
                     self.canvas_native = native;
                     if state == PreviewState::Ready {
                         self.shown_source = source;
+                        if let Some(main) = &mut self.compare_main_frame
+                            && main.request.full_pixels == native
+                        {
+                            main.source = stamp;
+                        }
                         startup_trace("first preview ready");
                     }
                     if !failed {
@@ -3289,6 +3351,9 @@ impl Workspace {
         }
     }
     fn comparison_update(&mut self, ctx: &Context) {
+        self.comparison_update_with_reuse(ctx, true);
+    }
+    fn comparison_update_with_reuse(&mut self, ctx: &Context, allow_reuse: bool) {
         let Some(v) = self.compare_view.as_mut() else {
             return;
         };
@@ -3319,6 +3384,59 @@ impl Workspace {
             if pane.stamp.as_ref() == Some(&stamp) {
                 continue;
             }
+            // The main texture is immutable throughout comparison mode: receive()
+            // always creates a fresh texture when a comparison exists. Frozen
+            // baseline stays immutable when an edit on the right is changed.
+            if allow_reuse
+                && v.kind == ViewMode::BeforeAfter
+                && let Some(main) = &self.compare_main_frame
+                && main.matches(&stamp)
+                && self.selected.as_ref() == Some(&path)
+            {
+                if self.preview_state == PreviewState::Loading {
+                    // Don't launch a second expensive, identical RAW develop.
+                    // Main worker completion wakes the UI and retries this slot.
+                    if pane.waiting_main.as_ref() != Some(&stamp) {
+                        let compatible = pane.stamp.as_ref().is_some_and(|old| {
+                            old.path == stamp.path && old.edits == stamp.edits
+                                && old.mode == stamp.mode && old.embedded == stamp.embedded
+                        });
+                        self.compare_serial += 1;
+                        pane.request = self.compare_serial;
+                        pane.ticket = Arc::new(());
+                        if !compatible {
+                            pane.texture = None;
+                            pane.histogram = None;
+                        }
+                        pane.waiting_main = Some(stamp);
+                        pane.stamp = None;
+                        pane.label.clear();
+                        pane.failed = false;
+                        pane.native_ready = false;
+                    }
+                    continue;
+                }
+                if self.preview_state == PreviewState::Ready
+                    && self.canvas_native == stamp.full_pixels
+                    && main.current_source()
+                    && let Some(texture) = &self.canvas
+                {
+                    pane.ticket = Arc::new(());
+                    pane.request = 0;
+                    pane.waiting_main = None;
+                    pane.stamp = Some(stamp);
+                    pane.texture = Some(texture.clone());
+                    pane.histogram = Some(Box::new(self.histogram));
+                    pane.resolved_edits = (self.mode == Mode::CameraMatched)
+                        .then(|| Box::new(self.shown_edits));
+                    pane.label = self.info.clone();
+                    pane.failed = false;
+                    pane.native_ready = self.canvas_native;
+                    jobs::preview_trace("compare-reuse", self.id, &path, "exact main frame");
+                    continue;
+                }
+            }
+            pane.waiting_main = None;
             let same_photo = pane.stamp.as_ref().is_some_and(|old| {
                 old.path == stamp.path && old.edits == stamp.edits && old.mode == stamp.mode && old.embedded == stamp.embedded
             });
@@ -3391,6 +3509,7 @@ impl Workspace {
         pane.ticket = Arc::new(());
         pane.request = 0;
         pane.stamp = None;
+        pane.waiting_main = None;
         pane.texture = None;
         pane.failed = false;
         self.marked.clear();
