@@ -330,6 +330,93 @@ pub(super) fn to_color(image: &image::DynamicImage) -> ColorImage {
     ColorImage::from_rgb(size, &rgb)
 }
 
+// Candidate: keep the conversion parallel and indexed, accumulating local
+// histograms alongside pixel production. Only merge per Rayon task.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn rgb16_color_histogram(rgb: &nefkon_core::Rgb16) -> (ColorImage, [[u32; 256]; 3]) {
+    use eframe::egui::Color32;
+    use rayon::prelude::*;
+    type Histogram = [[u32; 256]; 3];
+    struct Local<'a> {
+        bins: Histogram,
+        merged: &'a std::sync::Mutex<Histogram>,
+    }
+    impl Drop for Local<'_> {
+        fn drop(&mut self) {
+            let mut total = self.merged.lock().expect("histogram accumulator");
+            for (a,b) in total.as_flattened_mut().iter_mut().zip(self.bins.as_flattened()) {
+                *a += *b;
+            }
+        }
+    }
+    let merged = std::sync::Mutex::new([[0; 256]; 3]);
+    let pixels = rgb.as_raw().as_chunks::<3>().0.par_iter().with_min_len(65536)
+        .map_init(|| Local { bins: [[0; 256]; 3], merged: &merged }, |acc, p| {
+            let [r,g,b]=p.map(|v| ((u32::from(v)+128)/257) as u8);
+            acc.bins[0][r as usize]+=1;
+            acc.bins[1][g as usize]+=1;
+            acc.bins[2][b as usize]+=1;
+            Color32::from_rgb(r,g,b)
+        }).collect();
+    let size=[rgb.width() as usize,rgb.height() as usize];
+    (ColorImage::new(size,pixels), merged.into_inner().expect("histogram accumulator"))
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+#[ignore = "local real RGB16 export; compare exact pixel/hist conversion stage"]
+fn rgb16_histogram_real_ab() {
+    let input=PathBuf::from(std::env::var_os("NEFKON_BENCH_RGB16").expect("local RGB16 TIFF"));
+    let original=image::open(input).unwrap().into_rgb16();
+    let full=image::DynamicImage::ImageRgb16(original);
+    let preview=full.thumbnail(2048,2048);
+    if let Ok(mode) = std::env::var("NEFKON_HIST_PROBE_MODE") {
+        let rgb = full.as_rgb16().unwrap();
+        let t = std::time::Instant::now();
+        for _ in 0..100 {
+            if mode == "new" {
+                std::hint::black_box(rgb16_color_histogram(rgb));
+            } else {
+                let color = to_color(&full);
+                std::hint::black_box(crate::image_histogram(&color));
+                std::hint::black_box(color);
+            }
+        }
+        println!("RGB16_HIST_RESOURCE mode={mode} n=100 elapsed_ms={:.3}",t.elapsed().as_secs_f64()*1000.);
+        return;
+    }
+    for img in [&preview,&full] {
+        let rgb=img.as_rgb16().expect("RGB16 source");
+        assert_eq!(rgb.color_space(), image::metadata::Cicp::SRGB);
+        let mut old=Vec::new();
+        let mut new=Vec::new();
+        for i in 0..32 {
+            let mut reference=None;
+            let mut candidate=None;
+            for reuse in if i%2==0 {[false,true]} else {[true,false]} {
+                let t=std::time::Instant::now();
+                if reuse {
+                    candidate=Some(rgb16_color_histogram(rgb));
+                    let ms=t.elapsed().as_secs_f64()*1000.;
+                    if i>=2 {new.push(ms);}
+                } else {
+                    let color=to_color(img);
+                    let hist=crate::image_histogram(&color);
+                    reference=Some((color,hist));
+                    let ms=t.elapsed().as_secs_f64()*1000.;
+                    if i>=2 {old.push(ms);}
+                }
+            }
+            let (a,h)=reference.unwrap();
+            let (b,k)=candidate.unwrap();
+            assert_eq!(h,k);
+            assert!(a==b,"exact RGBA image mismatch");
+        }
+        old.sort_by(f64::total_cmp);new.sort_by(f64::total_cmp);
+        println!("RGB16_HIST {}x{} p50_old={:.3} p50_new={:.3} p95_old={:.3} p95_new={:.3}",rgb.width(),rgb.height(),old[15],new[15],old[28],new[28]);
+    }
+}
+
 #[test]
 fn display_matches_rgb8_and_histogram_at_every_u16_value() {
     let src = nefkon_core::Rgb16::from_fn(256, 256, |x, y| {
@@ -345,6 +432,38 @@ fn display_matches_rgb8_and_histogram_at_every_u16_value() {
     assert_eq!(crate::image_histogram(&reference), [bins; 3]);
 }
 
+fn color_and_histogram(image: &image::DynamicImage) -> (ColorImage, [[u32; 256]; 3]) {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let image::DynamicImage::ImageRgb16(rgb) = image
+        && rgb.color_space() == image::metadata::Cicp::SRGB
+        && rgb.as_raw().len() == rgb.width() as usize * rgb.height() as usize * 3
+        && rgb.as_raw().len() >= 3 * 256 * 1024
+    {
+        return rgb16_color_histogram(rgb);
+    }
+    let image = to_color(image);
+    let histogram = crate::image_histogram(&image);
+    (image, histogram)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn fused_display_matches_original_for_all_u16_values_and_fallback_inputs() {
+    let rgb=nefkon_core::Rgb16::from_fn(521,509, |x,y| {
+        let n=(x+521*y) as u16;
+        image::Rgb([n,!n,n.rotate_left(5)])
+    });
+    for img in [
+        image::DynamicImage::ImageRgb16(rgb),
+        image::DynamicImage::new_rgb8(33,17),
+        image::DynamicImage::new_rgba8(1025,517),
+    ] {
+        let a=to_color(&img);
+        let (b,h)=color_and_histogram(&img);
+        assert!(a==b);
+        assert_eq!(crate::image_histogram(&a),h);
+    }
+}
 fn texture_limit(ctx: &Context) -> u32 {
     // RawInput carries the limit only once; InputState persists it across frames.
     ctx.input(|i| i.max_texture_side) as u32
@@ -359,16 +478,18 @@ fn frame(img: &image::DynamicImage, mut label: String, full: bool, limit: u32) -
         label.push_str(" [原尺寸纹理受限制]");
     }
     let edge = if full { limit } else { limit.min(2048) };
-    let image = if side > edge {
-        let thumbnail = || to_color(&img.thumbnail(edge, edge));
-        let thumbnail =
-            || mac_raster::preview(img, &Edits::default(), edge).unwrap_or_else(thumbnail);
-        thumbnail()
+    let (image, histogram) = if side > edge {
+        if let Some(image) = mac_raster::preview(img, &Edits::default(), edge) {
+            let histogram = crate::image_histogram(&image);
+            (image, histogram)
+        } else {
+            color_and_histogram(&img.thumbnail(edge, edge))
+        }
     } else {
-        to_color(img)
+        color_and_histogram(img)
     };
     Frame {
-        histogram: Box::new(crate::image_histogram(&image)),
+        histogram: Box::new(histogram),
         image: Arc::new(image),
         label,
         native,
