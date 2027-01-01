@@ -27,6 +27,14 @@ impl Page {
             Self::Workflow => "处理与元数据",
         }
     }
+    fn short_label(self) -> &'static str {
+        match self {
+            Self::Appearance => "界面",
+            Self::Workspace => "工作区",
+            Self::Viewer => "查看",
+            Self::Workflow => "处理",
+        }
+    }
     fn icon(self) -> Icon {
         match self {
             Self::Appearance => Icon::Display,
@@ -227,7 +235,7 @@ fn group(ui: &mut Ui, icon: Icon, title: &str, body: impl FnOnce(&mut Ui)) {
             body(ui);
         });
 }
-fn page_button(ui: &mut Ui, page: Page, active: bool, width: f32) -> bool {
+fn page_button(ui: &mut Ui, page: Page, active: bool, width: f32, caption: Option<&str>) -> bool {
     let (rect, response) = ui.allocate_exact_size(vec2(width, 32.), egui::Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -260,12 +268,10 @@ fn page_button(ui: &mut Ui, page: Page, active: bool, width: f32) -> bool {
         p.rect_stroke(rect, 7., (1., ACCENT), egui::StrokeKind::Inside);
     }
     let color = motion::color(ui.visuals().text_color(), ACCENT, selected);
-    let text = p.layout_no_wrap(
-        page.label().into(),
-        egui::TextStyle::Body.resolve(ui.style()),
-        color,
-    );
-    if text.size().x + 34. <= rect.width() {
+    let text = caption.map(|caption| {
+        p.layout_no_wrap(caption.into(), egui::TextStyle::Body.resolve(ui.style()), color)
+    });
+    if let Some(text) = text.filter(|text| text.size().x + 34. <= rect.width()) {
         page.icon()
             .paint(p, rect.left_center() + vec2(16., 0.), color);
         p.galley(
@@ -281,6 +287,15 @@ fn page_button(ui: &mut Ui, page: Page, active: bool, width: f32) -> bool {
         .data_mut(|d| d.insert_temp(egui::Id::new(("settings.nav.bounds", page)), rect));
     response.on_hover_text(page.label()).clicked()
 }
+fn compact_page_captions(ui: &Ui, width: f32) -> [Option<&'static str>; 4] {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let fits = |labels: [&str; 4]| labels.iter().all(|label| {
+        ui.painter().layout_no_wrap((*label).into(), font.clone(), Color32::WHITE).size().x + 34. <= width
+    });
+    let long = Page::ALL.map(Page::label);
+    let short = Page::ALL.map(Page::short_label);
+    if fits(long) { long.map(Some) } else if fits(short) { short.map(Some) } else { [None; 4] }
+}
 fn compact_pages(ui: &mut Ui, page: &mut Page) {
     let count = if ui.ctx().content_rect().height() < 310. {
         4
@@ -290,10 +305,13 @@ fn compact_pages(ui: &mut Ui, page: &mut Page) {
     let width = ((ui.available_width() - ui.spacing().item_spacing.x * (count - 1) as f32)
         / count as f32)
         .max(24.);
-    for row in Page::ALL.chunks(count) {
+    // All tabs share a caption strategy: full labels, then short labels,
+    // then icon-only. Never mix one visible label with three unidentified icons.
+    let captions = compact_page_captions(ui, width);
+    for (row_index, row) in Page::ALL.chunks(count).enumerate() {
         ui.horizontal(|ui| {
-            for &p in row {
-                if page_button(ui, p, *page == p, width) {
+            for (index, &p) in row.iter().enumerate() {
+                if page_button(ui, p, *page == p, width, captions[row_index * count + index]) {
                     *page = p;
                     close_search(ui.ctx());
                 }
@@ -995,7 +1013,7 @@ impl Workspace {
                                 ui.set_width(160.);
                                 ui.spacing_mut().item_spacing.y = 4.;
                                 for p in Page::ALL {
-                                    if page_button(ui, p, page == p, 160.) {
+                                    if page_button(ui, p, page == p, 160., Some(p.label())) {
                                         page = p;
                                         close_search(ui.ctx());
                                     }
@@ -2080,6 +2098,24 @@ mod tests {
             }
             assert!(!dir.path().join("preferences.toml").exists());
         }
+    }
+    #[test]
+    fn compact_page_captions_are_uniform_at_every_width() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let _ws = Workspace::new(&ctx, dir.path().to_owned(), Mode::Independent, None);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for width in (24..220).step_by(3) {
+                    let captions = compact_page_captions(ui, width as f32);
+                    assert!(captions == [None; 4]
+                        || captions == Page::ALL.map(|p| Some(p.label()))
+                        || captions == Page::ALL.map(|p| Some(p.short_label())));
+                }
+                assert_eq!(compact_page_captions(ui, 24.), [None; 4]);
+                assert_eq!(compact_page_captions(ui, 220.), Page::ALL.map(|p| Some(p.label())));
+            });
+        });
     }
     #[test]
     fn every_settings_page_renders_in_compact_and_wide_dialogs() {

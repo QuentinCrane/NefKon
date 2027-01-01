@@ -109,7 +109,7 @@ try{
     Invoke-Menu '窗口(W)' '自定义工具栏' '工具栏 打印'
     if(Find-Control '工具栏显示'){Invoke-Control '窗口(W)'}
     if(Find-Control '打印'){throw 'Print command still visible'}
-    Invoke-Menu '编辑(E)' '选项 Ctrl+K'
+    Invoke-Menu '编辑(E)' '设置 Ctrl+K'
     Invoke-Control '保存独立设置'
     Wait-ForControl '已保存独立设置*'
     Close-Trial

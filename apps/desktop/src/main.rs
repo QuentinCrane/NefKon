@@ -237,6 +237,20 @@ const WORKSPACE_TITLE: &str = "NefKon";
 #[cfg(not(target_os = "macos"))]
 const WORKSPACE_TITLE: &str = "NefKon   /   影像工作区";
 
+fn valid_requested_window_size((w, h): (f32, f32)) -> bool {
+    w.is_finite() && h.is_finite() && (640. ..=3840.).contains(&w) && (360. ..=2160.).contains(&h)
+}
+
+#[test]
+fn startup_window_size_accepts_compact_physical_measurements() {
+    for size in [(800., 600.), (940., 625.), (1280., 720.), (640., 360.)] {
+        assert!(valid_requested_window_size(size));
+    }
+    for size in [(639., 600.), (800., 359.), (f32::NAN, 600.), (f32::INFINITY, 600.)] {
+        assert!(!valid_requested_window_size(size));
+    }
+}
+
 fn main() -> eframe::Result {
     #[cfg(target_os = "macos")]
     nefkon_desktop::Titlebar::disable_automatic_window_tabbing();
@@ -473,7 +487,7 @@ fn main() -> eframe::Result {
                 .unwrap_or_else(platform::start_folder);
             let requested_window_size = window_size
                 .or(capture_size)
-                .filter(|(w, h)| *w >= 920. && *h >= 620. && *w <= 3840. && *h <= 2160.);
+                .filter(|size| valid_requested_window_size(*size));
             if workshop_menus {
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new("workshop-menus"), true));
             }
@@ -580,7 +594,7 @@ fn main() -> eframe::Result {
                 workspace.source_zoom(pct);
             }
             workspace.startup_full = full;
-            if startup_settings && workspace.capture.is_none() {
+            if startup_settings && (workspace.capture.is_none() || cfg!(windows)) {
                 workspace.open_settings(ctx);
             }
             Ok({
@@ -8700,7 +8714,10 @@ impl eframe::App for Workspace {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(w / dpi, h / dpi)));
         }
         #[cfg(windows)]
-        updates::poll(ctx);
+        {
+            platform::sync_windows_minimum(ctx);
+            updates::poll(ctx);
+        }
         self.thumbs.begin_frame();
         if let Some(err) = self.tool_habits.poll_error() {
             self.status = format!("工具推荐保存失败：{err}");

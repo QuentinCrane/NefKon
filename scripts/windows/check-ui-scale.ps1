@@ -81,7 +81,7 @@ try {
     Invoke-Control '150%'
     Wait-ForControl '界面 150%'
     Invoke-Control '编辑(E)'
-    Invoke-Control '选项 Ctrl+K'
+    Invoke-Control '设置 Ctrl+K'
     Invoke-Control '推荐 125%'
     Wait-ForControl '界面 125%'
     Close-Trial

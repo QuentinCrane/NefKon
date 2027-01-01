@@ -73,7 +73,7 @@ try{
  Assert-TestExposure '0.25' '0.5'
  Set-TestEV 0.50
  Invoke-Control '编辑(E)'
- Invoke-Control '选项 Ctrl+K'
+ Invoke-Control '设置 Ctrl+K'
  Invoke-Control '更改保存方式'
  Invoke-Control '自动同步已关联的 NEF'
  Close-Trial

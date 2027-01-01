@@ -400,7 +400,7 @@ impl Workspace {
             });
         });
         ui.separator();
-        if action(ui, true, "选项 Ctrl+K") {
+        if action(ui, true, "设置 Ctrl+K") {
             self.open_settings(ui.ctx());
         }
     }
@@ -840,184 +840,202 @@ impl Workspace {
             if modern {
                 menu_style::brand(ui, &mut self.menu_icon);
             }
-            let menu = |ui: &mut Ui, label: &str, body: &mut dyn FnMut(&mut Ui)| {
-                menu_style::root(ui, label, modern, reference, body);
-            };
-            let file_root = menu_style::root(ui, "文件(F)", modern, reference, &mut |ui| {
-                self.file_menu(ctx, ui)
-            });
-            quick_export::register_focus_return(ctx, &file_root);
-            menu(ui, "编辑(E)", &mut |ui| self.edit_menu(ui));
-            menu(ui, "浏览器(B)", &mut |ui| self.browser_menu(ui));
-            ui.add_enabled_ui(!self.visible.is_empty(), |ui| {
-                menu(ui, "图像(I)", &mut |ui| {
-                    let can_rotate = self.can_rotate();
-                    for (label, steps) in [
-                        ("顺时针旋转 90°    Ctrl+R", 1),
-                        ("逆时针旋转 90°    Ctrl+Shift+R", 3),
-                        ("旋转 180°", 2),
-                    ] {
-                        if action(ui, can_rotate, label) {
-                            self.rotate_selected(ctx, steps);
-                        }
+            // The native caption reserves room for window controls and dragging.
+            // Keep every menu category accessible on narrow Snap layouts rather
+            // than clipping the trailing roots underneath the caption.
+            let compact = cfg!(windows) && ui.available_width() < 340.;
+            let mut draw_roots = |ui: &mut Ui, nested: bool| {
+                let menu = |ui: &mut Ui, label: &str, body: &mut dyn FnMut(&mut Ui)| {
+                    if nested {
+                        menu_style::compact_category(ui, label, modern, reference, body)
+                    } else {
+                        menu_style::root(ui, label, modern, reference, body)
                     }
-                    ui.separator();
-                    ui.add_enabled_ui(self.selected.is_some(), |ui| {
-                        ui.menu_button("设置选中照片评级", |ui| {
-                            motion::popup_entry(ui);
-                            if action(ui, true, "待删除") {
-                                self.apply_review(ctx, review::Change::Rating(-1));
+                };
+                let file_root = menu(ui, "文件(F)", &mut |ui| self.file_menu(ctx, ui));
+                if !nested {
+                    quick_export::register_focus_return(ctx, &file_root);
+                }
+                menu(ui, "编辑(E)", &mut |ui| self.edit_menu(ui));
+                menu(ui, "浏览器(B)", &mut |ui| self.browser_menu(ui));
+                ui.add_enabled_ui(!self.visible.is_empty(), |ui| {
+                    menu(ui, "图像(I)", &mut |ui| {
+                        let can_rotate = self.can_rotate();
+                        for (label, steps) in [
+                            ("顺时针旋转 90°    Ctrl+R", 1),
+                            ("逆时针旋转 90°    Ctrl+Shift+R", 3),
+                            ("旋转 180°", 2),
+                        ] {
+                            if action(ui, can_rotate, label) {
+                                self.rotate_selected(ctx, steps);
                             }
-                            for n in 0..=5 {
-                                if action(ui, true, &format!("{n} 星")) {
-                                    self.apply_review(ctx, review::Change::Rating(n));
-                                }
-                            }
-                        });
-                        ui.menu_button("选择标签", |ui| {
-                            motion::popup_entry(ui);
-                            for (id, label) in review::LABELS.into_iter().enumerate() {
-                                if action(ui, true, label) {
-                                    self.apply_review(ctx, review::Change::Label(id as u8));
-                                }
-                            }
-                        });
-                        if action(ui, true, "保护选中照片") {
-                            self.set_protected(ctx, true);
-                        }
-                        if action(ui, true, "解除选中保护") {
-                            self.set_protected(ctx, false);
                         }
                         ui.separator();
-                        self.album_menu(ui);
-                    });
-                    if action(ui, !self.visible.is_empty(), "幻灯片…") {
-                        self.utility.slideshow();
-                    }
-                    if action(
-                        ui,
-                        self.reference.is_some() || self.canvas.is_some(),
-                        "固定或退出对比",
-                    ) {
-                        self.pin_reference();
-                    }
-                });
-            });
-            ui.add_enabled_ui(self.selected.is_some(), |ui| {
-                menu(ui, "调整(A)", &mut |ui| {
-                    if action(ui, true, "设为调色样片") {
-                        self.pin_grade();
-                    }
-                    if action(ui, true, "批量调色…") {
-                        self.open_grade();
-                    }
-                    if action(ui, self.grade.can_undo(), "撤销上次批量调色") {
-                        self.undo_grade();
-                    }
-                    ui.separator();
-                    if action(ui, true, "复制所有调整 Ctrl+Shift+C")
-                        && let Some(p) = &self.selected
-                    {
-                        self.clipboard = self.edits.get(p).copied().map(|e| e.appearance());
-                    }
-                    if action(
-                        ui,
-                        self.clipboard.is_some(),
-                        "粘贴调整到选中照片 Ctrl+Shift+V",
-                    ) {
-                        self.paste_adjustments(ctx);
-                    }
-                    ui.add_enabled_ui(self.clipboard.is_some(), |ui| {
-                        ui.menu_button("选择性粘贴", |ui| {
-                            motion::popup_entry(ui);
-                            let f = &mut self.paste_fields;
-                            ui.checkbox(&mut f.exposure, "只选曝光值");
-                            ui.checkbox(&mut f.white_balance, "白平衡与色温");
-                            ui.checkbox(&mut f.curves, "色阶与曲线");
-                            ui.checkbox(&mut f.style, "风格、明暗与细节");
-                            ui.checkbox(&mut f.color, "色彩、人像与负片");
-                            ui.checkbox(&mut f.geometry, "旋转、裁切与镜头校正");
-                            ui.checkbox(&mut f.local, "控制点与修复");
-                            ui.weak("保留目标照片的评级、标签、保护和总开关。");
-                            let fields = *f;
-                            if action(ui, fields.any(), "粘贴勾选的调整") {
-                                self.paste_fields_to_selection(ctx, Some(fields));
+                        ui.add_enabled_ui(self.selected.is_some(), |ui| {
+                            ui.menu_button("设置选中照片评级", |ui| {
+                                motion::popup_entry(ui);
+                                if action(ui, true, "待删除") {
+                                    self.apply_review(ctx, review::Change::Rating(-1));
+                                }
+                                for n in 0..=5 {
+                                    if action(ui, true, &format!("{n} 星")) {
+                                        self.apply_review(ctx, review::Change::Rating(n));
+                                    }
+                                }
+                            });
+                            ui.menu_button("选择标签", |ui| {
+                                motion::popup_entry(ui);
+                                for (id, label) in review::LABELS.into_iter().enumerate() {
+                                    if action(ui, true, label) {
+                                        self.apply_review(ctx, review::Change::Label(id as u8));
+                                    }
+                                }
+                            });
+                            if action(ui, true, "保护选中照片") {
+                                self.set_protected(ctx, true);
                             }
-                        });
-                    });
-                    ui.separator();
-                    if let Some(p) = self.selected.as_deref().filter(|p| decode::is_raw(p)) {
-                        let e = self.edits.get(p).copied().unwrap_or_default();
-                        let available = self.camera_tool.available() && !self.embedded && !e.bypass;
-                        if action(
-                            ui,
-                            available && !self.mode.requires_specific_engine(),
-                            "从内嵌预览估算机内观感",
-                        ) {
-                            self.camera_tool.start(ctx, p, e);
-                            self.status = "正在分析内嵌预览与 RAW…".into();
-                        }
-                        if e.camera_fit.is_some()
-                            && action(ui, available, "清除当前照片手动估算，恢复默认显影")
-                        {
-                            self.change_edit(
-                                ctx,
-                                Edits {
-                                    camera_fit: None,
-                                    ..e
-                                },
-                            );
-                        }
-                    }
-                    if components::modern(ctx) {
-                        ui.menu_button("定位调整工具", |ui| {
-                            motion::popup_entry(ui);
-                            if action(ui, true, "搜索工具    Ctrl+F") {
-                                self.locate_tool(ctx, "");
+                            if action(ui, true, "解除选中保护") {
+                                self.set_protected(ctx, false);
                             }
                             ui.separator();
-                            for query in [
-                                "优化校准",
-                                "白平衡",
-                                "曝光补偿",
-                                "曲线",
-                                "裁剪",
-                                "旋转",
-                                "透视",
-                                "镜头",
-                                "版本",
-                            ] {
-                                if action(ui, true, query) {
-                                    self.locate_tool(ctx, query);
-                                }
-                            }
+                            self.album_menu(ui);
                         });
-                    }
-                    if action(ui, true, "打开调整面板") {
-                        self.reveal_inspector(ctx);
-                        self.inspector = Inspector::Adjust;
-                    }
-                    ui.separator();
-                    if action(ui, !self.dirty.is_empty(), "保存独立配方") {
-                        self.flush();
-                    }
+                        if action(ui, !self.visible.is_empty(), "幻灯片…") {
+                            self.utility.slideshow();
+                        }
+                        if action(
+                            ui,
+                            self.reference.is_some() || self.canvas.is_some(),
+                            "固定或退出对比",
+                        ) {
+                            self.pin_reference();
+                        }
+                    });
                 });
-            });
-            menu(ui, "显示(V)", &mut |ui| self.view_menu(ctx, ui));
-            menu(ui, "窗口(W)", &mut |ui| self.window_menu(ctx, ui));
-            menu(ui, "帮助(H)", &mut |ui| {
-                #[cfg(windows)]
-                crate::updates::menu(ui);
-                #[cfg(not(windows))]
-                ui.strong(concat!("NefKon  ", env!("CARGO_PKG_VERSION")));
-                ui.hyperlink_to(
-                    "快速上手",
-                    "https://github.com/QuentinCrane/NefKon/blob/main/docs/GUIDE.md",
-                );
-                ui.hyperlink_to("反馈问题", "https://github.com/QuentinCrane/NefKon/issues");
-                ui.label(self.sync.label());
-                ui.weak("不具备尼康原厂全部功能或像素一致性");
-            });
+                ui.add_enabled_ui(self.selected.is_some(), |ui| {
+                    menu(ui, "调整(A)", &mut |ui| {
+                        if action(ui, true, "设为调色样片") {
+                            self.pin_grade();
+                        }
+                        if action(ui, true, "批量调色…") {
+                            self.open_grade();
+                        }
+                        if action(ui, self.grade.can_undo(), "撤销上次批量调色") {
+                            self.undo_grade();
+                        }
+                        ui.separator();
+                        if action(ui, true, "复制所有调整 Ctrl+Shift+C")
+                            && let Some(p) = &self.selected
+                        {
+                            self.clipboard = self.edits.get(p).copied().map(|e| e.appearance());
+                        }
+                        if action(
+                            ui,
+                            self.clipboard.is_some(),
+                            "粘贴调整到选中照片 Ctrl+Shift+V",
+                        ) {
+                            self.paste_adjustments(ctx);
+                        }
+                        ui.add_enabled_ui(self.clipboard.is_some(), |ui| {
+                            ui.menu_button("选择性粘贴", |ui| {
+                                motion::popup_entry(ui);
+                                let f = &mut self.paste_fields;
+                                ui.checkbox(&mut f.exposure, "只选曝光值");
+                                ui.checkbox(&mut f.white_balance, "白平衡与色温");
+                                ui.checkbox(&mut f.curves, "色阶与曲线");
+                                ui.checkbox(&mut f.style, "风格、明暗与细节");
+                                ui.checkbox(&mut f.color, "色彩、人像与负片");
+                                ui.checkbox(&mut f.geometry, "旋转、裁切与镜头校正");
+                                ui.checkbox(&mut f.local, "控制点与修复");
+                                ui.weak("保留目标照片的评级、标签、保护和总开关。");
+                                let fields = *f;
+                                if action(ui, fields.any(), "粘贴勾选的调整") {
+                                    self.paste_fields_to_selection(ctx, Some(fields));
+                                }
+                            });
+                        });
+                        ui.separator();
+                        if let Some(p) = self.selected.as_deref().filter(|p| decode::is_raw(p)) {
+                            let e = self.edits.get(p).copied().unwrap_or_default();
+                            let available = self.camera_tool.available() && !self.embedded && !e.bypass;
+                            if action(
+                                ui,
+                                available && !self.mode.requires_specific_engine(),
+                                "从内嵌预览估算机内观感",
+                            ) {
+                                self.camera_tool.start(ctx, p, e);
+                                self.status = "正在分析内嵌预览与 RAW…".into();
+                            }
+                            if e.camera_fit.is_some()
+                                && action(ui, available, "清除当前照片手动估算，恢复默认显影")
+                            {
+                                self.change_edit(
+                                    ctx,
+                                    Edits {
+                                        camera_fit: None,
+                                        ..e
+                                    },
+                                );
+                            }
+                        }
+                        if components::modern(ctx) {
+                            ui.menu_button("定位调整工具", |ui| {
+                                motion::popup_entry(ui);
+                                if action(ui, true, "搜索工具    Ctrl+F") {
+                                    self.locate_tool(ctx, "");
+                                }
+                                ui.separator();
+                                for query in [
+                                    "优化校准",
+                                    "白平衡",
+                                    "曝光补偿",
+                                    "曲线",
+                                    "裁剪",
+                                    "旋转",
+                                    "透视",
+                                    "镜头",
+                                    "版本",
+                                ] {
+                                    if action(ui, true, query) {
+                                        self.locate_tool(ctx, query);
+                                    }
+                                }
+                            });
+                        }
+                        if action(ui, true, "打开调整面板") {
+                            self.reveal_inspector(ctx);
+                            self.inspector = Inspector::Adjust;
+                        }
+                        ui.separator();
+                        if action(ui, !self.dirty.is_empty(), "保存独立配方") {
+                            self.flush();
+                        }
+                    });
+                });
+                menu(ui, "显示(V)", &mut |ui| self.view_menu(ctx, ui));
+                menu(ui, "窗口(W)", &mut |ui| self.window_menu(ctx, ui));
+                menu(ui, "帮助(H)", &mut |ui| {
+                    #[cfg(windows)]
+                    crate::updates::menu(ui);
+                    #[cfg(not(windows))]
+                    ui.strong(concat!("NefKon  ", env!("CARGO_PKG_VERSION")));
+                    ui.hyperlink_to(
+                        "快速上手",
+                        "https://github.com/QuentinCrane/NefKon/blob/main/docs/GUIDE.md",
+                    );
+                    ui.hyperlink_to("反馈问题", "https://github.com/QuentinCrane/NefKon/issues");
+                    ui.label(self.sync.label());
+                    ui.weak("不具备尼康原厂全部功能或像素一致性");
+                });
+            };
+            if compact {
+                let root = menu_style::root(ui, "菜单", modern, reference, &mut |ui| {
+                    draw_roots(ui, true);
+                });
+                quick_export::register_focus_return(ctx, &root);
+            } else {
+                draw_roots(ui, false);
+            }
             if components::studio(ctx)
                 && ui.available_width() > 365.
                 && self.export_width() == 0.

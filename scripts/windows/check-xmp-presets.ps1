@@ -43,7 +43,7 @@ function Set-XmpField([string]$Name,[string]$Value){
 try{
  Start-XmpTrial $photo
  Invoke-Control '编辑(E)'
- Invoke-Control '选项 Ctrl+K'
+ Invoke-Control '设置 Ctrl+K'
  Invoke-Control '管理 XMP/IPTC 预设'
  Wait-ForControl '预设名称'
  Set-XmpField '预设名称' '外景'
