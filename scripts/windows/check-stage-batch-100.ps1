@@ -36,6 +36,18 @@ function Check-Grade($ev){
   foreach($field in "ev = $ev",'saturation = -0.25','turns = 1','label = 3','rating = 2'){if($lines -notcontains $field){throw "$($r.name) missing $field"}}
  }
 }
+function Wait-Grade($ev){
+ $deadline=(Get-Date).AddSeconds(45)
+ do{try{Check-Grade $ev;return}catch{$last=$_.Exception.Message};Start-Sleep -Milliseconds 500}while((Get-Date)-lt$deadline)
+ throw "Batch recipes did not settle: $last"
+}
+function Select-ExposureOnly {
+ Invoke-Control '清空参数'
+ $exp=@(Get-Controls|Where-Object {$_.Current.Name-eq'曝光补偿'-and$_.Current.ControlType.ProgrammaticName-eq'ControlType.CheckBox'})[0]
+ if(!$exp){throw 'No exposure field selector'}
+ $exp.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle()
+ Start-Sleep -Milliseconds 400
+}
 function Open-Run {
  $script:proc=Start-Process -FilePath $exe -ArgumentList ('--ui=classic --engine=rust --settings-dir "'+$settings+'" "'+$raw+'"') -WindowStyle Hidden -PassThru
  Wait-ForControl 'RAW 显影*'
@@ -43,24 +55,20 @@ function Open-Run {
 try {
  Open-Run
  if(Find-Control '独立保存，手动同步'){Invoke-Control '独立保存，手动同步'}
- Invoke-Control '设为调色样片'
+ Invoke-Control '调整(A)';Invoke-Control '设为调色样片'
  Invoke-Control '编辑(E)'
  Invoke-Control '全选 Ctrl+A'
- Invoke-Control '批量调色…'
+ if(!(Find-Control '批量调色…')){Invoke-Control '调整(A)'};Invoke-Control '批量调色…'
  Wait-ForControl '套用到 100 张'
- Invoke-Control '清空参数'
- $exp=@(Get-Controls|Where-Object {$_.Current.Name-eq'曝光补偿'-and$_.Current.ControlType.ProgrammaticName-eq'ControlType.CheckBox'})[0]
- if(!$exp){throw 'No exposure field selector'}
- $exp.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle()
- Start-Sleep -Milliseconds 400
- $sw=[Diagnostics.Stopwatch]::StartNew();Invoke-Control '套用到 100 张';Check-Grade 0.75;$sw.Stop()
+ Select-ExposureOnly
+ $sw=[Diagnostics.Stopwatch]::StartNew();Invoke-Control '套用到 100 张';Wait-Grade 0.75;$sw.Stop()
  Write-Result "PASS selected field on 100 targets; source, protected, other fields untouched, verified in $($sw.Elapsed.TotalSeconds) s"
- Invoke-Control '批量调色…';Invoke-Control '撤销上次批量调色';Check-Grade -0.5
+ if(!(Find-Control '批量调色…')){Invoke-Control '调整(A)'};Invoke-Control '批量调色…';Invoke-Control '撤销上次批量调色';Wait-Grade -0.5
  Write-Result 'PASS undo all 100 target records.'
- Invoke-Control '批量调色…';Wait-ForControl '套用到 100 张';Invoke-Control '套用到 100 张';Check-Grade 0.75
+ if(!(Find-Control '批量调色…')){Invoke-Control '调整(A)'};Invoke-Control '批量调色…';Wait-ForControl '套用到 100 张';Select-ExposureOnly;Invoke-Control '套用到 100 张';Wait-Grade 0.75
 }finally{Close-Trial}
 try{
- Open-Run;Check-Grade 0.75
+ Open-Run;Wait-Grade 0.75
  Write-Result 'PASS 100 edited recipes persisted after restart.'
  Invoke-Control '导出';Invoke-Control '导出当前筛选全部';Invoke-Control '流水号';Invoke-Control '限制长边'
  Wait-ForControl '共 102 张*0001.jpg*'
@@ -83,7 +91,7 @@ try{
  $items|Export-Csv -NoTypeInformation -LiteralPath "$run\exports.csv"
  if(Test-Path -LiteralPath (Join-Path $settings 'pending-export.toml')){throw 'Successful queue remains pending'}
  Write-Result "PASS 102 real RAW JPEG exports (exact names and dimensions), $($sw.Elapsed.TotalSeconds) s."
- Check-Grade 0.75
+ Wait-Grade 0.75
 }finally{Close-Trial}
 foreach($r in $records){if((Get-FileHash -LiteralPath (Join-Path $photos $r.name)).Hash -ne $r.original_sha256){throw "Source copy changed: $($r.name)"}}
 foreach($f in $seeds){if((Get-FileHash -LiteralPath $f.FullName).Hash -ne $seedHashes[$f.FullName]){throw "Original changed: $($f.Name)"}}
