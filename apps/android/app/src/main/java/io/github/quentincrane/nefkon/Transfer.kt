@@ -44,7 +44,7 @@ internal data class ParsedBundlePhoto(
     val maskAssets:Map<String,ByteArray> = emptyMap()
 )
 
-internal fun parseBundleZip(input: InputStream, maxEntries: Int = 4096,checkActive:()->Unit={}): List<ParsedBundlePhoto> {
+internal fun parseBundleZip(input: InputStream, maxEntries: Int = MAX_BUNDLE_ENTRIES,checkActive:()->Unit={}): List<ParsedBundlePhoto> {
     val files=readBundleZipEntries(input,maxEntries,checkActive=checkActive)
     val manifestRaw = files["manifest.json"]?.toString(Charsets.UTF_8) ?: error("配方包缺少 manifest.json")
     val manifest = JSONObject(manifestRaw)
@@ -91,21 +91,28 @@ fun bundle(
     output: Uri,
     photos: List<Photo>,
     marks: Map<String, Mark>,
+    checkActive:()->Unit={},
+    publishing:()->Unit={},
     progress: (Int) -> Unit
 ) {
+    require(photos.size<=MAX_BUNDLE_ENTRIES-2){"配方包照片过多，请分批导出"}
     val paths = hashSetOf<String>()
     val entries = JSONArray()
+    val budget=BundleWriteBudget()
     fun ZipOutputStream.entry(path: String, body: ByteArray) {
+        checkActive()
+        budget.add(path,body.size)
         require(paths.add(path.lowercase())) { "存在同名文件，请按来源分别打包" }
         putNextEntry(ZipEntry(path))
         write(body)
         closeEntry()
+        checkActive()
     }
     fun ZipOutputStream.textEntry(path: String, body: String) = entry(path, body.toByteArray(Charsets.UTF_8))
 
     ZipOutputStream(temp.outputStream().buffered()).use { zip ->
         photos.forEachIndexed { i, p ->
-            progress(i)
+            checkActive();progress(i)
             val relative = p.folder + p.name
             check(
                 relative.split('/').all { part ->
@@ -113,9 +120,9 @@ fun bundle(
                         part.none { it < ' ' || it in "\\:*?\"<>|" }
                 }
             ) { "文件名无法用于桌面系统" }
-            val hash = checkNotNull(resolver.openInputStream(studio.source(p))).use { digest(it) }
+            val hash = checkNotNull(resolver.openInputStream(studio.source(p))).use { digest(it,checkActive=checkActive) }
             val old = db.hash(p)
-            check(old.isBlank() || old == hash) { "原片已变化，未导出记录" }
+            check(old.isBlank() || old.equals(hash,ignoreCase=true)) { "原片已变化，未导出记录" }
             db.identify(p, hash)
             val mark = marks.getValue(p.key)
             val recipePath = p.folder + "NefKon Edits/" + p.name + ".toml"
@@ -174,9 +181,10 @@ fun bundle(
             "请解压至新的空目录，按 manifest.json 中的路径放入对应原片副本并核对 SHA-256。包含独立配方、具名版本、收藏状态与 XMP 记录，请勿覆盖已有桌面配方。"
         )
     }
-    val expected = temp.inputStream().use { digest(it) }
-    checkNotNull(resolver.openOutputStream(output, "wt")).use { out -> temp.inputStream().use { it.copyTo(out) } }
-    check(resolver.openInputStream(output)?.use { digest(it) } == expected) { "项目包无法回读校验" }
+    checkActive()
+    publishing()
+    publishVerifiedBundle(temp,{resolver.openOutputStream(output,"wt")},{resolver.openInputStream(output)},checkActive)
+
 }
 
 /**

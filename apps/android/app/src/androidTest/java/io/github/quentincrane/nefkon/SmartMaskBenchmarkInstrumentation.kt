@@ -162,6 +162,12 @@ class SmartMaskBenchmarkInstrumentation : Instrumentation() {
                 finish(Activity.RESULT_OK,bundle)
                 return
             }
+            if(args.getString("mode")=="bundle_stream") {
+                val result=BundlePublicationDeviceProbe.run(targetContext)
+                bundle.putString("report",result.toString())
+                finish(Activity.RESULT_OK,bundle)
+                return
+            }
             if(args.getString("mode")=="editor_rhythm") {
                 val result=EditorRhythmDeviceProbe.run(this)
                 bundle.putString("report",result.toString())

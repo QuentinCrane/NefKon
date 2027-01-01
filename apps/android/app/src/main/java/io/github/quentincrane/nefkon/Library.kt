@@ -1294,20 +1294,25 @@ class Library(app: Application) : AndroidViewModel(app) {
         progress.value = Progress("准备桌面配方", true)
         paused = false
         viewModelScope.launch(Dispatchers.IO) {
-            val temp = java.io.File(getApplication<Application>().cacheDir, "transfer.zip")
+            var temp:java.io.File?=null
             try {
-                bundle(resolver, db, studio, temp, uri, list, marks) { i ->
+                val staged=java.io.File.createTempFile("transfer-", ".zip",getApplication<Application>().cacheDir)
+                temp=staged
+                val checkActive:()->Unit={
                     ensureActive()
-                    check(!paused) { "已取消，目标文件可能为空" }
-                    progress.value = Progress("核对原片 ${i + 1} / ${list.size}", true)
+                    check(!paused){"已取消；请重新导出，目标文件可能不完整"}
                 }
-                progress.value = Progress("已校验 ${list.size} 份桌面配方")
-            } catch (e: CancellationException) {
+                bundle(resolver,db,studio,staged,uri,list,marks,checkActive=checkActive,
+                    publishing={progress.value=Progress("正在写入并校验配方包…",true)}) {i->
+                    progress.value=Progress("核对原片 ${i+1} / ${list.size}",true)
+                }
+                progress.value=Progress("已校验 ${list.size} 份桌面配方")
+            } catch(e:CancellationException){
                 throw e
-            } catch (e: Exception) {
-                progress.value = Progress(e.message ?: "配方导出失败")
+            } catch(e:Exception){
+                progress.value=Progress(e.message ?: "配方导出失败")
             } finally {
-                temp.delete()
+                temp?.delete()
             }
         }
     }
