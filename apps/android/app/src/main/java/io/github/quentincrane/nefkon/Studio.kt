@@ -92,7 +92,11 @@ internal object Native {
     external fun analyzeTone(fd: Int, hash: ByteArray, recipeUtf8: ByteArray, engineMode: Int): ByteArray?
 }
 
-internal data class SmartMaskSource(val bitmap:Bitmap,val sourceSha256:String,val sourceWidth:Int,val sourceHeight:Int)
+internal class SmartMaskSource(val bitmap:Bitmap,val sourceSha256:String,val sourceWidth:Int,val sourceHeight:Int):AutoCloseable {
+    private val resource = MaskResource(bitmap) { if(!it.isRecycled)it.recycle() }
+    fun acquire() = resource.acquire()
+    override fun close() = resource.close()
+}
 
 data class CameraFitResult(val fit: CameraFitState, val matched: Int)
 data class AwbResult(val kelvin: Int, val warmth: Float, val tint: Float)
@@ -153,7 +157,7 @@ class Studio(private val app: Application, private val db: Archive) {
 
     fun cancelActiveRender(): Long = runCatching { Native.cancelDevelop() }.getOrDefault(0L)
 
-    private suspend fun stage(p: Photo, verify: Boolean = false): Pair<File, String> {
+    private suspend fun stage(p: Photo, verify: Boolean = false, syncVerified: Boolean = true): Pair<File, String> {
         val context = currentCoroutineContext()
         context.ensureActive()
         val hash = db.hash(p)
@@ -172,7 +176,7 @@ class Studio(private val app: Application, private val db: Archive) {
         val f = File.createTempFile("input-", p.extension, temp)
         try {
             val actual = checkNotNull(resolver.openInputStream(p.uri)).use {
-                digest(it, f, syncDestination = verify) { context.ensureActive() }
+                digest(it, f, syncDestination = verify && syncVerified) { context.ensureActive() }
             }
             check(p.bytes <= 0L || f.length() == p.bytes) { "读取不完整，请检查存储设备" }
             val expected = SourceRevision.expected(p.revision) ?: hash.takeIf { it.isNotEmpty() }
@@ -347,23 +351,32 @@ class Studio(private val app: Application, private val db: Archive) {
         }
     }
 
-    internal suspend fun smartMaskSource(p:Photo):SmartMaskSource {
-        val frame=previewFrame(p,Recipe(),mode=DevelopMode.CameraMatched,maxEdge=768)
-        val bitmap=frame.bitmap
+    internal suspend fun smartMaskSource(p:Photo,verifyOriginal:Boolean=false):SmartMaskSource {
+        // Keep ownership through the IO->main handoff, including cancellation
+        // after this worker finishes but before the caller receives the frame.
+        var produced: SmartMaskSource? = null
         try {
-            val dims=withContext(Dispatchers.IO){ gate.withLock {
-                val (file,hash)=stage(p)
-                check(hash==frame.sourceHash) { "Mask source changed" }
-                ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY).use { Native.smartMaskDimensions(it.fd,sourceDigest(hash)) }
-            }}
-            val w=(dims ushr 32).toInt();val h=dims.toInt()
-            check(w>0 && h>0)
-            fun error(a:Int,b:Int)=kotlin.math.abs(a.toLong()*bitmap.height-b.toLong()*bitmap.width)
-            val swap=error(h,w)<error(w,h)
-            val fw=if(swap)h else w;val fh=if(swap)w else h
-            check(error(fw,fh)<=2L*maxOf(fw,fh)) { "Mask frame geometry differs from original" }
-            return SmartMaskSource(bitmap,frame.sourceHash,fw,fh)
-        }catch(t:Throwable){ bitmap.recycle();throw t }
+            return withContext(Dispatchers.IO) {
+                if(verifyOriginal) gate.withLock { stage(p,verify=true,syncVerified=false) }
+                val frame=previewFrame(p,Recipe(),mode=DevelopMode.CameraMatched,maxEdge=768)
+                val bitmap=frame.bitmap
+                try {
+                    val dims=gate.withLock {
+                        val (file,hash)=stage(p)
+                        check(hash==frame.sourceHash) { "Mask source changed" }
+                        ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY).use { Native.smartMaskDimensions(it.fd,sourceDigest(hash)) }
+                    }
+                    val w=(dims ushr 32).toInt();val h=dims.toInt()
+                    check(w>0 && h>0)
+                    fun error(a:Int,b:Int)=kotlin.math.abs(a.toLong()*bitmap.height-b.toLong()*bitmap.width)
+                    val swap=error(h,w)<error(w,h)
+                    val fw=if(swap)h else w;val fh=if(swap)w else h
+                    check(error(fw,fh)<=2L*maxOf(fw,fh)) { "Mask frame geometry differs from original" }
+                    ensureActive()
+                    SmartMaskSource(bitmap,frame.sourceHash,fw,fh).also { produced=it }
+                }catch(t:Throwable){ bitmap.recycle();throw t }
+            }
+        } catch(t:Throwable) { produced?.close();throw t }
     }
 
     internal suspend fun saveSmartMask(p:Photo,source:SmartMaskSource,candidate:MobileMaskCandidate,label:String=candidate.name):String=withContext(Dispatchers.IO){

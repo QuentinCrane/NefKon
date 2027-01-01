@@ -34,6 +34,16 @@ class SmartMaskCompetitionRegressionTest {
         }
         return sha.digest().joinToString(""){"%02x".format(it.toInt() and 255)}
     }
+    @Test fun compactWinnerSupportsLastQueryAndEmptySentinel() {
+        val logits=FloatArray(100*251){-18f}
+        val masks=FloatArray(100){-12f}
+        for(q in 0 until 100) logits[q*251+250]=18f
+        assertTrue(MaskPostprocess.select(FloatBuffer.wrap(logits),FloatBuffer.wrap(masks),1,1).isEmpty())
+        logits[99*251+250]=-18f;logits[99*251+1]=18f;masks[99]=12f
+        val only=MaskPostprocess.select(FloatBuffer.wrap(logits),FloatBuffer.wrap(masks),1,1).single()
+        assertEquals(99,only.instanceIndex);assertEquals(listOf(99),only.queries)
+        assertEquals(255,only.alpha.single().toInt() and 255)
+    }
     @Test fun cancellationDuringCompetitionCannotReturnPartialCandidates(){
         val (l,m)=fixture(768,512,12)
         var checks=0

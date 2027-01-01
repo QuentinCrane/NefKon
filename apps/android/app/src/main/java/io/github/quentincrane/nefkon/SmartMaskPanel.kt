@@ -125,11 +125,13 @@ internal fun combineSmartMaskChoice(choice: SmartMaskChoice): MobileMaskCandidat
     return first.copy(alpha = alpha, confidence = choice.members.maxOf { it.confidence }, queries = choice.members.flatMap { it.queries }.distinct())
 }
 
-private fun overlay(source: Bitmap, mask: MobileMaskCandidate, invert: Boolean): Bitmap {
+private fun overlay(source: Bitmap, mask: MobileMaskCandidate, invert: Boolean,check:()->Unit={}): Bitmap {
     val basis = Bitmap.createScaledBitmap(source, mask.width, mask.height, true)
-    val pixels = IntArray(mask.width * mask.height)
-    basis.getPixels(pixels, 0, mask.width, 0, 0, mask.width, mask.height)
+    val pixels = try {
+        IntArray(mask.width * mask.height).also { basis.getPixels(it, 0, mask.width, 0, 0, mask.width, mask.height) }
+    } finally { if (basis !== source) basis.recycle() }
     for (i in pixels.indices) {
+        if(i%65536==0)check()
         val c = pixels[i]; val raw = mask.alpha[i].toInt() and 255
         val a = (if (invert) 255 - raw else raw) * .45f / 255f
         val r = ((c shr 16 and 255) * (1f - a) + 255 * a).toInt()
@@ -137,7 +139,7 @@ private fun overlay(source: Bitmap, mask: MobileMaskCandidate, invert: Boolean):
         val b = ((c and 255) * (1f - a) + 50 * a).toInt()
         pixels[i] = (255 shl 24) or (r shl 16) or (g shl 8) or b
     }
-    if (basis !== source) basis.recycle()
+    check()
     return Bitmap.createBitmap(pixels, mask.width, mask.height, Bitmap.Config.ARGB_8888)
 }
 
@@ -224,6 +226,9 @@ private fun SmartMaskDialog(p: Photo, lib: Library, edit: Recipe, change: (Recip
     var preview by remember { mutableStateOf<Bitmap?>(null) }
     var completed by remember { mutableStateOf(false) }
     val groups = remember(results) { smartMaskChoices(results) }
+    fun clearResults() {
+        source?.close();source=null;results=emptyList();choice=null;preview=null;completed=false
+    }
     fun start(action: suspend () -> Unit) {
         if (busy) return
         busy = true; status = ""
@@ -231,6 +236,7 @@ private fun SmartMaskDialog(p: Photo, lib: Library, edit: Recipe, change: (Recip
             try { action() }
             catch (e: CancellationException) { status = "已取消"; throw e }
             catch (e: Exception) { status = e.message ?: "操作未完成" }
+            catch (oom: OutOfMemoryError) { status = "内存不足，已停止识别"; SmartMaskInference.release() }
             finally { busy = false }
         }
     }
@@ -238,7 +244,7 @@ private fun SmartMaskDialog(p: Photo, lib: Library, edit: Recipe, change: (Recip
         if (uri != null) start {
             status = "正在校验模型…"
             SmartMaskModels.install(context, uri)
-            hasModel = true; results = emptyList(); source = null; choice = null; completed = false
+            hasModel = true; clearResults()
             status = "模型已就绪"
         }
     }
@@ -247,18 +253,43 @@ private fun SmartMaskDialog(p: Photo, lib: Library, edit: Recipe, change: (Recip
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 job?.cancel()
-                // MainActivity queues session release behind the canceled ORT run.
+                // Drop transient UI-only planes on background; committed masks
+                // belong to Archive and are intentionally untouched.
+                clearResults()
+                // MainActivity queues session/result-cache invalidation.
             }
         }
+        val memory = object : android.content.ComponentCallbacks2 {
+            override fun onConfigurationChanged(config: android.content.res.Configuration) = Unit
+            @Suppress("DEPRECATION")
+            override fun onTrimMemory(level:Int) { if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW){job?.cancel();clearResults()} }
+            @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
+            override fun onLowMemory() { job?.cancel();clearResults() }
+        }
+        context.registerComponentCallbacks(memory)
         lifecycleOwner?.lifecycle?.addObserver(observer)
-        onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer); job?.cancel() }
+        onDispose {
+            context.unregisterComponentCallbacks(memory)
+            lifecycleOwner?.lifecycle?.removeObserver(observer)
+            job?.cancel();source?.close()
+        }
     }
-    LaunchedEffect(source, choice) {
-        preview = null
-        val s = source ?: return@LaunchedEffect
-        val c = choice ?: return@LaunchedEffect
-        val out = withContext(Dispatchers.Default) { overlay(s.bitmap, combineSmartMaskChoice(c), c.invert) }
-        ensureActive(); preview = out
+    LaunchedEffect(source,choice) {
+        // A displayed overlay is allowed to retire with Compose/GPU ownership;
+        // only an unpublished bitmap is recycled immediately on cancellation.
+        preview=null
+        val s=source ?: return@LaunchedEffect
+        val c=choice ?: return@LaunchedEffect
+        val lease=s.acquire() ?: return@LaunchedEffect
+        var unpublished:Bitmap?=null
+        try {
+            val out=withContext(Dispatchers.Default) {
+                val context=currentCoroutineContext()
+                val mask=if(c.members.size==1)c.members.single() else combineSmartMaskChoice(c)
+                overlay(lease.value,mask,c.invert) { context.ensureActive() }.also { unpublished=it }
+            }
+            ensureActive();preview=out;unpublished=null
+        } finally { unpublished?.recycle();lease.close() }
     }
     AlertDialog(
         onDismissRequest = { job?.cancel(); onDismiss() }, shape = menuShape,
@@ -274,14 +305,18 @@ private fun SmartMaskDialog(p: Photo, lib: Library, edit: Recipe, change: (Recip
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     DeskButton(if (hasModel) "更换模型" else "选择模型", enabled = !busy) { picker.launch(arrayOf("application/octet-stream", "*/*")) }
-                    DeskButton(if (completed) "重新识别" else "识别照片", active = hasModel, enabled = hasModel && !busy) {
+                    DeskButton(if (completed) "再次识别" else "识别照片", active = hasModel, enabled = hasModel && !busy) {
                         start {
-                            status = "正在识别…"; results = emptyList(); choice = null; source = null; completed = false
-                            val input = lib.studio.smartMaskSource(p)
-                            val found = SmartMaskInference.recognize(SmartMaskModels.file(context), input.bitmap)
-                            currentCoroutineContext().ensureActive()
-                            source = input; results = found; completed = true
-                            status = if (found.isEmpty()) "没有识别到区域" else "识别到 ${found.size} 个区域"
+                            status = "正在识别…"; clearResults()
+                            val input = lib.studio.smartMaskSource(p,verifyOriginal=true)
+                            var transferred=false
+                            try {
+                                val found=SmartMaskInference.recognize(SmartMaskModels.file(context),input)
+                                currentCoroutineContext().ensureActive()
+                                source=input;transferred=true;results=found.candidates;completed=true
+                                val suffix=if(found.cached)" · 已复用" else ""
+                                status=if(results.isEmpty())"没有识别到区域$suffix" else "识别到 ${results.size} 个区域$suffix"
+                            } finally { if(!transferred)input.close() }
                         }
                     }
                 }

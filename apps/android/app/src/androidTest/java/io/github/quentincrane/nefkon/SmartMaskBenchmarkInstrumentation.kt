@@ -69,8 +69,20 @@ class SmartMaskBenchmarkInstrumentation : Instrumentation() {
                             return chosen
                         }
                         val c=run("cold");val w=run("warm")
-                        require(c.map{Triple(it.categoryId,it.instanceIndex,hash(it.alpha))}==w.map{Triple(it.categoryId,it.instanceIndex,hash(it.alpha))}){"Warm/cold mask mismatch"}
-                    }finally{SmartMaskInference.release();b.recycle()}
+                        fun identity(v:List<MobileMaskCandidate>)=v.map{listOf(it.categoryId,it.name,it.isThing,it.instanceIndex,it.confidence.toRawBits(),it.queries,it.width,it.height,hash(it.alpha))}
+                        require(identity(c)==identity(w)){"Warm/cold mask mismatch"}
+                        val source=SmartMaskSource(b,hash(file.readBytes()),b.width,b.height)
+                        val t=SystemClock.elapsedRealtime()
+                        val first=SmartMaskInference.recognize(model,source)
+                        val firstMs=SystemClock.elapsedRealtime()-t
+                        val hitT=SystemClock.elapsedRealtime()
+                        val hit=SmartMaskInference.recognize(model,source)
+                        val hitMs=SystemClock.elapsedRealtime()-hitT
+                        val eligible=first.candidates.sumOf { it.alpha.size.toLong() }<=SmartMaskResultCache.DEFAULT_MAX_BYTES
+                        require(!first.cached && hit.cached==eligible && identity(first.candidates)==identity(hit.candidates) && identity(c)==identity(hit.candidates)) { "Result cache mismatch" }
+                        report.put(JSONObject().put("name",name).put("kind","result_cache").put("populate_ms",firstMs).put("second_ms",hitMs).put("cache_eligible",eligible).put("cache_hit",hit.cached).put("exact",true))
+                        source.close()
+                    }finally{SmartMaskInference.release();if(!b.isRecycled)b.recycle()}
                 }
                 // Explicitly cancel ongoing work and drain executor before freeing the bitmap.
                 val bitmap=BitmapFactory.decodeFile(File(directory,files.first()).absolutePath)
