@@ -221,9 +221,7 @@ internal fun PhoneInspector(
                                     CheckRow("启用独立负片转换", edit.negative, active) { change(edit.copy(negative = it), null) }
                                 }
                                 "版本" -> {
-                                    PresetsPanel(p, lib, edit, { change(it, null) }, onBatchApplyPreset)
-                                    HorizontalDivider(color = rule, modifier = Modifier.padding(vertical = 6.dp))
-                                    VersionsPanel(p, lib, edit, { change(it, null) }, onCompareRecipe)
+                                    LooksAndVersionsPanel(p,lib,edit,layout==AdjustmentLayout.Lightroom,{change(it,null)},onBatchApplyPreset,onCompareRecipe)
                                 }
                             }
                         }

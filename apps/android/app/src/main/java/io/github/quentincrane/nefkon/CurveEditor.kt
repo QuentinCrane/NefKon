@@ -639,6 +639,12 @@ internal fun VersionsPanel(
     var renaming by remember(p.key) { mutableStateOf<String?>(null) }
     var renameText by remember(p.key) { mutableStateOf("") }
     var status by remember(p.key) { mutableStateOf("") }
+    var query by remember(p.key){mutableStateOf("")}
+    var limit by remember(p.key,query){mutableIntStateOf(PresetCatalogPolicy.PAGE_SIZE)}
+    var pendingDelete by remember(p.key){mutableStateOf<NamedVersion?>(null)}
+    val visible=remember(list,query){
+        val terms=PresetCatalogPolicy.tokens(query);list.filter{PresetCatalogPolicy.matchesTerms(terms,it.name)}
+    }
     val fmt = remember { SimpleDateFormat("MM/dd HH:mm", Locale.US) }
 
     LaunchedEffect(p.key) { list = lib.versions(p) }
@@ -666,20 +672,24 @@ internal fun VersionsPanel(
         }
         if (status.isNotEmpty()) Text(status, fontSize = 11.sp, color = deskOrange)
         if (list.isEmpty()) {
-            Text("暂无具名版本。保存后可随时回溯、对照并随桌面配方包/侧车目录双向同步。", fontSize = 12.sp, color = muted)
+            Text("暂无具名版本",fontSize=12.sp,color=muted)
         } else {
-            list.forEach { ver ->
+            if(list.size>4 || query.isNotBlank())OutlinedTextField(query,{query=it},Modifier.fillMaxWidth(),
+                shape=controlShape,singleLine=true,label={Text("搜索版本")},leadingIcon={StudioGlyph(StudioIcon.Search,muted)})
+            if(visible.isEmpty())Text("没有匹配版本",fontSize=12.sp,color=muted)
+            visible.take(limit).forEach { ver ->
                 Column(Modifier.fillMaxWidth().clip(controlShape).background(deskDark).padding(horizontal = 8.dp, vertical = 4.dp)) {
                     if (renaming == ver.name) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column {
                             OutlinedTextField(
                                 value = renameText,
                                 onValueChange = { renameText = it },
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier.fillMaxWidth(),
                                 shape = controlShape,
                                 singleLine = true
                             )
-                            DeskButton("确认", active = renameText.isNotBlank()) {
+                            Row{
+                            DeskButton("确认", active = renameText.isNotBlank(),enabled=renameText.isNotBlank()) {
                                 val nextName = renameText.trim()
                                 scope.launch {
                                     if (lib.renameVersion(p, ver.name, nextName).isSuccess) {
@@ -690,6 +700,7 @@ internal fun VersionsPanel(
                                 }
                             }
                             DeskButton("取消") { renaming = null }
+                            }
                         }
                     } else {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -709,17 +720,24 @@ internal fun VersionsPanel(
                                 DeskButton("对照") { onCompareRecipe(ver.recipe); status = "对照版本「${ver.name}」" }
                             }
                             DeskButton("改名") { renaming = ver.name; renameText = ver.name }
-                            DeskButton("删除") {
-                                scope.launch {
-                                    lib.deleteVersion(p, ver.name)
-                                    list = lib.versions(p)
-                                }
-                            }
+                            DeskButton("删除") { pendingDelete=ver }
                         }
                     }
                 }
             }
+            if(visible.size>limit)DeskButton("显示更多 (${visible.size-limit})",Modifier.fillMaxWidth()){limit+=PresetCatalogPolicy.PAGE_SIZE}
         }
+    }
+    pendingDelete?.let{ver->
+        AlertDialog(onDismissRequest={pendingDelete=null},shape=menuShape,title={Text("删除版本？")},text={Text(ver.name)},
+            confirmButton={TextButton(onClick={
+                pendingDelete=null
+                scope.launch{
+                    try{lib.deleteVersion(p,ver.name);list=lib.versions(p);status="已删除「${ver.name}」"}
+                    catch(e:kotlinx.coroutines.CancellationException){throw e}
+                    catch(_:Exception){status="删除失败"}
+                }
+            }){Text("删除")}},dismissButton={TextButton(onClick={pendingDelete=null}){Text("取消")}})
     }
 }
 

@@ -1073,8 +1073,8 @@ class Library(app: Application) : AndroidViewModel(app) {
 
     // User Presets
     suspend fun loadPresets(): List<AdjustmentPreset> = withContext(storage) { db.presets() }
-    suspend fun savePreset(name: String, category: String, recipe: Recipe, fields: PasteFields): Result<Unit> =
-        withContext(storage) { runCatching { db.savePreset(name, category, recipe, fields) } }
+    suspend fun savePreset(name: String, category: String, recipe: Recipe, fields: PasteFields,replaceExisting:Boolean=false): Result<Unit> =
+        withContext(storage) { runCatching { db.savePreset(name, category, recipe, fields,replaceExisting) } }
     suspend fun deletePreset(name: String) = withContext(storage) { db.deletePreset(name) }
 
     // XMP / IPTC

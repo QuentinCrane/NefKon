@@ -434,16 +434,14 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
         }
     }
 
-    fun savePreset(name: String, category: String, recipe: Recipe, fields: PasteFields) {
+    fun savePreset(name: String, category: String, recipe: Recipe, fields: PasteFields,replaceExisting:Boolean=false) {
         require(!fields.local || recipe.maskStack.rasterIds.isEmpty()) { "AI masks belong to their original photo" }
         val clean = name.trim()
         require(clean.isNotEmpty() && clean.length <= 80 && clean.none { it in "/\\:*?\"<>|" }) {
             "预设名称无效"
         }
         require(fields.any()) { "请至少选择一个调整模块" }
-        writableDatabase.insertWithOnConflict(
-            "presets",
-            null,
+        writePresetRow(writableDatabase,
             ContentValues().apply {
                 put("name", clean)
                 put("category", category.trim().ifEmpty { "自定义" }.take(24))
@@ -451,7 +449,7 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
                 put("fields_mask", fields.encodeMask())
                 put("created", System.currentTimeMillis())
             },
-            SQLiteDatabase.CONFLICT_REPLACE
+            replaceExisting
         )
     }
 

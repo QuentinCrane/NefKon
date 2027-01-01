@@ -1200,7 +1200,7 @@ internal fun StudioWorkspace(
                                         beforeAfter = false; comparedVersionRecipe = null
                                     }
                                     if (comparedVersionRecipe != null) {
-                                        DeskButton("退出版本对比", active = true) { comparedVersionRecipe = null }
+                                        DeskButton("退出方案对比", active = true) { comparedVersionRecipe = null }
                                     }
                                     if (dirty) DeskButton("取消") { navigate { original = false } }
                                 }
@@ -1249,7 +1249,7 @@ internal fun StudioWorkspace(
                                 val current = image
                                 if (current != null && comparedVersionRecipe != null) {
                                     val pair: @Composable (Modifier) -> Unit = { mod ->
-                                        CanvasPhoto(mod, lib, p, view, { view = it }, {}, { comparedVersionRecipe = null }, "对比版本", comparedVersionRecipe, colorSpaceWire = previewColorSpace, tapToZoom = true)
+                                        CanvasPhoto(mod, lib, p, view, { view = it }, {}, { comparedVersionRecipe = null }, "对比方案", comparedVersionRecipe, colorSpaceWire = previewColorSpace, tapToZoom = true)
                                         CanvasPhoto(mod, lib, p, view, { view = it }, move, { hidden = !hidden }, "当前画面", null, current, showClipping = showClipping, colorSpaceWire = previewColorSpace, tapToZoom = true)
                                     }
                                     if (portrait) Column { pair(Modifier.weight(1f).fillMaxWidth()) }

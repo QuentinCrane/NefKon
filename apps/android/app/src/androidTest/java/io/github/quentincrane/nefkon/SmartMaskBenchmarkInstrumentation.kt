@@ -36,6 +36,18 @@ class SmartMaskBenchmarkInstrumentation : Instrumentation() {
     override fun onStart() {
         val bundle = Bundle()
         try {
+            if(args.getString("mode")=="preset_page") {
+                val result=PresetPageDeviceProbe.run(this)
+                bundle.putString("report",result.toString())
+                finish(Activity.RESULT_OK,bundle)
+                return
+            }
+            if(args.getString("mode")=="preset_write") {
+                val result=PresetWriteDeviceProbe.run(targetContext)
+                bundle.putString("report",result.toString())
+                finish(Activity.RESULT_OK,bundle)
+                return
+            }
             if(args.getString("mode")=="export_dialog") {
                 val result=ExportDialogDeviceProbe.run(this)
                 bundle.putString("report",result.toString())

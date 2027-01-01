@@ -845,9 +845,7 @@ internal fun ToolBlockBody(
             CheckRow("启用独立负片转换", edit.negative, active) { change(edit.copy(negative = it), null) }
         }
         ToolBlock.Version -> {
-            PresetsPanel(p, lib, edit, { change(it, null) }, onBatchApplyPreset)
-            HorizontalDivider(color = rule, modifier = Modifier.padding(vertical = 6.dp))
-            VersionsPanel(p, lib, edit, { change(it, null) }, onCompareRecipe)
+            LooksAndVersionsPanel(p,lib,edit,compact,{change(it,null)},onBatchApplyPreset,onCompareRecipe)
         }
     }
 }
