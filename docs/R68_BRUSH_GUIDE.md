@@ -1,0 +1,7 @@
+# R68 — direct brush feedback
+
+The 40x40 analytical overlay mesh can miss a narrow stroke between vertices, and a mixed source color/luminance mask must wait for its actual asynchronous alpha. The brush now has an independent high-contrast projected outer radius, optional distinguishable feather ring, operation marker, and bounded raw-motion centerline. The circle follows source aspect, crop, rotation and perspective; clipping breaks invisible arcs. This is a tool guide, not a fabricated composited mask. The authoritative overlay, preview, recipe and export remain unchanged.
+
+The drawn guide retains its initial/final points and is limited to 256 display vertices even for a 4096-event gesture. Raw source points and the core RDP capacity/accuracy rules remain untouched. When the overlay is hidden or includes an image-dependent range, no temporary full recipe or RDP draft is recomputed per frame; the guide responds to motion and the complete gesture is processed once on release. Geometry-only visible masks retain their current analytical mesh. The UI guide is independent of overlay visibility.
+
+Tests verify a tiny 1% brush produces a physical 6x6 logical-pixel ring on a 400x300 image, edge clipping, bounded guide, endpoint retention, existing full egui pointer capture and single-commit semantics. Release workspace and strict Clippy passed. Existing real Z30 full-size brush export is independently verified in R67; R68 changes no shared rendering or file formats.

@@ -1,5 +1,6 @@
 //! Desktop masks UI. Persisted geometry uses source coordinates; pointer drafts
 //! never reach the recipe or renderer until release.
+mod brush_guide;
 use crate::{
     jobs::{MaskOverlayRequest, MaskPreview},
     local_tools, nx_slider,
@@ -523,6 +524,7 @@ struct Draft {
     tool: Tool,
     op: MaskOp,
     points: Vec<[f32; 2]>,
+    screen_points: Vec<Pos2>,
 }
 pub(super) struct State {
     selected: usize,
@@ -1327,9 +1329,9 @@ impl State {
         }
         let mut started = false;
         if response.drag_started_by(primary)
-            && let Some(start) = ui
+            && let Some((start, screen_start)) = ui
                 .input(|i| i.pointer.press_origin())
-                .and_then(|p| local_tools::to_source(p, &shown, rect, clip))
+                .and_then(|p| local_tools::to_source(p, &shown, rect, clip).map(|source|(source,p)))
         {
             started = true;
             self.draft = Some(Draft {
@@ -1340,6 +1342,7 @@ impl State {
                 tool: self.tool,
                 op: self.operation,
                 points: vec![start],
+                screen_points: vec![screen_start],
             });
         }
         if response.clicked()
@@ -1375,10 +1378,11 @@ impl State {
                 if let egui::Event::PointerButton { pos, button, pressed: false, .. } = e
                     && *button == primary { Some(*pos) } else { None }
             }));
-            let point = release_pos.or_else(|| response.interact_pointer_pos())
+            let point_and_screen = release_pos.or_else(|| response.interact_pointer_pos())
                 .or_else(|| ui.input(|i| i.pointer.latest_pos()))
-                .and_then(|p| local_tools::to_source(p, &shown, rect, clip));
-            if let Some(point) = point {
+                .and_then(|p| local_tools::to_source(p, &shown, rect, clip).map(|source|(source,p)));
+            let point = point_and_screen.map(|(source,_)|source);
+            if let Some((point,screen)) = point_and_screen {
                 if draft.tool == Tool::Brush {
                     // Keep all delivered motion, not only the latest frame endpoint.
                     let motion = ui.input(|i| {
@@ -1391,12 +1395,13 @@ impl State {
                                 if let egui::Event::PointerMoved(p) = e { Some(*p) } else { None }
                             }).collect::<Vec<_>>()
                     });
-                    for p in motion.into_iter().filter_map(|p| local_tools::to_source(p, &shown, rect, clip)).chain(std::iter::once(point)) {
+                    for (p,screen) in motion.into_iter().filter_map(|p| local_tools::to_source(p, &shown, rect, clip).map(|source|(source,p))).chain(std::iter::once((point,screen))) {
                         // One extra entry is an explicit overflow sentinel, not a
                         // silently truncated stroke.
                         if draft.points.len() > MAX_RAW_STROKE_POINTS { break; }
                         if quantize_stroke_point(*draft.points.last().unwrap()) != quantize_stroke_point(p) {
                             draft.points.push(p);
+                            draft.screen_points.push(screen);
                         }
                     }
                 } else if draft.points.len() == 1 {
@@ -1407,9 +1412,14 @@ impl State {
             }
             let complete =
                 response.drag_stopped_by(primary) && ui.input(|i| i.pointer.primary_released());
-            if let Some((stack, index)) = draft_stack(&draft, self.radius, self.feather, self.flow)
+            // A hidden or source-range overlay cannot display a new analytical
+            // geometry draft anyway. The gesture guide gives direct feedback;
+            // postpone the full RDP/stack work until release in those cases.
+            let previewable = self.overlay && !has_range(&draft.before.masks, self.selected);
+            if (complete || previewable)
+                && let Some((stack, index)) = draft_stack(&draft, self.radius, self.feather, self.flow)
             {
-                paint = Some(stack);
+                if previewable { paint = Some(stack); }
                 if complete && point.is_some() {
                     let mut after = edit;
                     after.masks = stack;
@@ -1434,6 +1444,14 @@ impl State {
             } else {
                 self.draw_preview(ui, rect);
             }
+        }
+        if self.tool == Tool::Brush {
+            let path = self.draft.as_ref().map_or(&[][..], |draft| draft.screen_points.as_slice());
+            let cursor = (response.hovered() || response.dragged_by(primary))
+                .then(||ui.input(|i|i.pointer.hover_pos())).flatten();
+            brush_guide::draw(ui,rect,&shown,brush_guide::Guide {
+                radius:self.radius,feather:self.feather,op:self.operation,path,cursor
+            });
         }
         result
     }
@@ -1586,6 +1604,7 @@ mod tests {
             tool,
             op,
             points,
+            screen_points: vec![],
         }
     }
     #[test]

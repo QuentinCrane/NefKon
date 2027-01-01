@@ -1,6 +1,6 @@
 #Requires -Version 7.2
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$ExePath,[Parameter(Mandatory)][string]$RawPath,[Parameter(Mandatory)][string]$EvidencePath,[switch]$AllowPhysicalInput)
+param([Parameter(Mandatory)][string]$ExePath,[Parameter(Mandatory)][string]$RawPath,[Parameter(Mandatory)][string]$EvidencePath,[switch]$AllowPhysicalInput,[switch]$GuideCapture)
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new()
 Add-Type -AssemblyName UIAutomationClient
@@ -21,6 +21,7 @@ public static class MaskInput {
  [DllImport("user32.dll")] static extern void mouse_event(uint f,uint x,uint y,int data,IntPtr extra);
  static bool held=false;
  public static void Move(IntPtr h,int pid,int x,int y){uint owner;if(h==IntPtr.Zero||GetWindowThreadProcessId(h,out owner)==0||owner!=pid||GetForegroundWindow()!=h)throw new Exception("isolated app is not foreground");var at=WindowFromPoint(new Point{X=x,Y=y});if(at!=h&&GetAncestor(at,2)!=h)throw new Exception("test point is covered");if(!SetCursorPos(x,y))throw new Exception("move failed");}
+ public static bool OwnsPoint(IntPtr h,int pid,int x,int y){uint owner;if(h==IntPtr.Zero||GetWindowThreadProcessId(h,out owner)==0||owner!=pid||GetForegroundWindow()!=h)return false;var at=WindowFromPoint(new Point{X=x,Y=y});return at==h||GetAncestor(at,2)==h;}
  public static void Button(IntPtr h,int pid,int x,int y,bool down){Move(h,pid,x,y);mouse_event(down?2u:4u,0,0,0,IntPtr.Zero);held=down;}
  public static void Release(){if(held){mouse_event(4,0,0,0,IntPtr.Zero);held=false;}}
 }
@@ -49,6 +50,17 @@ function RecipeState{
 }
 function Count([int]$n){Await {$v=RecipeState;$null-ne$v-and$v.count-eq$n} "Expected $n persisted components"}
 function Dump($name){@(Get-Controls|ForEach-Object {$_.Current.Name})|Set-Content -LiteralPath (Join-Path $dir "$name.txt") -Encoding utf8}
+function Capture-Guide([IntPtr]$h,[int]$x,[int]$y,[int]$w,[int]$height,[string]$name){
+ if(!$GuideCapture){return}
+ if(!$AllowPhysicalInput){throw 'Guide capture requires the scoped foreground test'}
+ foreach($point in @(@($x,$y),@(($x+$w-1),$y),@($x,($y+$height-1)),@(($x+$w-1),($y+$height-1)))){
+  if(![MaskInput]::OwnsPoint($h,$proc.Id,$point[0],$point[1])){throw 'Capture region is not owned by the isolated foreground app'}
+ }
+ Add-Type -AssemblyName System.Drawing
+ $bmp=[Drawing.Bitmap]::new($w,$height)
+ try{$g=[Drawing.Graphics]::FromImage($bmp);try{$g.CopyFromScreen($x,$y,0,0,$bmp.Size)}finally{$g.Dispose()};$bmp.Save((Join-Path $dir ($name+'.png')),[Drawing.Imaging.ImageFormat]::Png)}
+ finally{$bmp.Dispose()}
+}
 function Start-App{
  $script:proc=Start-Process -FilePath $exe -ArgumentList ('--engine=rust --view=single --ui=studio --adjustments=workshop --settings-dir "'+$settings+'" "'+$raw+'"') -PassThru
  Wait-ForControl 'RAW 显影*'
@@ -133,11 +145,22 @@ try{
   Start-Sleep -Milliseconds 500
   $hash=(Get-FileHash -LiteralPath $recipe).Hash
   $sx=[int]($box.Left+$box.Width*$vertices[0][0]);$sy=[int]($box.Top+$box.Height*$vertices[0][1])
+  if($GuideCapture){
+   $cx=[int]($box.Left+$box.Width*.68);$cy=[int]($box.Top+$box.Height*.60)
+   [MaskInput]::Move($h,$proc.Id,$cx,$cy);Start-Sleep -Milliseconds 350
+   Capture-Guide $h ($sx-48) ($sy-48) 96 96 'brush-hover-baseline'
+   [MaskInput]::Move($h,$proc.Id,$sx,$sy);Start-Sleep -Milliseconds 350
+   Capture-Guide $h ($sx-48) ($sy-48) 96 96 'brush-hover-guide'
+  }
   [MaskInput]::Button($h,$proc.Id,$sx,$sy,$true)
   Start-Sleep -Milliseconds 150
   for($j=1;$j-lt$vertices.Count;$j++){
       $sx=[int]($box.Left+$box.Width*$vertices[$j][0]);$sy=[int]($box.Top+$box.Height*$vertices[$j][1])
       [MaskInput]::Move($h,$proc.Id,$sx,$sy);Start-Sleep -Milliseconds 180
+  }
+  if($GuideCapture){
+   $gx=[int]($box.Left+$box.Width*.29);$gy=[int]($box.Top+$box.Height*.35)
+   Capture-Guide $h $gx $gy ([int]($box.Width*.41)) ([int]($box.Height*.30)) 'brush-held-guide'
   }
   if((Get-FileHash -LiteralPath $recipe).Hash-ne$hash){throw 'Premature write during curved freehand gesture'}
   [MaskInput]::Button($h,$proc.Id,$sx,$sy,$false);Count 4
