@@ -63,7 +63,8 @@ internal enum class StudioIcon(data: String) {
     Crop("M6 2V18H22 M2 6H18V22 M6 6L18 18"),
     Optics("M12 3C24 3 24 21 12 21C0 21 0 3 12 3Z M12 7C20 7 20 17 12 17C4 17 4 7 12 7Z M12 11V13"),
     Effects("M12 2L14 9L21 11L14 13L12 20L10 13L3 11L10 9Z M19 2V6 M17 4H21"),
-    Presets("M3 5H21 M3 12H21 M3 19H21 M8 2V8 M16 9V15 M10 16V22");
+    Presets("M3 5H21 M3 12H21 M3 19H21 M8 2V8 M16 9V15 M10 16V22"),
+    Monochrome("M12 3C24 3 24 21 12 21C0 21 0 3 12 3Z M12 3V21 M6 8H9 M6 12H9 M6 16H9");
 
     val path = PathParser().parsePathString(data).toPath()
 }

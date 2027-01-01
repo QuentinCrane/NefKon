@@ -652,13 +652,13 @@ internal fun Inspector(
 }
 
 internal fun blockHasChanges(block: ToolBlock, e: Recipe): Boolean = when (block) {
-    ToolBlock.Basic -> e.ev != 0f || e.warmth != 0f || e.tint != 0f || e.wbPreset != 0 || e.wbKelvin != 0 ||
+    ToolBlock.Basic -> e.monochrome || e.bwMix.any{it!=0f} || e.ev != 0f || e.warmth != 0f || e.tint != 0f || e.wbPreset != 0 || e.wbKelvin != 0 ||
         (e.disabledGroups and (GROUP_EXPOSURE or GROUP_WB)) != 0
     ToolBlock.Picture -> e.style != 0 || e.quickSharp != 0f || e.midSharp != 0f || e.sharpness != 0f ||
         e.clarity != 0f || e.contrast != 0f || e.highlights != 0f || e.shadows != 0f ||
         e.toneEnds.any { it != 0f } || (e.disabledGroups and GROUP_STYLE) != 0
-    ToolBlock.Dynamic -> e.dynamicTone != 0f || e.brightness != 0f
-    ToolBlock.Color -> e.brightness != 0f || e.shadows != 0f || e.highlights != 0f || e.contrast != 0f ||
+    ToolBlock.Dynamic -> e.dynamicToneExplicit || e.nativeAdl>1 || e.dynamicTone != 0f || e.brightness != 0f
+    ToolBlock.Color -> e.monochrome || e.bwMix.any{it!=0f} || e.brightness != 0f || e.shadows != 0f || e.highlights != 0f || e.contrast != 0f ||
         e.saturation != 0f || e.dehaze != 0f
     ToolBlock.Curve -> e.mid != 0f || e.levels.any { it != 0f } ||
         e.curves.any { row -> row.any { it != 0f } } || e.freeCurves.any { it.active && it.nodes.isNotEmpty() } ||
@@ -733,8 +733,8 @@ internal fun ToolBlockBody(
                 FloatParam("纹理", edit.midSharp * 100f, -100f..100f, 1f, 0, "%", enabled = styleEnabled) { change(edit.copy(midSharp = it / 100f), "mid_sharp") }
                 FloatParam("清晰度", edit.clarity * 100f, -100f..100f, 1f, 0, "%", enabled = styleEnabled) { change(edit.copy(clarity = it / 100f), "clarity") }
                 FloatParam("去朦胧", edit.dehaze * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(dehaze = it / 100f), "dehaze") }
-                if(edit.monochrome)MonochromeMixPanel(edit,styleEnabled,change=change)
-                else {
+                MonochromeMixPanel(edit,styleEnabled,change=change)
+                if(!edit.monochrome) {
                 FloatParam("鲜艳度", edit.colorBoost * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(colorBoost = it / 100f), "color_boost") }
                 FloatParam("饱和度", edit.saturation * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(saturation = it / 100f), "saturation") }
                 }
@@ -790,8 +790,8 @@ internal fun ToolBlockBody(
             FloatParam("阴影", edit.shadows * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(shadows = it / 100f), "shadows") }
             FloatParam("高光", edit.highlights * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(highlights = it / 100f), "highlights") }
             FloatParam("对比度", edit.contrast * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(contrast = it / 100f), "contrast") }
-            if(edit.monochrome)MonochromeMixPanel(edit,active && edit.isGroupEnabled(GROUP_STYLE),change=change)
-            else             FloatParam("饱和度", edit.saturation * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(saturation = it / 100f), "saturation") }
+            MonochromeMixPanel(edit,active && edit.isGroupEnabled(GROUP_STYLE),change=change)
+            if(!edit.monochrome)             FloatParam("饱和度", edit.saturation * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(saturation = it / 100f), "saturation") }
             FloatParam("去雾", edit.dehaze * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(dehaze = it / 100f), "dehaze") }
             DeskButton("重置亮度与色彩") {
                 change(edit.copy(brightness = 0f, shadows = 0f, highlights = 0f, contrast = 0f, saturation = 0f, dehaze = 0f), null)

@@ -9,6 +9,9 @@ internal object AutoToneMerge {
     )
     fun merge(author:Recipe,canonicalBefore:Recipe,canonicalAfter:Recipe):Recipe? {
         if(copyFields(canonicalAfter,canonicalBefore)!=canonicalBefore)return null
+        val mono=canonicalBefore.monochrome || canonicalBefore.style in listOf(3,9,10) ||
+            (canonicalBefore.style==0 && canonicalBefore.nativePicture in listOf(4,10,11))
+        if(mono && (canonicalAfter.saturation!=canonicalBefore.saturation || canonicalAfter.colorBoost!=canonicalBefore.colorBoost))return null
         return copyFields(author,canonicalAfter)
     }
     fun allowed(recipe:Recipe)=!recipe.bypass && recipe.isGroupEnabled(GROUP_EXPOSURE) && recipe.isGroupEnabled(GROUP_STYLE)

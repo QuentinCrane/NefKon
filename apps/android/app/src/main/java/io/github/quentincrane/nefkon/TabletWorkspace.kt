@@ -338,6 +338,7 @@ internal fun StudioWorkspace(
     var phoneGroup by rememberSaveable { mutableStateOf(phoneGroups.first()) }
     var phoneInspectorTab by rememberSaveable { mutableIntStateOf(0) }
     var phoneRatingOverride by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    var phoneStripOverride by rememberSaveable{mutableStateOf<Boolean?>(null)}
     val mobileAdjustmentLayout by lib.adjustmentLayout.collectAsState()
     var sources by remember { mutableStateOf(false) }
     val p = a.selected
@@ -594,7 +595,21 @@ internal fun StudioWorkspace(
         }
     }
 
+    var autoJob by remember { mutableStateOf<Job?>(null) }
+    var autoTicket by remember { mutableStateOf<AutoToneTicket?>(null) }
+    var autoSerial by remember { mutableLongStateOf(0L) }
+    val autoBusy=autoTicket!=null
+    fun cancelAutoTone() {
+        if(autoTicket==null)return
+        autoSerial++
+        lib.studio.cancelAutoTone()
+        autoJob?.cancel();autoJob=null;autoTicket=null
+    }
+    DisposableEffect(p?.key,p?.revision,base?.key,developMode){
+        onDispose{cancelAutoTone()}
+    }
     fun navigate(action: () -> Unit) {
+        cancelAutoTone()
         if (saving) return
         if (dirty) {
             original = false
@@ -603,6 +618,7 @@ internal fun StudioWorkspace(
     }
 
     fun save(after: (() -> Unit)? = null) {
+        cancelAutoTone()
         if (p == null || !ready || rendered != edit || renderedMode != developMode || original || saving) return
         saving = true
         scope.launch {
@@ -619,19 +635,6 @@ internal fun StudioWorkspace(
     }
 
     val canSave = ready && rendered == edit && renderedMode == developMode && !original && !saving
-    var autoJob by remember { mutableStateOf<Job?>(null) }
-    var autoTicket by remember { mutableStateOf<AutoToneTicket?>(null) }
-    var autoSerial by remember { mutableLongStateOf(0L) }
-    val autoBusy=autoTicket!=null
-    fun cancelAutoTone() {
-        if(autoTicket==null)return
-        autoSerial++
-        lib.studio.cancelAutoTone()
-        autoJob?.cancel();autoJob=null;autoTicket=null
-    }
-    DisposableEffect(p?.key,p?.revision,base?.key,developMode){
-        onDispose{cancelAutoTone()}
-    }
     val change: (Recipe, String?) -> Unit = { recipe, coalesceKey ->
         if (!saving && p != null) {
             cancelAutoTone()
@@ -653,7 +656,7 @@ internal fun StudioWorkspace(
         !beforeAfter && comparedVersionRecipe==null && pinnedSnapshot==null
     val autoTone:()->Unit = {
         if(autoTicket!=null) cancelAutoTone()
-        else if(canAuto && p!=null) {
+        else if(canAuto) {
             val photo=p
             val ticket=AutoToneTicket(photo.key,photo.revision,developMode,edit)
             val serial=++autoSerial
@@ -865,7 +868,7 @@ internal fun StudioWorkspace(
     }
 
     BoxWithConstraints(Modifier.fillMaxSize().background(Color(0xff111111)).then(keyboardModifier)) {
-        val phonePlan=MobileWorkspacePlan.forWindow(maxWidth.value.toInt(),maxHeight.value.toInt(),phoneTools,strip,phoneRatingOverride)
+        val phonePlan=MobileWorkspacePlan.forWindow(maxWidth.value.toInt(),maxHeight.value.toInt(),phoneTools,strip,phoneRatingOverride,phoneStripOverride)
         val phone = !phonePlan.tablet
         val landscapePhone = phone && phonePlan.sideDock
         val portrait = if(phone)!landscapePhone else maxHeight>maxWidth*1.13f
@@ -1009,8 +1012,14 @@ internal fun StudioWorkspace(
                     add(PhoneCommand("撤销", canUndoAction) { performUndo() })
                     add(PhoneCommand("重做", canRedoAction) { performRedo() })
                     if (p != null) {
-                        add(PhoneCommand(if(showRating)"收起评分栏" else "显示评分栏"){phoneRatingOverride=!showRating})
-                        add(PhoneCommand(if (strip) "隐藏胶片条" else "显示胶片条") { strip = !strip })
+                        add(PhoneCommand(if(showRating)"收起评分栏" else "显示评分栏"){
+                            phoneRatingOverride=!showRating
+                            if(!showRating && this@BoxWithConstraints.maxHeight<500.dp){phoneTools=false;phoneInspectorTab=0;canvasTool=CanvasTool.None}
+                        })
+                        add(PhoneCommand(if(showStrip)"隐藏胶片栏" else "显示胶片栏",showStrip || this@BoxWithConstraints.maxHeight>=400.dp || landscapePhone && this@BoxWithConstraints.maxHeight>=330.dp){
+                            strip=!showStrip;phoneStripOverride=!showStrip
+                            if(!showStrip && this@BoxWithConstraints.maxHeight<690.dp){phoneTools=false;phoneInspectorTab=0;canvasTool=CanvasTool.None}
+                        })
                         add(PhoneCommand("适窗") { view = Viewport() })
                         add(PhoneCommand("上一张") { move(-1) })
                         add(PhoneCommand("下一张") { move(1) })
@@ -1030,7 +1039,7 @@ internal fun StudioWorkspace(
                     DeskTab("对比", active = base != null, enabled = sequence.size >= 2, click = compare)
                     if(p!=null && base==null){
                         DeskButton(if(autoBusy)"取消自动" else "自动",icon=StudioIcon.Effects,showLabel=true,active=autoBusy,enabled=canAuto || autoBusy,click=autoTone)
-                        DeskButton("黑白",showLabel=true,active=edit.monochrome,enabled=!saving && !edit.bypass && edit.isGroupEnabled(GROUP_STYLE),click=toggleMonochrome)
+                        DeskButton("黑白",icon=StudioIcon.Monochrome,showLabel=true,active=edit.monochrome,enabled=!saving && !edit.bypass && edit.isGroupEnabled(GROUP_STYLE),click=toggleMonochrome)
                     }
                     Spacer(Modifier.padding(horizontal = 3.dp).width(1.dp).height(20.dp).background(rule))
                     if (p == null) {
@@ -1140,7 +1149,7 @@ internal fun StudioWorkspace(
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 if(base==null){
                                     DeskButton(if(autoBusy)"取消自动" else "自动",icon=StudioIcon.Effects,showLabel=true,active=autoBusy,enabled=canAuto || autoBusy,click=autoTone)
-                                    DeskButton("黑白",active=edit.monochrome,enabled=!saving && !edit.bypass && edit.isGroupEnabled(GROUP_STYLE),click=toggleMonochrome)
+                                    DeskButton("黑白",icon=StudioIcon.Monochrome,showLabel=true,active=edit.monochrome,enabled=!saving && !edit.bypass && edit.isGroupEnabled(GROUP_STYLE),click=toggleMonochrome)
                                 }
                                 DeskButton("胶片", icon = StudioIcon.Film, active = strip) { strip = !strip }
                                 DeskButton("拍摄信息", icon = StudioIcon.Info, active = showShootingCard) { lib.setShowShootingCard(!showShootingCard) }

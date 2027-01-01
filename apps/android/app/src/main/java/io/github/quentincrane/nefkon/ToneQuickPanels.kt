@@ -25,7 +25,7 @@ private val bwSwatches=listOf(0xffe35a57,0xffe99550,0xffe9ca62,0xff7aad71,0xff50
 internal fun MonochromeMixPanel(edit:Recipe,enabled:Boolean,compactHeight:Dp?=null,
     change:(Recipe,String?)->Unit) {
     if(!edit.monochrome) {
-        if(edit.style in listOf(3,9,10) || edit.nativePicture in listOf(4,10,11))
+        if(edit.style in listOf(3,9,10) || (edit.style==0 && edit.nativePicture in listOf(4,10,11)))
             Text("当前照片风格本身为黑白",fontSize=11.sp,color=muted)
         return
     }
@@ -62,7 +62,13 @@ internal fun DynamicTonePanel(edit:Recipe,raw:Boolean,enabled:Boolean,compactHei
     Text("提亮暗部，压低亮部 · 无需 HDR",color=muted,fontSize=11.sp)
     if(raw && edit.nativeAdl in 2..6) {
         val pct=listOf(0,0,25,50,75,100,100)[edit.nativeAdl]
-        Text(if(edit.dynamicToneExplicit)"原厂 D-Lighting 近似 $pct% + 独立调整" else "原厂 D-Lighting 近似 $pct%（旧配方）",
+        val summary=when{
+            edit.dynamicToneExplicit && pct==100 -> "原厂 D-Lighting 已达上限"
+            edit.dynamicToneExplicit -> "原厂 D-Lighting 近似 $pct% + 独立调整"
+            edit.dynamicTone!=0f -> "旧配方：独立值优先；重新调整后叠加原厂近似"
+            else -> "原厂 D-Lighting 近似 $pct%"
+        }
+        Text(summary,
             color=muted,fontSize=11.sp)
     }
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {

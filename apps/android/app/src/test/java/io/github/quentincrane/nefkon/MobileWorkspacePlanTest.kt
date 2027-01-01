@@ -26,6 +26,8 @@ class MobileWorkspacePlanTest {
             assertFalse(p.ratingVisible)
         }
         assertTrue(MobileWorkspacePlan.forWindow(844,390,true,true,true).ratingVisible)
+        assertEquals(58,MobileWorkspacePlan.forWindow(844,390,false,true,null,true).filmHeight)
+        assertEquals(0,MobileWorkspacePlan.forWindow(320,330,true,true,null,true).filmHeight)
     }
     @Test fun tabletAndResizableWindowsUseAvailableSpaceNotOrientationFlag() {
         assertTrue(MobileWorkspacePlan.forWindow(800,1280,true,true,null).tablet)

@@ -157,8 +157,8 @@ internal fun PhoneInspector(
                                             else lib.notice("没有足够中性样本供独立白平衡估计")
                                         }
                                     }, change)
-                                    if(edit.monochrome)MonochromeMixPanel(edit,active && edit.isGroupEnabled(GROUP_STYLE),rowHeight,change)
-                                    else {
+                                    MonochromeMixPanel(edit,active && edit.isGroupEnabled(GROUP_STYLE),rowHeight,change)
+                                    if(!edit.monochrome) {
                                     FloatParam("饱和度", edit.saturation * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(saturation = it / 100f), "saturation") }
                                     FloatParam("鲜艳度", edit.colorBoost * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(colorBoost = it / 100f), "color_boost") }
                                     }

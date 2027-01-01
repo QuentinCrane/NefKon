@@ -6,11 +6,13 @@ package io.github.quentincrane.nefkon
 internal data class MobileWorkspacePlan(val sideDock:Boolean,val tablet:Boolean,val paneWidth:Int,
     val filmHeight:Int,val ratingVisible:Boolean) {
     companion object {
-        fun forWindow(width:Int,height:Int,toolsOpen:Boolean,stripRequested:Boolean,ratingOverride:Boolean?):MobileWorkspacePlan {
+        fun forWindow(width:Int,height:Int,toolsOpen:Boolean,stripRequested:Boolean,ratingOverride:Boolean?,stripOverride:Boolean?=null):MobileWorkspacePlan {
             val tablet=width>=600 && height>=530
             val side=width>=500 && width>height*1.06f
             val film=if(!stripRequested)0 else if(tablet) {
                 when {height<690->62;height<820->84;else->100}
+            } else if(stripOverride!=null) {
+                if(stripOverride && (height>=400 || side && height>=330))58 else 0
             } else if(side) {
                 if(height>=430)58 else 0
             } else if(height>=690 || (!toolsOpen && height>=480)) {
