@@ -195,6 +195,10 @@ pub fn raw_rgb16(path: &Path, edge: u32) -> Option<([u32; 2], Vec<u16>)> {
 
 /// Oriented output size, native sensor raster size, and RGB16 samples.
 pub fn raw_rgb16_with_dimensions(path: &Path, edge: u32) -> Option<([u32; 2], [u32; 2], Vec<u16>)> {
+    raw_rgb16_impl(path, edge, edge == 0)
+}
+
+fn raw_rgb16_impl(path: &Path, edge: u32, shrink: bool) -> Option<([u32; 2], [u32; 2], Vec<u16>)> {
     use std::ffi::c_void;
     unsafe extern "C" {
         fn nk_raw_open(path: *const c_char, edge: u32, size: *mut usize) -> *mut c_void;
@@ -224,6 +228,14 @@ pub fn raw_rgb16_with_dimensions(path: &Path, edge: u32) -> Option<([u32; 2], [u
         return None;
     }
     pack_rgb16(&mut buf)?;
+    // In-place conversion leaves the former alpha channel in spare capacity.
+    // Release it before Prepared retains this buffer: on Apple Silicon a
+    // full 20 MP RAW otherwise keeps 39.4 MiB of unused allocation alive.
+    // Leave the frequently rebuilt preview allocation unchanged; reducing
+    // its smaller capacity did not show a clear latency benefit on M4.
+    if shrink {
+        buf.shrink_to_fit();
+    }
     let [w, h, nw, nh] = size.map(|n| n as u32);
     Some(([w, h], [nw, nh], buf))
 }
@@ -321,4 +333,52 @@ fn accelerate_preserves_channels_and_corner_positions() {
     }
     assert!(!rotate_rgba(&src, &mut [0; 24], [4, 2], false));
     assert!(!rotate_rgba(&src, &mut [0; 23], [3, 2], true));
+}
+
+#[test]
+#[ignore = "requires a local RAW supported by Core Image"]
+fn mac_native_raw_capacity_cost() {
+    use std::hash::{Hash, Hasher};
+    let file = std::path::PathBuf::from(std::env::var_os("NEFKON_BENCH_NEF").unwrap());
+    unsafe extern "C" {
+        fn malloc_size(p: *const std::ffi::c_void) -> usize;
+    }
+    for edge in [2048, 0] {
+        let mut expected = None;
+        for i in 0..10 {
+            // Alternate execution order pair-by-pair to reduce warm-up bias.
+            let shrink = (i % 4 == 1) || (i % 4 == 2);
+            let start = std::time::Instant::now();
+            let (size, native, pixels) = raw_rgb16_impl(&file, edge, shrink).unwrap();
+            let duration = start.elapsed();
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            size.hash(&mut hasher);
+            native.hash(&mut hasher);
+            pixels.hash(&mut hasher);
+            let hash = hasher.finish();
+            if let Some(expected) = expected {
+                assert_eq!(hash, expected);
+            } else {
+                expected = Some(hash);
+            }
+            // SAFETY: Rust uses the system allocator on macOS. This live
+            // allocation is nonempty and owned for the duration of the call.
+            let usable = unsafe { malloc_size(pixels.as_ptr().cast()) };
+            println!(
+                "edge={edge} run={i} shrink={shrink} size={size:?} ms={:.3} capacity={} allocation={} hash={hash:016x}",
+                duration.as_secs_f64() * 1e3,
+                pixels.capacity() * 2,
+                usable
+            );
+        }
+        let (size, native, base) = raw_rgb16_impl(&file, edge, false).unwrap();
+        let (new_size, new_native, actual) = raw_rgb16_with_dimensions(&file, edge).unwrap();
+        assert_eq!((size, native), (new_size, new_native));
+        if edge == 0 {
+            assert_eq!(actual.capacity(), actual.len());
+        } else {
+            assert_eq!(actual.capacity(), base.capacity());
+        }
+        assert!(base == actual, "RGB16 values differ for edge={edge}");
+    }
 }
