@@ -167,7 +167,7 @@ impl Progress {
         let assets = nefkon_core::mask_assets::MaskAssets::load(source, edit)?;
         let verify_assets = || -> Result<()> {
             if edit.masks.contains_raster() {
-                nefkon_core::mask_assets::MaskAssets::load(source, edit)?;
+                nefkon_core::mask_assets::verify_references(source, edit)?;
             }
             Ok(())
         };

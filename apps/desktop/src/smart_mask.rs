@@ -25,6 +25,8 @@ const PREPROCESS: &str = "whole-photo-srgb-exif-positive; detr-512x768; threshol
 const WORKER: &str = include_str!("smart_mask_worker.py");
 const TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MANIFEST: usize = 256 * 1024;
+mod source_raster;
+
 const EDGE: u32 = 768;
 static INFERENCE_SLOT: Mutex<()> = Mutex::new(());
 
@@ -189,7 +191,7 @@ fn source_frame(
     photo: &Path,
     mode: Mode,
     registry: Option<&Registry>,
-    cancelled: &dyn Fn() -> bool,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(image::RgbImage, [u32; 2])> {
     check(cancelled)?;
     if decode::is_raw(photo) {
@@ -224,7 +226,13 @@ fn source_frame(
             return Err("smart mask requires a usable RGB color profile".into());
         }
         let dims = [img.width(), img.height()];
-        let rgb = img.thumbnail(EDGE, EDGE).into_rgb8();
+        let rgb = match source_raster::downsample(&img, EDGE, cancelled) {
+            Some(rgb) => rgb,
+            None => {
+                check(cancelled)?;
+                img.thumbnail(EDGE, EDGE).into_rgb8()
+            }
+        };
         check(cancelled)?;
         Ok((rgb, dims))
     }

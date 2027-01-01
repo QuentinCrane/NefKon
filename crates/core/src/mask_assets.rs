@@ -3,7 +3,7 @@
 use crate::{Result, catalog::Edits, masks::MaskShape};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     fs::{self, File},
     io::{Read, Write},
@@ -176,7 +176,7 @@ fn take<'a>(b: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
     *b = r;
     Ok(a)
 }
-fn decode(mut b: &[u8]) -> Result<(MaskMetadata, Vec<u8>)> {
+fn decode(mut b: &[u8]) -> Result<(MaskMetadata, &[u8])> {
     if take(&mut b, 8)? != MAGIC {
         return Err("unknown mask asset version".into());
     }
@@ -208,7 +208,7 @@ fn decode(mut b: &[u8]) -> Result<(MaskMetadata, Vec<u8>)> {
     if b.len() != width as usize * height as usize {
         return Err("incorrect mask asset raster length".into());
     }
-    Ok((meta, b.to_vec()))
+    Ok((meta, b))
 }
 #[derive(Debug)]
 pub struct MaskAsset {
@@ -237,7 +237,12 @@ impl MaskAsset {
         (top + (bottom - top) * ty).clamp(0., 1.)
     }
 }
-fn read_asset(dir: &Path, id: MaskAssetId, source_hash: MaskAssetId) -> Result<MaskAsset> {
+fn read_asset_blob(
+    dir: &Path,
+    id: MaskAssetId,
+    source_hash: MaskAssetId,
+    bytes: &mut Vec<u8>,
+) -> Result<(MaskMetadata, usize)> {
     let path = dir.join(format!("{}.nkmask", hex(id)));
     let m = fs::symlink_metadata(&path)
         .map_err(|e| format!("Missing or unreadable AI mask asset {}: {e}", hex(id)))?;
@@ -248,36 +253,30 @@ fn read_asset(dir: &Path, id: MaskAssetId, source_hash: MaskAssetId) -> Result<M
     {
         return Err("invalid or redirected mask asset".into());
     }
-    let mut bytes = Vec::new();
+    bytes.clear();
+    bytes.try_reserve_exact(m.len() as usize + 1)?;
     File::open(&path)
         .map_err(|e| format!("Cannot open AI mask asset {}: {e}", hex(id)))?
         .take((MAX_MASK_BYTES + MAX_HEADER + 1) as u64)
-        .read_to_end(&mut bytes)
+        .read_to_end(bytes)
         .map_err(|e| format!("Cannot read AI mask asset {}: {e}", hex(id)))?;
-    if bytes.len() > MAX_MASK_BYTES + MAX_HEADER || <[u8; 32]>::from(Sha256::digest(&bytes)) != id {
+    if bytes.len() > MAX_MASK_BYTES + MAX_HEADER
+        || <[u8; 32]>::from(Sha256::digest(bytes.as_slice())) != id
+    {
         return Err("mask asset content SHA-256 mismatch".into());
     }
-    let (metadata, pixels) = decode(&bytes)?;
+    let (metadata, pixels) = decode(bytes)?;
     if metadata.source_sha256 != source_hash {
         return Err("AI mask belongs to a different original".into());
     }
-    Ok(MaskAsset { metadata, pixels })
+    Ok((metadata, bytes.len() - pixels.len()))
 }
 pub fn verify_asset(photo: &Path, id: MaskAssetId, source_hash: MaskAssetId) -> Result<()> {
     let dir = verified_dir(photo, false)?;
-    read_asset(&dir, id, source_hash).map(|_| ())
+    read_asset_blob(&dir, id, source_hash, &mut Vec::new()).map(|_| ())
 }
 pub fn referenced_ids(edit: &Edits) -> Vec<MaskAssetId> {
-    edit.masks.components[..usize::from(edit.masks.count).min(crate::masks::MAX_COMPONENTS)]
-        .iter()
-        .filter_map(|c| {
-            if let MaskShape::Raster { content_sha256 } = c.shape {
-                Some(content_sha256)
-            } else {
-                None
-            }
-        })
-        .collect()
+    asset_ids(edit).collect()
 }
 /// Write an immutable asset before saving the recipe that refers to its ID.
 pub fn store(photo: &Path, meta: &MaskMetadata, pixels: &[u8]) -> Result<MaskAssetId> {
@@ -290,7 +289,7 @@ pub fn store(photo: &Path, meta: &MaskMetadata, pixels: &[u8]) -> Result<MaskAss
     let dir = verified_dir(photo, true)?;
     let path = dir.join(format!("{}.nkmask", hex(id)));
     if path.try_exists()? {
-        read_asset(&dir, id, source_hash)?;
+        read_asset_blob(&dir, id, source_hash, &mut Vec::new())?;
         return Ok(id);
     }
     let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
@@ -301,10 +300,79 @@ pub fn store(photo: &Path, meta: &MaskMetadata, pixels: &[u8]) -> Result<MaskAss
         if e.error.kind() != std::io::ErrorKind::AlreadyExists {
             return Err(e.error.into());
         }
-        read_asset(&dir, id, source_hash)?;
+        read_asset_blob(&dir, id, source_hash, &mut Vec::new())?;
     }
     Ok(id)
 }
+/// Visit fully verified assets with a single reusable buffer. Validation-only
+/// callers do not allocate a render map or keep unrelated alpha rasters alive.
+/// Materializing callers take ownership of each buffer and retain its alpha.
+fn visit_assets(
+    dir: &Path,
+    hash: MaskAssetId,
+    unique: HashSet<MaskAssetId>,
+    mut visit: impl FnMut(MaskAssetId, MaskMetadata, &mut Vec<u8>, usize),
+) -> Result<()> {
+    if unique.is_empty() {
+        return Ok(());
+    }
+    if unique.len() > 32 || hash == [0; 32] {
+        return Err("invalid private mask source identity".into());
+    }
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || !ordinary(&meta) {
+        return Err("invalid private mask asset directory".into());
+    }
+    let dir = dir.canonicalize()?;
+    let mut bytes = Vec::new();
+    let mut total = 0;
+    for id in unique {
+        let (metadata, start) = read_asset_blob(&dir, id, hash, &mut bytes)?;
+        total += bytes.len() - start;
+        if total > MAX_TOTAL {
+            return Err("mask asset memory budget exceeded".into());
+        }
+        visit(id, metadata, &mut bytes, start);
+    }
+    Ok(())
+}
+
+fn bound_assets(
+    photo: &Path,
+    unique: HashSet<MaskAssetId>,
+    visit: impl FnMut(MaskAssetId, MaskMetadata, &mut Vec<u8>, usize),
+) -> Result<()> {
+    if unique.is_empty() {
+        return Ok(());
+    }
+    if unique.len() > 32 {
+        return Err("too many mask assets in recipe".into());
+    }
+    let hash = sha256_file(photo)?;
+    let dir = verified_dir(photo, false)?;
+    visit_assets(&dir, hash, unique, visit)
+}
+
+fn asset_ids(edit: &Edits) -> impl Iterator<Item = MaskAssetId> + '_ {
+    edit.masks.components[..usize::from(edit.masks.count).min(crate::masks::MAX_COMPONENTS)]
+        .iter()
+        .filter_map(|c| {
+            if let MaskShape::Raster { content_sha256 } = c.shape {
+                Some(content_sha256)
+            } else {
+                None
+            }
+        })
+}
+
+/// Verify all authored references (including currently disabled components)
+/// with exactly the same input, canonicalization, digest, descriptor and
+/// cumulative budget checks as loading the render rasters.
+pub fn verify_references(photo: &Path, edit: &Edits) -> Result<()> {
+    edit.validate()?;
+    bound_assets(photo, asset_ids(edit).collect(), |_, _, _, _| {})
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct MaskAssets {
     map: HashMap<MaskAssetId, Arc<MaskAsset>>,
@@ -312,30 +380,18 @@ pub struct MaskAssets {
 impl MaskAssets {
     pub fn load(photo: &Path, edit: &Edits) -> Result<Self> {
         edit.validate()?;
-        Self::load_ids(
-            photo,
-            edit.masks.components[..edit.masks.count as usize]
-                .iter()
-                .filter_map(|c| {
-                    if let MaskShape::Raster { content_sha256 } = c.shape {
-                        Some(content_sha256)
-                    } else {
-                        None
-                    }
-                }),
-        )
+        Self::load_ids(photo, asset_ids(edit))
     }
     pub fn load_ids(photo: &Path, ids: impl IntoIterator<Item = MaskAssetId>) -> Result<Self> {
-        let unique: std::collections::HashSet<_> = ids.into_iter().collect();
-        if unique.is_empty() {
-            return Ok(Self::default());
-        }
-        if unique.len() > 32 {
-            return Err("too many mask assets in recipe".into());
-        }
-        let hash = sha256_file(photo)?;
-        let dir = verified_dir(photo, false)?;
-        Self::load_private_directory(&dir, hash, unique)
+        let mut result = Self::default();
+        bound_assets(
+            photo,
+            ids.into_iter().collect(),
+            |id, metadata, bytes, start| {
+                result.materialize(id, metadata, bytes, start);
+            },
+        )?;
+        Ok(result)
     }
 
     /// App-private immutable assets imported from a SAF source whose content
@@ -345,30 +401,34 @@ impl MaskAssets {
         hash: MaskAssetId,
         ids: impl IntoIterator<Item = MaskAssetId>,
     ) -> Result<Self> {
-        let unique: std::collections::HashSet<_> = ids.into_iter().collect();
-        if unique.is_empty() {
-            return Ok(Self::default());
-        }
-        if unique.len() > 32 || hash == [0; 32] {
-            return Err("invalid private mask source identity".into());
-        }
-        let meta = fs::symlink_metadata(dir)?;
-        if !meta.is_dir() || !ordinary(&meta) {
-            return Err("invalid private mask asset directory".into());
-        }
-        let dir = dir.canonicalize()?;
-        let mut map = HashMap::new();
-        let mut total = 0;
-        for id in unique {
-            let asset = read_asset(&dir, id, hash)?;
-            total += asset.pixels.len();
-            if total > MAX_TOTAL {
-                return Err("mask asset memory budget exceeded".into());
-            }
-            map.insert(id, Arc::new(asset));
-        }
-        Ok(Self { map })
+        let mut result = Self::default();
+        visit_assets(
+            dir,
+            hash,
+            ids.into_iter().collect(),
+            |id, metadata, bytes, start| {
+                result.materialize(id, metadata, bytes, start);
+            },
+        )?;
+        Ok(result)
     }
+
+    fn materialize(
+        &mut self,
+        id: MaskAssetId,
+        metadata: MaskMetadata,
+        bytes: &mut Vec<u8>,
+        start: usize,
+    ) {
+        // Keep the only owned allocation and strip its short descriptor in
+        // place. The renderer sees the very same contiguous alpha buffer.
+        let mut pixels = std::mem::take(bytes);
+        pixels.copy_within(start.., 0);
+        pixels.truncate(pixels.len() - start);
+        self.map
+            .insert(id, Arc::new(MaskAsset { metadata, pixels }));
+    }
+
     pub fn get(&self, id: &MaskAssetId) -> Option<&MaskAsset> {
         self.map.get(id).map(Arc::as_ref)
     }
@@ -434,6 +494,47 @@ mod tests {
         assert!(missing.to_string().contains("AI mask asset"));
         Ok(())
     }
+    #[test]
+    fn verify_references_matches_loading_for_duplicates_disabled_and_invalid_assets() -> Result<()>
+    {
+        let d = tempfile::tempdir()?;
+        let photo = d.path().join("fixture.JPG");
+        fs::write(&photo, b"original")?;
+        let meta = meta(&photo)?;
+        let id = store(&photo, &meta, &[0, 255, 127, 1])?;
+        let mut edit = Edits::default();
+        let layer = edit.masks.add_layer().unwrap();
+        for operation in [MaskOp::Add, MaskOp::Subtract] {
+            edit.masks
+                .push_component(layer, operation, MaskShape::Raster { content_sha256: id })
+                .unwrap();
+        }
+        edit.disabled_groups |= 32;
+        verify_references(&photo, &edit)?;
+        let loaded = MaskAssets::load(&photo, &edit)?;
+        assert_eq!(loaded.map.len(), 1);
+        assert_eq!(loaded.require(&id)?.metadata, meta);
+        assert_eq!(loaded.require(&id)?.alpha([1., 0.]), 1.);
+        let path = asset_path(&photo, id)?;
+        let original_asset = fs::read(&path)?;
+        fs::write(&photo, b"foreign")?;
+        assert_eq!(
+            verify_references(&photo, &edit).unwrap_err().to_string(),
+            MaskAssets::load(&photo, &edit).unwrap_err().to_string()
+        );
+        fs::write(&photo, b"original")?;
+        fs::write(&path, &original_asset[..original_asset.len() - 1])?;
+        assert_eq!(
+            verify_references(&photo, &edit).unwrap_err().to_string(),
+            MaskAssets::load(&photo, &edit).unwrap_err().to_string()
+        );
+        fs::write(&path, &original_asset)?;
+        verify_references(&photo, &edit)?;
+        assert_eq!(fs::read(&photo)?, b"original");
+        assert_eq!(fs::read(&path)?, original_asset);
+        Ok(())
+    }
+
     #[test]
     fn mask_asset_renders_actual_alpha_composition_and_shared_geometry() -> Result<()> {
         let d = tempfile::tempdir()?;
