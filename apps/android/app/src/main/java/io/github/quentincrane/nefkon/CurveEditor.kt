@@ -746,42 +746,65 @@ internal fun XmpPanel(p: Photo, lib: Library) {
     val scope = rememberCoroutineScope()
     var fields by remember(p.key) { mutableStateOf(List(xmpFieldLabels.size) { "" }) }
     var dirty by remember(p.key) { mutableStateOf(false) }
+    var loaded by remember(p.key) { mutableStateOf(false) }
+    var saving by remember(p.key) { mutableStateOf(false) }
+    var retry by remember(p.key) { mutableIntStateOf(0) }
     var status by remember(p.key) { mutableStateOf("") }
-    LaunchedEffect(p.key) {
-        fields = lib.loadXmp(p)
-        dirty = false
-        status = ""
+    LaunchedEffect(p.key,retry) {
+        loaded=false
+        status=""
+        try{
+            fields=lib.loadXmp(p)
+            dirty=false
+            loaded=true
+        }catch(e:kotlinx.coroutines.CancellationException){throw e}
+        catch(e:LocalXmpStorage.Invalid){status=e.message.orEmpty()}
+        catch(_:Exception){status="无法读取元数据，请重试"}
     }
     Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("XMP / IPTC（本地独立记录）", fontSize = 13.sp, color = Color.White)
-            DeskButton("保存", active = dirty, enabled = dirty) {
-                scope.launch {
-                    lib.saveXmp(p, fields)
-                    dirty = false
-                    status = "已保存本地 XMP 记录"
+            Text("XMP / IPTC（非破坏性记录）", fontSize = 13.sp, color = Color.White)
+            if(!loaded){
+                DeskButton(if(status.isEmpty())"读取中" else "重试",enabled=status.isNotEmpty()){retry++}
+            }else{
+                DeskButton(if(saving)"保存中" else "保存", active = dirty, enabled = dirty&&!saving) {
+                    val pending=fields.toList()
+                    saving=true
+                    scope.launch {
+                        try{
+                            lib.saveXmp(p,pending)
+                            dirty=false
+                            status="已保存本地 XMP 记录"
+                        }catch(e:kotlinx.coroutines.CancellationException){throw e}
+                        catch(e:LocalXmpStorage.Invalid){status=e.message.orEmpty()}
+                        catch(_:Exception){status="保存失败，编辑内容已保留"}
+                        finally{saving=false}
+                    }
                 }
             }
         }
         if (status.isNotEmpty()) Text(status, fontSize = 11.sp, color = deskOrange)
-        xmpFieldLabels.forEachIndexed { idx, label ->
-            val multiline = idx == 1 || idx == 2 || idx == 3 || idx == 14
-            OutlinedTextField(
-                value = fields[idx],
-                onValueChange = { v ->
-                    fields = fields.toMutableList().apply { set(idx, v) }
-                    dirty = true
-                },
-                label = { Text(label, fontSize = 12.sp) },
-                modifier = Modifier.fillMaxWidth(),
-                shape = controlShape,
-                singleLine = !multiline,
-                maxLines = if (multiline) 3 else 1
-            )
-        }
-        DeskButton("清空全部 XMP 字段") {
-            fields = List(xmpFieldLabels.size) { "" }
-            dirty = true
+        if(loaded){
+            xmpFieldLabels.forEachIndexed { idx, label ->
+                val multiline = idx == 1 || idx == 2 || idx == 3 || idx == 14
+                OutlinedTextField(
+                    value = fields[idx],
+                    onValueChange = { v ->
+                        fields = fields.toMutableList().apply { set(idx, v) }
+                        dirty = true
+                    },
+                    label = { Text(label, fontSize = 12.sp) },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = controlShape,
+                    enabled = !saving,
+                    singleLine = !multiline,
+                    maxLines = if (multiline) 3 else 1
+                )
+            }
+            DeskButton("清空全部 XMP 字段",enabled=!saving) {
+                fields = List(xmpFieldLabels.size) { "" }
+                dirty = true
+            }
         }
     }
 }

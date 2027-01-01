@@ -42,6 +42,12 @@ class SmartMaskBenchmarkInstrumentation : Instrumentation() {
                 finish(Activity.RESULT_OK,bundle)
                 return
             }
+            if(args.getString("mode")=="xmp_projection") {
+                val result=XmpProjectionDeviceProbe.run(targetContext)
+                bundle.putString("report",result.toString())
+                finish(Activity.RESULT_OK,bundle)
+                return
+            }
             if(args.getString("mode")=="incremental_gallery") {
                 val result=IncrementalGalleryDeviceProbe.run(targetContext)
                 bundle.putString("report",result.toString())

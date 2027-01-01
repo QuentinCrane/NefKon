@@ -121,11 +121,12 @@ data class Shelf(val photos: List<Photo>, val marks: Map<String, Mark>)
 /** Read the same normalized XMP fields for editor and queued snapshot;
  * use the current transaction connection rather than a second database. */
 internal fun readPhotoXmp(db:SQLiteDatabase,key:String):List<String> {
-    val raw=db.rawQuery("SELECT xmp FROM photos WHERE k=?",arrayOf(key)).use{
-        if(it.moveToFirst() && !it.isNull(0))it.getString(0) else null
-    } ?: return List(xmpFieldLabels.size){""}
-    val parts=raw.split('\u001f')
-    return List(xmpFieldLabels.size){parts.getOrElse(it){""}}
+    // executeForString reads a single statement result, not a CursorWindow-backed row.
+    val result=db.compileStatement(LocalXmpStorage.READ).use{stmt->
+        stmt.bindString(1,key)
+        try{stmt.simpleQueryForString()}catch(_:android.database.sqlite.SQLiteDoneException){null}
+    }
+    return LocalXmpStorage.decode(result)
 }
 
 internal fun snapshotQueuedXmp(db:SQLiteDatabase,key:String,baseOptions:String):String=
@@ -318,9 +319,7 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
     }
 
     fun importDesktopXmpIfEmpty(p: Photo, values: List<String>, overwriteLocal: Boolean = false) {
-        val normalized = List(xmpFieldLabels.size) { values.getOrElse(it) { "" } }
-        if (normalized.none { it.isNotEmpty() }) return
-        val encoded = normalized.joinToString("\u001f")
+        val encoded = LocalXmpStorage.encode(values) ?: return
         if (overwriteLocal) {
             writableDatabase.execSQL("UPDATE photos SET xmp=? WHERE k=?", arrayOf<Any>(encoded, p.key))
         } else {
@@ -345,7 +344,7 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
         val defaultRecipe = recipes.defaultRecipe
         val selection = shelfSelection(tree, keys)
         readableDatabase.rawQuery(
-            """SELECT uri,name,revision,folder,stars,label,protected,favorite,recipe,hash,xmp FROM photos
+            """SELECT uri,name,revision,folder,stars,label,protected,favorite,recipe,hash,${LocalXmpStorage.SHELF_FLAG} AS has_xmp FROM photos
                WHERE ${selection.where} ORDER BY folder,name COLLATE NOCASE""",
             selection.args.toTypedArray()
         ).use { c ->
@@ -360,7 +359,7 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
                 items += p
                 val rawRecipe = c.getString(8)
                 val parsed = recipes.parse(rawRecipe)
-                val hasXmp = hasShelfXmp(c.getString(10))
+                val hasXmp = c.getInt(10)!=0
                 marks[p.key] = Mark(
                     stars = c.getInt(4),
                     label = c.getInt(5),
@@ -390,10 +389,9 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
 
     fun xmp(p: Photo): List<String> = readPhotoXmp(readableDatabase,p.key)
 
-    fun saveXmp(p: Photo, values: List<String>) {
-        val normalized = List(xmpFieldLabels.size) { values.getOrElse(it) { "" } }
-        val encoded = if (normalized.any { it.isNotEmpty() }) normalized.joinToString("\u001f") else null
-        writableDatabase.update(
+    fun saveXmp(p: Photo, values: List<String>):Boolean {
+        val encoded = LocalXmpStorage.encode(values)
+        check(writableDatabase.update(
             "photos",
             ContentValues().apply {
                 put("xmp", encoded)
@@ -401,7 +399,8 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
             },
             "k=?",
             arrayOf(p.key)
-        )
+        )==1) { "Photo metadata record missing" }
+        return encoded!=null
     }
 
     fun versions(p: Photo): List<NamedVersion> = buildList {

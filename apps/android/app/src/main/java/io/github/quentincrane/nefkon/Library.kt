@@ -1235,8 +1235,7 @@ class Library(app: Application) : AndroidViewModel(app) {
     // XMP / IPTC
     suspend fun loadXmp(p: Photo): List<String> = withContext(storage) { db.xmp(p) }
     suspend fun saveXmp(p: Photo, values: List<String>) = withContext(storage) {
-        db.saveXmp(p, values)
-        val has = values.any { it.isNotEmpty() }
+        val has = db.saveXmp(p, values)
         state.update { a ->
             if (p.key !in a.marks) a else a.copy(marks = a.marks + (p.key to a.mark(p).copy(hasXmp = has)))
         }
