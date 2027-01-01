@@ -48,25 +48,21 @@ internal object SessionRecovery {
             .apply()
     }
 
-    fun saveDraft(
-        prefs: SharedPreferences,
-        photoKey: String?,
-        recipe: Recipe?,
-        synchronous: Boolean = false
-    ) {
-        val editor = prefs.edit()
-        if (photoKey.isNullOrBlank() || recipe == null) {
-            editor.remove(K_DRAFT_KEY).remove(K_DRAFT_TOML)
-        } else {
-            editor.putString(K_DRAFT_KEY, photoKey)
-                .putString(K_DRAFT_TOML, recipe.encode())
-                .putLong(K_SAVED_AT, System.currentTimeMillis())
-        }
-        if (synchronous) editor.commit() else editor.apply()
-    }
+    /** Immutable serialized draft. Preparation may run on IO outside the
+     * publication gate; the preference mutation is deliberately short. */
+    internal data class PreparedDraft(val photoKey:String?,val toml:String?)
 
-    fun clearDraft(prefs: SharedPreferences, synchronous: Boolean = false) =
-        saveDraft(prefs, null, null, synchronous)
+    fun prepareDraft(photoKey:String?,recipe:Recipe?):PreparedDraft =
+        if(photoKey.isNullOrBlank() || recipe==null)PreparedDraft(null,null)
+        else PreparedDraft(photoKey,recipe.encode())
+
+    fun savePreparedDraft(prefs:SharedPreferences,draft:PreparedDraft,synchronous:Boolean=false):Boolean {
+        val editor=prefs.edit()
+        if(draft.photoKey==null || draft.toml==null)editor.remove(K_DRAFT_KEY).remove(K_DRAFT_TOML)
+        else editor.putString(K_DRAFT_KEY,draft.photoKey)
+            .putString(K_DRAFT_TOML,draft.toml).putLong(K_SAVED_AT,System.currentTimeMillis())
+        return if(synchronous)editor.commit()else{editor.apply();true}
+    }
 
     /**
      * Pure restoration matcher: resolves saved keys against freshly loaded photos

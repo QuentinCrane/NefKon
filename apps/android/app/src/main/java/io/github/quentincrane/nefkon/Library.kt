@@ -140,6 +140,7 @@ class Library(app: Application) : AndroidViewModel(app) {
     private val editHistory = EditHistory()
     private var draftOwnerKey: String? = null
     private var draftPersistJob: Job? = null
+    private val draftWrites=DraftWriteGate()
     val liveDraftKey = MutableStateFlow<String?>(null)
     val liveDraft = MutableStateFlow<Recipe?>(null)
     val draftCanUndo = MutableStateFlow(false)
@@ -179,6 +180,7 @@ class Library(app: Application) : AndroidViewModel(app) {
     private var pendingRestoreSession: SessionSnapshot? = SessionRecovery.load(prefs)
 
     override fun onCleared() {
+        draftWrites.advance();draftPersistJob?.cancel()
         thermalMonitor.close()
         super.onCleared()
     }
@@ -190,9 +192,19 @@ class Library(app: Application) : AndroidViewModel(app) {
     }
 
     fun flushSessionToDisk() {
-        val a = state.value
-        SessionRecovery.saveSelection(prefs, a.tree, a.selected?.key, a.base?.key)
-        SessionRecovery.saveDraft(prefs, liveDraftKey.value, liveDraft.value, synchronous = true)
+        val token=draftWrites.advance()
+        draftPersistJob?.cancel()
+        val a=state.value
+        SessionRecovery.saveSelection(prefs,a.tree,a.selected?.key,a.base?.key)
+        try {
+            val draft=SessionRecovery.prepareDraft(liveDraftKey.value,liveDraft.value)
+            var saved=true
+            draftWrites.publish(token){saved=SessionRecovery.savePreparedDraft(prefs,draft,synchronous=true)}
+            if(!saved)notice("草稿暂未写入存储")
+        } catch(e:Exception) {
+            android.util.Log.w("NefKon","Draft flush failed",e)
+            notice("草稿暂未写入存储")
+        }
     }
 
     private fun syncDraftFlows() {
@@ -203,6 +215,7 @@ class Library(app: Application) : AndroidViewModel(app) {
     fun bindDraftPhoto(p: Photo?, savedRecipe: Recipe) {
         val key = p?.key
         if (key == draftOwnerKey) return
+        draftWrites.advance();draftPersistJob?.cancel()
         draftOwnerKey = key
         if (key == null) {
             editHistory.reset(Recipe())
@@ -264,17 +277,31 @@ class Library(app: Application) : AndroidViewModel(app) {
         liveDraftKey.value = null
         liveDraft.value = null
         syncDraftFlows()
+        val token=draftWrites.advance()
         draftPersistJob?.cancel()
-        SessionRecovery.clearDraft(prefs)
+        try { draftWrites.publish(token){SessionRecovery.savePreparedDraft(prefs,SessionRecovery.PreparedDraft(null,null))} }
+        catch(e:Exception){android.util.Log.w("NefKon","Draft clear failed",e);notice("草稿清除暂未写入存储")}
     }
 
     private fun scheduleDraftPersist() {
+        val token=draftWrites.advance()
         draftPersistJob?.cancel()
-        val key = liveDraftKey.value
-        val recipe = liveDraft.value
-        draftPersistJob = viewModelScope.launch(Dispatchers.IO) {
+        val key=liveDraftKey.value
+        val recipe=liveDraft.value
+        draftPersistJob=viewModelScope.launch(Dispatchers.IO) {
             delay(350)
-            SessionRecovery.saveDraft(prefs, key, recipe, synchronous = false)
+            if(!draftWrites.isCurrent(token))return@launch
+            try {
+                val draft=SessionRecovery.prepareDraft(key,recipe)
+                ensureActive()
+                draftWrites.publish(token){SessionRecovery.savePreparedDraft(prefs,draft)}
+            }catch(e:CancellationException){throw e}
+            catch(e:Exception){
+                android.util.Log.w("NefKon","Draft preparation failed",e)
+                withContext(Dispatchers.Main){
+                    if(draftWrites.isCurrent(token))notice("草稿暂未写入存储")
+                }
+            }
         }
     }
 
