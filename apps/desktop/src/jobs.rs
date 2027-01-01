@@ -752,6 +752,23 @@ fn verify_source_stamp(path: &Path, expected: Option<FileStamp>) -> Result<()> {
     }
     Ok(())
 }
+/// Box sampling is exact for normalized sRGB RGB8/16. Fallback is the existing
+/// image-crate path, which owns unusual metadata/alpha behavior.
+fn auto_analysis_thumbnail(
+    source: &image::DynamicImage,
+    edge: u32,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<image::DynamicImage> {
+    if let Some(native) = crate::raster_reduce::downsample_native(source, edge, cancelled) {
+        return Some(native);
+    }
+    if cancelled() {
+        return None;
+    }
+    let reduced = source.thumbnail(edge, edge);
+    (!cancelled()).then_some(reduced)
+}
+
 impl Cache {
     fn recommend_auto(
         &self,
@@ -797,10 +814,10 @@ impl Cache {
             // Reuse the decoded working-space source, but never copy a full
             // 24MP RGB buffer merely to analyze a set of ordinary sliders.
             let (image, reused) = if let Some((decoded, _)) = self.raster.as_ref().filter(|_| same_source) {
-                (if decoded.width().max(decoded.height())<=edge { decoded.clone() } else { decoded.thumbnail(edge, edge) }, true)
+                (if decoded.width().max(decoded.height())<=edge { decoded.clone() } else { auto_analysis_thumbnail(decoded, edge, &cancelled).ok_or("自动调整已取消")? }, true)
             } else {
                 let (decoded, _) = decode::raster(&request.path, None)?;
-                (if decoded.width().max(decoded.height())<=edge { decoded } else { decoded.thumbnail(edge, edge) }, false)
+                (if decoded.width().max(decoded.height())<=edge { decoded } else { auto_analysis_thumbnail(&decoded, edge, &cancelled).ok_or("自动调整已取消")? }, false)
             };
             if cancelled() { return Err("自动分析已取消".into()); }
             (render::adjust_rgb_with_assets(image, &neutral, &assets)?.into_rgb16(), reused)
@@ -2219,9 +2236,10 @@ fn macos_sdk_edit_cost() -> Result<()> {
 
 #[test]
 fn auto_worker_reuses_actual_raster_source_and_cancels_obsolete_generation() {
+    for [width,height] in [[128,96],[1400,900]] {
     let root=tempfile::tempdir().unwrap();
     let path=root.path().join("sample.png");
-    image::RgbImage::from_fn(128,96,|x,y|image::Rgb([(x as u8).saturating_add(20),(y as u8).saturating_add(10),55])).save(&path).unwrap();
+    image::RgbImage::from_fn(width,height,|x,y|image::Rgb([(x as u8).saturating_add(20),(y as u8).saturating_add(10),55])).save(&path).unwrap();
     let ctx=Context::default();let jobs=Jobs::start(&ctx,Registry::default());
     let edit=Edits{ev:-0.5,..Default::default()};
     jobs.generation.store(15,Ordering::Release);
@@ -2234,10 +2252,12 @@ fn auto_worker_reuses_actual_raster_source_and_cancels_obsolete_generation() {
     let result=recv.recv_timeout(std::time::Duration::from_secs(6)).unwrap().unwrap();
     assert!(result.reused);
     assert_eq!(result.stamp,FileStamp::read(&path));
-    let expected=decode::raster(&path,None).unwrap().0.into_rgb16();
+    let original=decode::raster(&path,None).unwrap().0;
+    let expected=if original.width().max(original.height())>1024 {original.thumbnail(1024,1024)} else {original}.into_rgb16();
     assert_eq!(result.tone,nefkon_core::auto_tone::recommend(expected.as_raw().as_chunks::<3>().0).unwrap());
     jobs.generation.store(16,Ordering::Release);
     let (send,recv)=mpsc::channel();
     assert!(jobs.preview.auto(AutoRequest{generation:15,path,edit,mode:Mode::Independent,preview_edge:1024,ticket:Arc::downgrade(&ticket),result:send}));
     assert!(recv.recv_timeout(std::time::Duration::from_secs(6)).is_err());
+    }
 }

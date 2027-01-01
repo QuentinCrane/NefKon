@@ -37,6 +37,7 @@ mod display_backend;
 #[cfg(any(windows, target_os = "macos"))]
 mod provider_ui;
 mod quick_export;
+mod raster_reduce;
 mod review;
 mod settings_ui;
 mod shooting;

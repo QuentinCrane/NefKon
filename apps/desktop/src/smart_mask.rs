@@ -25,7 +25,7 @@ const PREPROCESS: &str = "whole-photo-srgb-exif-positive; detr-512x768; threshol
 const WORKER: &str = include_str!("smart_mask_worker.py");
 const TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MANIFEST: usize = 256 * 1024;
-mod source_raster;
+use crate::raster_reduce as source_raster;
 
 const EDGE: u32 = 768;
 static INFERENCE_SLOT: Mutex<()> = Mutex::new(());
