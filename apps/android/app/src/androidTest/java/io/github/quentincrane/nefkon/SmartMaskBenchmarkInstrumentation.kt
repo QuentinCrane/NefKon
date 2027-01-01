@@ -42,6 +42,12 @@ class SmartMaskBenchmarkInstrumentation : Instrumentation() {
                 finish(Activity.RESULT_OK,bundle)
                 return
             }
+            if(args.getString("mode")=="queue_xmp_snapshot") {
+                val result=QueuedXmpDeviceProbe.run(targetContext)
+                bundle.putString("report",result.toString())
+                finish(Activity.RESULT_OK,bundle)
+                return
+            }
             if(args.getString("mode")=="preset_write") {
                 val result=PresetWriteDeviceProbe.run(targetContext)
                 bundle.putString("report",result.toString())

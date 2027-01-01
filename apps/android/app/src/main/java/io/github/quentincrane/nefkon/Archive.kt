@@ -72,13 +72,13 @@ data class ExportOptions(
     val mimeType get() = if (isTiff) "image/tiff" else "image/jpeg"
     val outputColorSpace get() = OutputColorSpace.fromWire(colorSpace)
 
-    fun encode(): String {
+    fun encode(forceColorFields:Boolean=false): String {
         val base = mutableListOf(
             format, quality.coerceIn(1, 100), limitEdge.coerceAtLeast(0),
             if (shortEdge) 1 else 0, if (keepExif) 1 else 0, if (embedXmp) 1 else 0,
             naming, prefix.replace("\t", ""), suffix.replace("\t", ""), developMode.wire
         )
-        if (colorSpace != 0 || !embedIcc || iccUri.isNotEmpty() || iccSha256.isNotEmpty()) {
+        if (forceColorFields || colorSpace != 0 || !embedIcc || iccUri.isNotEmpty() || iccSha256.isNotEmpty()) {
             base += colorSpace.coerceIn(0, 3)
             base += if (embedIcc) 1 else 0
             base += iccUri.replace("\t", "")
@@ -124,11 +124,26 @@ data class Work(
     val kind: String,
     val edit: Recipe,
     val options: ExportOptions = ExportOptions(),
-    val error: String = ""
+    val error: String = "",
+    val xmpSnapshot:String?=null,
+    val xmpSnapshotError:String?=null
 )
 
 data class NamedVersion(val name: String, val recipe: Recipe, val created: Long)
 data class Shelf(val photos: List<Photo>, val marks: Map<String, Mark>)
+
+/** Read the same normalized XMP fields for editor and queued snapshot;
+ * use the current transaction connection rather than a second database. */
+internal fun readPhotoXmp(db:SQLiteDatabase,key:String):List<String> {
+    val raw=db.rawQuery("SELECT xmp FROM photos WHERE k=?",arrayOf(key)).use{
+        if(it.moveToFirst() && !it.isNull(0))it.getString(0) else null
+    } ?: return List(xmpFieldLabels.size){""}
+    val parts=raw.split('\u001f')
+    return List(xmpFieldLabels.size){parts.getOrElse(it){""}}
+}
+
+internal fun snapshotQueuedXmp(db:SQLiteDatabase,key:String,baseOptions:String):String=
+    QueuedXmpSnapshot.append(baseOptions,QueuedXmpSnapshot.capture(readPhotoXmp(db,key)))
 
 class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
     private val legacy = app.getSharedPreferences("album", 0)
@@ -341,13 +356,7 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
         )
     }
 
-    fun xmp(p: Photo): List<String> {
-        val raw = readableDatabase.rawQuery("SELECT xmp FROM photos WHERE k=?", arrayOf(p.key))
-            .use { if (it.moveToFirst() && !it.isNull(0)) it.getString(0) else null }
-            ?: return List(xmpFieldLabels.size) { "" }
-        val parts = raw.split('\u001f')
-        return List(xmpFieldLabels.size) { parts.getOrElse(it) { "" } }
-    }
+    fun xmp(p: Photo): List<String> = readPhotoXmp(readableDatabase,p.key)
 
     fun saveXmp(p: Photo, values: List<String>) {
         val normalized = List(xmpFieldLabels.size) { values.getOrElse(it) { "" } }
@@ -471,8 +480,10 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
         marks: Map<String, Mark>,
         options: ExportOptions = ExportOptions()
     ) = transaction { db ->
-        val encodedOpts = if (kind == "copy") "" else options.encode()
+        val freezeXmp=kind!="copy" && options.embedXmp
+        val baseOpts=if(kind=="copy")"" else options.encode(forceColorFields=freezeXmp)
         items.forEach { p ->
+            val encodedOpts=if(freezeXmp)snapshotQueuedXmp(db,p.key,baseOpts) else baseOpts
             db.execSQL(
                 "INSERT INTO tasks(id,k,kind,recipe,options,error) VALUES(?,?,?,?,?,?)",
                 arrayOf(
@@ -495,14 +506,17 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
         ).use {
             while (it.moveToNext()) {
                 val kind = it.getString(5)
+                val rawOptions=it.getString(7)
+                val snapshot=QueuedXmpSnapshot.read(rawOptions)
                 add(
                     Work(
                         id = it.getString(4),
                         photo = it.photo(),
                         kind = kind,
                         edit = Recipe.parse(it.getString(6)),
-                        options = ExportOptions.parse(it.getString(7), kind),
-                        error = it.getString(8) ?: ""
+                        options = ExportOptions.parse(rawOptions, kind),
+                        error = it.getString(8) ?: "",
+                        xmpSnapshot=snapshot.value,xmpSnapshotError=snapshot.error
                     )
                 )
             }

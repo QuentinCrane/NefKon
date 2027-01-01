@@ -1275,12 +1275,18 @@ class Library(app: Application) : AndroidViewModel(app) {
     fun enqueue(items: List<Photo> = emptyList(), kind: String = "", options: ExportOptions = ExportOptions()) {
         if (progress.value.busy) return
         val snapped = options.copy(developMode = developMode.value)
+        val queuedItems=items.toList()
+        // Snapshot only the selected authoring records; a resume of existing
+        // work does not retain an entire possibly large gallery map.
+        val queuedMarks=state.value.marks.let{marks->
+            buildMap(queuedItems.size){for(p in queuedItems)marks[p.key]?.let{put(p.key,it)}}
+        }
         progress.value = Progress("正在准备…", true)
         paused = false
         viewModelScope.launch {
             try {
                 val tasks = withContext(storage) {
-                    if (items.isNotEmpty()) db.enqueue(items, kind, state.value.marks, snapped)
+                    if (queuedItems.isNotEmpty()) db.enqueue(queuedItems, kind, queuedMarks, snapped)
                     else db.clearTaskErrors()
                     db.queue()
                 }
@@ -1333,6 +1339,8 @@ class Library(app: Application) : AndroidViewModel(app) {
                 )
             } catch (e: CancellationException) {
                 throw e
+            } catch (e:IllegalArgumentException) {
+                progress.value = Progress(e.message ?: "导出任务参数无效")
             } catch (_: Exception) {
                 progress.value = Progress("无法读取任务，请检查存储空间")
             }

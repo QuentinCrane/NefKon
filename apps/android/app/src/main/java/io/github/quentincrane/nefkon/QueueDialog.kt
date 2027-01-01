@@ -32,7 +32,7 @@ internal fun QueueDialog(
         tasks = lib.loadQueueSnapshot()
     }
 
-    val failedCount = remember(tasks) { tasks.count { it.error.isNotEmpty() } }
+    val failedCount = remember(tasks) { tasks.count { it.error.isNotEmpty() || it.xmpSnapshotError!=null } }
 
     AlertDialog(
         shape = menuShape,
@@ -78,6 +78,7 @@ internal fun QueueDialog(
                 } else {
                     Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         tasks.take(120).forEachIndexed { idx, task ->
+                            val taskError=task.error.ifBlank{task.xmpSnapshotError.orEmpty()}
                             val kindLabel = when {
                                 task.kind == "copy" -> "离线原片"
                                 task.kind.startsWith("folder:") -> "导出目录 · ${task.options.outputColorSpace.shortTitle}"
@@ -85,15 +86,15 @@ internal fun QueueDialog(
                             }
                             Row(
                                 Modifier.fillMaxWidth().clip(controlShape)
-                                    .background(if (task.error.isNotEmpty()) Color(0xff3a2220) else deskDark)
+                                    .background(if (taskError.isNotEmpty()) Color(0xff3a2220) else deskDark)
                                     .padding(horizontal = 8.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column(Modifier.weight(1f)) {
                                     Text("${idx + 1}. ${task.photo.name}", fontSize = 12.sp, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text(kindLabel, fontSize = 11.sp, color = muted, maxLines = 1)
-                                    if (task.error.isNotEmpty()) {
-                                        Text("失败：${task.error}", fontSize = 11.sp, color = deskOrange, maxLines = 2)
+                                    if (taskError.isNotEmpty()) {
+                                        Text("失败：$taskError", fontSize = 11.sp, color = deskOrange, maxLines = 2)
                                     }
                                 }
                                 if (!progress.busy) {

@@ -569,6 +569,7 @@ class Studio(private val app: Application, private val db: Archive) {
             }
             return@withLock
         }
+        check(task.xmpSnapshotError==null){task.xmpSnapshotError.orEmpty()}
         val opts = task.options
         val outFile = File(temp, "export-${task.id}${opts.extension}")
         try {
@@ -586,10 +587,7 @@ class Studio(private val app: Application, private val db: Archive) {
 
             val (srcFile, sourceHash) = stage(p, verify = true)
             val recipeBytes = task.edit.toToml().toByteArray(Charsets.UTF_8)
-            val xmpBytes = if (opts.embedXmp) {
-                val vals = db.xmp(p)
-                if (vals.any { it.isNotEmpty() }) vals.joinToString("\u001f").toByteArray(Charsets.UTF_8) else null
-            } else null
+            val xmpBytes=QueuedXmpSnapshot.resolve(opts.embedXmp,task.xmpSnapshot){db.xmp(p)}
             val result = ParcelFileDescriptor.open(srcFile, ParcelFileDescriptor.MODE_READ_ONLY).use { src ->
                 ParcelFileDescriptor.open(
                     outFile,
