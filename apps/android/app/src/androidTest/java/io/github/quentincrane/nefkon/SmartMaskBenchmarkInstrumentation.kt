@@ -36,6 +36,12 @@ class SmartMaskBenchmarkInstrumentation : Instrumentation() {
     override fun onStart() {
         val bundle = Bundle()
         try {
+            if(args.getString("mode")=="gallery_bitmap") {
+                val result=GalleryBitmapDeviceProbe.run()
+                bundle.putString("report",result.toString())
+                finish(Activity.RESULT_OK,bundle)
+                return
+            }
             if(args.getString("mode")=="settings") {
                 val result=SettingsDeviceProbe.run(this)
                 bundle.putString("report",result.toString())

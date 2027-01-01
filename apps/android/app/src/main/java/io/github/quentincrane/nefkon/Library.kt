@@ -1246,6 +1246,17 @@ class Library(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** The native decoder writes to a fresh software square, then returns
+     * its exact valid rectangle. The crop is the only published bitmap. */
+    private fun decodeVisualBuffer(limit:Int,read:(Bitmap)->Int):Bitmap? =
+        renderExclusiveBuffer(Bitmap.createBitmap(limit,limit,Bitmap.Config.ARGB_8888), {it.recycle()}) { buffer ->
+            val rect=read(buffer)
+            val width=rect ushr 16
+            val height=rect and 65535
+            if(width !in 1..limit || height !in 1..limit)null
+            else Bitmap.createBitmap(buffer,0,0,width,height)
+        }
+
     suspend fun load(p: Photo, mode: Int): Bitmap? = withContext(Dispatchers.IO) {
         val key = "${p.key}:$mode"
         cache[key]?.let { return@withContext it }
@@ -1256,45 +1267,35 @@ class Library(app: Application) : AndroidViewModel(app) {
                 val zoomLimit = renderBudget.value.detailZoomLimit
                 val limit = intArrayOf(240, 1620, zoomLimit, 512)[mode]
                 val image = if (p.raw || p.tiff) {
-                    val buffer = Bitmap.createBitmap(limit, limit, Bitmap.Config.ARGB_8888)
-                    fun read(level: Int) = resolver.openFileDescriptor(uri, "r")?.use {
-                        Native.decode(it.fd, buffer, level)
-                    } ?: 0
-                    val rect = if (p.tiff) read(3)
-                    else read(if (mode == 3) 1 else mode).let { if (mode == 0 && it == 0) read(1) else it }
-                    if (rect == 0) {
-                        buffer.recycle()
-                        return@withPermit null
+                    decodeVisualBuffer(limit) {buffer ->
+                        fun read(level:Int)=resolver.openFileDescriptor(uri,"r")?.use {
+                            Native.decode(it.fd,buffer,level)
+                        }?:0
+                        if(p.tiff)read(3)
+                        else read(if(mode==3)1 else mode).let{if(mode==0 && it==0)read(1) else it}
                     }
-                    Bitmap.createBitmap(buffer, 0, 0, rect ushr 16, rect and 65535)
-                        .also { if (it !== buffer) buffer.recycle() }
                 } else {
-                    runCatching {
-                        ImageDecoder.decodeBitmap(ImageDecoder.createSource(resolver, uri)) { decoder, info, _ ->
-                            if (mode == 0 || mode == 1) decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                            val size = info.size
-                            val factor = minOf(1f, limit.toFloat() / maxOf(size.width, size.height))
-                            decoder.setTargetSize(maxOf(1, (factor * size.width).toInt()), maxOf(1, (factor * size.height).toInt()))
+                    try {
+                        ImageDecoder.decodeBitmap(ImageDecoder.createSource(resolver,uri)){decoder,info,_ ->
+                            if(mode==0 || mode==1)decoder.allocator=ImageDecoder.ALLOCATOR_SOFTWARE
+                            val size=info.size
+                            val factor=minOf(1f,limit.toFloat()/maxOf(size.width,size.height))
+                            decoder.setTargetSize(maxOf(1,(factor*size.width).toInt()),maxOf(1,(factor*size.height).toInt()))
                         }
-                    }.getOrElse {
-                        val buffer = Bitmap.createBitmap(limit, limit, Bitmap.Config.ARGB_8888)
-                        val rect = resolver.openFileDescriptor(uri, "r")?.use { Native.decode(it.fd, buffer, 3) } ?: 0
-                        if (rect == 0) {
-                            buffer.recycle()
-                            return@withPermit null
+                    } catch(e:CancellationException){throw e}
+                    catch(_:Exception){
+                        ensureActive()
+                        decodeVisualBuffer(limit){buffer ->
+                            resolver.openFileDescriptor(uri,"r")?.use{Native.decode(it.fd,buffer,3)}?:0
                         }
-                        Bitmap.createBitmap(buffer, 0, 0, rect ushr 16, rect and 65535)
-                            .also { if (it !== buffer) buffer.recycle() }
                     }
-                }
-                ensureActive()
-                putVisual(key, image)
+                }?:return@withPermit null
+                checkExclusiveResult(image,{ensureActive()},{it.recycle()})
+                putVisual(key,image)
                 image
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                null
-            }
+            } catch(e:CancellationException){throw e}
+            catch(_:OutOfMemoryError){null}
+            catch(_:Exception){null}
         }
     }
 

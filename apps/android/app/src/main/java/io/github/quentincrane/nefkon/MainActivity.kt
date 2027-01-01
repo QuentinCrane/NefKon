@@ -490,13 +490,22 @@ fun Help(close: () -> Unit) {
 }
 
 @Composable
-fun Picture(lib: Library, p: Photo, mode: Int, modifier: Modifier = Modifier) {
+fun Picture(lib: Library, p: Photo, mode: Int, modifier: Modifier = Modifier, galleryScrolling:Boolean?=null) {
     var image by remember(p.key) { mutableStateOf<Bitmap?>(null) }
     var error by remember(p.key) { mutableStateOf(false) }
-    LaunchedEffect(p.key, mode) {
-        error = false
-        val result = lib.load(p, mode)
-        if (result == null) error = true else image = result
+    var loadedMode by remember(p.key) { mutableStateOf<Int?>(null) }
+    val requested=GalleryPreviewPolicy.requested(mode,galleryScrolling==true,loadedMode)
+    LaunchedEffect(p.key, requested) {
+        error=false
+        if(image!=null && loadedMode==requested)return@LaunchedEffect
+        val result=lib.load(p,requested)
+        if(result==null){
+            // Keep an already loaded smaller preview if a quality upgrade fails.
+            error=galleryScrolling==null || image==null
+        } else {
+            image=result
+            loadedMode=requested
+        }
     }
     image?.let { Image(it.asImageBitmap(), p.name, modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
     if (error) Text(
@@ -528,13 +537,18 @@ fun GalleryGrid(
         modifier = Modifier.pointerInput(Unit) {
             awaitEachGesture {
                 awaitFirstDown(false)
+                var gestureSize=currentSize
                 do {
-                    val event = awaitPointerEvent()
-                    if (event.changes.size > 1) {
-                        resize((currentSize * event.calculateZoom()).coerceIn(112f, 316f))
-                        event.changes.forEach { it.consume() }
+                    val event=awaitPointerEvent()
+                    if(event.changes.count{it.pressed}>=2) {
+                        val next=GalleryPreviewPolicy.accumulatePinch(gestureSize,event.calculateZoom())
+                        if(next!=gestureSize){
+                            gestureSize=next
+                            resize(gestureSize)
+                        }
+                        event.changes.forEach{it.consume()}
                     }
-                } while (event.changes.any { it.pressed })
+                } while(event.changes.any{it.pressed})
             }
         },
         horizontalArrangement = Arrangement.spacedBy(9.dp),
@@ -559,7 +573,7 @@ fun GalleryGrid(
                         .background(Color.Black),
                     contentAlignment = Alignment.Center
                 ) {
-                    Picture(lib, p, if (size > 215f && !grid.isScrollInProgress) 3 else 0)
+                    Picture(lib,p,if(size>215f)3 else 0,galleryScrolling=grid.isScrollInProgress)
                     val tag = listOfNotNull(
                         if (picked) "✓" else null,
                         if (item.pairedJpeg != null) "RAW+JPG" else null,
