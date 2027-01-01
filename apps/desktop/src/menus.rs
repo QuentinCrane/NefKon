@@ -925,10 +925,8 @@ impl Workspace {
                             self.undo_grade();
                         }
                         ui.separator();
-                        if action(ui, true, "复制所有调整 Ctrl+Shift+C")
-                            && let Some(p) = &self.selected
-                        {
-                            self.clipboard = self.edits.get(p).copied().map(|e| e.appearance());
+                        if action(ui, self.selected.is_some(), "复制所有调整 Ctrl+Shift+C") {
+                            self.copy_current_adjustments();
                         }
                         if action(
                             ui,
