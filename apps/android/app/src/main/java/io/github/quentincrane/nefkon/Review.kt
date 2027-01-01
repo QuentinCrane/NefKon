@@ -92,7 +92,7 @@ internal fun CanvasPhoto(
     onSelectLocal: ((Int) -> Unit)? = null,
     onSelectPatch: ((Int) -> Unit)? = null,
     onDragCommit: ((Recipe) -> Unit)? = null,
-    onToolTap: ((nx: Float, ny: Float, sampledRgb: Triple<Int, Int, Int>?) -> Unit)? = null
+    onToolTap: ((nx: Float, ny: Float, sampledRgb: Triple<Int, Int, Int>?) -> Unit)? = null, tapToZoom: Boolean = false
 ) {
     val current by rememberUpdatedState(view)
     val update by rememberUpdatedState(change)
@@ -208,7 +208,7 @@ internal fun CanvasPhoto(
                     }
                 }
             }
-            .pointerInput(p.key, currentTool != CanvasTool.None) {
+            .pointerInput(p.key, currentTool != CanvasTool.None, tapToZoom) {
                 fun focus(t: Offset, z: Float) =
                     Viewport(z, (0.5f - t.x / size.width) * (z - 1), (0.5f - t.y / size.height) * (z - 1))
                 detectTapGestures(
@@ -233,13 +233,19 @@ internal fun CanvasPhoto(
                                     currentToolTap?.invoke(nx, ny, rgb)
                                 }
                             }
+                        } else if (tapToZoom) {
+                            val bmp=currentBitmap
+                            if(bmp!=null) comparisonTapZoom(current,tapPos.x,tapPos.y,size.width.toFloat(),size.height.toFloat(),bmp.width,bmp.height)?.let(update)
                         } else {
                             toggle()
                         }
                     },
                     onDoubleTap = {
                         if (currentTool == CanvasTool.None) {
-                            update(if (current.zoom > 1f) Viewport() else focus(it, 2f))
+                            if(tapToZoom) {
+                                val bmp=currentBitmap
+                                if(bmp!=null) comparisonTapZoom(current,it.x,it.y,size.width.toFloat(),size.height.toFloat(),bmp.width,bmp.height)?.let(update)
+                            } else update(if (current.zoom > 1f) Viewport() else focus(it, 2f))
                         }
                     },
                     onLongPress = {

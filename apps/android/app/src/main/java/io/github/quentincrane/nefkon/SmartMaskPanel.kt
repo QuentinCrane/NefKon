@@ -177,7 +177,7 @@ internal fun SmartMaskPanel(p: Photo, lib: Library, edit: Recipe, change: (Recip
         fun set(next: DesktopMaskLayer, key: String? = null) = change(edit.copy(maskStack = edit.maskStack.updateLayer(index, next)), key)
         CheckRow("启用选中蒙版", !layer.disabled, enabled) { set(layer.copy(disabled = !it)) }
         CheckRow("反选蒙版", layer.invert, enabled && !layer.disabled) { set(layer.copy(invert = it)) }
-        FloatParam("局部曝光", layer.ev, -3f..3f, 0.05f, 2, " EV", null, enabled = enabled && !layer.disabled) { set(layer.copy(ev = it), "mask_ev_$index") }
+        FloatParam(if (p.raw) "局部曝光" else "局部明暗", layer.ev, -3f..3f, 0.05f, 2, if (p.raw) " EV" else "", null, enabled = enabled && !layer.disabled) { set(layer.copy(ev = it), "mask_ev_$index") }
         FloatParam("局部对比度", layer.contrast * 100f, -100f..100f, 1f, 0, "%", null, enabled = enabled && !layer.disabled) { set(layer.copy(contrast = it / 100f), "mask_contrast_$index") }
         FloatParam("局部高光", layer.highlights * 100f, -100f..100f, 1f, 0, "%", null, enabled = enabled && !layer.disabled) { set(layer.copy(highlights = it / 100f), "mask_highlights_$index") }
         FloatParam("局部阴影", layer.shadows * 100f, -100f..100f, 1f, 0, "%", null, enabled = enabled && !layer.disabled) { set(layer.copy(shadows = it / 100f), "mask_shadows_$index") }

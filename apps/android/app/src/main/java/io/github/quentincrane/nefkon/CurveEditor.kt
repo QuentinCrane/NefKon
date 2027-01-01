@@ -382,7 +382,7 @@ internal fun DenoiseControlPanel(
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 DeskButton("一键推荐本机降噪", active = true, enabled = enabled) {
                     change(edit.copy(
-                        rawDenoise = if (p.raw) rec.rawDenoise else 0,
+                        rawDenoise = if (p.raw) rec.rawDenoise else edit.rawDenoise,
                         aiDenoise = if (p.raw && rec.rawDenoise > 0) 0 else edit.aiDenoise,
                         denoise = rec.chromaDenoise
                     ))
@@ -522,6 +522,7 @@ internal fun CameraFitPanel(
 @Composable
 internal fun LocalRetouchPanel(
     edit: Recipe,
+    raw: Boolean,
     canvasTool: CanvasTool,
     onCanvasTool: (CanvasTool) -> Unit,
     activeLocal: Int,
@@ -572,7 +573,7 @@ internal fun LocalRetouchPanel(
         FloatParam("范围半径", pt.radius * 100f, 1f..50f, 1f, 0, "%", null, resetValue = 15f) {
             change(edit.setLocalPoint(idx, pt.copy(radius = it / 100f)))
         }
-        FloatParam("局部曝光", pt.ev, -3f..3f, 0.05f, 2, " EV", null) {
+        FloatParam(if(raw) "局部曝光" else "局部明暗", pt.ev, -3f..3f, 0.05f, 2, if(raw) " EV" else "", null) {
             change(edit.setLocalPoint(idx, pt.copy(ev = it)))
         }
         FloatParam("局部饱和度", pt.saturation * 100f, -100f..100f, 1f, 0, "%", null) {
@@ -639,14 +640,14 @@ internal fun LocalRetouchPanel(
     Text("支持在画布上直接点选与拖动控制点及修复端；坐标自动跟随旋转、拉直与裁剪。", fontSize = 11.sp, color = muted)
 }
 
-private fun recipeBrief(r: Recipe): String = buildList {
-    if (r.ev != 0f) add("${formatSignedDecimal(r.ev)} EV")
+private fun recipeBrief(r: Recipe, raw: Boolean): String = buildList {
+    if (r.ev != 0f) add("${PhotoEditCapability.of(raw).exposureLabel} ${formatSignedDecimal(r.ev)}${PhotoEditCapability.of(raw).exposureUnit}")
     if (r.style != 0) add(looks.getOrElse(r.style) { "" })
     val localN = r.local.count { it.active }
     val patchN = r.patches.count { it.active }
     if (localN > 0) add("${localN}控制点")
     if (patchN > 0) add("${patchN}修复")
-    if (r.rawDenoise > 0) add("降噪${r.rawDenoise}")
+    if (raw && r.rawDenoise > 0) add("降噪${r.rawDenoise}")
     if (r.turns != 0 || r.crop.any { it > 0f }) add("构图")
 }.ifEmpty { listOf("默认参数") }.joinToString(" · ")
 
@@ -721,7 +722,7 @@ internal fun VersionsPanel(
                             Column(Modifier.weight(1f)) {
                                 Text(ver.name, fontSize = 13.sp, color = Color.White, maxLines = 1)
                                 Text(
-                                    "${recipeBrief(ver.recipe)} · ${fmt.format(Date(ver.created))}",
+                                    "${recipeBrief(ver.recipe,p.raw)} · ${fmt.format(Date(ver.created))}",
                                     fontSize = 10.sp,
                                     color = muted,
                                     maxLines = 1
@@ -814,7 +815,7 @@ internal fun SelectivePasteDialog(
                     DeskButton("清空") { fields = PasteFields() }
                 }
                 HorizontalDivider(color = rule)
-                CheckRow("曝光补偿 (${formatSignedDecimal(source.ev)} EV)", fields.exposure) { fields = fields.copy(exposure = it) }
+                CheckRow("${PhotoEditCapability.of(isRaw).exposureLabel} (${formatSignedDecimal(source.ev)}${PhotoEditCapability.of(isRaw).exposureUnit})", fields.exposure) { fields = fields.copy(exposure = it) }
                 CheckRow("白平衡与色温", fields.whiteBalance) { fields = fields.copy(whiteBalance = it) }
                 CheckRow("色阶与曲线", fields.curves) { fields = fields.copy(curves = it) }
                 CheckRow("色彩、人像与负片", fields.color) { fields = fields.copy(color = it) }

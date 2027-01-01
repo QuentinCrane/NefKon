@@ -190,7 +190,7 @@ internal fun BatchGradeDialog(
                         DeskButton("当前照片", active = !usePinned) { usePinned = false }
                     }
                 }
-                Text("样片：${sample.photo.name}   ${formatSignedDecimal(sample.recipe.ev)} EV", fontSize = 13.sp, color = deskOrange)
+                Text("样片：${sample.photo.name}   ${PhotoEditCapability.of(sample.photo.raw).exposureLabel} ${formatSignedDecimal(sample.recipe.ev)}${PhotoEditCapability.of(sample.photo.raw).exposureUnit}", fontSize = 13.sp, color = deskOrange)
                 Row {
                     DeskButton("仅选中照片 (${selectedTargets.size})", active = !allVisible, enabled = selectedTargets.isNotEmpty()) { allVisible = false }
                     DeskButton("当前筛选结果", active = allVisible) { allVisible = true }
@@ -202,7 +202,7 @@ internal fun BatchGradeDialog(
                     DeskButton("全选参数") { fields = PasteFields.all() }
                     DeskButton("清空参数") { fields = PasteFields() }
                 }
-                CheckRow("曝光补偿", fields.exposure) { fields = fields.copy(exposure = it) }
+                CheckRow("RAW 曝光 / 后期亮度", fields.exposure) { fields = fields.copy(exposure = it) }
                 CheckRow("白平衡与色温", fields.whiteBalance) { fields = fields.copy(whiteBalance = it) }
                 CheckRow("色阶与曲线", fields.curves) { fields = fields.copy(curves = it) }
                 CheckRow("色彩、人像与负片", fields.color) { fields = fields.copy(color = it) }
