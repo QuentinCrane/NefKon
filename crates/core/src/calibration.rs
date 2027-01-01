@@ -235,7 +235,7 @@ impl CalibrationPixels for Rgb16 {
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(windows, target_arch = "x86_64")))]
 impl CalibrationPixels for render::CalibrationView<'_> {
     fn dimensions(&self) -> (u32, u32) {
         self.dimensions()
@@ -1063,13 +1063,13 @@ pub(crate) fn estimate_with_preview(
         )
     });
     let (linear, dimensions) = render::develop_owned(raw, None)?;
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(windows, target_arch = "x86_64")))]
     let measurement = {
         let view = linear.calibration_view()?;
         let b = decode::preview(path)?.into_rgb8();
         measure(&view, &b)?
     };
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    #[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), all(windows, target_arch = "x86_64"))))]
     let a = linear.render(0.)?;
     // If this optional additional allocation fails, the calibration itself can
     // still succeed. The caller will use the prior sparse preparation fallback.
@@ -1086,7 +1086,7 @@ pub(crate) fn estimate_with_preview(
         drop(linear);
         None
     };
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    #[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), all(windows, target_arch = "x86_64"))))]
     let measurement = {
         let b = decode::preview(path)?.into_rgb8();
         measure(&a, &b)?
@@ -1138,6 +1138,39 @@ mod tests {
             old.as_secs_f64() * 1000.,
             elapsed.as_secs_f64() * 1000.
         );
+        Ok(())
+    }
+
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "requires local RAW; compare actual Windows calibration CPU/RSS via separate processes"]
+    fn windows_calibration_probe() -> Result<()> {
+        let path = std::path::PathBuf::from(std::env::var_os("NEFKON_BENCH_NEF").ok_or("missing NEF")?);
+        let mode=std::env::var("NEFKON_CALIB_PROBE").unwrap_or_else(|_| "both".into());
+        let (raw, _) = decode::sensor_with_bits(&path)?;
+        let (linear, _) = render::develop_owned(raw, None)?;
+        let preview=decode::preview(&path)?.into_rgb8();
+        let reference=||->Result<Measurement> {
+            let now=std::time::Instant::now();
+            let reference=linear.render(0.)?;
+            let m=measure(&reference,&preview)?;
+            eprintln!("WINDOWS_CALIB mode=old elapsed_ms={:.3} matched={} holdout={} before={} after={}",now.elapsed().as_secs_f64()*1000.,m.matched,m.held_out,m.before.to_bits(),m.after.to_bits());
+            Ok(m)
+        };
+        let fused=||->Result<Measurement> {
+            let now=std::time::Instant::now();
+            let m=measure(&linear.calibration_view()?,&preview)?;
+            eprintln!("WINDOWS_CALIB mode=new elapsed_ms={:.3} matched={} holdout={} before={} after={}",now.elapsed().as_secs_f64()*1000.,m.matched,m.held_out,m.before.to_bits(),m.after.to_bits());
+            Ok(m)
+        };
+        if mode=="old" { reference()?; } else if mode=="new" { fused()?; } else {
+            for i in 0..3 {
+                let (a,b)=if i%2==0 {(reference()?,fused()?)} else {let b=fused()?;(reference()?,b)};
+                assert_eq!(a.fit,b.fit);
+                assert_eq!((a.matched,a.held_out,a.before.to_bits(),a.after.to_bits()),(b.matched,b.held_out,b.before.to_bits(),b.after.to_bits()));
+            }
+        }
         Ok(())
     }
 

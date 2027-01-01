@@ -761,18 +761,32 @@ impl Utility {
         if let Some(mut form) = self.exporter.take() {
             let mut open = true;
             let mut go = false;
+            let mut cancel = !egui::Popup::is_any_open(ctx) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            let available = ctx.content_rect().size();
+            let (width, body_height) = export_dialog_layout(available);
             let mut paths = vec![];
             let mut retry = false;
-            egui::Window::new("高级导出设置").open(&mut open).default_width(535.).vscroll(true).show(ctx,|ui|{
+            if !cancel {
+                egui::Window::new("高级导出设置")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .default_width(width)
+                    .min_width(width)
+                    .max_width(width)
+                    .show(ctx, |ui| {
                 crate::motion::popup_entry(ui);
                 if let Some(error)=&self.journal_error {ui.label(error);return;}
                 if self.pending.is_some(){
-                    self.pending_controls(ui,&mut retry);
+                    egui::ScrollArea::vertical().max_height(body_height).show(ui, |ui| self.pending_controls(ui,&mut retry));
                     return;
                 }
+                let mut valid=false;
+                egui::ScrollArea::vertical().id_salt("advanced-export-body").max_height(body_height).auto_shrink([false,true]).show(ui, |ui| {
                 paths=form.scope(ui,folder.as_ref(),selected,visible,marked,&mut action);
                 ui.separator();
-                ui.horizontal(|ui|{ui.selectable_value(&mut form.format,0,"JPEG");ui.selectable_value(&mut form.format,1,"TIFF 16 位");ui.selectable_value(&mut form.format,2,"TIFF 8 位");});
+                ui.horizontal_wrapped(|ui|{ui.selectable_value(&mut form.format,0,"JPEG");ui.selectable_value(&mut form.format,1,"TIFF 16 位");ui.selectable_value(&mut form.format,2,"TIFF 8 位");});
                 if form.format==0{ui.add(egui::Slider::new(&mut form.quality,1..=100).text("JPEG 质量"));}else{ui.checkbox(&mut form.lzw,"LZW 压缩");}
                 form.color_ui(ui);
                 ui.checkbox(&mut form.metadata,"保留标准拍摄 EXIF（不含 GPS、序列号和 MakerNote）");
@@ -781,17 +795,26 @@ impl Utility {
                     form.xmp=embed_xmp.then(Default::default);
                 }
                 if embed_xmp{ui.weak("仅写入 17 项支持字段的非空值，多语言取默认文本。缺少本地记录时省略。请核对作者、地点等信息。");}
-                ui.horizontal(|ui|{ui.selectable_value(&mut form.resize,0,"原尺寸");ui.selectable_value(&mut form.resize,1,"限制长边");ui.selectable_value(&mut form.resize,2,"限制短边");});
+                ui.horizontal_wrapped(|ui|{ui.selectable_value(&mut form.resize,0,"原尺寸");ui.selectable_value(&mut form.resize,1,"限制长边");ui.selectable_value(&mut form.resize,2,"限制短边");});
                 if form.resize!=0{ui.add(egui::DragValue::new(&mut form.edge).range(32..=16000).suffix(" px"));}
                 ui.separator();
                 form.destination_ui(ui,folder.as_ref());
                 form.naming_ui(ui);
                 ui.separator();
-                let valid = form.preview_ui(ui,&mut paths,folder.as_ref());
-                go=ui.add_enabled(!self.busy()&&valid,egui::Button::new("开始高级导出")).clicked();
+                valid = form.preview_ui(ui,&mut paths,folder.as_ref());
                 ui.weak("不放大、不覆盖。拍摄 EXIF 不含 GPS 和相机私有记录。普通图片按可识别的 RGB 配置读取，其余按 sRGB 解释。成片不保留透明通道。");
+                });
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    go=ui.add_enabled(!self.busy()&&valid,egui::Button::new("开始高级导出").min_size(egui::vec2(108., 28.))).clicked();
+                    cancel |= ui.button("取消").clicked();
+                    ui.weak(format!("{} 张", paths.len()));
+                });
             });
-            if retry && let Some(work) = self.pending.take() {
+            }
+            if cancel || !open {
+                // Closing setup must not cancel already queued work or launch a new export.
+            } else if retry && let Some(work) = self.pending.take() {
                 self.launch_export(ctx, work, engines, true);
             } else if go {
                 let items = paths
@@ -1205,6 +1228,53 @@ impl XmpEditor {
             };
         }
     }
+}
+
+// Window chrome and a persistent footer remain outside the scrolling form.
+fn export_dialog_layout(available: egui::Vec2) -> (f32, f32) {
+    ((available.x - 32.).clamp(140., 535.), (available.y - 112.).clamp(80., 700.))
+}
+
+#[test]
+fn advanced_export_footer_has_space_at_scaled_compact_sizes() {
+    for (width, height) in [(512., 288.), (683., 384.), (1024., 576.), (1440., 900.)] {
+        let (w, body) = export_dialog_layout(egui::vec2(width, height));
+        assert!(w + 32. <= width && body + 112. <= height);
+    }
+}
+
+#[test]
+fn advanced_export_escape_closes_without_starting_or_writing() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let temp = tempfile::tempdir().unwrap();
+    let raw = temp.path().join("sample.NEF");
+    std::fs::write(&raw, b"raw fixture").unwrap();
+    let mut utility = Utility::default();
+    utility.export(temp.path());
+    let marked = std::collections::HashSet::new();
+    let edits = HashMap::new();
+    let registry = Registry::default();
+    let show = |ctx: &Context, utility: &mut Utility| {
+        utility.show(ctx, None, Some(&raw), &[], &marked, &edits, Mode::Independent, &registry);
+    };
+    let input = || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(512.,288.))), ..Default::default() };
+    let _=ctx.run(input(), |ctx| show(ctx, &mut utility));
+    let frame=ctx.run(input(), |ctx| show(ctx, &mut utility));
+    let tree=frame.platform_output.accesskit_update.unwrap();
+    for expected in ["开始高级导出", "取消"] {
+        let (_, node)=tree.nodes.iter().find(|(_, node)| node.label()==Some(expected)).expect("footer button in accessibility tree");
+        let r=node.bounds().expect("footer geometry");
+        assert!(r.x0>=0. && r.y0>=0. && r.x1<=512. && r.y1<=288., "footer {expected} clipped: {r:?}");
+    }
+
+    assert!(utility.exporter.is_some());
+    let _=ctx.run(egui::RawInput { focused: true, events: vec![egui::Event::Key {
+        key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+    }], ..input() }, |ctx| show(ctx,&mut utility));
+    assert!(utility.exporter.is_none());
+    assert!(!utility.busy());
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
 }
 
 #[test]

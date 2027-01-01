@@ -63,6 +63,14 @@ impl ProviderUi {
                     p.info.adapter_version,
                     p.dependencies.len()
                 ));
+                #[cfg(windows)]
+                if p.info.render_protocols.contains(&3) {
+                    ui.label(egui::RichText::new("快速显影 · v3 可用").color(crate::studio::ORANGE));
+                    ui.weak("兼容 RAW 的连续曝光和白平衡可复用本地显影会话。");
+                } else {
+                    ui.label("标准显影 · v1/v2");
+                    ui.weak("选择支持 v3 的本地适配器可加速连续调整；无需移除当前适配器。");
+                }
             }
             State::Invalid(e) => {
                 ui.colored_label(ui.visuals().warn_fg_color, format!("接入无效：{e}"));

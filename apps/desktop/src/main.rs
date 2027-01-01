@@ -6356,6 +6356,9 @@ impl Workspace {
         } else {
             normal_h
         };
+        // In short Windows Snap/720p layouts reserve vertical space for actual adjustments.
+        #[cfg(windows)]
+        let compact_h = if ui.ctx().content_rect().height() < 510. { compact_h.min(35.) } else { compact_h };
         let h = egui::lerp(compact_h..=38., blend);
         let ready = self.canvas.is_some() && self.preview_state == PreviewState::Ready;
         let after = self
@@ -6938,7 +6941,7 @@ impl Workspace {
                 ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::from_gray(66);
             }
             egui::ComboBox::from_id_salt("adjust_manager")
-                .width((ui.available_width() - 31.).max(80.))
+                .width((ui.available_width() - 31.).clamp(80., 209.))
                 .selected_text(if empty {
                     "原始值"
                 } else if edit.bypass {
@@ -7049,7 +7052,8 @@ impl Workspace {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.menu_button("⚙", |ui| {
                     motion::popup_entry(ui);
-                    ui.set_min_width(200.);
+                    // Popup contents must not inherit the remaining workspace width.
+                    ui.set_width((ui.ctx().content_rect().width() - 24.).clamp(112., 240.));
                     self.edit_manager(ui, edit, false);
                     if self.adjustment_layout == AdjustmentLayout::Lightroom {
                         ui.separator();

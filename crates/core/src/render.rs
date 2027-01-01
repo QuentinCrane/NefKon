@@ -144,7 +144,7 @@ pub struct LinearRgb {
 /// Borrow the unquantized calibration frame. Only the green alignment plane
 /// and the exact pixels requested by the fitter are converted to sRGB16.
 /// The full-resolution RGB16 display/export pipeline is not materialized.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(windows, target_arch = "x86_64")))]
 pub(crate) struct CalibrationView<'a> {
     source: &'a LinearRgb,
     table: &'static [u32],
@@ -152,7 +152,7 @@ pub(crate) struct CalibrationView<'a> {
     oh: usize,
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(windows, target_arch = "x86_64")))]
 impl CalibrationView<'_> {
     pub(crate) fn dimensions(&self) -> (u32, u32) {
         (self.ow as u32, self.oh as u32)
@@ -233,7 +233,7 @@ impl CalibrationView<'_> {
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(windows, target_arch = "x86_64")))]
 impl LinearRgb {
     pub(crate) fn calibration_view(&self) -> Result<CalibrationView<'_>> {
         use image::metadata::Orientation as O;
@@ -254,7 +254,7 @@ impl LinearRgb {
     }
 }
 
-#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(test, any(all(target_os = "macos", target_arch = "aarch64"), all(windows, target_arch = "x86_64"))))]
 #[test]
 fn calibration_samples_match_real_rgb16_for_all_orientations_and_odd_edges() {
     use image::metadata::Orientation as O;
