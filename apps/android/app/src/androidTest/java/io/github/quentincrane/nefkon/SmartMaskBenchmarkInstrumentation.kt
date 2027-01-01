@@ -42,6 +42,12 @@ class SmartMaskBenchmarkInstrumentation : Instrumentation() {
                 finish(Activity.RESULT_OK,bundle)
                 return
             }
+            if(args.getString("mode")=="handoff_rows") {
+                val result=HandoffRowsDeviceProbe.run(targetContext)
+                bundle.putString("report",result.toString())
+                finish(Activity.RESULT_OK,bundle)
+                return
+            }
             if(args.getString("mode")=="bundle_zip_index") {
                 val result=BundleIndexDeviceProbe.run()
                 bundle.putString("report",result.toString())

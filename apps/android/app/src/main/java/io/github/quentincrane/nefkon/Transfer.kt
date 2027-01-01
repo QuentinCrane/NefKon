@@ -15,25 +15,24 @@ import java.util.zip.ZipOutputStream
 internal fun Mark.recipeText(): String = recipe.toToml(rating = stars, label = label, protected = protected)
 
 data class BundleImportReport(
-    val imported: Int = 0,
-    val versionsImported: Int = 0,
-    val xmpImported: Int = 0,
-    val skippedConflict: Int = 0,
-    val skippedHashMismatch: Int = 0,
-    val missingPhoto: Int = 0,
-    val invalidEntries: Int = 0
+    val imported:Int=0,val versionsImported:Int=0,val xmpImported:Int=0,
+    val skippedConflict:Int=0,val skippedHashMismatch:Int=0,val missingPhoto:Int=0,val invalidEntries:Int=0,
+    val unchanged:Int=0,val ambiguousPhoto:Int=0,val invalidSidecars:Int=0,val failedWrites:Int=0
 ) {
-    fun summary(): String = buildList {
-        add("已导入 $imported 份配方")
-        if (versionsImported > 0) add("$versionsImported 个版本")
-        if (xmpImported > 0) add("$xmpImported 份 XMP")
-        if (skippedConflict > 0) add("冲突跳过 $skippedConflict")
-        if (skippedHashMismatch > 0) add("原片校验不符 $skippedHashMismatch")
-        if (missingPhoto > 0) add("当前目录未找到 $missingPhoto")
-        if (invalidEntries > 0) add("无效条目 $invalidEntries")
+    fun summary():String=buildList {
+        add("已导入 $imported 张配方")
+        if(unchanged>0)add("已一致 $unchanged")
+        if(versionsImported>0)add("$versionsImported 个新版本")
+        if(xmpImported>0)add("$xmpImported 份 XMP")
+        if(skippedConflict>0)add("冲突保留 $skippedConflict")
+        if(skippedHashMismatch>0)add("原片校验不符 $skippedHashMismatch")
+        if(missingPhoto>0)add("当前目录未找到 $missingPhoto")
+        if(ambiguousPhoto>0)add("重名或重复目标 $ambiguousPhoto")
+        if(invalidEntries>0)add("无效条目 $invalidEntries")
+        if(invalidSidecars>0)add("未导入附属项 $invalidSidecars")
+        if(failedWrites>0)add("读取或写入失败 $failedWrites")
     }.joinToString(" · ")
 }
-
 /** Pure parsed entry from a NefKon v2 handoff bundle manifest + zip contents. */
 internal data class ParsedBundlePhoto(
     val path: String,
@@ -195,108 +194,87 @@ fun importBundle(
     checkActive:()->Unit={},
     progress: (Int, Int) -> Unit
 ): BundleImportReport {
-    val entries = checkNotNull(resolver.openInputStream(bundleUri)).use { parseBundleZip(it,checkActive=checkActive) }
-    val byPath = photos.associateBy { (it.folder + it.name).lowercase() }
-    val byName = photos.groupBy { it.name.lowercase() }
-    var imported = 0
-    var versionsImported = 0
-    var xmpImported = 0
-    var skippedConflict = 0
-    var skippedHashMismatch = 0
-    var missingPhoto = 0
-    var invalidEntries = 0
+    val entries=checkNotNull(resolver.openInputStream(bundleUri)).use{parseBundleZip(it,checkActive=checkActive)}
+    val destination=HandoffDestinationIndex(photos.map{HandoffCandidate(it.key,it.folder+it.name,it.name,it)})
+    val matches=destination.matchAll(entries.map{it.path})
+    var imported=0;var unchanged=0;var versionsImported=0;var xmpImported=0
+    var skippedConflict=0;var skippedHashMismatch=0;var missingPhoto=0;var ambiguousPhoto=0
+    var invalidEntries=0;var invalidSidecars=0;var failedWrites=0
 
-    entries.forEachIndexed { idx, entry ->
+    entries.forEachIndexed{idx,entry->
+        checkActive();progress(idx,entries.size)
+        val candidate=when(val match=matches[idx]){
+            HandoffMatch.InvalidPath->{invalidEntries++;return@forEachIndexed}
+            HandoffMatch.Missing->{missingPhoto++;return@forEachIndexed}
+            HandoffMatch.Ambiguous->{ambiguousPhoto++;return@forEachIndexed}
+            is HandoffMatch.Found->match.candidate.value
+        }
+        // v2 always authors an actual source SHA. Invalid/missing SHA must not enable a path-only write.
+        if(!validHandoffSha(entry.sha256)){invalidEntries++;return@forEachIndexed}
+        val recipeBytes=entry.recipeBytes
+        if(recipeBytes==null){invalidEntries++;return@forEachIndexed}
+        val doc=try{DesktopRecipeImport.parse(recipeBytes.inputStream(),Native::normalizeRecipe,checkActive)}
+            catch(e:kotlinx.coroutines.CancellationException){throw e}catch(_:Exception){null}
+        if(doc==null){invalidEntries++;return@forEachIndexed}
+        val proof=try{
+            verifyHandoffSource(entry.sha256,db.hash(candidate)){
+                try{checkNotNull(resolver.openInputStream(studio.source(candidate))).use{digest(it,checkActive=checkActive)}}
+                catch(e:kotlinx.coroutines.CancellationException){throw e}catch(_:Exception){""}
+            }
+        }catch(e:kotlinx.coroutines.CancellationException){throw e}catch(_:Exception){failedWrites++;return@forEachIndexed}
         checkActive()
-        progress(idx, entries.size)
-        val candidate = byPath[entry.path.lowercase()]
-            ?: byName[entry.path.substringAfterLast('/').lowercase()]?.singleOrNull()
-        if (candidate == null) {
-            missingPhoto++
-            return@forEachIndexed
-        }
-        // Verify photo SHA-256 when manifest supplies one, preventing cross-card misapplication.
-        if (entry.sha256.matches(Regex("[0-9a-f]{64}"))) {
-            var knownHash = db.hash(candidate)
-            if (knownHash.isBlank() || entry.maskAssets.isNotEmpty()) {
-                knownHash = runCatching {
-                    checkNotNull(resolver.openInputStream(studio.source(candidate))).use { digest(it,checkActive=checkActive) }
-                }.getOrDefault("")
-                checkActive()
-                val old=db.hash(candidate)
-                if(old.isNotBlank() && old!=knownHash) {
-                    skippedHashMismatch++
-                    return@forEachIndexed
-                }
-                if (knownHash.length == 64) db.identify(candidate, knownHash)
-            }
-            if (knownHash.lowercase() != entry.sha256) {
-                skippedHashMismatch++
-                return@forEachIndexed
-            }
-        }
-        val recipeBytes = entry.recipeBytes
-        if (recipeBytes == null) {
-            invalidEntries++
-            return@forEachIndexed
-        }
-        val doc = DesktopRecipeImport.parse(recipeBytes.inputStream(), Native::normalizeRecipe,checkActive)
-        if (doc == null) {
-            invalidEntries++
-            return@forEachIndexed
-        }
-        val parsedVersions=entry.versions.mapNotNull { (name,bytes)->
-            DesktopRecipeImport.parse(bytes.inputStream(),Native::normalizeRecipe,checkActive)?.let { name to it.recipe }
+        if(proof!=HandoffProof.Verified){skippedHashMismatch++;return@forEachIndexed}
+        // The DB may have been changed while its actual source was read; accept only the same identity.
+        val accepted=try{db.acceptVerifiedHandoffHash(candidate,entry.sha256)}catch(e:kotlinx.coroutines.CancellationException){throw e}catch(_:Exception){failedWrites++;return@forEachIndexed}
+        if(!accepted){skippedHashMismatch++;return@forEachIndexed}
+
+        val parsedVersions=entry.versions.mapNotNull{(name,bytes)->
+            checkActive()
+            val clean=cleanDesktopVersionName(name)
+            val version=if(clean==null)null else try{DesktopRecipeImport.parse(bytes.inputStream(),Native::normalizeRecipe,checkActive)}
+                catch(e:kotlinx.coroutines.CancellationException){throw e}catch(_:Exception){null}
+            if(clean==null||version==null){invalidSidecars++;null}else clean to version.recipe
         }
         val ids=(doc.recipe.maskStack.rasterIds+parsedVersions.flatMap{it.second.maskStack.rasterIds}).distinct()
-        if(ids.isNotEmpty()) {
-            val installed=runCatching {
-                require(entry.sha256.matches(Regex("[0-9a-f]{64}")) && db.hash(candidate)==entry.sha256)
+        if(ids.isNotEmpty()){
+            val installed=try{
+                check(db.hash(candidate)==entry.sha256)
                 var total=0L
-                for(id in ids) {
+                for(id in ids){
                     checkActive()
-                    val bytes=entry.maskAssets[id] ?: error("Missing AI mask asset")
-                    total+=bytes.size
-                    require(total<=64L*1024*1024)
+                    val bytes=entry.maskAssets[id]?:error("Missing AI mask asset")
+                    total+=bytes.size;require(total<=64L*1024*1024)
                     db.installMaskAsset(candidate,entry.sha256,id,bytes)
                 }
-            }.isSuccess
-            checkActive()
+                true
+            }catch(e:kotlinx.coroutines.CancellationException){throw e}catch(_:Exception){false}
             if(!installed){invalidEntries++;return@forEachIndexed}
         }
         checkActive()
-        if (!overwriteLocal && db.isLocallyChanged(candidate)) {
-            skippedConflict++
-        } else if (db.importDesktopRecipeIfUnchanged(candidate, doc, entry.favorite, overwriteLocal)) {
-            imported++
-        } else {
-            skippedConflict++
+        val disposition=try{db.importDesktopRecipeIfUnchanged(candidate,doc,entry.favorite,overwriteLocal,expectedHash=entry.sha256)}
+            catch(e:kotlinx.coroutines.CancellationException){throw e}catch(_:HandoffIdentityChanged){skippedHashMismatch++;return@forEachIndexed}catch(_:Exception){failedWrites++;return@forEachIndexed}
+        when(disposition){
+            DesktopImportDisposition.Applied->imported++
+            DesktopImportDisposition.Unchanged->unchanged++
+            DesktopImportDisposition.Conflict->skippedConflict++
         }
-        for ((verName, vRecipe) in parsedVersions) {
+        for((name,version) in parsedVersions){
             checkActive()
-            db.importDesktopVersionIfMissing(candidate, verName, vRecipe)
-            versionsImported++
+            try{if(db.importDesktopVersionIfMissing(candidate,name,version,expectedHash=entry.sha256))versionsImported++}
+            catch(e:kotlinx.coroutines.CancellationException){throw e}catch(_:HandoffIdentityChanged){skippedHashMismatch++;return@forEachIndexed}catch(_:Exception){failedWrites++}
         }
-        entry.xmpBytes?.let { rawXmp ->
+        entry.xmpBytes?.let{raw->
             checkActive()
-            val fields = studio.parseXmpXml(rawXmp)
-            if (fields != null) {
-                db.importDesktopXmpIfEmpty(candidate, fields, overwriteLocal)
-                xmpImported++
-            }
+            val fields=try{studio.parseXmpXml(raw)}catch(e:kotlinx.coroutines.CancellationException){throw e}catch(_:Exception){null}
+            if(fields==null)invalidSidecars++ else try{
+                if(db.importDesktopXmpIfEmpty(candidate,fields,overwriteLocal,expectedHash=entry.sha256))xmpImported++
+            }catch(e:kotlinx.coroutines.CancellationException){throw e}catch(_:LocalXmpStorage.Invalid){invalidSidecars++}catch(_:HandoffIdentityChanged){skippedHashMismatch++}catch(_:Exception){failedWrites++}
         }
     }
-    return BundleImportReport(
-        imported = imported,
-        versionsImported = versionsImported,
-        xmpImported = xmpImported,
-        skippedConflict = skippedConflict,
-        skippedHashMismatch = skippedHashMismatch,
-        missingPhoto = missingPhoto,
-        invalidEntries = invalidEntries
-    )
+    return BundleImportReport(imported=imported,versionsImported=versionsImported,xmpImported=xmpImported,
+        skippedConflict=skippedConflict,skippedHashMismatch=skippedHashMismatch,missingPhoto=missingPhoto,invalidEntries=invalidEntries,
+        unchanged=unchanged,ambiguousPhoto=ambiguousPhoto,invalidSidecars=invalidSidecars,failedWrites=failedWrites)
 }
-
 /**
  * Direct folder sidecar export: writes standard `NefKon Edits/`, `NefKon Versions/`,
  * `NefKon Metadata/` and `manifest.json` into a user-selected writable SAF directory

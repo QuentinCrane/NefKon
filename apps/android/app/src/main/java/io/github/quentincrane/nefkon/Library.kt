@@ -1312,34 +1312,40 @@ class Library(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun importBundleZip(uri: Uri, overwriteLocal: Boolean = false) {
-        if (progress.value.busy) return
-        val currentPhotos = state.value.photos
-        if (currentPhotos.isEmpty()) {
-            notice("请先打开包含对应原片的目录后再导入配方包")
-            return
-        }
-        progress.value = Progress("正在校验并导入配方包…", true)
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val report = importBundle(resolver, db, studio, uri, currentPhotos, overwriteLocal,checkActive={ensureActive()}) { i, total ->
-                    ensureActive()
-                    progress.value = Progress("导入配方 ${i + 1} / $total", true)
+    fun importBundleZip(uri:Uri,overwriteLocal:Boolean=false) {
+        if(progress.value.busy)return
+        val initial=state.value
+        if(initial.scanning){notice("目录读取完成后再导入配方包");return}
+        if(initial.photos.isEmpty()){notice("先打开包含对应原片的目录，再导入配方包");return}
+        progress.value=Progress("正在校验并导入配方包…",true)
+        viewModelScope.launch(Dispatchers.IO){
+            try{
+                val report=importBundle(resolver,db,studio,uri,initial.photos,overwriteLocal,checkActive={ensureActive()}){i,total->
+                    ensureActive();progress.value=Progress("导入配方 ${i+1} / $total",true)
                 }
-                val tree = state.value.tree
-                val refreshed = db.shelf(tree, studio)
-                cache.evictAll()
-                proofStatus.evictAll()
-                state.update { old -> old.copy(photos = refreshed.photos, marks = refreshed.marks) }
-                progress.value = Progress(report.summary())
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                progress.value = Progress("配方包导入失败：${e.message ?: "格式错误"}")
-            }
+                // The explicit import remains bound to its captured photos even if the user navigates away.
+                // It cannot subsequently replace a newer gallery or independently changed live controls.
+                if(state.value.generation==initial.generation){
+                    val refreshed=db.shelf(initial.tree,studio,checkActive={ensureActive()})
+                    synchronized(cache){
+                        if(state.value.generation==initial.generation){
+                            cache.evictAll();proofStatus.evictAll()
+                            state.update{old->
+                                if(old.generation!=initial.generation)old else {
+                                    val merged=if(old.marks===initial.marks)refreshed.marks else refreshed.marks.mapValues{(key,fresh)->
+                                        val before=initial.marks[key];val live=old.marks[key]
+                                        if(before!=null&&live!=null&&before!=live)mergeHandoffMark(before,live,fresh) else fresh
+                                    }
+                                    old.copy(photos=refreshed.photos,marks=merged,selected=old.selected?.takeIf{it.key in merged},base=old.base?.takeIf{it.key in merged})
+                                }
+                            }
+                        }
+                    }
+                }
+                progress.value=Progress(report.summary())
+            }catch(e:CancellationException){throw e}catch(e:Exception){progress.value=Progress("配方包导入失败：${e.message?:"格式不正确"}")}
         }
     }
-
     fun exportSidecars(list: List<Photo>, treeUri: Uri) {
         if (progress.value.busy) return
         val marks = state.value.marks

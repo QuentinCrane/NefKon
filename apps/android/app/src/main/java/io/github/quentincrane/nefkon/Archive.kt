@@ -266,69 +266,25 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
      * modified on Android (`changed = 0`). Updating on rescan allows desktop -> Android round-trips
      * to reflect subsequent desktop edits without overwriting local Android work.
      */
-    fun importDesktopRecipeIfUnchanged(
-        p: Photo,
-        doc: ParsedRecipeDoc,
-        favorite: Boolean? = null,
-        overwriteLocal: Boolean = false
-    ): Boolean = transaction { db ->
-        verifyMaskReferences(p,doc.recipe)
-        val edited = doc.recipe != Recipe()
-        val guard = if (overwriteLocal) "" else "AND changed=0"
-        if (favorite != null) {
-            db.execSQL(
-                """UPDATE photos SET stars=?, label=?, protected=?, favorite=?, recipe=?
-                   WHERE k=? $guard""",
-                arrayOf<Any?>(
-                    doc.rating,
-                    doc.label,
-                    if (doc.protected) 1 else 0,
-                    if (favorite) 1 else 0,
-                    if (edited) doc.recipe.encode() else null,
-                    p.key
-                )
-            )
-        } else {
-            db.execSQL(
-                """UPDATE photos SET stars=?, label=?, protected=?, recipe=?
-                   WHERE k=? $guard""",
-                arrayOf<Any?>(
-                    doc.rating,
-                    doc.label,
-                    if (doc.protected) 1 else 0,
-                    if (edited) doc.recipe.encode() else null,
-                    p.key
-                )
-            )
-        }
-        db.rawQuery("SELECT changes()", null).use { c -> c.moveToFirst() && c.getInt(0) > 0 }
+    internal fun importDesktopRecipeIfUnchanged(
+        p:Photo,doc:ParsedRecipeDoc,favorite:Boolean?=null,overwriteLocal:Boolean=false,expectedHash:String?=null
+    ):DesktopImportDisposition=transaction{db->
+        writeImportedRecipeRow(db,p.key,doc,favorite,overwriteLocal,expectedHash){verifyMaskReferences(p,doc.recipe)}
     }
 
     fun isLocallyChanged(p: Photo): Boolean =
         readableDatabase.rawQuery("SELECT changed FROM photos WHERE k=?", arrayOf(p.key))
             .use { it.moveToFirst() && it.getInt(0) != 0 }
 
-    fun importDesktopVersionIfMissing(p: Photo, name: String, recipe: Recipe) {
-        verifyMaskReferences(p,recipe)
-        val clean = name.trim()
-        if (clean.isEmpty() || clean.length > 150 || clean.any { it in "/\\:*?\"<>|" }) return
-        writableDatabase.execSQL(
-            "INSERT OR IGNORE INTO versions(k, name, recipe, created) VALUES(?,?,?,?)",
-            arrayOf<Any>(p.key, clean, recipe.encode(), System.currentTimeMillis())
-        )
+    fun importDesktopVersionIfMissing(p:Photo,name:String,recipe:Recipe,expectedHash:String?=null):Boolean=transaction{db->
+        writeImportedVersionRow(db,p.key,name,recipe,System.currentTimeMillis(),expectedHash){verifyMaskReferences(p,recipe)}
     }
 
-    fun importDesktopXmpIfEmpty(p: Photo, values: List<String>, overwriteLocal: Boolean = false) {
-        val encoded = LocalXmpStorage.encode(values) ?: return
-        if (overwriteLocal) {
-            writableDatabase.execSQL("UPDATE photos SET xmp=? WHERE k=?", arrayOf<Any>(encoded, p.key))
-        } else {
-            writableDatabase.execSQL(
-                "UPDATE photos SET xmp=? WHERE k=? AND (xmp IS NULL OR xmp='') AND changed=0",
-                arrayOf<Any>(encoded, p.key)
-            )
-        }
-    }
+    fun importDesktopXmpIfEmpty(p:Photo,values:List<String>,overwriteLocal:Boolean=false,expectedHash:String?=null):Boolean=
+        if(expectedHash==null)writeImportedXmpRow(writableDatabase,p.key,values,overwriteLocal)
+        else transaction{db->writeImportedXmpRow(db,p.key,values,overwriteLocal,expectedHash)}
+
+    internal fun acceptVerifiedHandoffHash(p:Photo,hash:String):Boolean=transaction{db->acceptVerifiedHandoffHashRow(db,p.key,hash)}
 
     fun finish(tree: String, photos: List<Photo>, checkActive:()->Unit={}) = transaction { db ->
         finishPhotoIndex(db, tree, photos.asSequence().map { it.key },checkActive)
@@ -498,12 +454,12 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
         writableDatabase.delete("presets", "name=?", arrayOf(name))
     }
 
-    fun identify(p: Photo, hash: String) {
-        writableDatabase.execSQL("UPDATE photos SET hash=? WHERE k=?", arrayOf(hash, p.key))
+    fun identify(p:Photo,hash:String)=transaction{db->
+        if(!acceptVerifiedHandoffHashRow(db,p.key,hash,allowMissing=true))throw HandoffIdentityChanged()
     }
 
     fun hash(p: Photo) = readableDatabase.rawQuery("SELECT hash FROM photos WHERE k=?", arrayOf(p.key))
-        .use { if (it.moveToFirst()) it.getString(0) else "" }
+        .use { if (it.moveToFirst()) it.getString(0) ?: "" else "" }
 
     fun enqueue(
         items: List<Photo>,
