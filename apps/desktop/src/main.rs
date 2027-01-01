@@ -1184,6 +1184,68 @@ fn viewer_drag_delta(ui: &Ui, response: &egui::Response) -> Vec2 {
         fallback
     }
 }
+#[derive(Clone)]
+struct AdjustmentClipboard {
+    source: PathBuf,
+    edits: Edits,
+}
+
+impl AdjustmentClipboard {
+    fn allows_local_paste(&self, target: &Path, fields: Option<catalog::PasteFields>) -> bool {
+        !self.edits.masks.contains_raster()
+            || fields.is_some_and(|f| !f.local)
+            || self.source == target
+    }
+
+    fn transfer(&self, target: &Path, before: Edits, fields: Option<catalog::PasteFields>) -> (Edits, bool) {
+        let mut after = if let Some(which) = fields {
+            which.apply(before, self.edits)
+        } else {
+            Edits {
+                rating: before.rating,
+                label: before.label,
+                protected: before.protected,
+                camera_fit: before.camera_fit,
+                ..self.edits
+            }
+        };
+        let preserved = catalog::preserve_raw_authoring(
+            &before, &mut after, Some(decode::is_raw(&self.source)), decode::is_raw(target)
+        );
+        (after, preserved)
+    }
+}
+
+
+#[test]
+fn clipboard_binds_mask_to_source_and_keeps_target_raw_authoring() {
+    use nefkon_core::masks::{MaskOp, MaskShape};
+    let mut source = Edits {
+        native_picture: 3,
+        native_wb: 4,
+        native_kelvin: 6500,
+        ev: 0.3,
+        warmth: 0.2,
+        ..Default::default()
+    };
+    let layer = source.masks.add_layer().unwrap();
+    source.masks.push_component(layer, MaskOp::Add, MaskShape::Raster { content_sha256: [4;32] }).unwrap();
+    let clipboard = AdjustmentClipboard { source: PathBuf::from("same.NEF"), edits: source };
+    let target = Path::new("other.JPG");
+    assert!(!clipboard.allows_local_paste(target, None));
+    assert!(clipboard.allows_local_paste(Path::new("same.NEF"), None));
+    let fields = catalog::PasteFields{local:false,..catalog::PasteFields::all()};
+    assert!(clipboard.allows_local_paste(target, Some(fields)));
+    let before = Edits { rating: 4, native_wb: 4, native_kelvin: 3700, ..Default::default() };
+    let (after,preserved) = clipboard.transfer(target, before, Some(fields));
+    assert!(preserved);
+    assert_eq!(after.ev, source.ev);
+    assert_eq!(after.warmth, source.warmth);
+    assert_eq!(after.native_kelvin, before.native_kelvin);
+    assert_eq!(after.rating, before.rating);
+    assert_eq!(after.masks, before.masks);
+}
+
 struct Workspace {
     next_photo: Option<PathBuf>,
     jobs: Jobs,
@@ -1315,8 +1377,7 @@ struct Workspace {
     camera_tool: camera_fit::CameraTool,
     pending_batch: Option<jobs::Batch>,
     batch_error: Option<String>,
-    clipboard: Option<Edits>,
-    clipboard_source: Option<PathBuf>,
+    clipboard: Option<AdjustmentClipboard>,
     paste_fields: catalog::PasteFields,
     grade: grade::BatchGrade,
     version_name: String,
@@ -2459,7 +2520,6 @@ impl Workspace {
             pending_batch: None,
             batch_error: None,
             clipboard: None,
-            clipboard_source: None,
             paste_fields: Default::default(),
             grade: Default::default(),
             version_name: String::new(),
@@ -2803,7 +2863,7 @@ impl Workspace {
         if let Some(path) = self.selected.clone() {
             let edit =
                 override_edit.unwrap_or_else(|| *self.edits.entry(path.clone()).or_default());
-            if edit.effective().ai_denoise > 0 && !self.embedded {
+            if decode::is_raw(&path) && edit.effective().ai_denoise > 0 && !self.embedded {
                 ai_trace(
                     self.id,
                     &format!("request model={} amount={}", edit.ai_model, edit.ai_denoise),
@@ -2854,7 +2914,7 @@ impl Workspace {
         let Some(path) = self.selected.clone() else {
             return;
         };
-        if target.ai_denoise == 0 || target.validate().is_err() || self.ai_pending.is_some() {
+        if !decode::is_raw(&path) || target.ai_denoise == 0 || target.validate().is_err() || self.ai_pending.is_some() {
             return;
         }
         // Release any resident smart-mask inference session before a new AI denoise job.
@@ -2874,6 +2934,9 @@ impl Workspace {
         ctx.request_repaint();
     }
     fn ai_initial_busy(&self) -> bool {
+        if !self.selected.as_deref().is_some_and(decode::is_raw) {
+            return false;
+        }
         if self.ai_pending.is_some() {
             return true;
         }
@@ -2903,7 +2966,9 @@ impl Workspace {
             }
             self.status = "已取消去杂色".into();
             ctx.request_repaint();
-        } else if let Some(path) = &self.selected {
+        } else if let Some(path) = &self.selected
+            && decode::is_raw(path)
+        {
             let mut edit = self.edits.get(path).copied().unwrap_or_default();
             if edit.ai_denoise > 0 {
                 edit.ai_last_amount = edit.ai_denoise;
@@ -2916,7 +2981,9 @@ impl Workspace {
         self.thumbs.receive(ctx);
         while let Ok(event) = self.jobs.events.try_recv() {
             match event {
-                Event::AiProgress(id, progress) if id == self.id => {
+                Event::AiProgress(id, progress)
+                    if id == self.id && self.selected.as_deref().is_some_and(decode::is_raw) => {
+
                     ai_trace(id, &format!("progress {progress:?}"));
                     if self.ai_pending.is_some()
                         && matches!(progress,nefkon_core::engine::AiProgress::Inference{done,total:Some(total)} if done>0&&done<total)
@@ -3090,7 +3157,7 @@ impl Workspace {
                             }),
                         );
                     }
-                    if state == PreviewState::Ready && shown.ai_denoise > 0 {
+                    if state == PreviewState::Ready && decode::is_raw(&path) && shown.ai_denoise > 0 {
                         ai_trace(
                             id,
                             &format!(
@@ -3100,6 +3167,7 @@ impl Workspace {
                         );
                     }
                     if state == PreviewState::Ready
+                        && decode::is_raw(&path)
                         && self.shown_edits.ai_denoise > 0
                         && shown.ai_denoise == 0
                     {
@@ -3169,7 +3237,9 @@ impl Workspace {
                     }
                 }
                 Event::Failed(id, err) if id == self.id => {
-                    ai_trace(id, &format!("failed: {}", ai_error_summary(&err)));
+                    if self.selected.as_deref().is_some_and(decode::is_raw) {
+                        ai_trace(id, &format!("failed: {}", ai_error_summary(&err)));
+                    }
                     self.ai_progress = None;
                     if let Some(p) = self.ai_pending.take() {
                         self.ai_error = Some((p.path, p.target, err.clone()));
@@ -3182,6 +3252,7 @@ impl Workspace {
                             continue;
                         }
                     } else if let Some(path) = self.selected.clone()
+                        && decode::is_raw(&path)
                         && let Some(edit) = self.edits.get(&path).copied()
                         && edit.ai_denoise > 0
                     {
@@ -4670,49 +4741,57 @@ impl Workspace {
     fn set_protected(&mut self, ctx: &Context, value: bool) {
         self.apply_review(ctx, review::Change::Protect(value));
     }
+    fn copy_current_adjustments(&mut self) {
+        self.clipboard = self.selected.as_ref().and_then(|path| {
+            self.edits.get(path).map(|edit| AdjustmentClipboard {
+                source: path.clone(),
+                edits: edit.appearance(),
+            })
+        });
+    }
     fn paste_adjustments(&mut self, ctx: &Context) {
         self.paste_fields_to_selection(ctx, None);
     }
     fn paste_fields_to_selection(&mut self, ctx: &Context, fields: Option<catalog::PasteFields>) {
-        let Some(clip) = self.clipboard else {
+        let Some(clip) = self.clipboard.clone() else {
             return;
         };
         let selected_paths = self.marked_paths();
-        if clip.masks.contains_raster()
-            && fields.is_none_or(|f| f.local)
-            && selected_paths
-                .iter()
-                .any(|p| Some(p) != self.clipboard_source.as_ref())
-        {
+        if selected_paths.iter().any(|p| !clip.allows_local_paste(p, fields)) {
             self.status = "AI 蒙版仅适用于原照片；跨照片粘贴请取消勾选局部调整".into();
             return;
         }
+        let mut changed = false;
+        let mut raw_preserved = false;
+        let mut mask_unavailable = false;
         for path in selected_paths {
             let before = self.edits.get(&path).copied().unwrap_or_default();
-            let e = if let Some(which) = fields {
-                which.apply(before, clip)
-            } else {
-                Edits {
-                    rating: before.rating,
-                    label: before.label,
-                    protected: before.protected,
-                    camera_fit: before.camera_fit,
-                    ..clip
-                }
-            };
+            let (e, preserved) = clip.transfer(&path, before, fields);
+            raw_preserved |= preserved;
             if e != before && e.validate().is_ok() {
-                self.history
-                    .entry(path.clone())
-                    .or_default()
-                    .push(before, false);
+                if clip.edits.masks.contains_raster() && fields.is_none_or(|f| f.local)
+                    && nefkon_core::mask_assets::MaskAssets::load(&path, &e).is_err()
+                {
+                    mask_unavailable = true;
+                    continue;
+                }
+                self.history.entry(path.clone()).or_default().push(before, false);
                 self.edits.insert(path.clone(), e);
                 self.dirty.insert(path);
+                changed = true;
             }
         }
-        self.changed = std::time::Instant::now();
-        self.save_error = false;
-        self.request();
-        ctx.request_repaint_after(std::time::Duration::from_millis(450));
+        if changed {
+            self.changed = std::time::Instant::now();
+            self.save_error = false;
+            self.request();
+            ctx.request_repaint_after(std::time::Duration::from_millis(450));
+        }
+        if mask_unavailable {
+            self.status = "AI 蒙版资源已变化，请重新识别".into();
+        } else if raw_preserved {
+            self.status = "已保留目标照片的 RAW 专属参数".into();
+        }
     }
     fn load_preferences(&mut self, ctx: &Context, force_auto: bool) {
         let Some(path) = &self.preference_path else {
@@ -8501,24 +8580,30 @@ tool_order::Block::Batch=>{
 if let Some(path)=selection.as_ref() && components::visible(ui,Module::Batch) {components::collapse(ui,"批量导出与复制调整", |ui| {
                     ui.horizontal(|ui| {
                         if ui.button("复制调整").clicked() {
-                            self.clipboard = Some(edit.appearance());
-                            self.clipboard_source = Some(path.clone());
+                            self.clipboard = Some(AdjustmentClipboard {
+                                source: path.clone(),
+                                edits: edit.appearance(),
+                            });
                         }
                         if ui
                             .add_enabled(self.clipboard.is_some(), egui::Button::new("粘贴调整"))
                             .clicked()
-                            && let Some(c) = self.clipboard
+                            && let Some(c) = self.clipboard.as_ref()
                         {
-                            if c.masks.contains_raster() && self.clipboard_source.as_ref()!=Some(path) {
+                            if !c.allows_local_paste(path, None) {
                                 self.status="AI 蒙版仅适用于原照片；跨照片粘贴请取消勾选局部调整".into();
                             } else {
-                                edit = Edits {
-                                    label: edit.label,
-                                    rating: edit.rating,
-                                    protected:edit.protected,
-                                    camera_fit:edit.camera_fit,
-                                    ..c
-                                };
+                                let (candidate, preserved) = c.transfer(path, edit, None);
+                                if c.edits.masks.contains_raster()
+                                    && nefkon_core::mask_assets::MaskAssets::load(path, &candidate).is_err()
+                                {
+                                    self.status = "AI 蒙版资源已变化，请重新识别".into();
+                                } else {
+                                    edit = candidate;
+                                    if preserved {
+                                        self.status = "已保留目标照片的 RAW 专属参数".into();
+                                    }
+                                }
                             }
                         }
                     });
@@ -8951,14 +9036,12 @@ impl eframe::App for Workspace {
             if ctx.input(|i| i.key_pressed(Key::F2)) {
                 self.rename_current();
             }
-            if (copy_photo
+            if copy_photo
                 || ctx.input_mut(|i| {
                     i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::C)
-                }))
-                && let Some(p) = &self.selected
+                })
             {
-                self.clipboard = self.edits.get(p).copied().map(|e| e.appearance());
-                self.clipboard_source = Some(p.clone());
+                self.copy_current_adjustments();
             }
             if (paste_photo
                 || ctx.input_mut(|i| {

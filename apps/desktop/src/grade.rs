@@ -18,6 +18,7 @@ struct Dialog {
 
 struct Undo {
     fields: PasteFields,
+    source_raw: bool,
     originals: Vec<(PathBuf, Edits, Edits)>,
 }
 
@@ -49,11 +50,14 @@ impl BatchGrade {
     }
 }
 
-fn reverse(fields: PasteFields, applied: Edits, original: Edits, now: Edits) -> Option<Edits> {
-    if now.protected || fields.apply(now, applied) != now {
+fn reverse(fields: PasteFields, applied: Edits, original: Edits, now: Edits, source_raw: bool, target_raw: bool) -> Option<Edits> {
+    let mut expected = fields.apply(now, applied);
+    catalog::preserve_raw_authoring(&now, &mut expected, Some(source_raw), target_raw);
+    if now.protected || expected != now {
         return None;
     }
-    let restored = fields.apply(now, original);
+    let mut restored = fields.apply(now, original);
+    catalog::preserve_raw_authoring(&now, &mut restored, Some(source_raw), target_raw);
     restored.validate().ok()?;
     Some(restored)
 }
@@ -146,16 +150,11 @@ impl Workspace {
         let mut changes = vec![];
         let mut skipped = 0;
         let mut seen = HashSet::new();
+        let source_raw = decode::is_raw(&sample.path);
         for path in targets {
             let before = self.edits.get(&path).copied().unwrap_or_default();
             let mut after = fields.apply(before, sample.edits);
-            if !nefkon_core::decode::is_raw(&path) {
-                after.raw_denoise = before.raw_denoise;
-                after.ai_denoise = before.ai_denoise;
-                after.ai_model = before.ai_model;
-                after.ai_detail = before.ai_detail;
-                after.ai_last_amount = before.ai_last_amount;
-            }
+            catalog::preserve_raw_authoring(&before, &mut after, Some(source_raw), decode::is_raw(&path));
             if path == sample.path
                 || !seen.insert(path.clone())
                 || before.protected
@@ -171,6 +170,7 @@ impl Workspace {
         if !changes.is_empty() {
             self.grade.undo = Some(Undo {
                 fields,
+                source_raw,
                 originals: changes
                     .iter()
                     .map(|(p, before, after)| (p.clone(), *before, *after))
@@ -189,7 +189,7 @@ impl Workspace {
             let Some(&now) = self.edits.get(path) else {
                 return true;
             };
-            let Some(restored) = reverse(undo.fields, *applied, *original, now) else {
+            let Some(restored) = reverse(undo.fields, *applied, *original, now, undo.source_raw, decode::is_raw(path)) else {
                 return true;
             };
             if !self.grade_ready(path) {
@@ -348,7 +348,7 @@ mod tests {
             ..after
         };
         assert_eq!(
-            reverse(tone(), sample, original, now),
+            reverse(tone(), sample, original, now, true, true),
             Some(Edits {
                 rating: 3,
                 label: 7,
@@ -356,7 +356,7 @@ mod tests {
                 ..original
             })
         );
-        assert!(reverse(tone(), sample, original, Edits { ev: 1., ..now }).is_none());
+        assert!(reverse(tone(), sample, original, Edits { ev: 1., ..now }, true, true).is_none());
         assert!(
             reverse(
                 tone(),
@@ -365,7 +365,7 @@ mod tests {
                 Edits {
                     protected: true,
                     ..now
-                }
+                }, true, true
             )
             .is_none()
         );
@@ -388,8 +388,20 @@ mod tests {
         applied.ai_denoise = 0;
         applied.ai_detail = 0;
         applied.ai_last_amount = 0;
-        assert_eq!(reverse(tone(), applied, before, applied), Some(before));
+        assert_eq!(reverse(tone(), applied, before, applied, true, false), Some(before));
     }
+    #[test]
+    fn cross_domain_grade_undo_keeps_later_raw_authoring() {
+        let original = Edits { ev: -0.5, native_wb: 4, native_kelvin: 3700, ..Default::default() };
+        let sample = Edits { ev: 1., native_wb: 4, native_kelvin: 6500, ..Default::default() };
+        let mut applied = tone().apply(original, sample);
+        catalog::preserve_raw_authoring(&original, &mut applied, Some(false), true);
+        assert_eq!(applied.native_kelvin, 3700);
+        let now = Edits { native_kelvin: 4800, ..applied };
+        assert_eq!(reverse(tone(), applied, original, now, false, true),
+                   Some(Edits { native_kelvin: 4800, ..original }));
+    }
+
     #[test]
     fn exposure_only_undo_keeps_subsequent_color_edits() {
         let fields = PasteFields {
@@ -410,7 +422,7 @@ mod tests {
             ..fields.apply(original, sample)
         };
         assert_eq!(
-            reverse(fields, sample, original, now),
+            reverse(fields, sample, original, now, true, true),
             Some(Edits {
                 contrast: 0.4,
                 ..original

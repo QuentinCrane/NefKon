@@ -406,6 +406,7 @@ fn transferring_adjustments_respects_raw_input_domain() {
     let source = Edits {
         native_picture: 3,
         native_adl: 4,
+        native_wb: 4,
         native_kelvin: 3700,
         wb_kelvin: 4200,
         ai_denoise: 50,
@@ -439,7 +440,8 @@ fn transferring_adjustments_respects_raw_input_domain() {
             }
         }
     }
-    assert!(!preserve_raw_authoring(&target, &mut target.clone(), Some(false), false));
+    let mut unchanged = target;
+    assert!(!preserve_raw_authoring(&target, &mut unchanged, Some(false), false));
 }
 
 #[test]
