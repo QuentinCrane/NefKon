@@ -56,7 +56,103 @@ impl Photos {
 
     fn load(
         paths: Vec<PathBuf>,
-        cancelled: impl Fn() -> bool,
+        cancelled: impl Fn() -> bool + Sync,
+        progress: Option<&AtomicUsize>,
+    ) -> Option<Self> {
+        #[cfg(windows)]
+        if paths.len() >= 128 && !cancelled() && Self::has_sidecars(&paths, &cancelled) {
+            if let Some(pool) = Self::inventory_pool() {
+                return Self::load_parallel(paths, &cancelled, progress, pool);
+            }
+        }
+        let mut result = Self::load_serial(&paths, &cancelled, progress)?;
+        result.paths = paths;
+        Some(result)
+    }
+
+    #[cfg(windows)]
+    fn has_sidecars(paths: &[PathBuf], cancelled: &impl Fn() -> bool) -> bool {
+        let mut folders = HashSet::new();
+        let mut previous = None;
+        for (index, path) in paths.iter().enumerate() {
+            if index.is_multiple_of(32) && cancelled() {
+                return false;
+            }
+            let parent = path.parent().unwrap_or(Path::new(""));
+            if previous == Some(parent) {
+                continue;
+            }
+            previous = Some(parent);
+            if folders.insert(parent)
+                && ["NefKon Edits", "NKSC_PARAM"]
+                    .iter()
+                    .any(|name| parent.join(name).try_exists().unwrap_or(true))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(windows)]
+    fn inventory_pool() -> Option<&'static rayon::ThreadPool> {
+        static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let threads = std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(3);
+            (threads > 1)
+                .then(|| {
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(threads)
+                        .thread_name(|i| format!("nefkon-catalog-{i}"))
+                        .build()
+                        .ok()
+                })
+                .flatten()
+        })
+        .as_ref()
+    }
+
+    #[cfg(windows)]
+    fn load_parallel(
+        paths: Vec<PathBuf>,
+        cancelled: &(impl Fn() -> bool + Sync),
+        progress: Option<&AtomicUsize>,
+        pool: &rayon::ThreadPool,
+    ) -> Option<Self> {
+        use rayon::prelude::*;
+        let parts = pool.install(|| {
+            paths
+                .par_chunks(64)
+                .map(|chunk| {
+                    let result = Self::load_serial(chunk, cancelled, None)?;
+                    if let Some(done) = progress {
+                        done.fetch_add(chunk.len(), Ordering::Relaxed);
+                    }
+                    Some(result)
+                })
+                .collect::<Vec<_>>()
+        });
+        if cancelled() {
+            return None;
+        }
+        let mut result = Self::default();
+        for part in parts {
+            let part = part?;
+            result.edits.extend(part.edits);
+            result.snapshots.extend(part.snapshots);
+            result.read += part.read;
+            result.failed += part.failed;
+            result.errors.extend(part.errors);
+        }
+        result.paths = paths;
+        Some(result)
+    }
+
+    fn load_serial(
+        paths: &[PathBuf],
+        cancelled: &impl Fn() -> bool,
         progress: Option<&AtomicUsize>,
     ) -> Option<Self> {
         let mut result = Self::default();
@@ -124,7 +220,6 @@ impl Photos {
                 Err(e) => result.errors.push(format!("{}: {e}", path.display())),
             }
         }
-        result.paths = paths;
         Some(result)
     }
 
@@ -997,4 +1092,144 @@ fn stopping_subfolders_evicts_child_thumbnails_while_keeping_root_thumbnails() {
         ws.thumbs.get(&child_img).is_none(),
         "subfolder thumbnail must be released when leaving recursive view"
     );
+}
+
+#[cfg(all(test, windows))]
+fn catalog_fixture(root: &Path, count: usize, stride: usize) -> Vec<PathBuf> {
+    std::fs::create_dir_all(root).unwrap();
+    let recipe_dir = root.join("NefKon Edits");
+    if stride > 0 {
+        std::fs::create_dir(&recipe_dir).unwrap();
+    }
+    let encoded: Vec<_> = (0..5)
+        .map(|rating| {
+            recipe::encode_toml(Edits {
+                rating,
+                ev: rating as f32 * 0.25,
+                ..Default::default()
+            })
+            .unwrap()
+        })
+        .collect();
+    let png = image::RgbImage::from_pixel(8, 8, image::Rgb([90, 120, 180]));
+    let source = root.join("base.png");
+    png.save(&source).unwrap();
+    (0..count)
+        .map(|i| {
+            let photo = root.join(format!("photo-{i:05}.png"));
+            std::fs::hard_link(&source, &photo).unwrap();
+            if stride > 0 && i.is_multiple_of(stride) {
+                std::fs::write(
+                    recipe::path_for(&photo).unwrap(),
+                    &encoded[i % encoded.len()],
+                )
+                .unwrap();
+            }
+            photo
+        })
+        .collect()
+}
+
+#[cfg(all(test, windows))]
+fn assert_catalog_equivalent(paths: &[PathBuf], a: &Photos, b: &Photos) {
+    assert_eq!(a.edits, b.edits);
+    assert_eq!(a.read, b.read);
+    assert_eq!(a.failed, b.failed);
+    assert_eq!(a.errors, b.errors);
+    assert_eq!(b.paths, paths);
+    assert_eq!(a.snapshots.len(), b.snapshots.len());
+    for path in paths {
+        assert_eq!(
+            a.snapshots.contains_key(path),
+            b.snapshots.contains_key(path)
+        );
+        if let Some(snapshot) = a.snapshots.get(path) {
+            assert!(snapshot.verify(path).is_ok());
+            assert!(b.snapshots[path].verify(path).is_ok());
+        }
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn ordered_parallel_inventory_preserves_recipes_errors_and_cancellation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut paths = catalog_fixture(&tmp.path().join("dense"), 144, 1);
+    paths.extend(catalog_fixture(&tmp.path().join("sparse"), 144, 73));
+    paths.extend(catalog_fixture(&tmp.path().join("fresh"), 144, 0));
+    for i in [5, 70, 140] {
+        std::fs::write(recipe::path_for(&paths[i]).unwrap(), b"invalid TOML !").unwrap();
+    }
+    let nikon_dir = tmp.path().join("dense").join("NKSC_PARAM");
+    std::fs::create_dir(&nikon_dir).unwrap();
+    let nikon = r#"<x xmlns:a="http://ns.nikon.com/asteroid/1.0/" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><a:XMLPackets><rdf:value>PHggeG1sbnM6eG1wPSJodHRwOi8vbnMuYWRvYmUuY29tL3hhcC8xLjAvIiB4bXA6UmF0aW5nPSI1IiB4bXA6TGFiZWw9IkJsdWUiLz4=</rdf:value></a:XMLPackets></x>"#;
+    for i in [5, 6] {
+        std::fs::write(nikon::sidecar_for(&paths[i]).unwrap(), nikon).unwrap();
+    }
+    std::fs::write(nikon::sidecar_for(&paths[7]).unwrap(), b"invalid XML").unwrap();
+    let corrupt = paths[5].clone();
+    let overridden = paths[6].clone();
+    paths.reverse();
+    paths.push(paths[10].clone());
+    let serial = Photos::load_serial(&paths, &|| false, None).unwrap();
+    assert_eq!(serial.read, 2);
+    assert_eq!(serial.failed, 1);
+    assert_eq!(serial.edits[&corrupt].rating, 5);
+    assert_eq!(serial.edits[&corrupt].label, 6);
+    assert_eq!(serial.edits[&overridden].rating, 1);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    let progress = AtomicUsize::new(0);
+    let parallel = Photos::load_parallel(paths.clone(), &|| false, Some(&progress), &pool).unwrap();
+    assert_eq!(progress.load(Ordering::Relaxed), paths.len());
+    assert_catalog_equivalent(&paths, &serial, &parallel);
+    let checks = AtomicUsize::new(0);
+    assert!(
+        Photos::load_parallel(
+            paths.clone(),
+            &|| checks.fetch_add(1, Ordering::Relaxed) > 10,
+            None,
+            &pool
+        )
+        .is_none()
+    );
+    assert!(Photos::load(paths, || true, None).is_none());
+}
+
+#[test]
+#[ignore = "local filesystem benchmark"]
+#[cfg(windows)]
+fn benchmark_catalog_inventory_file_io() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (name, stride) in [("dense", 1), ("sparse", 100), ("fresh", 0)] {
+        let paths = catalog_fixture(&tmp.path().join(name), 1000, stride);
+        let a = Photos::load_serial(&paths, &|| false, None).unwrap();
+        let b = Photos::load(paths.clone(), || false, None).unwrap();
+        assert_catalog_equivalent(&paths, &a, &b);
+        let mut serial = Vec::new();
+        let mut optimized = Vec::new();
+        for i in 0..6 {
+            for parallel in [i % 2 == 0, i % 2 != 0] {
+                let input = paths.clone();
+                let start = std::time::Instant::now();
+                let out = if parallel {
+                    Photos::load(input, || false, None).unwrap()
+                } else {
+                    let mut photos = Photos::load_serial(&input, &|| false, None).unwrap();
+                    photos.paths = input;
+                    photos
+                };
+                let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(out.edits, a.edits);
+                if parallel {
+                    optimized.push(elapsed);
+                } else {
+                    serial.push(elapsed);
+                }
+            }
+        }
+        println!("catalog {name} serial_ms={serial:?} optimized_ms={optimized:?}");
+    }
 }
