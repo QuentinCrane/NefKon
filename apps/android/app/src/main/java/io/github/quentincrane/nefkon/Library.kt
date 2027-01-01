@@ -71,6 +71,11 @@ data class GroupTweakEntry(
     val photos: List<Photo>
 )
 
+private fun GroupTweakEntry.forPhotoKeys(keys:Set<String>)=copy(
+    appliedByKey=appliedByKey.filterKeys{it in keys},originalByKey=originalByKey.filterKeys{it in keys},
+    photos=photos.filter{it.key in keys}
+)
+
 data class Album(
     val photos: List<Photo> = emptyList(),
     val marks: Map<String, Mark> = emptyMap(),
@@ -495,7 +500,7 @@ class Library(app: Application) : AndroidViewModel(app) {
         if (entries.isEmpty()) return
         redo.clear()
         redoCount.value = 0
-        undo.addLast(ChangeStep(entries))
+        undo.addLast(ChangeStep(firstHistoryStates(entries){it.first.key}))
         if (undo.size > 100) undo.removeFirst()
         history.value = undo.size
     }
@@ -1103,9 +1108,8 @@ class Library(app: Application) : AndroidViewModel(app) {
                     if (afterRecipe == before.recipe) continue
                     val afterMark = before.copy(recipe = afterRecipe, edited = afterRecipe != Recipe())
                     if (batch.save(p, afterMark)) {
-                        originals[p.key] = before.recipe
+                        if(originals.putIfAbsent(p.key,before.recipe)==null)changedPhotos+=p
                         applied[p.key] = afterRecipe
-                        changedPhotos += p
                         historyItems += p to before
                     }
                 }
@@ -1152,22 +1156,34 @@ class Library(app: Application) : AndroidViewModel(app) {
                 }
                 plan += Triple(p, now, restored)
             }
-            val historyItems = mutableListOf<Pair<Photo, Mark>>()
-            try {
-                for ((p, now, restored) in plan) {
-                    ensureActive();if(!batch.active())break
-                    if (batch.save(p, now.copy(recipe = restored, edited = restored != Recipe()))) {
-                        historyItems += p to now
+            val settled=try {
+                settleHistory(plan){(p,now,restored)->
+                    ensureActive();if(!batch.active())return@launch
+                    if(batch.current(p)==null)HistoryWrite.Missing
+                    else if(batch.save(p,now.copy(recipe=restored,edited=restored!=Recipe())))HistoryWrite.Applied(p to now)
+                    else HistoryWrite.Retry
+                }
+            }finally{batch.publish()}
+            batch.finish {
+                val applied=settled.applied
+                if(applied.isNotEmpty() || settled.missing>0){
+                    from.removeLast()
+                    val retryKeys=settled.retry.map{it.first.key}.toHashSet()
+                    if(retryKeys.isNotEmpty())from.addLast(entry.forPhotoKeys(retryKeys))
+                    if(applied.isNotEmpty()){
+                        to.addLast(entry.forPhotoKeys(applied.map{it.first.key}.toHashSet()))
+                        if(to.size>32)to.removeFirst()
+                        recordStep(applied)
                     }
                 }
-            } finally { batch.publish() }
-            batch.finish {
-                from.removeLast()
-                to.addLast(entry)
-                canUndoGroupTweak.value = groupUndo.isNotEmpty()
-                canRedoGroupTweak.value = groupRedo.isNotEmpty()
-                if (historyItems.isNotEmpty()) recordStep(historyItems)
-                notice("${if (redoDirection) "已重做" else "已撤销"} ${historyItems.size} 张的整组微调")
+                canUndoGroupTweak.value=groupUndo.isNotEmpty()
+                canRedoGroupTweak.value=groupRedo.isNotEmpty()
+                notice(buildString{
+                    append(if(redoDirection)"已重做" else "已撤销")
+                    append(" ${applied.size} 张连拍微调")
+                    if(settled.retry.isNotEmpty())append(" · ${settled.retry.size} 张可重试")
+                    if(settled.missing>0)append(" · ${settled.missing} 张已不在目录")
+                })
             }
         }
     }
@@ -1207,21 +1223,31 @@ class Library(app: Application) : AndroidViewModel(app) {
             val batch=DeferredMarkWrites(generation)
             if(!batch.active())return@launch
             val step = from.lastOrNull() ?: return@launch
-            val reverseItems = mutableListOf<Pair<Photo, Mark>>()
-            try {
-                for ((p, before) in step.items) {
-                    ensureActive();if(!batch.active())break
-                    val current = batch.current(p) ?: continue
-                    if (batch.save(p, before)) reverseItems += p to current
+            val settled=try {
+                settleHistory(step.items){(p,before)->
+                    ensureActive();if(!batch.active())return@launch
+                    val current=batch.current(p)
+                    if(current==null)HistoryWrite.Missing
+                    else if(batch.save(p,before))HistoryWrite.Applied(p to current)
+                    else HistoryWrite.Retry
                 }
-            } finally { batch.publish() }
+            }finally{batch.publish()}
             batch.finish {
-                if (reverseItems.isNotEmpty()) {
+                if(settled.applied.isNotEmpty() || settled.missing>0){
                     from.removeLast()
-                    to.addLast(ChangeStep(reverseItems))
+                    if(settled.retry.isNotEmpty())from.addLast(ChangeStep(settled.retry))
+                    if(settled.applied.isNotEmpty()){
+                        to.addLast(ChangeStep(settled.applied))
+                        if(to.size>100)to.removeFirst()
+                    }
                 }
-                history.value = undo.size
-                redoCount.value = redo.size
+                history.value=undo.size
+                redoCount.value=redo.size
+                if(settled.retry.isNotEmpty() || settled.missing>0)notice(buildString{
+                    append("已处理 ${settled.applied.size} 张")
+                    if(settled.retry.isNotEmpty())append(" · ${settled.retry.size} 张可重试")
+                    if(settled.missing>0)append(" · ${settled.missing} 张已不在目录")
+                })
             }
         }
     }
