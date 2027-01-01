@@ -521,6 +521,7 @@ class Library(app: Application) : AndroidViewModel(app) {
                             val id = c.getString(0) ?: continue
                             if (!seen.add(id)) continue
                             val name = c.getString(1) ?: continue
+                            if (!GalleryVisibility.automaticChild(name)) continue
                             if (c.getString(2) == Document.MIME_TYPE_DIR) {
                                 if (name.equals("NefKon Edits", true)) {
                                     val editChildren = DocumentsContract.buildChildDocumentsUriUsingTree(uri, id)

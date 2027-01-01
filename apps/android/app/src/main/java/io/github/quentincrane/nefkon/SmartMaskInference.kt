@@ -173,12 +173,7 @@ internal object SmartMaskInference {
                     } }
                     val session = session(model,verified,::check)
                     val tensorInput=ByteBuffer.allocateDirect(3*w*h*4).order(ByteOrder.nativeOrder()).asFloatBuffer()
-                    val mean=floatArrayOf(.485f,.456f,.406f);val std=floatArrayOf(.229f,.224f,.225f)
-                    for(ch in 0..2) for((i,pixel) in input.rgb.withIndex()) {
-                        if(i%65536==0)check()
-                        tensorInput.put((((pixel shr (16-8*ch)) and 255)/255f-mean[ch])/std[ch])
-                    }
-                    tensorInput.rewind()
+                    MaskInputNormalization.fill(input.rgb,tensorInput,::check)
                     val fit=ByteBuffer.allocateDirect(64*64*8).order(ByteOrder.nativeOrder()).asLongBuffer()
                     repeat(64*64){fit.put(1L)};fit.rewind()
                     check()
@@ -252,7 +247,10 @@ internal object MaskPostprocess {
             val fy=ay[y];visit(y,low,upper,fy,1-fy)
         }
     }
-    internal fun select(logits:FloatBuffer,masks:FloatBuffer,w:Int,h:Int,check:()->Unit={}):List<MobileMaskCandidate> {
+    internal fun select(logitInput:FloatBuffer,maskInput:FloatBuffer,w:Int,h:Int,check:()->Unit={}):List<MobileMaskCandidate> {
+        // Absolute indexing is relative to the supplied remaining window, not its backing storage.
+        val logits=if(logitInput.position()==0)logitInput else logitInput.slice()
+        val masks=if(maskInput.position()==0)maskInput else maskInput.slice()
         require(w in 1..768 && h in 1..768)
         val mw=(w+3)/4; val mh=(h+3)/4
         require(logits.remaining()==100*251 && masks.remaining()==100*mw*mh)
