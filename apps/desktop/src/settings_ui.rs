@@ -205,13 +205,18 @@ fn deferred_toggle(ui: &mut Ui, title: &str, value: &mut bool) {
 // Shared visual grouping; native Mac toolbar and Windows navigation use
 // the same icon vocabulary and setting labels.
 fn group(ui: &mut Ui, icon: Icon, title: &str, body: impl FnOnce(&mut Ui)) {
-    ui.add_space(5.);
+    group_density(ui, icon, title, false, body);
+}
+
+fn group_density(ui: &mut Ui, icon: Icon, title: &str, compact: bool, body: impl FnOnce(&mut Ui)) {
+    ui.add_space(if compact { 0. } else { 5. });
     let target = ui
         .ctx()
         .data(|d| d.get_temp::<String>(egui::Id::new(SEARCH_TARGET)));
     let located = target.as_deref() == Some(title);
     let heading = ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(20., 20.), egui::Sense::hover());
+        let size = if compact { 16. } else { 20. };
+        let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
         let color = if located {
             ACCENT
         } else {
@@ -229,15 +234,15 @@ fn group(ui: &mut Ui, icon: Icon, title: &str, body: impl FnOnce(&mut Ui)) {
         ui.ctx()
             .data_mut(|d| d.remove::<String>(egui::Id::new(SEARCH_TARGET)));
     }
-    let margin = if ui.available_width() < 330. { 8 } else { 12 };
+    let margin = if compact { 6 } else if ui.available_width() < 330. { 8 } else { 12 };
     egui::Frame::new()
         .fill(studio::BAR)
         .stroke((1., Color32::from_gray(53)))
         .corner_radius(10)
-        .inner_margin(egui::Margin::symmetric(margin, 9))
+        .inner_margin(egui::Margin::symmetric(margin, if compact { 3 } else { 9 }))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 5.;
+            ui.spacing_mut().item_spacing.y = if compact { 3. } else { 5. };
             body(ui);
         });
 }
@@ -486,17 +491,22 @@ fn visual_choice(
     preview: ChoicePreview,
     compact_body: bool,
 ) -> bool {
-    let preview_height = if compact_body { 26. } else { 46. };
-    let base_height: f32 = if compact_body { 62. } else { 90. };
+    // In a short viewport use an inline miniature, not a tall stacked
+    // mockup whose identifying caption would start below the visible scroll.
+    let inline = compact_body && width >= 106.;
+    let preview_height = if inline { 22. } else if compact_body { 26. } else { 46. };
+    let preview_width = if inline { (width * 0.28).clamp(24., 42.) } else { (width - 16.).max(10.) };
+    let label_width = if inline { (width - preview_width - 34.).max(10.) } else { (width - 8.).max(10.) };
+    let base_height: f32 = if inline { 34. } else if compact_body { 62. } else { 90. };
     let label_height = ui.painter().layout(
         title.to_owned(),
         egui::TextStyle::Button.resolve(ui.style()),
         Color32::PLACEHOLDER,
-        (width - 8.).max(10.),
+        label_width,
     ).size().y;
-    // Keep the visual mini-preview, but guarantee the label has its own row
-    // even when long translated captions wrap in a narrow dialog.
-    let height = base_height.max(8. + preview_height + 6. + label_height + 6.);
+    let height = if inline { base_height.max(label_height + 8.) } else {
+        base_height.max(8. + preview_height + 6. + label_height + 6.)
+    };
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), egui::Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, title)
@@ -523,8 +533,8 @@ fn visual_choice(
         egui::StrokeKind::Inside,
     );
     let image = egui::Rect::from_min_size(
-        rect.min + vec2(8., 8.),
-        vec2((rect.width() - 16.).max(10.), preview_height),
+        if inline { rect.left_center() + vec2(6., -preview_height / 2.) } else { rect.min + vec2(8., 8.) },
+        vec2(preview_width, preview_height),
     );
     let p = p.with_clip_rect(image);
     let at = |x: f32, y: f32, w: f32, h: f32| {
@@ -595,7 +605,7 @@ fn visual_choice(
     let p = ui.painter();
     if selected {
         // A visible check accompanies the color cue, including high contrast.
-        let center = rect.right_top() + vec2(-10., 10.);
+        let center = if inline { rect.right_center() + vec2(-10., 0.) } else { rect.right_top() + vec2(-10., 10.) };
         p.circle_filled(center, 6., ACCENT);
         p.add(egui::Shape::line(
             vec![
@@ -617,19 +627,22 @@ fn visual_choice(
         title.to_owned(),
         egui::TextStyle::Button.resolve(ui.style()),
         color,
-        (width - 8.).max(10.),
+        label_width,
     );
-    p.with_clip_rect(rect.shrink(3.)).galley(
-        egui::pos2(
-            rect.center().x - label.size().x / 2.,
-            rect.bottom() - 6. - label.size().y,
-        ),
-        label,
-        color,
-    );
+    let label_pos = if inline {
+        egui::pos2(image.right() + 6., rect.center().y - label.size().y / 2.)
+    } else {
+        egui::pos2(rect.center().x - label.size().x / 2., rect.bottom() - 6. - label.size().y)
+    };
     #[cfg(test)]
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(egui::Id::new(("settings.choice.bounds", title)), rect));
+    let label_rect = egui::Rect::from_min_size(label_pos, label.size());
+    p.with_clip_rect(rect.shrink(3.)).galley(label_pos, label, color);
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(egui::Id::new(("settings.choice.bounds", title)), rect);
+        d.insert_temp(egui::Id::new(("settings.choice.title.bounds", title)), label_rect);
+        d.insert_temp(egui::Id::new(("settings.choice.preview.bounds", title)), image);
+    });
     response.on_hover_text(help).clicked()
 }
 fn grid_choices<T: Copy>(
@@ -1160,7 +1173,7 @@ impl Workspace {
                 .auto_shrink([false, false])
                 .max_height(remaining)
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 7.;
+                    ui.spacing_mut().item_spacing.y = if compact_body { 4. } else { 7. };
                     if searching {
                         settings_search(ui, page);
                         return;
@@ -1187,7 +1200,7 @@ impl Workspace {
     }
 
     fn settings_appearance(&mut self, ui: &mut Ui, compact_body: bool) {
-        group(ui, Icon::Display, "界面外观", |ui| {
+        group_density(ui, Icon::Display, "界面外观", compact_body, |ui| {
             if !compact_body {
                 small_hint(ui, "影响界面配色、控件与视觉密度 · 立即保存");
             }
@@ -1216,7 +1229,7 @@ impl Workspace {
                 self.set_workspace_appearance(ui.ctx(), choice);
             }
         });
-        group(ui, Icon::Options, "调整工具组织", |ui| {
+        group_density(ui, Icon::Options, "调整工具组织", compact_body, |ui| {
             if !compact_body {
                 small_hint(
                     ui,
@@ -2225,7 +2238,7 @@ mod compact_content_regression {
 
     #[test]
     fn compact_settings_first_visual_choices_visible_and_navigation_single_row() {
-        for size in [vec2(512., 320.), vec2(512., 288.)] {
+        for size in [vec2(548.57, 308.57), vec2(512., 320.), vec2(512., 288.)] {
             let ctx = Context::default();
             let dir = tempfile::tempdir().unwrap();
             let mut ws = Workspace::new(&ctx, dir.path().to_owned(), Mode::Independent, None);
@@ -2254,13 +2267,15 @@ mod compact_content_regression {
                 let (body, _, _) = d
                     .get_temp::<(egui::Rect, Vec2, Vec2)>(egui::Id::new("settings.body.bounds"))
                     .unwrap();
-                let card = d
-                    .get_temp::<egui::Rect>(egui::Id::new(("settings.choice.bounds", "NefKon")))
-                    .unwrap();
-                assert!(
-                    card.top() >= body.top() - 1. && card.bottom() <= body.bottom() + 1.,
-                    "{size:?}: initial appearance card clipped {card:?} vs {body:?}"
-                );
+                for name in ["NefKon", "工坊外观", "经典外观"] {
+                    let card = d.get_temp::<egui::Rect>(egui::Id::new(("settings.choice.bounds", name))).unwrap();
+                    let title = d.get_temp::<egui::Rect>(egui::Id::new(("settings.choice.title.bounds", name))).unwrap();
+                    let preview = d.get_temp::<egui::Rect>(egui::Id::new(("settings.choice.preview.bounds", name))).unwrap();
+                    assert!(card.top() >= body.top() - 1. && card.bottom() <= body.bottom() + 1.,
+                        "{size:?}: initial appearance card clipped {card:?} vs {body:?}");
+                    assert!(card.contains_rect(title) && card.contains_rect(preview), "{name}: clipped title or preview");
+                    assert!(title.left() >= preview.right(), "{name}: compact title/preview overlap");
+                }
                 let footer = d
                     .get_temp::<egui::Rect>(egui::Id::new("settings.footer.bounds"))
                     .unwrap();
