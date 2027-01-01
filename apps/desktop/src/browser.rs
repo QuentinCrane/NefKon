@@ -60,10 +60,12 @@ impl Photos {
         progress: Option<&AtomicUsize>,
     ) -> Option<Self> {
         #[cfg(windows)]
-        if paths.len() >= 128 && !cancelled() && Self::has_sidecars(&paths, &cancelled) {
-            if let Some(pool) = Self::inventory_pool() {
-                return Self::load_parallel(paths, &cancelled, progress, pool);
-            }
+        if paths.len() >= 128
+            && !cancelled()
+            && Self::has_sidecars(&paths, &cancelled)
+            && let Some(pool) = Self::inventory_pool()
+        {
+            return Self::load_parallel(paths, &cancelled, progress, pool);
         }
         let mut result = Self::load_serial(&paths, &cancelled, progress)?;
         result.paths = paths;
