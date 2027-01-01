@@ -735,6 +735,9 @@ fn neutral_tone(e: &Edits) -> bool {
 struct ToneConstants {
     neutral: bool,
     contrast_gain: f32,
+    shadows: f32,
+    highlights: f32,
+    brightness: f32,
     hue_rotation: (f32, f32),
     look: &'static crate::looks::Look,
 }
@@ -746,6 +749,9 @@ impl ToneConstants {
             look,
             neutral: neutral_tone(e),
             contrast_gain: (contrast * 0.65).exp2(),
+            shadows: e.shadows + look.shadows,
+            highlights: e.highlights + look.highlights,
+            brightness: e.brightness + look.brightness,
             hue_rotation: if e.hue != 0. {
                 e.hue.to_radians().sin_cos()
             } else {
@@ -754,50 +760,101 @@ impl ToneConstants {
         }
     }
 }
+
 #[cfg(test)]
-fn extra_tone(rgb: [u16; 3], e: &Edits) -> [u16; 3] {
-    extra_tone_prepared(rgb, e, ToneConstants::new(e))
+std::thread_local! {
+    static TONE_LOOKUP_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-fn extra_tone_prepared(rgb: [u16; 3], e: &Edits, constants: ToneConstants) -> [u16; 3] {
-    if constants.neutral {
-        return rgb;
+
+#[inline]
+fn encoded_component(v: u16, negative: bool) -> f32 {
+    let x = v as f32 / 65535.;
+    if negative { 1. - x } else { x }
+}
+
+impl ToneConstants {
+    #[inline]
+    fn has_local_tone(self, e: &Edits) -> bool {
+        self.shadows != 0.
+            || self.highlights != 0.
+            || e.dynamic_tone != 0.
+            || self.brightness != 0.
     }
-    let mut c = rgb.map(|v| {
-        let x = v as f32 / 65535.;
-        if e.negative { 1. - x } else { x }
-    });
-    // Smooth C2 shadow/highlight weights peaking at ~0.25 and ~0.75, zero at endpoints.
-    let shadows = e.shadows + constants.look.shadows;
-    let highlights = e.highlights + constants.look.highlights;
-    let brightness = e.brightness + constants.look.brightness;
-    let tone_curve = |x: f32| -> f32 {
+
+    #[inline]
+    fn curve(self, x: f32, e: &Edits) -> f32 {
+        // Preserve the scalar expression and evaluation order. This also
+        // defines the exact continuous luminance curve (never interpolated).
         let one_m = 1. - x;
         let low = (9.481_482 * x * one_m * one_m * one_m).min(1.);
         let high = (9.481_482 * one_m * x * x * x).min(1.);
         let y = x
-            + 0.20 * (shadows * low + highlights * high)
-            + brightness * 0.20 * 4. * x * one_m
+            + 0.20 * (self.shadows * low + self.highlights * high)
+            + self.brightness * 0.20 * 4. * x * one_m
             + e.dynamic_tone * 0.20 * (low - high);
         let y = if e.dehaze == 0. {
             y
         } else {
             (y - e.dehaze * 0.07) / (1. - e.dehaze * 0.07)
         };
-        ((y - 0.5) * constants.contrast_gain + 0.5).clamp(0., 1.)
-    };
+        ((y - 0.5) * self.contrast_gain + 0.5).clamp(0., 1.)
+    }
+
+    fn channel_lookup(self, e: &Edits, pixel_count: usize) -> Option<Box<[f32]>> {
+        #[cfg(test)]
+        if TONE_LOOKUP_DISABLED.with(std::cell::Cell::get) {
+            return None;
+        }
+        // The three per-channel inputs are already encoded u16; evaluate
+        // their full domain exactly once, not an interpolated approximation.
+        // Luminance combines channels continuously and still uses curve().
+        // The tiny images and simple channel-only edits skip this allocation.
+        (pixel_count >= 1024 * 1024 && self.has_local_tone(e)).then(|| {
+            (0..=u16::MAX)
+                .map(|v| self.curve(encoded_component(v, e.negative), e))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        })
+    }
+}
+
+#[cfg(test)]
+fn extra_tone(rgb: [u16; 3], e: &Edits) -> [u16; 3] {
+    extra_tone_prepared(rgb, e, ToneConstants::new(e))
+}
+#[cfg(test)]
+fn extra_tone_prepared(rgb: [u16; 3], e: &Edits, constants: ToneConstants) -> [u16; 3] {
+    extra_tone_with_lookup(rgb, e, constants, None)
+}
+fn extra_tone_with_lookup(
+    rgb: [u16; 3],
+    e: &Edits,
+    constants: ToneConstants,
+    lookup: Option<&[f32]>,
+) -> [u16; 3] {
+    if constants.neutral {
+        return rgb;
+    }
+    let mut c = rgb.map(|v| encoded_component(v, e.negative));
+    let tone_curve = |x| constants.curve(x, e);
     let l0 = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-    let has_local_tone =
-        shadows != 0. || highlights != 0. || e.dynamic_tone != 0. || brightness != 0.;
+    let has_local_tone = constants.has_local_tone(e);
     if has_local_tone && l0 > 1e-5 {
         let l1 = tone_curve(l0);
-        let per_ch = c.map(tone_curve);
+        let per_ch = lookup.map_or_else(
+            || c.map(tone_curve),
+            |lut| rgb.map(|v| lut[usize::from(v)]),
+        );
         let ratio = (l1 / l0).clamp(0.25, 4.0);
         // Preserve hue by scaling proportionally to luminance change, blended
         // gently with per-channel shaping so deep shadows/highlights stay smooth.
         let preserve = c.map(|v| (v * ratio).clamp(0., 1.));
         c = std::array::from_fn(|i| 0.65 * preserve[i] + 0.35 * per_ch[i]);
     } else {
-        c = c.map(tone_curve);
+        c = lookup.map_or_else(
+            || c.map(tone_curve),
+            |lut| rgb.map(|v| lut[usize::from(v)]),
+        );
     }
     let [r, g, b] = c;
     let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
@@ -2239,6 +2296,7 @@ fn render_into(
     // Keep global indices for radial calibration and preserve arithmetic order.
     use rayon::prelude::*;
     let len = width as usize * height as usize;
+    let tone_lookup = tone_constants.channel_lookup(e, len);
     let samples = &mut pixels.as_mut()[..len * 3];
     let highlight_recovery = (-e.highlights).max(0.).max(e.dynamic_tone);
     let simple = calibration.is_none()
@@ -2291,7 +2349,11 @@ fn render_into(
                     *v = (y * 65535.).round() as u16;
                 }
             }
-            out = lch_adjust(extra_tone_prepared(out, e, tone_constants), e.lch, encode);
+            out = lch_adjust(
+                extra_tone_with_lookup(out, e, tone_constants, tone_lookup.as_deref()),
+                e.lch,
+                encode,
+            );
             if let Some(t) = &tables {
                 for i in 0..3 {
                     out[i] = t[i][out[i] as usize];
@@ -3797,4 +3859,165 @@ fn fused_mask_view_matches_individual_outputs() -> Result<()> {
         assert!(adjust_rgb_mask_view(rgb, &edit, &assets, cancelled).is_err());
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tone_lookup_tests {
+    use super::*;
+
+    fn run_raster(source: &image::DynamicImage, edit: &Edits, old: bool) -> image::DynamicImage {
+        let prev = TONE_LOOKUP_DISABLED.with(|flag| flag.replace(old));
+        let result = adjust_rgb(source.clone(), edit).unwrap();
+        TONE_LOOKUP_DISABLED.with(|flag| flag.set(prev));
+        result
+    }
+
+    #[test]
+    fn tonal_lookup_full_domain_and_render_match_scalar() {
+        let source = image::DynamicImage::ImageRgb16(Rgb16::from_fn(1040, 1024, |x, y| {
+            image::Rgb([
+                (x * 1181 + y * 331) as u16,
+                (x * 511 + y * 565) as u16,
+                (x * y * 333) as u16,
+            ])
+        }));
+        for edit in [
+            Edits {
+                shadows: 0.42,
+                highlights: -0.35,
+                brightness: 0.25,
+                contrast: 0.2,
+                ..Edits::default()
+            },
+            Edits {
+                negative: true,
+                dynamic_tone: 0.75,
+                dehaze: 0.13,
+                saturation: 0.27,
+                ..Edits::default()
+            },
+            Edits {
+                style: 2,
+                shadows: -0.13,
+                highlights: 0.61,
+                color_boost: 0.2,
+                ..Edits::default()
+            },
+            Edits {
+                monochrome: true,
+                brightness: -0.18,
+                bw_mix: [0.1, 0.2, 0., -0.3, 0., 0.25, 0., 0.],
+                ..Edits::default()
+            },
+        ] {
+            let c = ToneConstants::new(&edit);
+            let lut = c.channel_lookup(&edit, 1024 * 1024).unwrap();
+            assert_eq!(lut.len(), 65536);
+            for v in 0..=u16::MAX {
+                assert_eq!(
+                    lut[usize::from(v)].to_bits(),
+                    c.curve(encoded_component(v, edit.negative), &edit)
+                        .to_bits()
+                );
+            }
+            assert_eq!(
+                run_raster(&source, &edit, true),
+                run_raster(&source, &edit, false)
+            );
+        }
+        let edit = Edits {
+            shadows: 0.4,
+            ..Edits::default()
+        };
+        assert!(
+            ToneConstants::new(&edit)
+                .channel_lookup(&edit, 1024 * 1024 - 1)
+                .is_none()
+        );
+        let edit = Edits {
+            contrast: 0.35,
+            ..Edits::default()
+        };
+        assert!(
+            ToneConstants::new(&edit)
+                .channel_lookup(&edit, 20_000_000)
+                .is_none()
+        );
+    }
+
+    #[test]
+    #[ignore = "actual JPEG/NEF and release-mode tonal path benchmark"]
+    fn benchmark_tonal_lookup_real() {
+        use crate::engine::{Mode, Quality, Registry};
+        use sha2::{Digest, Sha256};
+        use std::{path::PathBuf, time::Instant};
+        let path =
+            PathBuf::from(std::env::var_os("NEFKON_TONE_BENCH_PATH").expect("local sample copy"));
+        let edit = Edits {
+            ev: 0.2,
+            contrast: 0.19,
+            shadows: 0.44,
+            highlights: -0.35,
+            dynamic_tone: 0.32,
+            color_boost: 0.18,
+            ..Edits::default()
+        };
+        let registry = Registry::default();
+        let raw = crate::decode::is_raw(&path);
+        let data = if raw {
+            Some(
+                registry
+                    .select(Mode::Independent, &path, &edit)
+                    .unwrap()
+                    .prepare_for_view(&path, Quality::Preview(2048))
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        let raster = if raw {
+            None
+        } else {
+            Some(crate::decode::raster(&path, None).unwrap().0)
+        };
+        let mut times = [Vec::new(), Vec::new()];
+        let mut sha = None;
+        let mut size = None;
+        for n in 0..14 {
+            for which in [n % 2, 1 - n % 2] {
+                TONE_LOOKUP_DISABLED.with(|flag| flag.set(which == 0));
+                let now = Instant::now();
+                let out = if let Some(data) = data.as_ref() {
+                    image::DynamicImage::ImageRgb16(data.render(&edit).unwrap())
+                } else {
+                    adjust_rgb(raster.as_ref().unwrap().clone(), &edit).unwrap()
+                };
+                let ms = now.elapsed().as_secs_f64() * 1000.;
+                TONE_LOOKUP_DISABLED.with(|flag| flag.set(false));
+                if n >= 2 {
+                    times[which].push(ms);
+                }
+                let current = format!("{:x}", Sha256::digest(out.as_bytes()));
+                if let Some(prior) = sha.as_ref() {
+                    assert_eq!(&current, prior);
+                } else {
+                    sha = Some(current);
+                }
+                size = Some((out.width(), out.height()));
+            }
+        }
+        for t in &mut times {
+            t.sort_by(f64::total_cmp);
+        }
+        println!(
+            "tone-lookup {:?} size={:?} n={} scalar_ms={:.3} lookup_ms={:.3} sha={:?}",
+            path.file_name(),
+            size,
+            times[0].len(),
+            times[0][times[0].len() / 2],
+            times[1][times[1].len() / 2],
+            sha
+        );
+    }
 }
