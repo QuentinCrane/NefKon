@@ -7895,6 +7895,52 @@ tool_order::Block::Basic=>{
                     self.basic_sliders(ui,&mut edit,native_quick,raw);
                 });}
                 if !inline_basic { lightroom::animated_body(ui,ui.make_persistent_id("basic-body"),self.basic_open||searching,|ui|{
+                // Keep the primary tonal adjustment above the longer white-balance
+                // disclosure, without changing the native shortcut or Lightroom order.
+                if !native_quick { section(ui, Module::Exposure, |ui| {
+                    if components::reference(ui.ctx()) {
+                        let id=ui.make_persistent_id("reference-exposure");
+                        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(),id,true);
+                        if searching {state.set_open(true);}
+                        let mut clicked = false;
+                        let mut header = state.show_header(ui, |ui|{
+                                clicked = ui.add(egui::Button::new(RichText::new(if raw {"RAW 曝光补偿"} else {"后期曝光"}).strong()).frame(false)).clicked();
+                                let (tag,_) = ui.allocate_exact_size(vec2(32.,14.),egui::Sense::hover());
+                                chrome::format_badge(ui.painter(), tag.min, if raw {"RAW"} else {"RGB"});
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|group_switch(ui,&mut edit,4,if raw {"启用曝光补偿"}else{"启用后期曝光"}));
+                            });
+                        if clicked {header.toggle();}
+                        header.body(|ui|{
+                                if raw { egui::ComboBox::from_id_salt("exposure-value-source")
+                                    .selected_text(if empty { "" } else if edit.ev.abs()<0.005 {"原始值"} else {"当前值"})
+                                    .width((ui.available_width()-4.).max(46.))
+                                    .show_ui(ui,|ui|{
+                                        if ui.selectable_label(edit.ev.abs()<0.005,"原始值").on_hover_text("恢复本地配方的曝光补偿为 0.00 EV").clicked(){edit.ev=0.;edit.disabled_groups &= !4;}
+                                        if edit.ev.abs()>=0.005 { ui.label(format!("当前值 {:+.2} EV",edit.ev)); }
+                                    }); }
+                                exposure_slider(ui, "", &mut edit, raw);
+                            });
+                        return;
+                    }
+                    if components::studio(ui.ctx()){
+                        ui.horizontal(|ui|{
+                            ui.strong(if raw {"RAW 曝光补偿"} else {"后期曝光"});
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|group_switch(ui,&mut edit,4,if raw {"启用曝光补偿"}else{"启用后期曝光"}));
+                        });
+                        exposure_slider(ui, "EV", &mut edit, raw);
+                        return;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.strong(if raw {"RAW 曝光补偿"} else {"后期曝光"});
+                        group_switch(ui, &mut edit, 4, if raw {"启用曝光补偿"}else{"启用后期曝光"});
+                        ui.colored_label(ACCENT, if raw {format!("{:+.2} EV", edit.ev)} else {format!("{:+.1}", edit.ev*20.)});
+                        if ui.small_button("重置").clicked() {
+                            edit.ev = 0.;
+                            edit.disabled_groups &= !4;
+                        }
+                    });
+                    exposure_slider(ui, "曝光补偿 (EV)", &mut edit, raw);
+                }); }
                 if native_present && !native_quick {
                     section(ui,Module::WhiteBalance,|ui|native_controls::wb(ui,&mut edit,&native_view));
                 }
@@ -7954,50 +8000,6 @@ tool_order::Block::Basic=>{
                     });
                 });
                 }
-                if !native_quick { section(ui, Module::Exposure, |ui| {
-                    if components::reference(ui.ctx()) {
-                        let id=ui.make_persistent_id("reference-exposure");
-                        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(),id,true);
-                        if searching {state.set_open(true);}
-                        let mut clicked = false;
-                        let mut header = state.show_header(ui, |ui|{
-                                clicked = ui.add(egui::Button::new(RichText::new(if raw {"RAW 曝光补偿"} else {"后期曝光"}).strong()).frame(false)).clicked();
-                                let (tag,_) = ui.allocate_exact_size(vec2(32.,14.),egui::Sense::hover());
-                                chrome::format_badge(ui.painter(), tag.min, if raw {"RAW"} else {"RGB"});
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|group_switch(ui,&mut edit,4,if raw {"启用曝光补偿"}else{"启用后期曝光"}));
-                            });
-                        if clicked {header.toggle();}
-                        header.body(|ui|{
-                                if raw { egui::ComboBox::from_id_salt("exposure-value-source")
-                                    .selected_text(if empty { "" } else if edit.ev.abs()<0.005 {"原始值"} else {"当前值"})
-                                    .width((ui.available_width()-4.).max(46.))
-                                    .show_ui(ui,|ui|{
-                                        if ui.selectable_label(edit.ev.abs()<0.005,"原始值").on_hover_text("恢复本地配方的曝光补偿为 0.00 EV").clicked(){edit.ev=0.;edit.disabled_groups &= !4;}
-                                        if edit.ev.abs()>=0.005 { ui.label(format!("当前值 {:+.2} EV",edit.ev)); }
-                                    }); }
-                                exposure_slider(ui, "", &mut edit, raw);
-                            });
-                        return;
-                    }
-                    if components::studio(ui.ctx()){
-                        ui.horizontal(|ui|{
-                            ui.strong(if raw {"RAW 曝光补偿"} else {"后期曝光"});
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|group_switch(ui,&mut edit,4,if raw {"启用曝光补偿"}else{"启用后期曝光"}));
-                        });
-                        exposure_slider(ui, "EV", &mut edit, raw);
-                        return;
-                    }
-                    ui.horizontal(|ui| {
-                        ui.strong(if raw {"RAW 曝光补偿"} else {"后期曝光"});
-                        group_switch(ui, &mut edit, 4, if raw {"启用曝光补偿"}else{"启用后期曝光"});
-                        ui.colored_label(ACCENT, if raw {format!("{:+.2} EV", edit.ev)} else {format!("{:+.1}", edit.ev*20.)});
-                        if ui.small_button("重置").clicked() {
-                            edit.ev = 0.;
-                            edit.disabled_groups &= !4;
-                        }
-                    });
-                    exposure_slider(ui, "曝光补偿 (EV)", &mut edit, raw);
-                }); }
                 }); }
 },
 tool_order::Block::Picture=>{
