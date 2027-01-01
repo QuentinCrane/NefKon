@@ -7923,11 +7923,27 @@ tool_order::Block::Basic=>{
                         return;
                     }
                     if components::studio(ui.ctx()){
-                        ui.horizontal(|ui|{
-                            ui.strong(if raw {"RAW 曝光补偿"} else {"后期曝光"});
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|group_switch(ui,&mut edit,4,if raw {"启用曝光补偿"}else{"启用后期曝光"}));
-                        });
-                        exposure_slider(ui, "EV", &mut edit, raw);
+                        // Very narrow inspectors retain the familiar two-line group
+                        // heading rather than squeezing the label or keyboard targets.
+                        if ui.available_width()<205. {
+                            ui.horizontal(|ui|{
+                                ui.strong(if raw {"RAW 曝光补偿"} else {"后期曝光"});
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|group_switch(ui,&mut edit,4,if raw {"启用曝光补偿"}else{"启用后期曝光"}));
+                            });
+                            exposure_slider(ui,"EV",&mut edit,raw);
+                            return;
+                        }
+                        let prior=edit.ev;
+                        let p=input_edit::ExposurePresentation::for_raw(raw);
+                        let mut active=ui.is_enabled() && edit.disabled_groups & 4 == 0;
+                        let was_active=active;
+                        components::studio_slider_with_leading(
+                            ui, if raw {"曝光"} else {p.label}, p.key, &mut edit.ev,
+                            -p.range,p.range,p.factor,p.step,
+                            |ui| { let _ = nx_check(ui,&mut active,if raw {"启用曝光补偿"}else{"启用后期曝光"}); },
+                        );
+                        if edit.ev!=prior || (active && !was_active) {edit.disabled_groups &= !4;}
+                        else if !active && was_active {edit.disabled_groups |= 4;}
                         return;
                     }
                     ui.horizontal(|ui| {

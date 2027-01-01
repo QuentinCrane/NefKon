@@ -405,6 +405,21 @@ pub fn studio_slider(
     factor: f32,
     step: f32,
 ) {
+    studio_slider_with_leading(ui, label, key, v, lo, hi, factor, step, |_| {});
+}
+
+#[allow(clippy::too_many_arguments, reason = "optional leading group control uses the same slider contract")]
+pub(super) fn studio_slider_with_leading(
+    ui: &mut Ui,
+    label: &str,
+    key: &str,
+    v: &mut f32,
+    lo: f32,
+    hi: f32,
+    factor: f32,
+    step: f32,
+    leading: impl FnOnce(&mut Ui),
+) {
     let original = *v;
     let mut display = (*v * factor).clamp(lo, hi);
     let default = 0_f32.clamp(lo, hi);
@@ -441,6 +456,7 @@ pub fn studio_slider(
         let reset_width = 20.;
         let step_buttons = key == "EV";
         ui.horizontal(|ui| {
+            leading(ui);
             let label_width = (ui.available_width()
                 - numeric_width
                 - if step_buttons { 2. * step_width } else { 0. }
@@ -1102,6 +1118,38 @@ mod tests {
         set_mode(&ctx, Appearance::Classic);
         assert!(!filtering(&ctx));
         assert_eq!(panel(&ctx), PANEL);
+    }
+    #[test]
+    fn grouped_studio_exposure_retains_space_and_independent_toggle() {
+        for width in [221., 278., 340.] {
+            let ctx = Context::default();
+            set_mode(&ctx, Appearance::Studio);
+            let mut val = 1.25;
+            let mut enabled = true;
+            let mut checkpoint = egui::Rect::NOTHING;
+            let mut frame = |events, time, val: &mut f32, enabled: &mut bool| {
+                let _ = ctx.run(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO,vec2(width,150.))),
+                    events, time: Some(time), ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx,|ui| {
+                        let available=ui.available_rect_before_wrap();
+                        studio_slider_with_leading(ui,"曝光","EV",val,-5.,5.,1.,0.01,|ui| {
+                            checkpoint=crate::nx_check(ui,enabled,"Enable exposure").rect;
+                        });
+                        assert!(available.contains_rect(checkpoint));
+                        assert!(ui.min_rect().right()<=available.right()+0.1,"width {width}");
+                    });
+                });
+                checkpoint
+            };
+            let rect=frame(Vec::new(),0.,&mut val,&mut enabled);
+            let click=|pressed|egui::Event::PointerButton{pos:rect.center(),button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+            frame(vec![egui::Event::PointerMoved(rect.center()),click(true)],1.,&mut val,&mut enabled);
+            frame(vec![click(false)],1.05,&mut val,&mut enabled);
+            assert!(!enabled);
+            assert_eq!(val,1.25);
+        }
     }
     #[test]
     fn lightroom_single_row_pointer_numeric_keyboard_and_reset() {
