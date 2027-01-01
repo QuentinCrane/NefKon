@@ -60,14 +60,14 @@ internal data class ManualMaskGeometry(
             fun point(key: String): MaskPoint {
                 val raw = fields.getValue(key)
                 require(raw.startsWith("[") && raw.endsWith("]"))
-                val v = raw.removeSurrounding("[", "]").split(',').map { it.trim().toFloat() }
+                val v = raw.removeSurrounding("[", "]").trim().removeSuffix(",").split(',').map { it.trim().toFloat() }
                 require(v.size == 2)
                 return MaskPoint(v[0],v[1])
             }
             fun rgb(key: String): MaskRgb {
                 val raw = fields.getValue(key)
                 require(raw.startsWith("[") && raw.endsWith("]"))
-                val v = raw.removeSurrounding("[", "]").split(',').map { it.trim().toFloat() }
+                val v = raw.removeSurrounding("[", "]").trim().removeSuffix(",").split(',').map { it.trim().toFloat() }
                 require(v.size == 3)
                 return MaskRgb(v[0],v[1],v[2])
             }

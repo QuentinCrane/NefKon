@@ -107,6 +107,14 @@ class FreehandStrokeTest {
             .updateLayer(1,base.layers[1].copy(ev=-.75f,saturation=-.3f))
         val android=Recipe(maskStack=authored).setGroupEnabled(GROUP_LOCAL,true)
         publish("android-stroke.toml",android.toToml())
+        val rustRdp=File(root,"rust-rdp.txt")
+        if(rustRdp.isFile) {
+            val points=List(512){i -> val u=i%128; val y=12000+(if(u<64)u else 127-u)*190+i%3
+                (1000+i*121) or (y shl 16)}
+            val actual=listOf(1.5f,2f/3f).map{aspect->BrushStrokePath.hex(checkNotNull(BrushStrokePath.simplify(points,aspect,.025f,128)))}
+            assertEquals(rustRdp.readLines().filter{it.isNotBlank()},actual)
+            publish("android-rdp.txt",actual.joinToString("\n",postfix="\n"))
+        }
         val normalizedFile=File(root,"rust-android-stroke.toml")
         if(normalizedFile.isFile){
             val normalized=Recipe.parse(normalizedFile.readText())

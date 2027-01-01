@@ -65,10 +65,10 @@ internal object BrushStrokePath {
         if(limit==0)return null
         val unique=points.filterIndexed{i,p->i==0||p!=points[i-1]}
         if(unique.size<=2)return unique.takeIf{it.size<=limit}
-        val sx=maxOf(aspect.toDouble(),1.0)/65535.0
-        val sy=maxOf(1.0/aspect.toDouble(),1.0)/65535.0
-        val x=DoubleArray(unique.size){(unique[it] and 65535)*sx}
-        val y=DoubleArray(unique.size){(unique[it] ushr 16)*sy}
+        val sx=maxOf(aspect.toDouble(),1.0)
+        val sy=maxOf(1.0/aspect.toDouble(),1.0)
+        val x=DoubleArray(unique.size){(unique[it] and 65535)*sx/65535.0}
+        val y=DoubleArray(unique.size){(unique[it] ushr 16)*sy/65535.0}
         fun distance2(i:Int,a:Int,b:Int):Double {
             val dx=x[b]-x[a];val dy=y[b]-y[a];val n=dx*dx+dy*dy
             val qx=x[i]-x[a];val qy=y[i]-y[a]
