@@ -332,7 +332,7 @@ fn divider(ui: &mut Ui, title: &str) {
 }
 
 impl Workspace {
-    pub(super) fn basic_sliders(&mut self, ui: &mut Ui, e: &mut Edits, native_quick: bool) {
+    pub(super) fn basic_sliders(&mut self, ui: &mut Ui, e: &mut Edits, native_quick: bool, raw: bool) {
         egui::Frame::new().inner_margin(5).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             studio::flat_controls(ui);
@@ -341,7 +341,7 @@ impl Workspace {
             ui.spacing_mut().button_padding = vec2(3., 2.);
             if self.advanced_tools {
                 ui.menu_button("分组开关…", |ui| {
-                    for (bit, label) in [(1u8, "独立优化"), (2, "白平衡"), (4, "曝光补偿")] {
+                    for (bit, label) in [(1u8, "独立优化"), (2, "白平衡"), (4, if raw {"曝光补偿"}else{"后期曝光"})] {
                         let mut enabled = e.disabled_groups & bit == 0;
                         if ui.checkbox(&mut enabled, label).changed() {
                             if enabled {e.disabled_groups &= !bit;} else {e.disabled_groups |= bit;}
@@ -349,7 +349,7 @@ impl Workspace {
                     }
                 }).response.on_hover_text("启用或暂时隐藏参数组，保留已有数值");
             }
-            for (bit, label) in [(1, "启用独立优化"), (2, "启用白平衡"), (4, "启用曝光补偿")] {
+            for (bit, label) in [(1, "启用独立优化"), (2, "启用白平衡"), (4, if raw {"启用曝光补偿"}else{"启用后期曝光"})] {
                 if e.disabled_groups & bit != 0 && ui.small_button(label).clicked() {
                     e.disabled_groups &= !bit;
                 }
@@ -397,10 +397,10 @@ impl Workspace {
                             self.set_view(super::ViewMode::Single);
                             self.canvas_tool = super::CanvasTool::Gray;
                         }
-                        ui.label(if native_quick {"独立 RGB 白平衡"}else{"白平衡"});
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|self.white_balance_preset(ui,e,false));
+                        ui.label(if !raw {"后期白平衡"}else if native_quick {"独立 RGB 白平衡"}else{"白平衡"});
+                        if raw { ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|self.white_balance_preset(ui,e,false)); }
                     });
-                    Self::kelvin(ui, e);
+                    if raw { Self::kelvin(ui, e); } else if e.wb_preset != 0 || e.wb_kelvin != 0 { ui.weak("保留旧白平衡调整"); if ui.small_button("重设旧白平衡").clicked(){e.wb_preset=0;e.wb_kelvin=0;} }
                     row(ui, "色温", &mut e.warmth, Rail::Temperature);
                     row(ui, "色调", &mut e.tint, Rail::Tint);
                 });
@@ -408,7 +408,8 @@ impl Workspace {
                 divider(ui, if native_quick {"独立后处理"}else{"光线"});
                 if !native_quick {
                     let before = e.ev;
-                    row(ui, "曝光度", &mut e.ev, Rail::Exposure);
+                    let p=super::input_edit::ExposurePresentation::for_raw(raw);
+                    super::components::lightroom_slider(ui,p.label,p.key,&mut e.ev,-p.range,p.range,p.factor,p.step);
                     if e.ev != before {e.disabled_groups &= !4;}
                 }
                 ui.add_enabled_ui(e.disabled_groups & 1 == 0, |ui| {
@@ -436,20 +437,13 @@ impl Workspace {
 #[derive(Clone, Copy)]
 enum Rail {
     Neutral,
-    Exposure,
     Temperature,
     Tint,
 }
 
 fn row(ui: &mut Ui, label: &str, value: &mut f32, rail: Rail) {
-    let exposure = matches!(rail, Rail::Exposure);
-    let (range, factor, step) = if exposure {
-        (5., 1., 0.01)
-    } else {
-        (100., 100., 1.)
-    };
-    let key = if exposure { "EV" } else { label };
-    super::components::lightroom_slider(ui, label, key, value, -range, range, factor, step);
+    let _ = rail;
+    super::components::lightroom_slider(ui, label, label, value, -100., 100., 100., 1.);
 }
 
 fn bounded_width(value: f32, min: f32, max: f32) -> f32 {

@@ -266,7 +266,11 @@ impl Workspace {
         flat_controls(ui);
         let width = ui.available_width();
         let comparison = self.compare_view.is_some();
-        let modes: &[ViewMode] = if !self.show_toolbar || ctx.content_rect().width() < 580. {
+        // AppKit's true fullscreen hides the native toolbar behind the screen edge.
+        // Keep all primary workspace navigation accessible in the content.
+        let mac_os_fullscreen = cfg!(target_os = "macos")
+            && ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        let modes: &[ViewMode] = if !self.show_toolbar || mac_os_fullscreen || ctx.content_rect().width() < 580. {
             &[
                 ViewMode::Grid,
                 ViewMode::List,
@@ -293,6 +297,15 @@ impl Workspace {
                 let active = self.current_view() == mode && self.reference.is_none();
                 if icons::mode_button(ui, mode, active, captions) {
                     self.set_view(mode);
+                }
+            }
+            if mac_os_fullscreen && self.show_toolbar {
+                let button=chrome::hit(ui,"收起工具栏",vec2(24.,24.),false);
+                chrome::triangle(ui.painter(),button.rect.center(),true,true,Color32::from_gray(180));
+                if button.on_hover_text("收起工具栏  ⌥⌘T").clicked() {
+                    self.show_toolbar=false;
+                    self.save_toolbar_state();
+                    ctx.request_repaint();
                 }
             }
             if !self.grid {

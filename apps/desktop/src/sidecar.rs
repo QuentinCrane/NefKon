@@ -215,9 +215,9 @@ impl Workspace {
                         let local_curves = nikon::CurveSet::from_edits(&local);
                         let rows = [
                             (
-                                "采用曝光",
-                                format!("{:+.2} EV", local.ev),
-                                ev.map(|v| format!("{v:+.2} EV")),
+                                if decode::is_raw(&review.photo) {"采用曝光"}else{"采用后期曝光"},
+                                input_edit::exposure_caption(&review.photo,local.ev),
+                                ev.map(|v|input_edit::exposure_caption(&review.photo,v)),
                                 ev.is_some_and(|v| v != local.ev),
                             ),
                             (

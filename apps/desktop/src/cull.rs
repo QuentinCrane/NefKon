@@ -369,7 +369,7 @@ impl Workspace {
             }
             ui.separator();ui.strong("1. 整组统一微调");
             ui.horizontal(|ui|{ui.selectable_value(&mut s.relative,true,"相对增量");ui.selectable_value(&mut s.relative,false,"同一绝对值");});
-            for (i,(title,range)) in [("曝光 EV",-2.0..=2.0),("阴影",-100.0..=100.0),("亮部",-100.0..=100.0),("对比度",-100.0..=100.0),("冷暖",-100.0..=100.0),("色调",-100.0..=100.0)].into_iter().enumerate(){
+            for (i,(title,range)) in [("后期曝光",-2.0..=2.0),("阴影",-100.0..=100.0),("亮部",-100.0..=100.0),("对比度",-100.0..=100.0),("冷暖",-100.0..=100.0),("色调",-100.0..=100.0)].into_iter().enumerate(){
                 ui.horizontal(|ui|{
                     ui.checkbox(&mut s.fields[i],title);
                     let r=ui.add_enabled(s.fields[i],egui::Slider::new(&mut s.values[i],range).step_by(if i==0{0.01}else{1.0}).fixed_decimals(if i==0{2}else{0}));
@@ -465,11 +465,13 @@ mod tests {
             native: true,
             zoom: 1.,
             offset: vec2(0.1, -0.1),
+            anchor: None,
         };
         let second = PaneView {
             native: false,
             zoom: 1.5,
             offset: vec2(-0.2, 0.3),
+            anchor: None,
         };
         let old = vec![
             (Some(PathBuf::from("a")), pin),

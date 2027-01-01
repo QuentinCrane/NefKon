@@ -255,6 +255,7 @@ pub(super) fn preview_trace(action: &str, id: u64, path: &Path, detail: &str) {
     use std::io::Write;
     use std::sync::{Mutex, OnceLock};
     static TRACE: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    static TRACE_START: OnceLock<std::time::Instant> = OnceLock::new();
     if let Some(file) = TRACE.get_or_init(|| {
         std::env::var_os("NEFKON_PREVIEW_TRACE")
             .and_then(|p| {
@@ -274,8 +275,9 @@ pub(super) fn preview_trace(action: &str, id: u64, path: &Path, detail: &str) {
             .replace(['\t', '\r', '\n'], "_");
         let _ = writeln!(
             file,
-            "{}\t{id}\t{action}\t{name}\t{detail}",
-            std::process::id()
+            "{}\t{id}\t{action}\t{name}\t{detail}\t{}",
+            std::process::id(),
+            TRACE_START.get_or_init(std::time::Instant::now).elapsed().as_micros()
         );
     }
 }
@@ -760,8 +762,8 @@ impl Cache {
                     _ => "独立 sRGB",
                 };
                 format!(
-                    "图像    {w} × {h}    {space}  {:+.2} EV",
-                    r.edit.effective().ev
+                    "图像    {w} × {h}    {space}  {}",
+                    super::input_edit::exposure_caption(&r.path, r.edit.effective().ev)
                 )
             };
             let fast = if !r.full_pixels {
@@ -1137,7 +1139,7 @@ fn output_path(path: &Path, e: Edits, ext: &str) -> Result<PathBuf> {
         .join("NefKon Exports");
     std::fs::create_dir_all(&dir)?;
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let base = format!("{stem}_{:+.2}EV", e.effective().ev);
+    let base = format!("{stem}_{}", super::input_edit::exposure_file_suffix(path,e.effective().ev));
     let mut out = dir.join(format!("{base}.{ext}"));
     for i in 2.. {
         if !out.try_exists()? {
@@ -1293,8 +1295,9 @@ impl Jobs {
                         publish(&ctx, &tx, Event::Failed(r.id, "解码失败".into()));
                     }
                 }
-                coalesce_sdk = cfg!(target_os = "macos")
-                    && active.load(Ordering::Acquire) != r.id
+                // All verified external workers have an expensive process boundary.
+                // Apply the same short burst coalescing on Windows, not to Rust/Core Image.
+                coalesce_sdk = active.load(Ordering::Acquire) != r.id
                     && matches!(r.mode, Mode::Auto | Mode::AlternateRequired)
                     && !r.embedded
                     && decode::is_raw(&r.path)
@@ -1503,8 +1506,8 @@ impl Jobs {
                 progress.processed(matches!(result, Ok(Ok(_))));
                 let message = match result {
                     Ok(Ok((source, dest))) => format!(
-                        "已导出 {:+.2} EV   {}   [{source}]",
-                        edit.effective().ev,
+                        "已导出 {}   {}   [{source}]",
+                        super::input_edit::exposure_caption(&path,edit.effective().ev),
                         dest.display()
                     ),
                     Ok(Err(e)) => format!("导出失败   {e}"),

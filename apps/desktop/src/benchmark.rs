@@ -22,7 +22,9 @@ fn slider_frame(ctx: &Context, ws: &mut Workspace, events: Vec<egui::Event>) -> 
         |ctx| {
             ws.receive(ctx);
             egui::CentralPanel::default().show(ctx, |ui| {
-                nx_slider(ui, "", "EV", &mut next.ev, -5., 5., 1., 0.01);
+                let exposure=input_edit::ExposurePresentation::for_raw(ws.selected.as_deref().is_some_and(decode::is_raw));
+                nx_slider(ui, "", exposure.key, &mut next.ev,
+                    -exposure.range, exposure.range, exposure.factor, exposure.step);
             });
         },
     );
@@ -92,7 +94,7 @@ fn exposure_drag_latency() {
         .shapes
         .into_iter()
         .find_map(|s| match s.shape {
-            egui::Shape::Circle(c) if (c.radius - 5.4).abs() < 0.001 => Some(c.center),
+            egui::Shape::Circle(c) if (c.radius - 5.0).abs() < 0.001 => Some(c.center),
             _ => None,
         })
         .expect("reference EV slider");
@@ -715,4 +717,119 @@ fn smart_mask_stage_cost() -> nefkon_core::Result<()> {
     retire();
     assert_eq!(nefkon_core::mask_assets::sha256_file(&photo)?, source);
     Ok(())
+}
+
+/// Uses the same Workspace, actual slider widget and preview worker as the
+/// desktop. Timing stops at texture submission, not physical display scanout.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "real local RAW/raster/SDK in isolated test directory"]
+fn mac_exposure_provider_latency() {
+    let input = PathBuf::from(std::env::var_os("NEFKON_BENCH_INPUT").unwrap());
+    let setting = std::env::var("NEFKON_BENCH_PROVIDER").unwrap();
+    let mode = match setting.as_str() {
+        "camera" => Mode::CameraMatched,
+        "coreimage" => Mode::CoreImage,
+        "sdk" => Mode::Auto,
+        _ => Mode::Independent,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join(input.file_name().unwrap());
+    std::fs::copy(&input, &path).unwrap();
+    let ctx = Context::default();
+    components::set_mode(&ctx, Appearance::Reference);
+    let base = if mode == Mode::Auto {
+        let pref = PathBuf::from(std::env::var_os("NEFKON_BENCH_SDK_PREF").unwrap());
+        match nefkon_core::local_provider::load(Some(&pref), None) {
+            nefkon_core::local_provider::State::Ready(p) => Registry::with_local_provider(p).unwrap(),
+            _ => panic!("local SDK not enrolled"),
+        }
+    } else { Registry::default() };
+    let mut ws = Workspace::new_with_registry(&ctx, path.clone(), mode, None, apple_raw::registry(base));
+    let wait = |ws: &mut Workspace, expected: Edits| {
+        let until = Instant::now() + Duration::from_secs(25);
+        loop {
+            slider_frame(&ctx, ws, vec![]);
+            match ws.preview_state {
+                PreviewState::Ready => {
+                    assert_eq!(ws.shown_edits.ev, expected.ev);
+                    assert!(ws.canvas.is_some() && ws.preview_pixels.is_some());
+                    break;
+                }
+                PreviewState::Failed => panic!("{}", ws.info),
+                _ => { assert!(Instant::now() < until, "preview timeout"); std::thread::sleep(Duration::from_millis(1)); }
+            }
+        }
+    };
+    wait(&mut ws, Edits::default());
+    println!("backend={setting} actual={}",ws.info);
+    let center = slider_frame(&ctx, &mut ws, vec![]).shapes.into_iter().find_map(|s| match s.shape {
+        egui::Shape::Circle(c) if (c.radius - 5.0).abs() < 0.001 => Some(c.center), _ => None
+    }).expect("reference EV slider");
+    let mut start = center;
+    let mut timings = vec![];
+    for trial in 0..6 {
+        let sign = if trial % 2 == 0 {1.} else {-1.};
+        let end=center+vec2(sign*(45.+trial as f32*7.),0.);
+        slider_frame(&ctx,&mut ws,vec![egui::Event::PointerMoved(start),button(start,true)]);
+        let initial=ws.id;
+        for step in 1..10 {
+            let pos=start+(end-start)*(step as f32/10.);
+            slider_frame(&ctx,&mut ws,vec![egui::Event::PointerMoved(pos)]);
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        let timer=Instant::now();
+        slider_frame(&ctx,&mut ws,vec![egui::Event::PointerMoved(end)]);
+        let input_ms=timer.elapsed().as_secs_f64()*1000.;
+        let edit=ws.edits[&path];
+        assert!(edit.ev*sign>0. && ws.id>initial);
+        slider_frame(&ctx,&mut ws,vec![button(end,false)]);
+        wait(&mut ws,edit);
+        let elapsed=timer.elapsed().as_secs_f64()*1000.;
+        assert_eq!(ws.histogram,image_histogram(ws.preview_pixels.as_ref().unwrap()));
+        timings.push(elapsed);
+        println!("backend={setting} trial={} req={} ev={:+.2} input_ms={input_ms:.3} ready_ms={elapsed:.3}",trial+1,ws.id-initial,edit.ev);
+        start=end;
+    }
+    timings.sort_by(f64::total_cmp);
+    println!("backend={setting} n={} p50_ms={:.3} max_ms={:.3}",timings.len(),(timings[2]+timings[3])/2.,timings[5]);
+    if setting == "sdk" {
+        for edge in [512,2048] {
+            let mut times=Vec::new();
+            for ev in [-0.37,0.73,-0.83] {
+                let edits=Edits{ev,..Default::default()};
+                let timer=Instant::now();
+                let prepared=ws.engines.select(mode,&path,&edits).unwrap().prepare(&path,Quality::Preview(edge)).unwrap();
+                let image=prepared.render(&edits).unwrap();
+                assert!(image.width().max(image.height())<=edge);
+                times.push(timer.elapsed().as_secs_f64()*1000.);
+            }
+            times.sort_by(f64::total_cmp);
+            println!("exact SDK edge={edge} median_ms={:.3}",times[1]);
+        }
+        let neutral=Edits::default();
+        ws.change_edit(&ctx,neutral);
+        wait(&mut ws,neutral);
+        let base=ws.preview_pixels.clone().unwrap();
+        for ev in [-0.5,0.5,-1.,1.] {
+            let at=Instant::now();
+            let speculative=crate::exposure_feedback::image(&base,ev);
+            let immediate_ms=at.elapsed().as_secs_f64()*1000.;
+            let changed=Edits{ev,..neutral};
+            ws.change_edit(&ctx,changed);
+            wait(&mut ws,changed);
+            let actual=crate::exposure_feedback::image(ws.preview_pixels.as_ref().unwrap(),0.);
+            assert_eq!(actual.size,speculative.size);
+            let mut errors=Vec::with_capacity(actual.pixels.len()*3);
+            for (a,b) in actual.pixels.iter().zip(speculative.pixels.iter()) {
+                for (a,b) in a.to_array()[..3].iter().zip(&b.to_array()[..3]) {
+                    errors.push(a.abs_diff(*b));
+                }
+            }
+            let mae=errors.iter().map(|x|f64::from(*x)).sum::<f64>()/errors.len() as f64;
+            errors.sort_unstable();
+            println!("feedback ev={ev:+.2} cpu_ms={immediate_ms:.3} mae_8bit={mae:.3} p95={}",errors[errors.len()*95/100]);
+        }
+    }
+    assert!(std::fs::read(&path).unwrap()==std::fs::read(&input).unwrap());
 }
