@@ -104,7 +104,6 @@ class MainActivity : ComponentActivity() {
                     )
                 ) {
                     BoxWithConstraints(Modifier.fillMaxSize().background(ink)) {
-                        val tablet = maxWidth >= 600.dp && maxHeight >= 530.dp
                         var queueOpen by remember { mutableStateOf(false) }
                         var settingsOpen by remember { mutableStateOf(false) }
                         Surface(Modifier.fillMaxSize(), color = ink) {
@@ -138,6 +137,8 @@ class MainActivity : ComponentActivity() {
                                         Text(if (progress.busy) "暂停" else "关闭")
                                     }
                                 }
+                                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                                  val tablet=maxWidth>=600.dp && maxHeight>=530.dp
                                 key(album.generation) {
                                     Workspace(
                                         a = album,
@@ -148,6 +149,7 @@ class MainActivity : ComponentActivity() {
                                         onOpenQueue = { queueOpen = true },
                                         choose = { picker.launch(album.tree?.let(Uri::parse)) }
                                     )
+                                }
                                 }
                             }
                         }

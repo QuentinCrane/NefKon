@@ -73,6 +73,7 @@ internal fun SettingsDialog(
                                     lib.setAdjustmentLayout(AdjustmentLayout.Lightroom)
                                 }
                             }
+                            Text(if(layout==AdjustmentLayout.Lightroom)"光线、颜色、效果、细节与蒙版。手机底部切换，横屏侧栏编辑。" else "光影、色彩、曲线与传统工坊工具。显影引擎不变。",fontSize=12.sp,color=muted)
                             HorizontalDivider(color = rule)
                             Text("动态效果", fontSize = 13.sp, color = deskOrange)
                             CheckRow("减少界面动态效果（系统关闭动画时自动生效）", reducedMotion) {

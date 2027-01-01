@@ -265,27 +265,28 @@ internal fun FloatParam(
         return
     }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val showReset = maxWidth >= 288.dp
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                if (modified) "• $label" else label,
-                Modifier.weight(1f),
-                maxLines = 1,
-                fontSize = 13.sp,
-                overflow = TextOverflow.Ellipsis,
-                color = if (!enabled) Color(0xff747679) else if (modified) Color.White else muted
-            )
-            DeskButton("减小$label", icon = StudioIcon.Minus, enabled = enabled) { nudge(-1) }
-            Box(
-                Modifier.width(72.dp).height(48.dp).clip(controlShape)
-                    .clickable(enabled = enabled, onClickLabel = "归零") { onChange(resetValue) },
-                contentAlignment = Alignment.Center
-            ) { number() }
-            DeskButton("增大$label", icon = StudioIcon.Plus, enabled = enabled) { nudge(1) }
-            if (showReset) DeskButton("复位$label", icon = StudioIcon.Reset, enabled = enabled && modified) { onChange(resetValue) }
+        val narrow=maxWidth<288.dp
+        Column(Modifier.fillMaxWidth()) {
+            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+                Text(if(modified) "• $label" else label,Modifier.weight(1f),
+                    maxLines=if(narrow)2 else 1,fontSize=13.sp,overflow=TextOverflow.Ellipsis,
+                    color=if(!enabled)Color(0xff747679) else if(modified)Color.White else muted)
+                if(!narrow)DeskButton("减小$label",icon=StudioIcon.Minus,enabled=enabled){nudge(-1)}
+                Box(Modifier.width(72.dp).height(48.dp).clip(controlShape)
+                    .clickable(enabled=enabled,onClickLabel="复位"){onChange(resetValue)},
+                    contentAlignment=Alignment.Center){number()}
+                if(!narrow) {
+                    DeskButton("增大$label",icon=StudioIcon.Plus,enabled=enabled){nudge(1)}
+                    DeskButton("复位$label",icon=StudioIcon.Reset,enabled=enabled && modified){onChange(resetValue)}
+                }
+            }
+            if(narrow)Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+                DeskButton("减小$label",icon=StudioIcon.Minus,enabled=enabled){nudge(-1)}
+                Box(Modifier.weight(1f)){StyledSlider(label,clamped,range,step,resetValue,rail,enabled,onChange)}
+                DeskButton("增大$label",icon=StudioIcon.Plus,enabled=enabled){nudge(1)}
+            } else StyledSlider(label,clamped,range,step,resetValue,rail,enabled,onChange)
         }
     }
-    StyledSlider(label, clamped, range, step, resetValue, rail, enabled, onChange)
 }
 
 @Composable
@@ -469,13 +470,12 @@ internal fun Inspector(
                     DeskButton("选择性粘贴", enabled = clipboard != null, click = onSelectivePaste)
                 }
                 HorizontalDivider(color = rule)
-                Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    DeskTab("尼康工坊", active = !compact) { lib.setAdjustmentLayout(AdjustmentLayout.Workshop) }
-                    DeskTab("Lightroom", active = compact) { lib.setAdjustmentLayout(AdjustmentLayout.Lightroom) }
+                Row(Modifier.fillMaxWidth().padding(horizontal=6.dp).horizontalScroll(rememberScrollState()),verticalAlignment=Alignment.CenterVertically) {
+                    Text(if(compact)"Lightroom 工具" else "工坊工具",color=muted,fontSize=12.sp)
                     if (p.raw) DeskMenu(developMode.title, DevelopMode.entries.map { it.title }, developMode.ordinal) {
                         lib.setDevelopMode(DevelopMode.entries[it])
                     }
-                    Spacer(Modifier.weight(1f))
+                    Spacer(Modifier.width(4.dp))
                     DeskButton(if (advancedTools) "全部参数" else "常用参数", active = advancedTools) { advancedTools = !advancedTools }
                     DeskButton("排序", icon = StudioIcon.Sort, active = sortingTools) { sortingTools = !sortingTools }
                 }
