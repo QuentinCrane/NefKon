@@ -237,12 +237,7 @@ impl MaskAsset {
         (top + (bottom - top) * ty).clamp(0., 1.)
     }
 }
-fn read_asset_blob(
-    dir: &Path,
-    id: MaskAssetId,
-    source_hash: MaskAssetId,
-    bytes: &mut Vec<u8>,
-) -> Result<(MaskMetadata, usize)> {
+fn open_asset(dir: &Path, id: MaskAssetId) -> Result<(File, u64)> {
     let path = dir.join(format!("{}.nkmask", hex(id)));
     let m = fs::symlink_metadata(&path)
         .map_err(|e| format!("Missing or unreadable AI mask asset {}: {e}", hex(id)))?;
@@ -253,11 +248,28 @@ fn read_asset_blob(
     {
         return Err("invalid or redirected mask asset".into());
     }
+    let f = File::open(&path).map_err(|e| format!("Cannot open AI mask asset {}: {e}", hex(id)))?;
+    Ok((f, m.len()))
+}
+
+/// Open the inventoried immutable asset through the same bounded path check.
+/// The copy caller verifies the complete staged file SHA before publication.
+pub(crate) fn open_inventory_asset(photo: &Path, id: MaskAssetId) -> Result<std::io::Take<File>> {
+    let dir = verified_dir(photo, false)?;
+    let (file, _) = open_asset(&dir, id)?;
+    Ok(file.take((MAX_MASK_BYTES + MAX_HEADER + 1) as u64))
+}
+
+fn read_asset_blob(
+    dir: &Path,
+    id: MaskAssetId,
+    source_hash: MaskAssetId,
+    bytes: &mut Vec<u8>,
+) -> Result<(MaskMetadata, usize)> {
+    let (file, size) = open_asset(dir, id)?;
     bytes.clear();
-    bytes.try_reserve_exact(m.len() as usize + 1)?;
-    File::open(&path)
-        .map_err(|e| format!("Cannot open AI mask asset {}: {e}", hex(id)))?
-        .take((MAX_MASK_BYTES + MAX_HEADER + 1) as u64)
+    bytes.try_reserve_exact(size as usize + 1)?;
+    file.take((MAX_MASK_BYTES + MAX_HEADER + 1) as u64)
         .read_to_end(bytes)
         .map_err(|e| format!("Cannot read AI mask asset {}: {e}", hex(id)))?;
     if bytes.len() > MAX_MASK_BYTES + MAX_HEADER
