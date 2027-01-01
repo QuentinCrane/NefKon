@@ -2,6 +2,18 @@
 #import <AVFoundation/AVFoundation.h>
 #import <ImageIO/ImageIO.h>
 
+// Read only the host accessibility preference. AppKit access stays on the UI thread.
+// -1 is unknown: do not invent a preference if unavailable.
+int nk_reduced_motion(void) {
+    @autoreleasepool {
+        if (![NSThread isMainThread]) return -1;
+        if (@available(macOS 10.12, *)) {
+            return [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion] ? 1 : 0;
+        }
+        return -1;
+    }
+}
+
 // Takes ownership of source. Only JPEG data reaches ImageIO's thumbnail decoder.
 static bool draw_jpeg(CGImageSourceRef source, bool transform, uint8_t *rgba, size_t edge, size_t *size) {
     NSDictionary *options = @{

@@ -45,6 +45,7 @@ struct ImportForm {
     source: String,
     destination: String,
     recursive: bool,
+    preserve_records: bool,
     edits: Option<Edits>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -85,6 +86,8 @@ struct ExportForm {
     embed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     custom_icc: Option<color::ProfileFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    builtin_icc: Option<color::BuiltinFile>,
     metadata: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     xmp: Option<std::collections::BTreeMap<String, nefkon_core::xmp::delivery::Fields>>,
@@ -175,6 +178,7 @@ impl Utility {
             source: String::new(),
             destination: folder.display().to_string(),
             recursive: true,
+            preserve_records: false,
             edits: None,
         });
     }
@@ -223,6 +227,7 @@ impl Utility {
             lzw: true,
             embed: true,
             custom_icc: None,
+            builtin_icc: None,
             metadata: false,
             xmp: None,
             resize: 0,
@@ -355,21 +360,19 @@ impl Utility {
         let src = PathBuf::from(f.source);
         let dest = PathBuf::from(f.destination);
         thread::spawn(move || {
-            let result = ingest::copy_with_preset(
-                &src,
-                &dest,
-                f.recursive,
-                f.edits,
-                f.preset.as_ref(),
-                || stop.load(Ordering::Acquire),
-                |i, n, p| {
-                    send(
-                        &ctx,
-                        &tx,
-                        Message::Progress(format!("导入 {i}/{n} · {}", p.display())),
-                    );
-                },
-            );
+            let cancelled = || stop.load(Ordering::Acquire);
+            let progress = |i: usize, n: usize, p: &Path| {
+                send(
+                    &ctx,
+                    &tx,
+                    Message::Progress(format!("导入 {i}/{n} · {}", p.display())),
+                );
+            };
+            let result = if f.preserve_records {
+                ingest::copy_library(&src, &dest, f.recursive, cancelled, progress)
+            } else {
+                ingest::copy_with_preset(&src, &dest, f.recursive, f.edits, f.preset.as_ref(), cancelled, progress)
+            };
             let msg = match result {
                 Ok(r) => {
                     let detail = r
@@ -377,22 +380,20 @@ impl Utility {
                         .first()
                         .map(|s| format!("；首个错误：{s}"))
                         .unwrap_or_default();
-                    Message::Done(
-                        format!(
-                            "{}：复制 {}，跳过重名 {}，错误 {}{detail}，套用调整 {} 张，写入独立 XMP {} 份",
-                            if r.cancelled {
-                                "导入已停止"
-                            } else {
-                                "导入完成"
-                            },
-                            r.copied,
-                            r.skipped,
-                            r.errors.len(),
-                            r.applied,
-                            r.metadata
-                        ),
-                        Some(dest),
-                    )
+                    let title = match (f.preserve_records, r.cancelled) {
+                        (true, true) => "无损交接已停止",
+                        (true, false) => "无损交接完成",
+                        (false, true) => "导入已停止",
+                        (false, false) => "导入完成",
+                    };
+                    let mut summary = format!(
+                        "{title}：复制 {}，跳过重名 {}，错误 {}{detail}",
+                        r.copied, r.skipped, r.errors.len(),
+                    );
+                    if !f.preserve_records {
+                        summary.push_str(&format!("，套用调整 {} 张，写入独立 XMP {} 份", r.applied, r.metadata));
+                    }
+                    Message::Done(summary, Some(dest))
                 }
                 Err(e) => Message::Done(format!("导入失败：{e}"), None),
             };
@@ -708,18 +709,24 @@ impl Utility {
                         &mut form.destination,
                     );
                     ui.checkbox(&mut form.recursive, "包含子文件夹");
-                    self.presets.picker(ui,&mut form.preset);
-                    if form.preset.is_some(){
-                        ui.weak("仅处理新复制的照片。保留来源的独立 XMP 或同名 .xmp 中未选字段，写入目标 NefKon Metadata。");
-                    }
-                    if let Some(e) = form.edits {
-                        ui.label(format!(
-                            "新导入 RAW 沿用所选照片的独立调整（{:+.2} EV），包含裁切及局部调整。",
-                            e.effective().ev
-                        ));
-                        ui.weak("不复制评级、保护或颜色标签。保留已有配方。");
-                        if ui.button("取消套用调整").clicked() {
-                            form.edits = None;
+                    ui.checkbox(&mut form.preserve_records, "保留 NefKon 编辑记录与版本");
+                    if form.preserve_records {
+                        ui.weak("无损交接：同时复制现有配方、具名版本和本地 XMP，不套用导入预设或调整。");
+                        ui.weak("重名照片及其记录保持原样；不复制原厂私有边车。");
+                    } else {
+                        self.presets.picker(ui,&mut form.preset);
+                        if form.preset.is_some(){
+                            ui.weak("仅处理新复制的照片。保留来源的独立 XMP 或同名 .xmp 中未选字段，写入目标 NefKon Metadata。");
+                        }
+                        if let Some(e) = form.edits {
+                            ui.label(format!(
+                                "新导入 RAW 沿用所选照片的独立调整（{:+.2} EV），包含裁切及局部调整。",
+                                e.effective().ev
+                            ));
+                            ui.weak("不复制评级、保护或颜色标签。保留已有配方。");
+                            if ui.button("取消套用调整").clicked() {
+                                form.edits = None;
+                            }
                         }
                     }
                     ui.weak("只复制支持的照片，保留目录结构；不删除或覆盖源文件及目标重名文件。");

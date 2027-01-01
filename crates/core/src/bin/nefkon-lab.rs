@@ -330,6 +330,19 @@ fn main() -> Result<()> {
             args[4].to_str().ok_or("invalid control")?, args[5].to_str().ok_or("invalid EV")?,
             command == "measure-reference-icc",
         )?,
+        (Some("builtin-icc"), 3) => {
+            use nefkon_core::color::BuiltinRgb;
+            use std::io::Write;
+            let space = match args[1].to_str() {
+                Some("p3") => BuiltinRgb::DisplayP3,
+                Some("adobe-rgb") => BuiltinRgb::AdobeRgb,
+                _ => return Err("choose p3 or adobe-rgb".into()),
+            };
+            let target = space.target()?;
+            std::fs::OpenOptions::new().write(true).create_new(true)
+                .open(Path::new(&args[2]))?.write_all(target.icc())?;
+            println!("Built-in ICC SHA-256 {}", target.fingerprint());
+        }
         (Some("verify-icc"), 4) => {
             let mut source = Reference::open(Path::new(&args[1]))?;
             let target = nefkon_core::color::Target::open(Path::new(&args[2]))?;
@@ -957,7 +970,7 @@ fn main() -> Result<()> {
         }
         _ => return Err(concat!(
             "nefkon-lab embedded-xmp JPEG_OR_TIFF | estimate-camera RAW [NEW_DIR] | probe RAW | profile RAW | compare-preview RAW | verify-consistency RAW | diagnose-color REF.tif TEST.tif | inspect-curves FILE.nksc | diff-sidecars BEFORE.nksc AFTER.nksc | exchange-curves PHOTO.NEF NEW_DIR | exchange-marks PHOTO.NEF RATING LABEL NEW_DIR | exchange-copy PHOTO.NEF EV NEW_DIR | sidecar FILE.nksc | render RAW EV OUT.tif|OUT.jpg [sRGB.icm] ",
-            "| bench RAW [ITERATIONS] | engines | render-with rust|camera|auto|alternate RAW EV OUT [sRGB.icm] | render-with-profile rust|camera|auto|alternate RAW EV OUT TARGET.icc [STYLE] | render-recipe-with MODE RAW OUT TARGET.icc | focus PHOTO [recipe] | metadata PHOTO | video-info MP4|MOV | recipe PHOTO | render-recipe PHOTO OUT [sRGB.icm [MAX_EDGE]] | inspect REF.tif | compare REF.tif TEST.tif | diagnose REF.tif TEST.tif | qa-report EXPECTED.tif ACTUAL.tif [--heatmap OUT.png] [--json OUT.json] [--csv OUT.csv] | qa-raw-vs-ref PHOTO.NEF REF.tif [--ev EV] [--camera-fit] [--heatmap OUT.png] [--json OUT.json] [--csv OUT.csv] | measure-reference RAW REF.tif sRGB.icm PT|VI 0|1 | measure-reference-icc RAW REF.tif TARGET.icc PT|VI 0|1 | verify-icc SRGB.tif TARGET.icc RESULT.tif | verify-curves STRAIGHT.tif CURVES.nksc CURVED.tif"
+            "| bench RAW [ITERATIONS] | engines | render-with rust|camera|auto|alternate RAW EV OUT [sRGB.icm] | render-with-profile rust|camera|auto|alternate RAW EV OUT TARGET.icc [STYLE] | render-recipe-with MODE RAW OUT TARGET.icc | focus PHOTO [recipe] | metadata PHOTO | video-info MP4|MOV | recipe PHOTO | render-recipe PHOTO OUT [sRGB.icm [MAX_EDGE]] | inspect REF.tif | compare REF.tif TEST.tif | diagnose REF.tif TEST.tif | qa-report EXPECTED.tif ACTUAL.tif [--heatmap OUT.png] [--json OUT.json] [--csv OUT.csv] | qa-raw-vs-ref PHOTO.NEF REF.tif [--ev EV] [--camera-fit] [--heatmap OUT.png] [--json OUT.json] [--csv OUT.csv] | measure-reference RAW REF.tif sRGB.icm PT|VI 0|1 | measure-reference-icc RAW REF.tif TARGET.icc PT|VI 0|1 | builtin-icc p3|adobe-rgb OUT.icc | verify-icc SRGB.tif TARGET.icc RESULT.tif | verify-curves STRAIGHT.tif CURVES.nksc CURVED.tif"
         )
         .into()),
     }

@@ -16,6 +16,7 @@ mod gallery_ui;
 mod grade;
 mod jobs;
 mod lightroom;
+mod local_tools;
 mod loupe;
 #[cfg(all(test, target_os = "macos"))]
 mod mac_tests;
@@ -1078,6 +1079,7 @@ struct Workspace {
     local_index: usize,
     patch_index: usize,
     patch_source: Option<[f32; 2]>,
+    local_drag: Option<local_tools::Drag>,
     crop_start: Option<egui::Pos2>,
     curve_channel: usize,
     curve_drag: Option<usize>,
@@ -2370,6 +2372,7 @@ impl Workspace {
             local_index: 0,
             patch_index: 0,
             patch_source: None,
+            local_drag: None,
             crop_start: None,
             curve_channel: 0,
             curve_drag: None,
@@ -2663,9 +2666,7 @@ impl Workspace {
         self.meta = path.as_ref().and_then(|p| nefkon_core::photo::read(p).ok());
         self.preview_pixels = None;
         self.cursor_rgb = None;
-        self.canvas_tool = CanvasTool::None;
-        self.patch_source = None;
-        self.crop_start = None;
+        self.finish_canvas_tool();
         self.camera_tool.leave();
         let previous = self.selected.clone();
         self.selected = path;
@@ -2797,7 +2798,7 @@ impl Workspace {
             native_requested: self.native_zoom,
             previous_ready: self.preview_state == PreviewState::Ready && self.canvas.is_some(),
         });
-        self.canvas_tool = CanvasTool::None;
+        self.finish_canvas_tool();
         self.status = "正在去杂色".into();
         self.request_render(Some(target));
         ctx.request_repaint();
@@ -3229,6 +3230,9 @@ impl Workspace {
         }
     }
     fn set_view(&mut self, kind: ViewMode) {
+        if kind != ViewMode::Single {
+            self.finish_canvas_tool();
+        }
         if self.current_view() == kind && self.reference.is_none() {
             return;
         }
@@ -3962,6 +3966,71 @@ impl Workspace {
         );
         ui.weak("独立 RGB 四通道、固定锚点或自由节点线性插值与色阶；不是原厂曲线。");
     }
+    fn finish_canvas_tool(&mut self) {
+        self.canvas_tool = CanvasTool::None;
+        self.patch_source = None;
+        self.crop_start = None;
+        self.local_drag = None;
+    }
+    fn activate_canvas_tool(&mut self, tool: CanvasTool) {
+        self.set_view(ViewMode::Single);
+        self.finish_canvas_tool();
+        self.canvas_tool = tool;
+    }
+    fn toggle_canvas_tool(&mut self, tool: CanvasTool) {
+        if self.canvas_tool == tool {
+            self.finish_canvas_tool();
+        } else {
+            self.activate_canvas_tool(tool);
+        }
+    }
+    fn local_drag_interaction(
+        &mut self,
+        ui: &Ui,
+        rect: egui::Rect,
+        response: &egui::Response,
+        edit: Edits,
+        clones: bool,
+    ) -> (bool, Option<(local_tools::Handle, [f32; 2])>) {
+        let clip = ui.clip_rect();
+        let primary = egui::PointerButton::Primary;
+        if response.drag_started_by(primary)
+            && self.preview_state == PreviewState::Ready
+            && (!clones || self.patch_source.is_none())
+            && let Some(press) = ui.input(|i| i.pointer.press_origin())
+        {
+            self.local_drag = local_tools::Drag::start(edit, self.shown_edits, rect, clip, press, clones);
+            if let Some(drag) = self.local_drag.as_ref() {
+                if clones {
+                    self.patch_index = drag.handle().index();
+                } else {
+                    self.local_index = drag.handle().index();
+                }
+            }
+        }
+        let Some(mut drag) = self.local_drag.take() else {
+            return (response.dragged_by(primary) || response.drag_stopped_by(primary), None);
+        };
+        if !drag.valid(&edit, &self.shown_edits, rect) {
+            self.status = "照片预览或调整已变化，请重新拖动".into();
+            return (true, None);
+        }
+        if response.dragged_by(primary) || response.drag_stopped_by(primary) {
+            let pointer = response.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()));
+            drag.sample(pointer, clip);
+        }
+        let draft = drag.draft();
+        if response.drag_stopped_by(primary) {
+            if ui.input(|i| i.pointer.primary_released() && i.focused)
+                && let Some(after) = drag.commit(edit, &self.shown_edits, rect)
+            {
+                self.change_edit(ui.ctx(), after);
+            }
+        } else if ui.input(|i| i.pointer.primary_down() && i.focused) {
+            self.local_drag = Some(drag);
+        }
+        (true, draft)
+    }
     fn canvas_interaction(&mut self, ui: &Ui, r: egui::Rect, response: &egui::Response) {
         if let Some(pos) = ui
             .input(|i| i.pointer.hover_pos())
@@ -3985,6 +4054,7 @@ impl Workspace {
             return;
         };
         if self.embedded && decode::is_raw(&path) {
+            self.local_drag = None;
             return;
         }
         if self.canvas_tool == CanvasTool::Gray
@@ -3997,131 +4067,86 @@ impl Workspace {
                 e.tint = t;
                 e.bypass = false;
                 self.change_edit(ui.ctx(), e);
-                self.canvas_tool = CanvasTool::None;
+                self.finish_canvas_tool();
             } else {
                 self.status = "灰点样本太暗或已剪裁，请选择中间亮度灰点".into();
             }
         }
         if self.canvas_tool == CanvasTool::Retouch {
-            let aspect = r.width() / r.height();
             let mut e = self.edits.get(&path).copied().unwrap_or_default();
+            let (dragged, draft) = self.local_drag_interaction(ui, r, response, e, true);
             let painter = ui.painter().with_clip_rect(r);
-            let [l, t, rr, b] = self.shown_edits.crop;
+            let [l, t, rr, b] = self.shown_edits.independent_effective().crop;
             let scale = (r.width() / (1. - l - rr)).min(r.height() / (1. - t - b));
-            let to_screen = |point: [f32; 2]| {
-                nefkon_core::render::local_position(point, &self.shown_edits, aspect, false)
-                    .map(|[x, y]| egui::pos2(r.left() + x * r.width(), r.top() + y * r.height()))
-            };
+            let to_screen = |point| local_tools::to_screen(point, &self.shown_edits, r);
+            let displayed = |handle, point| draft.filter(|(h, _)| *h == handle).map_or(point, |(_, p)| p);
             for (i, p) in e.patches.iter().enumerate().filter(|(_, p)| p.active) {
-                if let (Some(s), Some(t)) = (to_screen(p.source), to_screen(p.target)) {
-                    let color = if i == self.patch_index {
-                        ACCENT
-                    } else {
-                        Color32::LIGHT_GRAY
-                    };
-                    painter.circle_stroke(s, p.radius * scale, (1_f32, color));
-                    painter.circle_stroke(t, p.radius * scale, (1_f32, color));
+                let source = to_screen(displayed(local_tools::Handle::CloneSource(i), p.source));
+                let target = to_screen(displayed(local_tools::Handle::CloneTarget(i), p.target));
+                let color = if i == self.patch_index { ACCENT } else { Color32::LIGHT_GRAY };
+                // A crop may hide only one endpoint. The remaining handle is
+                // still drawn and can be selected or moved independently.
+                for center in [source, target].into_iter().flatten() {
+                    painter.circle_stroke(center, p.radius * scale, (1_f32, color));
+                    painter.circle_filled(center, 4., color);
+                }
+                if let (Some(s), Some(t)) = (source, target) {
                     painter.line_segment([s, t], (1_f32, color));
                 }
             }
             if let Some(p) = self.patch_source.and_then(to_screen) {
                 painter.circle_filled(p, 4., ACCENT);
             }
-            if response.clicked()
-                && let Some(pos) = response.interact_pointer_pos().filter(|p| r.contains(*p))
+            if !dragged && response.clicked()
+                && self.preview_state == PreviewState::Ready
+                && let Some(pos) = response.interact_pointer_pos()
+                && let Some(point) = local_tools::to_source(pos, &self.shown_edits, r, ui.clip_rect())
             {
-                let point = [
-                    (pos.x - r.left()) / r.width(),
-                    (pos.y - r.top()) / r.height(),
-                ];
-                if let Some(point) =
-                    nefkon_core::render::local_position(point, &self.shown_edits, aspect, true)
-                {
-                    if let Some(source) = self.patch_source.take() {
-                        if let Some(i) = e.patches.iter().position(|p| !p.active) {
-                            e.patches[i] = catalog::ClonePatch {
-                                active: true,
-                                source,
-                                target: point,
-                                radius: 0.06,
-                            };
-                            self.patch_index = i;
-                            e.bypass = false;
-                            self.change_edit(ui.ctx(), e);
-                        } else {
-                            self.status = "最多八个独立克隆补丁".into();
-                        }
+                if let Some(source) = self.patch_source.take() {
+                    if let Some(i) = local_tools::add_clone(&mut e, source, point) {
+                        self.patch_index = i;
+                        self.change_edit(ui.ctx(), e);
                     } else {
-                        self.patch_source = Some(point);
+                        self.status = "最多八个独立克隆补丁".into();
                     }
+                } else if !ui.input(|i| i.modifiers.shift)
+                    && let Some((handle, _)) = local_tools::closest_handle(&e, &self.shown_edits, r, ui.clip_rect(), pos, true)
+                {
+                    self.patch_index = handle.index();
+                } else if e.patches.iter().all(|p| p.active) {
+                    self.status = "最多八个独立克隆补丁，请先删除一个补丁".into();
+                } else {
+                    self.patch_source = Some(point);
                 }
             }
         }
         if self.canvas_tool == CanvasTool::Local {
-            let aspect = r.width() / r.height();
             let mut e = self.edits.get(&path).copied().unwrap_or_default();
-            let [l, t, rr, b] = self.shown_edits.crop;
+            let (dragged, draft) = self.local_drag_interaction(ui, r, response, e, false);
+            let [l, t, rr, b] = self.shown_edits.independent_effective().crop;
             let radius_scale = (r.width() / (1. - l - rr)).min(r.height() / (1. - t - b));
             let painter = ui.painter().with_clip_rect(r);
             for (i, p) in e.local.iter().enumerate().filter(|(_, p)| p.active) {
-                if let Some([x, y]) = nefkon_core::render::local_position(
-                    p.position,
-                    &self.shown_edits,
-                    aspect,
-                    false,
-                ) {
-                    let pt = egui::pos2(r.left() + x * r.width(), r.top() + y * r.height());
-                    let color = if i == self.local_index {
-                        ACCENT
-                    } else {
-                        Color32::LIGHT_GRAY
-                    };
-                    painter.circle_stroke(
-                        pt,
-                        p.radius * radius_scale,
-                        egui::Stroke::new(1.2_f32, color),
-                    );
+                let point = draft.filter(|(h, _)| *h == local_tools::Handle::Control(i)).map_or(p.position, |(_, p)| p);
+                if let Some(pt) = local_tools::to_screen(point, &self.shown_edits, r) {
+                    let color = if i == self.local_index { ACCENT } else { Color32::LIGHT_GRAY };
+                    painter.circle_stroke(pt, p.radius * radius_scale, egui::Stroke::new(1.2_f32, color));
                     painter.circle_filled(pt, 4., color);
-                    painter.text(
-                        pt + vec2(7., -7.),
-                        egui::Align2::LEFT_BOTTOM,
-                        format!("{}", i + 1),
-                        egui::FontId::proportional(11.),
-                        color,
-                    );
+                    painter.text(pt + vec2(7., -7.), egui::Align2::LEFT_BOTTOM, format!("{}", i + 1), egui::FontId::proportional(11.), color);
                 }
             }
-            if response.clicked()
-                && let Some(pos) = response.interact_pointer_pos().filter(|p| r.contains(*p))
+            if !dragged && response.clicked()
+                && self.preview_state == PreviewState::Ready
+                && let Some(pos) = response.interact_pointer_pos()
+                && let Some(point) = local_tools::to_source(pos, &self.shown_edits, r, ui.clip_rect())
             {
-                let at = [
-                    (pos.x - r.left()) / r.width(),
-                    (pos.y - r.top()) / r.height(),
-                ];
-                if let Some(point) =
-                    nefkon_core::render::local_position(at, &self.shown_edits, aspect, true)
-                {
-                    if let Some(i) = e.local.iter().position(|p| {
-                        p.active
-                            && (p.position[0] - point[0]).abs() < 0.025
-                            && (p.position[1] - point[1]).abs() < 0.025
-                    }) {
-                        self.local_index = i;
-                    } else if let Some(i) = e.local.iter().position(|p| !p.active) {
-                        e.local[i] = catalog::LocalPoint {
-                            active: true,
-                            position: point,
-                            radius: 0.15,
-                            ev: 0.,
-                            saturation: 0.,
-                        };
-                        e.disabled_groups &= !32;
-                        e.bypass = false;
-                        self.local_index = i;
-                        self.change_edit(ui.ctx(), e);
-                    } else {
-                        self.status = "最多八个独立局部控制点".into();
-                    }
+                if let Some((handle, _)) = local_tools::closest_handle(&e, &self.shown_edits, r, ui.clip_rect(), pos, false) {
+                    self.local_index = handle.index();
+                } else if let Some(i) = local_tools::add_control(&mut e, point) {
+                    self.local_index = i;
+                    self.change_edit(ui.ctx(), e);
+                } else {
+                    self.status = "最多八个独立局部控制点，请先删除一个控制点".into();
                 }
             }
         }
@@ -4138,8 +4163,7 @@ impl Workspace {
                     egui::StrokeKind::Inside,
                 );
                 if response.drag_stopped() {
-                    self.crop_start = None;
-                    self.canvas_tool = CanvasTool::None;
+                    self.finish_canvas_tool();
                     if sel.width() > r.width() * 0.04 && sel.height() > r.height() * 0.04 {
                         let [l, t, rr, b] = self.shown_edits.crop;
                         let w = 1. - l - rr;
@@ -6730,8 +6754,7 @@ impl Workspace {
                     .on_hover_text("返回基本调整")
                     .clicked()
                 {
-                    self.canvas_tool = CanvasTool::None;
-                    self.patch_source = None;
+                    self.finish_canvas_tool();
                 }
             } else if edit_icon(
                 ui,
@@ -6740,8 +6763,7 @@ impl Workspace {
                 !raw || !self.embedded,
                 self.canvas_tool == CanvasTool::Gray,
             ) {
-                self.canvas_tool = CanvasTool::Gray;
-                self.set_view(ViewMode::Single);
+                self.toggle_canvas_tool(CanvasTool::Gray);
             }
             if edit_icon(
                 ui,
@@ -6750,9 +6772,7 @@ impl Workspace {
                 !raw || !self.embedded,
                 self.canvas_tool == CanvasTool::Retouch,
             ) {
-                self.set_view(ViewMode::Single);
-                self.canvas_tool = CanvasTool::Retouch;
-                self.patch_source = None;
+                self.toggle_canvas_tool(CanvasTool::Retouch);
             }
             if edit_icon(
                 ui,
@@ -6761,8 +6781,7 @@ impl Workspace {
                 !raw || !self.embedded,
                 self.canvas_tool == CanvasTool::Local,
             ) {
-                self.set_view(ViewMode::Single);
-                self.canvas_tool = CanvasTool::Local;
+                self.toggle_canvas_tool(CanvasTool::Local);
             }
             if edit_icon(
                 ui,
@@ -6771,8 +6790,7 @@ impl Workspace {
                 !raw || !self.embedded,
                 self.canvas_tool == CanvasTool::Crop,
             ) {
-                self.set_view(ViewMode::Single);
-                self.canvas_tool = CanvasTool::Crop;
+                self.toggle_canvas_tool(CanvasTool::Crop);
             }
             if edit_icon(ui, EditIcon::Rotate, "旋转", !raw || !self.embedded, false) {
                 edit.rotate(1);
@@ -7024,24 +7042,21 @@ impl Workspace {
                     self.edit_tools(ui, &mut edit, raw, false);
                 });
         }
-        if self.canvas_tool == CanvasTool::Gray {
-            ui.colored_label(ACCENT, "灰点工具：点击画面中的中间亮度中性点");
-        }
-        if self.canvas_tool == CanvasTool::Retouch {
-            ui.colored_label(
-                ACCENT,
-                if self.patch_source.is_some() {
-                    "独立克隆：再点击目标区域"
-                } else {
-                    "独立克隆：先点击来源区域"
-                },
-            );
-        }
-        if self.canvas_tool == CanvasTool::Local {
-            ui.colored_label(ACCENT, "独立控制点：点击图片添加/选择局部圆形蒙版");
-        }
-        if self.canvas_tool == CanvasTool::Crop {
-            ui.colored_label(ACCENT, "裁剪工具：在图像上拖出矩形");
+        if self.canvas_tool != CanvasTool::None {
+            ui.horizontal_wrapped(|ui| {
+                let hint = match self.canvas_tool {
+                    CanvasTool::Gray => "灰点：点击画面中的中间亮度中性点",
+                    CanvasTool::Retouch if self.patch_source.is_some() => "克隆：点击目标区域",
+                    CanvasTool::Retouch => "克隆：点击来源或选择 / 拖动端点；Shift 点击新建来源",
+                    CanvasTool::Local => "控制点：点击添加或选择，拖动位置后松手应用",
+                    CanvasTool::Crop => "裁剪：在图像上拖出矩形",
+                    CanvasTool::None => "",
+                };
+                ui.colored_label(ACCENT, hint);
+                if ui.small_button("结束工具 (Esc)").clicked() {
+                    self.finish_canvas_tool();
+                }
+            });
         }
         let searching = components::filtering(ui.ctx());
         let compact = !searching
@@ -7218,7 +7233,7 @@ impl Workspace {
             let old = self.mode;
             ui.add_enabled_ui((!raw || !self.embedded) && !self.ai_initial_busy(), |ui| {
 for block in if self.sorting_tools{self.tool_order.clone()}else{self.tool_habits.order(&self.tool_order,compact)}{
-if !self.advanced_tools && !searching && !matches!(block,tool_order::Block::Basic|tool_order::Block::Detail|tool_order::Block::Crop|tool_order::Block::Lens) && !( !compact && matches!(block,tool_order::Block::Picture|tool_order::Block::Color)) && !self.tool_habits.is_recommended(block){continue;}
+if !self.advanced_tools && !searching && !matches!(block,tool_order::Block::Basic|tool_order::Block::Detail|tool_order::Block::Crop|tool_order::Block::Lens) && !( !compact && matches!(block,tool_order::Block::Picture|tool_order::Block::Color)) && !self.tool_habits.is_recommended(block) && !(block == tool_order::Block::Local && matches!(self.canvas_tool,CanvasTool::Local|CanvasTool::Retouch)){continue;}
 let before_block=edit;
 ui.push_id(block,|ui| match block {
 tool_order::Block::Basic=>{
@@ -7256,8 +7271,7 @@ tool_order::Block::Basic=>{
                         Self::kelvin(ui,&mut edit);
                         if !empty { ui.weak("5500K 中性参考上的独立 RGB 色温近似；不是原厂按机身标定的 K 值和范围。"); }
                         if ui.small_button("设定灰点").clicked() {
-                            self.set_view(ViewMode::Single);
-                            self.canvas_tool = CanvasTool::Gray;
+                            self.activate_canvas_tool(CanvasTool::Gray);
                         }
                         nx_slider(
                             ui,
@@ -7760,26 +7774,14 @@ tool_order::Block::Local=>{
                 lightroom::group(ui,compact,Module::Local,"润饰画笔 / 色彩控制点",|ui| {
                         group_switch(ui, &mut edit, 32, "启用独立局部调整");
                         if ui.button("在图片中添加独立控制点").clicked() {
-                            self.set_view(ViewMode::Single);
-                            self.canvas_tool = CanvasTool::Local;
+                            self.activate_canvas_tool(CanvasTool::Local);
                         }
-                        if ui.button("添加中心控制点").clicked()
-                            && let Some(i) = edit.local.iter().position(|p| !p.active)
-                        {
-                            edit.local[i] = catalog::LocalPoint {
-                                active: true,
-                                position: [0.5, 0.5],
-                                radius: 0.15,
-                                ev: 0.,
-                                saturation: 0.,
-                            };
-                            self.local_index = i;
-                            edit.disabled_groups &= !32;
-                        }
-                        if self.canvas_tool == CanvasTool::Local
-                            && ui.button("结束控制点编辑").clicked()
-                        {
-                            self.canvas_tool = CanvasTool::None;
+                        if ui.button("添加中心控制点").clicked() {
+                            if let Some(i) = local_tools::add_control(&mut edit, [0.5, 0.5]) {
+                                self.local_index = i;
+                            } else {
+                                self.status = "最多八个独立局部控制点，请先删除一个控制点".into();
+                            }
                         }
                         ui.horizontal_wrapped(|ui| {
                             for (i, _) in edit.local.iter().enumerate().filter(|(_, p)| p.active) {
@@ -7828,8 +7830,16 @@ tool_order::Block::Local=>{
                             }
                         }
                         ui.separator();
-                        if ui.button("在图片中添加克隆补丁").clicked(){self.set_view(ViewMode::Single);self.canvas_tool=CanvasTool::Retouch;self.patch_source=None;}
-                        if ui.button("添加独立补丁").clicked()&&let Some(i)=edit.patches.iter().position(|p|!p.active){edit.patches[i]=catalog::ClonePatch{active:true,source:[0.4,0.5],target:[0.5,0.5],radius:0.06};self.patch_index=i;}
+                        if ui.button("在图片中添加克隆补丁").clicked() {
+                            self.activate_canvas_tool(CanvasTool::Retouch);
+                        }
+                        if ui.button("添加独立补丁").clicked() {
+                            if let Some(i) = local_tools::add_clone(&mut edit, [0.4, 0.5], [0.5, 0.5]) {
+                                self.patch_index = i;
+                            } else {
+                                self.status = "最多八个独立克隆补丁，请先删除一个补丁".into();
+                            }
+                        }
                         ui.horizontal_wrapped(|ui|for (i,_) in edit.patches.iter().enumerate().filter(|(_,p)|p.active){ui.selectable_value(&mut self.patch_index,i,format!("补丁 {}",i+1));});
                         if let Some(p)=edit.patches.get_mut(self.patch_index).filter(|p|p.active){
                             nx_slider(ui,"来源 X","克隆来源 X",&mut p.source[0],0.,100.,100.,1.);
@@ -7876,8 +7886,7 @@ tool_order::Block::Crop=>{
                             });
                         }
                         if ui.button("在图像上拖拽裁剪").clicked() {
-                            self.set_view(ViewMode::Single);
-                            self.canvas_tool = CanvasTool::Crop;
+                            self.activate_canvas_tool(CanvasTool::Crop);
                         }
                         for (i, label) in ["左", "上", "右", "下"].into_iter().enumerate() {
                             let hi = (0.95_f32.min(0.96 - edit.crop[(i + 2) % 4])) * 100.;
@@ -7886,7 +7895,7 @@ tool_order::Block::Crop=>{
                         if ui.small_button("取消裁剪").clicked() {
                             edit.crop = [0.; 4];
                             edit.disabled_groups &= !16;
-                            self.canvas_tool = CanvasTool::None;
+                            self.finish_canvas_tool();
                         }
                 });
                 lightroom::group(ui,compact,Module::Rotate,"矫正",|ui| {
@@ -8061,6 +8070,7 @@ if !empty&& let Err(e)=self.tool_habits.record(block,&before_block,&edit,self.pr
             return;
         };
         if raw && ui.checkbox(&mut self.embedded, "查看内嵌预览").changed() {
+            self.finish_canvas_tool();
             self.canvas = None;
             self.request();
         }
@@ -8191,7 +8201,7 @@ impl eframe::App for Workspace {
         if let Some(err) = self.tool_habits.poll_error() {
             self.status = format!("工具推荐保存失败：{err}");
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         motion::sync_os_setting(ctx);
         receive_ai_captures(ctx);
         motion::receive_probes(ctx);
@@ -8436,8 +8446,17 @@ impl eframe::App for Workspace {
             if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(Key::F)) {
                 self.toggle_full_frame(ctx);
             }
-            if self.full_frame && ctx.input(|i| i.key_pressed(Key::Escape)) {
-                self.toggle_full_frame(ctx);
+            if !egui::Popup::is_any_open(ctx)
+                && !self.curve_popup
+                && (self.canvas_tool != CanvasTool::None || self.full_frame)
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+            {
+                if self.canvas_tool != CanvasTool::None {
+                    self.finish_canvas_tool();
+                    ctx.request_repaint();
+                } else {
+                    self.toggle_full_frame(ctx);
+                }
             }
             self.gallery_keys(ctx, false);
             let (grid, viewer) =

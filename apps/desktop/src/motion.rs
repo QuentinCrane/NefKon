@@ -78,15 +78,15 @@ fn sync_style(ctx: &Context) {
         ctx.style_mut(|style| style.animation_time = duration);
     }
 }
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
 fn set_system_reduced_motion(ctx: &Context, reduced: bool) {
     ctx.data_mut(|d| d.insert_temp(os_reduced_key(), reduced));
     sync_style(ctx);
 }
-/// Windows normally exposes accessibility animations as a system setting.
+/// Windows and macOS expose the accessibility preference as a system setting.
 /// Refresh only on naturally scheduled frames, at most every two seconds:
-/// no idle timer, no polling inside individual widgets.
-#[cfg(target_os = "windows")]
+/// no idle timer and no polling inside individual widgets.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(super) fn sync_os_setting(ctx: &Context) {
     let now = ctx.input(|i| i.time);
     let key = Id::new("nefkon.os_reduced_motion_checked");
