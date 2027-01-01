@@ -71,33 +71,31 @@ impl Handle {
     }
 }
 
-pub(super) fn to_screen(point: [f32; 2], shown: &Edits, rect: Rect) -> Option<Pos2> {
-    if !rect.is_positive() {
-        return None;
-    }
-    nefkon_core::render::local_position(point, shown, rect.width() / rect.height(), false).map(
-        |[x, y]| {
-            pos2(
-                rect.left() + x * rect.width(),
-                rect.top() + y * rect.height(),
-            )
-        },
-    )
+pub(super) struct CanvasGeometry {
+    rect: Rect,
+    transform: nefkon_core::render::LocalTransform,
 }
-
-pub(super) fn to_source(point: Pos2, shown: &Edits, rect: Rect, clip: Rect) -> Option<[f32; 2]> {
-    if !rect.is_positive() || !rect.contains(point) || !clip.contains(point) {
-        return None;
+impl CanvasGeometry {
+    pub(super) fn new(shown: &Edits, rect: Rect) -> Option<Self> {
+        if !rect.is_positive() { return None; }
+        let transform = nefkon_core::render::LocalTransform::new(shown, rect.width()/rect.height())?;
+        Some(Self { rect, transform })
     }
-    nefkon_core::render::local_position(
-        [
-            (point.x - rect.left()) / rect.width(),
-            (point.y - rect.top()) / rect.height(),
-        ],
-        shown,
-        rect.width() / rect.height(),
-        true,
-    )
+    pub(super) fn source_aspect(&self) -> f32 { self.transform.source_aspect() }
+    pub(super) fn to_screen(&self, point: [f32; 2]) -> Option<Pos2> {
+        self.transform.map(point,false).map(|[x,y]| pos2(self.rect.left()+x*self.rect.width(),self.rect.top()+y*self.rect.height()))
+    }
+    pub(super) fn to_source(&self, point: Pos2, clip: Rect) -> Option<[f32; 2]> {
+        let r=self.rect;
+        if !r.contains(point) || !clip.contains(point) { return None; }
+        self.transform.map([(point.x-r.left())/r.width(),(point.y-r.top())/r.height()],true)
+    }
+}
+pub(super) fn to_screen(point: [f32; 2], shown: &Edits, rect: Rect) -> Option<Pos2> {
+    CanvasGeometry::new(shown,rect)?.to_screen(point)
+}
+pub(super) fn to_source(point: Pos2, shown: &Edits, rect: Rect, clip: Rect) -> Option<[f32; 2]> {
+    CanvasGeometry::new(shown,rect)?.to_source(point,clip)
 }
 
 /// Tests existing *visible* endpoints separately: one end may be cropped out.
@@ -113,12 +111,13 @@ pub(super) fn closest_handle(
     if !rect.contains(pointer) || !clip.contains(pointer) {
         return None;
     }
+    let geometry = CanvasGeometry::new(shown, rect)?;
     let mut best = None;
     let mut distance = HANDLE_RADIUS * HANDLE_RADIUS;
     let mut consider = |handle: Handle| {
         if let Some(point) = handle
             .position(edit)
-            .and_then(|p| to_screen(p, shown, rect))
+            .and_then(|p| geometry.to_screen(p))
             && clip.contains(point)
         {
             let d = pointer.distance_sq(point);
