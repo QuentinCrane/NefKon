@@ -619,8 +619,22 @@ internal fun StudioWorkspace(
     }
 
     val canSave = ready && rendered == edit && renderedMode == developMode && !original && !saving
+    var autoJob by remember { mutableStateOf<Job?>(null) }
+    var autoTicket by remember { mutableStateOf<AutoToneTicket?>(null) }
+    var autoSerial by remember { mutableLongStateOf(0L) }
+    val autoBusy=autoTicket!=null
+    fun cancelAutoTone() {
+        if(autoTicket==null)return
+        autoSerial++
+        lib.studio.cancelAutoTone()
+        autoJob?.cancel();autoJob=null;autoTicket=null
+    }
+    DisposableEffect(p?.key,p?.revision,base?.key,developMode){
+        onDispose{cancelAutoTone()}
+    }
     val change: (Recipe, String?) -> Unit = { recipe, coalesceKey ->
         if (!saving && p != null) {
+            cancelAutoTone()
             original = false
             comparedVersionRecipe = null
             if (recipe.rawDenoise != edit.rawDenoise && denoiseTx.inProgress) lib.studio.cancelActiveRender()
@@ -635,6 +649,42 @@ internal fun StudioWorkspace(
         }
     }
 
+    val canAuto=p!=null && base==null && !saving && !denoiseBusy && AutoToneMerge.allowed(edit) &&
+        !beforeAfter && comparedVersionRecipe==null && pinnedSnapshot==null
+    val autoTone:()->Unit = {
+        if(autoTicket!=null) cancelAutoTone()
+        else if(canAuto && p!=null) {
+            val photo=p
+            val ticket=AutoToneTicket(photo.key,photo.revision,developMode,edit)
+            val serial=++autoSerial
+            autoTicket=ticket
+            autoJob=scope.launch {
+                try {
+                    val proposed=lib.studio.recommendAutoTone(photo,edit,developMode,
+                        renderBudget.previewEdge,renderBudget.nativeLruSlots)
+                    ensureActive()
+                    val album=lib.state.value
+                    val active=album.selected
+                    val saved=active?.let{album.mark(it).recipe}?:Recipe()
+                    val current=if(lib.liveDraftKey.value==active?.key)lib.liveDraft.value?:saved else saved
+                    if(serial==autoSerial && autoTicket==ticket &&
+                        ticket.matches(active?.key,active?.revision,lib.developMode.value,current,album.base==null && !saving)) {
+                        autoTicket=null;autoJob=null
+                        if(proposed!=null) {
+                            if(proposed!=current)change(proposed,null)
+                        } else lib.notice("未能完成自动调整")
+                    }
+                } catch(e:CancellationException){throw e}
+                catch(e:Exception){if(serial==autoSerial)lib.notice("自动调整未完成")}
+                finally{if(serial==autoSerial){autoTicket=null;autoJob=null}}
+            }
+        }
+    }
+    val toggleMonochrome:()->Unit={
+        if(p!=null && base==null && !saving && !edit.bypass && edit.isGroupEnabled(GROUP_STYLE)) {
+            change(edit.copy(monochrome=!edit.monochrome),null)
+        }
+    }
     val cancelDenoise: () -> Unit = {
         lib.studio.cancelActiveRender()
         val prev = denoiseTx.cancel()
@@ -648,6 +698,7 @@ internal fun StudioWorkspace(
     val canUndoAction = !saving && ((p != null && draftCanUndo) || (!dirty && undo > 0))
     val canRedoAction = !saving && ((p != null && draftCanRedo) || (!dirty && redo > 0))
     fun performUndo() {
+        cancelAutoTone()
         if (saving) return
         if (p != null && draftCanUndo) {
             original = false
@@ -657,6 +708,7 @@ internal fun StudioWorkspace(
         }
     }
     fun performRedo() {
+        cancelAutoTone()
         if (saving) return
         if (p != null && draftCanRedo) {
             original = false
@@ -741,6 +793,7 @@ internal fun StudioWorkspace(
     }
     fun back() {
         when {
+            autoTicket!=null -> cancelAutoTone()
             canvasTool != CanvasTool.None -> { canvasTool = CanvasTool.None; pendingCloneSource = null }
             detail -> detail = false
             hidden -> hidden = false
@@ -975,6 +1028,10 @@ internal fun StudioWorkspace(
                     DeskTab("图库", active = p == null, click = toGallery)
                     DeskTab("单图", active = p != null && base == null, enabled = focus != null, click = toSingle)
                     DeskTab("对比", active = base != null, enabled = sequence.size >= 2, click = compare)
+                    if(p!=null && base==null){
+                        DeskButton(if(autoBusy)"取消自动" else "自动",icon=StudioIcon.Effects,showLabel=true,active=autoBusy,enabled=canAuto || autoBusy,click=autoTone)
+                        DeskButton("黑白",showLabel=true,active=edit.monochrome,enabled=!saving && !edit.bypass && edit.isGroupEnabled(GROUP_STYLE),click=toggleMonochrome)
+                    }
                     Spacer(Modifier.padding(horizontal = 3.dp).width(1.dp).height(20.dp).background(rule))
                     if (p == null) {
                         DeskButton("目录") { sources = true }
@@ -1081,6 +1138,10 @@ internal fun StudioWorkspace(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
+                                if(base==null){
+                                    DeskButton(if(autoBusy)"取消自动" else "自动",icon=StudioIcon.Effects,showLabel=true,active=autoBusy,enabled=canAuto || autoBusy,click=autoTone)
+                                    DeskButton("黑白",active=edit.monochrome,enabled=!saving && !edit.bypass && edit.isGroupEnabled(GROUP_STYLE),click=toggleMonochrome)
+                                }
                                 DeskButton("胶片", icon = StudioIcon.Film, active = strip) { strip = !strip }
                                 DeskButton("拍摄信息", icon = StudioIcon.Info, active = showShootingCard) { lib.setShowShootingCard(!showShootingCard) }
                                 DeskButton("对焦框", icon = StudioIcon.Focus, active = showFocusBox) { lib.setShowFocusBox(!showFocusBox) }

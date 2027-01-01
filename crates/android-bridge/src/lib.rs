@@ -430,6 +430,7 @@ static PREVIEW: Mutex<PreviewLru<PreviewKey, Source>> = Mutex::new(PreviewLru::n
 static CANCEL: CancelRegistry = CancelRegistry::new();
 // A transient overlay may be cancelled independently; it never supersedes a foreground image.
 static MASK_OVERLAY_CANCEL: CancelRegistry = CancelRegistry::new();
+static AUTO_TONE_CANCEL: CancelRegistry = CancelRegistry::new();
 
 fn display_p3_preview_target() -> Option<&'static Target> {
     static TARGET: OnceLock<Option<Target>> = OnceLock::new();
@@ -1500,6 +1501,50 @@ unsafe fn analyze_tone_impl(
     match result {
         Ok(Ok(bytes)) => unsafe { jni_new_bytes(env, &bytes) },
         _ => ptr::null_mut(),
+    }
+}
+
+/// A separate cancel generation never supersedes ordinary preview or masks.
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_cancelAutoTone(
+    _env: Handle, _receiver: Handle,
+) -> i64 {
+    AUTO_TONE_CANCEL.bump() as i64
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_recommendAutoTone(
+    env: Handle, _receiver: Handle, fd: i32, hash: Handle, recipe_bytes: Handle,
+    engine_mode: i32, token: i64, cache_slots: i32, max_edge: i32,
+) -> Handle {
+    let result = std::panic::catch_unwind(|| -> Result<Vec<u8>> {
+        let token=token.max(0) as u64;
+        let cancelled=|| AUTO_TONE_CANCEL.is_cancelled(token);
+        if fd<0 || token==0 || cancelled(){return Err("cancelled Auto tone".into());}
+        let raw=unsafe { jni_read_bytes(env,recipe_bytes,65536) }.ok_or("missing recipe")?;
+        let author=recipe::decode_toml(&raw)?;
+        if !nefkon_core::auto_tone::can_apply(&author){return Err("Auto tone disabled".into());}
+        let analysis=sanitize_local_render(nefkon_core::auto_tone::analysis_recipe(author));
+        let engine=local_mode(engine_mode)?;
+        let path=std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
+        let edge=max_edge.clamp(512,1280) as u32;
+        let key=unsafe { source_key(env,hash,engine,analysis.effective().raw_denoise,edge) }?;
+        let rgb={
+            let mut slot=PREVIEW.lock().unwrap_or_else(|e|e.into_inner());
+            if cancelled(){return Err("cancelled Auto tone".into());}
+            let source=slot.get_or_load(key,if cache_slots==2{2}else{1},
+                || Source::open(&path,&analysis,Some(edge),engine))?;
+            source.render_rgb16_controlled(&analysis,&nefkon_core::mask_assets::MaskAssets::default(),&cancelled)?
+        };
+        if cancelled(){return Err("cancelled Auto tone".into());}
+        let recommendation=nefkon_core::auto_tone::recommend(rgb.as_raw().as_chunks::<3>().0)
+            .ok_or("no useful tone recommendation")?;
+        if cancelled(){return Err("cancelled Auto tone".into());}
+        recipe::encode_toml(nefkon_core::auto_tone::apply(author,recommendation))
+    });
+    match result{
+        Ok(Ok(bytes))=>unsafe{jni_new_bytes(env,&bytes)},
+        _=>ptr::null_mut(),
     }
 }
 

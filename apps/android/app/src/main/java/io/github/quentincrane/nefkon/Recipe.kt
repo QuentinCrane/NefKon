@@ -247,6 +247,9 @@ data class PasteFields(
                 skinSoftness = source.skinSoftness,
                 skinTone = source.skinTone,
                 dynamicTone = source.dynamicTone,
+                dynamicToneExplicit = source.dynamicToneExplicit,
+                monochrome = source.monochrome,
+                bwMix = source.bwMix,
                 nativeAdl = source.nativeAdl,
                 nativeDehaze = source.nativeDehaze,
                 nativePortrait = source.nativePortrait,
@@ -384,6 +387,9 @@ data class Recipe(
     val midSharp: Float = 0f,
     val clarity: Float = 0f,
     val dynamicTone: Float = 0f,
+    val dynamicToneExplicit:Boolean=false,
+    val monochrome:Boolean=false,
+    val bwMix:List<Float> = List(8){0f},
     val grain: Float = 0f,
     val grainSeed: Long = 0L,
     val negative: Boolean = false,
@@ -404,6 +410,12 @@ data class Recipe(
     val maskStack: DesktopMaskStack = DesktopMaskStack()
 ) {
     fun isGroupEnabled(bit: Int) = (disabledGroups and bit) == 0
+    fun setDynamicTone(value:Float)=copy(dynamicTone=value.coerceIn(0f,1f),dynamicToneExplicit=true)
+    fun setNativeAdl(value:Int)=copy(nativeAdl=value.coerceIn(0,6),dynamicToneExplicit=dynamicToneExplicit || dynamicTone!=0f)
+    fun setBwMix(channel:Int,value:Float):Recipe {
+        require(channel in 0..7 && value.isFinite())
+        return copy(bwMix=List(8){if(it==channel)value.coerceIn(-1f,1f) else bwMix.getOrElse(it){0f}})
+    }
 
     fun setGroupEnabled(bit: Int, enabled: Boolean) = copy(
         disabledGroups = if (enabled) disabledGroups and bit.inv() else disabledGroups or bit
@@ -605,6 +617,7 @@ data class Recipe(
             midSharp = clean(midSharp, -1f, 1f),
             clarity = clean(clarity, -1f, 1f),
             dynamicTone = clean(dynamicTone, 0f, 1f),
+            bwMix = List(8){clean(bwMix.getOrElse(it){0f},-1f,1f)},
             grain = clean(grain, 0f, 1f),
             grainSeed = grainSeed.coerceIn(0L, 4294967295L),
             turns = ((turns % 4) + 4) % 4,
@@ -691,6 +704,9 @@ data class Recipe(
             appendLine("mid_sharp = ${f(r.midSharp)}")
             appendLine("clarity = ${f(r.clarity)}")
             appendLine("dynamic_tone = ${f(r.dynamicTone)}")
+            if(r.dynamicToneExplicit)appendLine("dynamic_tone_explicit = true")
+            if(r.monochrome)appendLine("monochrome = true")
+            if(r.bwMix.any{it!=0f})appendLine("bw_mix = ${r.bwMix.joinToString(", ","[","]"){f(it)}}")
             appendLine("grain = ${f(r.grain)}")
             appendLine("grain_seed = ${r.grainSeed}")
             appendLine("negative = ${r.negative}")
@@ -814,7 +830,7 @@ data class Recipe(
             var skinSoftness = 0f; var skinTone = 0f
             var rawDenoise = 0; var aiDenoise = 0; var aiModel = 0; var aiDetail = 0; var aiLastAmount = 0
             var denoise = 0f; var sharpness = 0f; var quickSharp = 0f; var midSharp = 0f; var clarity = 0f
-            var dynamicTone = 0f; var grain = 0f; var grainSeed = 0L; var negative = false
+            var dynamicTone = 0f; var dynamicToneExplicit = false; var monochrome = false; var bwMix=List(8){0f}; var grain = 0f; var grainSeed = 0L; var negative = false
             var turns = 0; var straighten = 0f; var perspective = listOf(0f, 0f)
             var distortion = 0f; var vignette = 0f
             var levels = listOf(0f, 0f); var toneEnds = listOf(0f, 0f)
@@ -990,6 +1006,9 @@ data class Recipe(
                         "mid_sharp" -> midSharp = value.toFloatOrNull() ?: 0f
                         "clarity" -> clarity = value.toFloatOrNull() ?: 0f
                         "dynamic_tone" -> dynamicTone = value.toFloatOrNull() ?: 0f
+                        "dynamic_tone_explicit" -> dynamicToneExplicit = value == "true"
+                        "monochrome" -> monochrome = value == "true"
+                        "bw_mix" -> parseFloatList(value).takeIf{it.size==8}?.let{bwMix=it}
                         "grain" -> grain = value.toFloatOrNull() ?: 0f
                         "grain_seed" -> grainSeed = value.toLongOrNull() ?: 0L
                         "negative" -> negative = value == "true"
@@ -1075,6 +1094,7 @@ data class Recipe(
                 aiDetail = aiDetail, aiLastAmount = aiLastAmount,
                 denoise = denoise, sharpness = sharpness, quickSharp = quickSharp,
                 midSharp = midSharp, clarity = clarity, dynamicTone = dynamicTone,
+                dynamicToneExplicit=dynamicToneExplicit,monochrome=monochrome,bwMix=bwMix,
                 grain = grain, grainSeed = grainSeed, negative = negative,
                 turns = turns, straighten = straighten, perspective = perspective,
                 cameraFit = cameraFit, distortion = distortion, vignette = vignette,

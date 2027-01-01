@@ -613,28 +613,6 @@ internal fun Inspector(
                                         }
                                     }
                                 },
-                                onAutoTone = {
-                                    scope.launch {
-                                        val tone = lib.studio.analyzeTone(p, edit, lib.developMode.value)
-                                        if (tone != null) {
-                                            updateBlock(
-                                                edit.copy(
-                                                    ev = (edit.ev + tone.suggestedEv).coerceIn(-5f, 5f),
-                                                    highlights = if (tone.suggestedHighlights != 0f) tone.suggestedHighlights else edit.highlights,
-                                                    shadows = if (tone.suggestedShadows != 0f) tone.suggestedShadows else edit.shadows
-                                                ).setGroupEnabled(GROUP_EXPOSURE, true).copy(bypass = false),
-                                                null
-                                            )
-                                            lib.notice(
-                                                (if (p.raw) "自动影调：EV %+.2f · 高光 %.0f%% · 阴影 %.0f%%（高光剪切 %.1f%%）" else "自动亮度：调整 %+.2f · 高光 %.0f%% · 阴影 %.0f%%（高光剪切 %.1f%%）").format(
-                                                    tone.suggestedEv, tone.suggestedHighlights * 100f, tone.suggestedShadows * 100f, tone.highlightClipPct
-                                                )
-                                            )
-                                        } else {
-                                            lib.notice("无法分析当前照片影调")
-                                        }
-                                    }
-                                }
                             )
                         }
                     }
@@ -720,15 +698,13 @@ internal fun ToolBlockBody(
     onCancelDenoise: (() -> Unit)?,
     onBatchApplyPreset: ((AdjustmentPreset) -> Unit)?,
     onCompareRecipe: ((Recipe) -> Unit)?,
-    onAutoWb: () -> Unit,
-    onAutoTone: () -> Unit
+    onAutoWb: () -> Unit
 ) {
     val active = !edit.bypass
     val capability = PhotoEditCapability.of(p.raw)
     when (block) {
         ToolBlock.Basic -> {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                DeskButton(capability.autoToneLabel, active = false, enabled = active, click = onAutoTone)
                 if (capability.rawControls) DeskButton("自动白平衡", active = false, enabled = active, click = onAutoWb)
             }
             if (compact) {
@@ -757,8 +733,11 @@ internal fun ToolBlockBody(
                 FloatParam("纹理", edit.midSharp * 100f, -100f..100f, 1f, 0, "%", enabled = styleEnabled) { change(edit.copy(midSharp = it / 100f), "mid_sharp") }
                 FloatParam("清晰度", edit.clarity * 100f, -100f..100f, 1f, 0, "%", enabled = styleEnabled) { change(edit.copy(clarity = it / 100f), "clarity") }
                 FloatParam("去朦胧", edit.dehaze * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(dehaze = it / 100f), "dehaze") }
+                if(edit.monochrome)MonochromeMixPanel(edit,styleEnabled,change=change)
+                else {
                 FloatParam("鲜艳度", edit.colorBoost * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(colorBoost = it / 100f), "color_boost") }
                 FloatParam("饱和度", edit.saturation * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(saturation = it / 100f), "saturation") }
+                }
             } else {
                 CheckRow(capability.exposureToggle, edit.isGroupEnabled(GROUP_EXPOSURE), active) {
                     change(edit.setGroupEnabled(GROUP_EXPOSURE, it), null)
@@ -803,24 +782,16 @@ internal fun ToolBlockBody(
             }
         }
         ToolBlock.Dynamic -> {
-            if (compact) {
-                FloatParam("亮度", edit.brightness * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(brightness = it / 100f), "brightness") }
-            }
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                BuiltinPresets.dynamicLevels.forEach { (label, v) ->
-                    DeskButton(label, active = abs(edit.dynamicTone - v) < 0.01f, enabled = active) {
-                        change(edit.copy(dynamicTone = v), null)
-                    }
-                }
-            }
-            FloatParam("独立动态范围", edit.dynamicTone * 100f, 0f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(dynamicTone = it / 100f), "dynamic_tone") }
+            FloatParam("亮度",edit.brightness*100f,-100f..100f,1f,0,"%",enabled=active){change(edit.copy(brightness=it/100f),"brightness")}
+            DynamicTonePanel(edit,p.raw,active,change=change)
         }
         ToolBlock.Color -> {
             FloatParam("亮度", edit.brightness * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(brightness = it / 100f), "brightness") }
             FloatParam("阴影", edit.shadows * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(shadows = it / 100f), "shadows") }
             FloatParam("高光", edit.highlights * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(highlights = it / 100f), "highlights") }
             FloatParam("对比度", edit.contrast * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(contrast = it / 100f), "contrast") }
-            FloatParam("饱和度", edit.saturation * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(saturation = it / 100f), "saturation") }
+            if(edit.monochrome)MonochromeMixPanel(edit,active && edit.isGroupEnabled(GROUP_STYLE),change=change)
+            else             FloatParam("饱和度", edit.saturation * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(saturation = it / 100f), "saturation") }
             FloatParam("去雾", edit.dehaze * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(dehaze = it / 100f), "dehaze") }
             DeskButton("重置亮度与色彩") {
                 change(edit.copy(brightness = 0f, shadows = 0f, highlights = 0f, contrast = 0f, saturation = 0f, dehaze = 0f), null)

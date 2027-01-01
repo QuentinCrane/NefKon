@@ -82,6 +82,8 @@ internal object Native {
     ):Int
     external fun smartMaskDimensions(fd:Int,hash:ByteArray):Long
     external fun analyzeToneMasks(fd:Int,hash:ByteArray,recipeUtf8:ByteArray,engineMode:Int,maskRoot:ByteArray):ByteArray?
+    external fun cancelAutoTone():Long
+    external fun recommendAutoTone(fd:Int,hash:ByteArray,recipeUtf8:ByteArray,engineMode:Int,token:Long,cacheSlots:Int,maxEdge:Int):ByteArray?
     external fun inspect(fd: Int, isTiff: Int, recipeUtf8: ByteArray?): ByteArray?
     external fun estimateCameraFit(fd: Int): ByteArray?
     external fun estimateAwb(fd: Int, hash: ByteArray, engineMode: Int): ByteArray?
@@ -419,6 +421,26 @@ class Studio(private val app: Application, private val db: Archive) {
         }
     }
 
+    fun cancelAutoTone(){Native.cancelAutoTone()}
+
+    internal suspend fun recommendAutoTone(p:Photo,edit:Recipe,mode:DevelopMode,maxEdge:Int,cacheSlots:Int):Recipe?=
+        withContext(Dispatchers.IO) {
+            check(AutoToneMerge.allowed(edit))
+            val token=Native.cancelAutoTone()
+            gate.withLock {
+                ensureActive()
+                val (file,hash)=stage(p,verify=true)
+                val bytes=edit.toToml().toByteArray(Charsets.UTF_8)
+                val normalized=Native.normalizeRecipe(bytes)?:return@withLock null
+                val before=Recipe.parseDocument(normalized.toString(Charsets.UTF_8)).recipe
+                val proposed=ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY).use {
+                    Native.recommendAutoTone(it.fd,sourceDigest(hash),bytes,mode.wire,token,cacheSlots,maxEdge)
+                }?:return@withLock null
+                ensureActive()
+                val after=Recipe.parseDocument(proposed.toString(Charsets.UTF_8)).recipe
+                AutoToneMerge.merge(edit,before,after)
+            }
+        }
     suspend fun analyzeTone(
         p: Photo,
         edit: Recipe,

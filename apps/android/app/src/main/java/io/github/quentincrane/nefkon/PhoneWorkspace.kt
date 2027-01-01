@@ -134,29 +134,6 @@ internal fun PhoneInspector(
                             if(edit.bypass)DeskButton("恢复全部调整",active=true){change(edit.copy(bypass=false),null)}
                             when (currentGroup) {
                                 "光影" -> {
-                                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                                        DeskButton(PhotoEditCapability.of(p.raw).autoToneLabel, enabled = active) {
-                                            scope.launch {
-                                                val tone = lib.studio.analyzeTone(p, edit, lib.developMode.value)
-                                                if (tone != null) {
-                                                    change(
-                                                        edit.copy(
-                                                            ev = (edit.ev + tone.suggestedEv).coerceIn(-5f, 5f),
-                                                            highlights = if (tone.suggestedHighlights != 0f) tone.suggestedHighlights else edit.highlights,
-                                                            shadows = if (tone.suggestedShadows != 0f) tone.suggestedShadows else edit.shadows
-                                                        ).setGroupEnabled(GROUP_EXPOSURE,true),
-                                                        null
-                                                    )
-                                                    lib.notice("已套用自动影调建议")
-                                                }
-                                            }
-                                        }
-                                        BuiltinPresets.dynamicLevels.forEach { (label, v) ->
-                                            DeskButton("动态:$label", active = abs(edit.dynamicTone - v) < 0.01f, enabled = active) {
-                                                change(edit.copy(dynamicTone = v), null)
-                                            }
-                                        }
-                                    }
                                     if (!edit.isGroupEnabled(GROUP_EXPOSURE)) DeskButton(PhotoEditCapability.of(p.raw).exposureEnable, enabled = active) { change(edit.setGroupEnabled(GROUP_EXPOSURE, true), null) }
                                     FloatParam(PhotoEditCapability.of(p.raw).exposureLabel, edit.ev, -5f..5f, 0.01f, 2, PhotoEditCapability.of(p.raw).exposureUnit, rowHeight, enabled = active && edit.isGroupEnabled(GROUP_EXPOSURE)) { change(PhotoEditCapability.of(p.raw).setExposure(edit,it), "ev") }
                                     FloatParam("阴影", edit.shadows * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(shadows = it / 100f), "shadows") }
@@ -169,7 +146,7 @@ internal fun PhoneInspector(
                                         change(edit.copy(toneEnds = listOf(it / 100f, edit.toneEnds[1])), "black_end")
                                     }
                                     FloatParam("亮度", edit.brightness * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(brightness = it / 100f), "brightness") }
-                                    FloatParam("动态范围", edit.dynamicTone * 100f, 0f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(dynamicTone = it / 100f), "dynamic_tone") }
+                                    DynamicTonePanel(edit,p.raw,active,rowHeight,change)
                                 }
                                 "色彩" -> {
                                     if (!edit.isGroupEnabled(GROUP_WB)) DeskButton(if(p.raw) "启用白平衡" else "启用后期色彩", enabled=active) { change(edit.setGroupEnabled(GROUP_WB,true),null) }
@@ -180,8 +157,11 @@ internal fun PhoneInspector(
                                             else lib.notice("没有足够中性样本供独立白平衡估计")
                                         }
                                     }, change)
+                                    if(edit.monochrome)MonochromeMixPanel(edit,active && edit.isGroupEnabled(GROUP_STYLE),rowHeight,change)
+                                    else {
                                     FloatParam("饱和度", edit.saturation * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(saturation = it / 100f), "saturation") }
                                     FloatParam("鲜艳度", edit.colorBoost * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(colorBoost = it / 100f), "color_boost") }
+                                    }
                                     if(layout!=AdjustmentLayout.Lightroom)FloatParam("去雾", edit.dehaze * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(dehaze = it / 100f), "dehaze") }
                                 }
                                 "曲线" -> {
