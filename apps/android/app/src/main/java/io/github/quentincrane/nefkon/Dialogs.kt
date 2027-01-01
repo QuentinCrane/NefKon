@@ -192,6 +192,7 @@ internal fun BatchGradeDialog(
                     DeskButton("当前筛选结果", active = allVisible) { allVisible = true }
                 }
                 Text("目标 $applicable 张 · 跳过受保护 $protectedCount 张", fontSize = 12.sp, color = muted)
+                if(targets.any{!allowRawAuthoring(it.raw,sample.photo.raw)})Text("跨格式保留目标 RAW 专属参数",fontSize=11.sp,color=muted)
                 HorizontalDivider(color = rule)
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
                     DeskButton("常用调色") { fields = PasteFields.tone() }
@@ -202,7 +203,7 @@ internal fun BatchGradeDialog(
                 CheckRow("白平衡与色温", fields.whiteBalance) { fields = fields.copy(whiteBalance = it) }
                 CheckRow("色阶与曲线", fields.curves) { fields = fields.copy(curves = it) }
                 CheckRow("色彩、人像与负片", fields.color) { fields = fields.copy(color = it) }
-                CheckRow("风格、明暗、降噪与锐化", fields.style) { fields = fields.copy(style = it) }
+                CheckRow("风格、黑白、明暗与细节", fields.style) { fields = fields.copy(style = it) }
                 CheckRow("旋转、裁剪与镜头校正", fields.geometry) { fields = fields.copy(geometry = it) }
                 CheckRow("控制点与克隆补丁", fields.local) { fields = fields.copy(local = it) }
                 if (sample.recipe.maskStack.rasterIds.isNotEmpty()) Text("照片专属智能蒙版不参与跨图套用。", fontSize = 11.sp, color = muted)

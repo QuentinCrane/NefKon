@@ -60,6 +60,7 @@ data class GradeSample(val photo: Photo, val recipe: Recipe)
 private data class BatchGradeUndo(
     val fields: PasteFields,
     val applied: Recipe,
+    val sourceRaw:Boolean,
     val originals: MutableList<Pair<Photo, Recipe>>
 )
 
@@ -931,7 +932,7 @@ class Library(app: Application) : AndroidViewModel(app) {
                 if (p.key == sample.photo.key || !seen.add(p.key)) { skipped++; continue }
                 val before = state.value.marks[p.key] ?: continue
                 if (before.protected) { skipped++; continue }
-                val afterRecipe = fields.apply(before.recipe, sample.recipe, p.raw)
+                val afterRecipe = fields.apply(before.recipe, sample.recipe, p.raw,sample.photo.raw)
                 if (afterRecipe == before.recipe) { skipped++; continue }
                 val afterMark = before.copy(recipe = afterRecipe, edited = afterRecipe != Recipe())
                 if (save(p, afterMark)) {
@@ -940,7 +941,7 @@ class Library(app: Application) : AndroidViewModel(app) {
                 }
             }
             if (undoOriginals.isNotEmpty()) {
-                batchGradeUndo = BatchGradeUndo(fields, sample.recipe, undoOriginals)
+                batchGradeUndo = BatchGradeUndo(fields, sample.recipe,sample.photo.raw, undoOriginals)
                 canUndoBatchGrade.value = true
                 recordStep(historyItems)
             }
@@ -976,7 +977,7 @@ class Library(app: Application) : AndroidViewModel(app) {
             for ((p, orig) in entry.originals) {
                 val now = state.value.marks[p.key]
                 if (now == null || now.protected) { remaining += p to orig; continue }
-                val restored = PasteFields.reverseBatchGrade(entry.fields, entry.applied, orig, now.recipe, p.raw)
+                val restored = PasteFields.reverseBatchGrade(entry.fields, entry.applied, orig, now.recipe, p.raw,entry.sourceRaw)
                 if (restored == null) { remaining += p to orig; continue }
                 val afterMark = now.copy(recipe = restored, edited = restored != Recipe())
                 if (save(p, afterMark)) historyItems += p to now else remaining += p to orig
@@ -1073,8 +1074,8 @@ class Library(app: Application) : AndroidViewModel(app) {
 
     // User Presets
     suspend fun loadPresets(): List<AdjustmentPreset> = withContext(storage) { db.presets() }
-    suspend fun savePreset(name: String, category: String, recipe: Recipe, fields: PasteFields,replaceExisting:Boolean=false): Result<Unit> =
-        withContext(storage) { runCatching { db.savePreset(name, category, recipe, fields,replaceExisting) } }
+    suspend fun savePreset(name: String, category: String, recipe: Recipe, fields: PasteFields,replaceExisting:Boolean=false,sourceRaw:Boolean?=null): Result<Unit> =
+        withContext(storage) { runCatching { db.savePreset(name, category, recipe, fields,replaceExisting,sourceRaw) } }
     suspend fun deletePreset(name: String) = withContext(storage) { db.deletePreset(name) }
 
     // XMP / IPTC

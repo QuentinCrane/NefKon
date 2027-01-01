@@ -11,10 +11,11 @@ data class AdjustmentPreset(
     val recipe: Recipe,
     val fields: PasteFields = PasteFields.tone(),
     val builtin: Boolean = false,
-    val createdMs: Long = 0L
+    val createdMs: Long = 0L,
+    val sourceRaw:Boolean?=null
 ) {
     fun applyTo(target: Recipe, isRaw: Boolean): Recipe =
-        fields.apply(target, recipe, isRaw).copy(bypass = false)
+        fields.apply(target, recipe, isRaw,sourceRaw).copy(bypass = false)
 }
 
 internal fun PasteFields.encodeMask(): Int {
@@ -28,6 +29,11 @@ internal fun PasteFields.encodeMask(): Int {
     if (style) m = m or 64
     return m
 }
+
+/** Low seven bits keep the original module mask. Old apps ignore the
+ * optional provenance bits, so no SQLite schema/recipe version changes. */
+internal fun presetDomainBits(sourceRaw:Boolean?):Int=when(sourceRaw){true->0x80;false->0x100;null->0}
+internal fun decodePresetSourceRaw(mask:Int):Boolean?=when(mask and 0x180){0->null;0x80->true;else->false}
 
 internal fun decodePasteFieldsMask(mask: Int): PasteFields = PasteFields(
     exposure = (mask and 1) != 0,

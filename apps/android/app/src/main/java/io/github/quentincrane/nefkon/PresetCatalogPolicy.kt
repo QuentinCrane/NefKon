@@ -22,4 +22,4 @@ internal object PresetCatalogPolicy {
     }
     fun duplicateName(custom:List<AdjustmentPreset>,name:String)=custom.any{!it.builtin && it.name==name.trim()}
 }
-internal data class PresetSaveIntent(val name:String,val category:String,val recipe:Recipe,val fields:PasteFields)
+internal data class PresetSaveIntent(val name:String,val category:String,val recipe:Recipe,val fields:PasteFields,val sourceRaw:Boolean)

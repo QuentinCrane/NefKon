@@ -186,7 +186,10 @@ data class PasteFields(
 ) {
     fun any() = exposure || whiteBalance || curves || geometry || local || color || style
 
-    fun apply(target: Recipe, source: Recipe, isRaw: Boolean = true): Recipe {
+    internal fun apply(target: Recipe, transfer: AdjustmentTransfer, isRaw:Boolean=true):Recipe =
+        apply(target,transfer.recipe,isRaw,transfer.sourceRaw)
+
+    fun apply(target: Recipe, source: Recipe, isRaw: Boolean = true,sourceRaw:Boolean?=null): Recipe {
         var r = target
         var mask = target.disabledGroups
         fun copyMask(bit: Int) {
@@ -248,8 +251,6 @@ data class PasteFields(
                 skinTone = source.skinTone,
                 dynamicTone = source.dynamicTone,
                 dynamicToneExplicit = source.dynamicToneExplicit,
-                monochrome = source.monochrome,
-                bwMix = source.bwMix,
                 nativeAdl = source.nativeAdl,
                 nativeDehaze = source.nativeDehaze,
                 nativePortrait = source.nativePortrait,
@@ -259,6 +260,8 @@ data class PasteFields(
         if (style) {
             r = r.copy(
                 style = source.style,
+                monochrome = source.monochrome,
+                bwMix = source.bwMix,
                 nativePicture = source.nativePicture,
                 nativeProcess = source.nativeProcess,
                 nativePcContrast = source.nativePcContrast,
@@ -284,18 +287,18 @@ data class PasteFields(
                 highlights = source.highlights,
                 shadows = source.shadows,
                 toneEnds = source.toneEnds,
-                rawDenoise = if (isRaw) source.rawDenoise else target.rawDenoise,
-                aiDenoise = if (isRaw) source.aiDenoise else target.aiDenoise,
-                aiModel = if (isRaw) source.aiModel else target.aiModel,
-                aiDetail = if (isRaw) source.aiDetail else target.aiDetail,
-                aiLastAmount = if (isRaw) source.aiLastAmount else target.aiLastAmount,
+                rawDenoise = source.rawDenoise,
+                aiDenoise = source.aiDenoise,
+                aiModel = source.aiModel,
+                aiDetail = source.aiDetail,
+                aiLastAmount = source.aiLastAmount,
                 denoise = source.denoise,
                 grain = source.grain,
                 grainSeed = source.grainSeed
             )
             copyMask(GROUP_STYLE)
         }
-        return r.copy(disabledGroups = mask)
+        return preserveRawAuthoring(target,r.copy(disabledGroups = mask),allowRawAuthoring(isRaw,sourceRaw))
     }
 
     companion object {
@@ -317,10 +320,10 @@ data class PasteFields(
             applied: Recipe,
             original: Recipe,
             now: Recipe,
-            isRaw: Boolean
+            isRaw: Boolean,sourceRaw:Boolean?=null
         ): Recipe? {
-            if (fields.apply(now, applied, isRaw) != now) return null
-            return fields.apply(now, original, isRaw)
+            if (fields.apply(now, applied, isRaw,sourceRaw) != now) return null
+            return fields.apply(now, original, isRaw,sourceRaw)
         }
     }
 }

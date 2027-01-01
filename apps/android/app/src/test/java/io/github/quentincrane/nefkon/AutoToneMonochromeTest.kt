@@ -22,7 +22,9 @@ class AutoToneMonochromeTest {
         assertEquals(round.bwMix,Recipe.parseDocument(colorOff.toToml()).recipe.bwMix)
         assertEquals(round,Recipe.parseDocument(colorOff.toToml()).recipe.copy(monochrome=true))
         assertEquals(round.dynamicToneExplicit,PasteFields(color=true).apply(Recipe(),round).dynamicToneExplicit)
-        assertEquals(round.bwMix,PasteFields(color=true).apply(Recipe(),round).bwMix)
+        assertEquals(Recipe().bwMix,PasteFields(color=true).apply(Recipe(),round).bwMix)
+        assertEquals(round.bwMix,PasteFields(style=true).apply(Recipe(),round).bwMix)
+        assertTrue(PasteFields(style=true).apply(Recipe(),round).monochrome)
         assertTrue(legacy.setNativeAdl(4).dynamicToneExplicit)
     }
     @Test fun autoAppliesOnlyTheDeclaredFieldsAndRecordsOneUndoStep() {

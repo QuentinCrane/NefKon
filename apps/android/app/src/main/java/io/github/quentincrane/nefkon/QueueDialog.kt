@@ -175,7 +175,7 @@ internal fun PresetsPanel(
         writing=true
         scope.launch {
             try {
-                val res=lib.savePreset(request.name,request.category,request.recipe,request.fields,replace)
+                val res=lib.savePreset(request.name,request.category,request.recipe,request.fields,replace,request.sourceRaw)
                 customPresets=lib.loadPresets()
                 if(res.isSuccess){
                     newName="";showCreate=false;query="";origin=PresetOrigin.Custom.name;category=""
@@ -204,11 +204,11 @@ internal fun PresetsPanel(
                 CheckRow("白平衡",fields.whiteBalance){fields=fields.copy(whiteBalance=it)}
                 CheckRow("曲线与色阶",fields.curves){fields=fields.copy(curves=it)}
                 CheckRow("色彩与肤色",fields.color){fields=fields.copy(color=it)}
-                CheckRow("风格、明暗与降噪",fields.style){fields=fields.copy(style=it)}
+                CheckRow("风格、黑白、明暗与降噪",fields.style){fields=fields.copy(style=it)}
                 CheckRow("几何与裁剪",fields.geometry){fields=fields.copy(geometry=it)}
                 CheckRow("局部编辑",fields.local){fields=fields.copy(local=it)}
                 DeskButton("保存预设",active=newName.isNotBlank()&&fields.any(),enabled=!writing&&newName.isNotBlank()&&fields.any()){
-                    val request=PresetSaveIntent(newName.trim(),newCategory.trim().ifEmpty{"自定义"},edit,fields)
+                    val request=PresetSaveIntent(newName.trim(),newCategory.trim().ifEmpty{"自定义"},edit,fields,p.raw)
                     if(PresetCatalogPolicy.duplicateName(customPresets,request.name))pendingReplace=request
                     else save(request,false)
                 }

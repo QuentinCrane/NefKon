@@ -790,6 +790,7 @@ internal fun XmpPanel(p: Photo, lib: Library) {
 internal fun SelectivePasteDialog(
     source: Recipe,
     isRaw: Boolean,
+    sourceRaw:Boolean?=null,
     onDismiss: () -> Unit,
     onApply: (PasteFields) -> Unit
 ) {
@@ -811,13 +812,11 @@ internal fun SelectivePasteDialog(
                 CheckRow("白平衡与色温", fields.whiteBalance) { fields = fields.copy(whiteBalance = it) }
                 CheckRow("色阶与曲线", fields.curves) { fields = fields.copy(curves = it) }
                 CheckRow("色彩、人像与负片", fields.color) { fields = fields.copy(color = it) }
-                CheckRow("风格、明暗、降噪与锐化", fields.style) { fields = fields.copy(style = it) }
+                CheckRow("风格、黑白、明暗与细节", fields.style) { fields = fields.copy(style = it) }
                 CheckRow("旋转、裁剪与镜头校正", fields.geometry) { fields = fields.copy(geometry = it) }
                 CheckRow("控制点与克隆补丁", fields.local) { fields = fields.copy(local = it) }
                 if (source.maskStack.rasterIds.isNotEmpty()) Text("照片专属智能蒙版不参与跨图粘贴。", fontSize = 11.sp, color = muted)
-                if (!isRaw && source.rawDenoise > 0) {
-                    Text("当前为普通图像，将忽略传统 RAW 降噪强度。", fontSize = 11.sp, color = muted)
-                }
+                if(!allowRawAuthoring(isRaw,sourceRaw))Text("通用调整可粘贴，保留目标照片的 RAW 专属参数。",fontSize=11.sp,color=muted)
             }
         },
         dismissButton = { TextButton(onDismiss) { Text("取消") } },

@@ -427,14 +427,15 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
                         recipe = recipe,
                         fields = decodePasteFieldsMask(c.getInt(3)),
                         builtin = false,
-                        createdMs = c.getLong(4)
+                        createdMs = c.getLong(4),
+                        sourceRaw = decodePresetSourceRaw(c.getInt(3))
                     )
                 )
             }
         }
     }
 
-    fun savePreset(name: String, category: String, recipe: Recipe, fields: PasteFields,replaceExisting:Boolean=false) {
+    fun savePreset(name: String, category: String, recipe: Recipe, fields: PasteFields,replaceExisting:Boolean=false,sourceRaw:Boolean?=null) {
         require(!fields.local || recipe.maskStack.rasterIds.isEmpty()) { "AI masks belong to their original photo" }
         val clean = name.trim()
         require(clean.isNotEmpty() && clean.length <= 80 && clean.none { it in "/\\:*?\"<>|" }) {
@@ -446,7 +447,7 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
                 put("name", clean)
                 put("category", category.trim().ifEmpty { "自定义" }.take(24))
                 put("recipe", recipe.copy(maskStack=if(recipe.maskStack.rasterIds.isEmpty()) recipe.maskStack else DesktopMaskStack()).encode())
-                put("fields_mask", fields.encodeMask())
+                put("fields_mask", fields.encodeMask() or presetDomainBits(sourceRaw))
                 put("created", System.currentTimeMillis())
             },
             replaceExisting

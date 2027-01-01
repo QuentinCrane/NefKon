@@ -350,7 +350,7 @@ internal fun StudioWorkspace(
     }
     val index = remember(sequence,focus?.key) { sequence.indexOf(focus) }
     val previousRecipe = remember(sequence, index, a.marks) {
-        if (index > 0) a.mark(sequence[index - 1]).recipe else null
+        if (index > 0) sequence[index - 1].let{AdjustmentTransfer(a.mark(it).recipe,it.raw)} else null
     }
     val mark = focus?.let { a.mark(it) } ?: Mark()
 
@@ -381,7 +381,7 @@ internal fun StudioWorkspace(
     var pinnedSnapshot by remember(p, base) { mutableStateOf<Bitmap?>(null) }
     var comparedVersionRecipe by remember(p, base) { mutableStateOf<Recipe?>(null) }
     var detail by remember(p) { mutableStateOf(false) }
-    var clipboard by remember { mutableStateOf<Recipe?>(null) }
+    var clipboard by remember { mutableStateOf<AdjustmentTransfer?>(null) }
     var selectivePasteOpen by remember { mutableStateOf(false) }
     var batchGradeOpen by remember { mutableStateOf(false) }
     var pendingBatchPreset by remember { mutableStateOf<AdjustmentPreset?>(null) }
@@ -748,8 +748,9 @@ internal fun StudioWorkspace(
 
     if (selectivePasteOpen && clipboard != null && focus != null) {
         SelectivePasteDialog(
-            source = clipboard!!,
+            source = clipboard!!.recipe,
             isRaw = focus.raw,
+            sourceRaw=clipboard!!.sourceRaw,
             onDismiss = { selectivePasteOpen = false },
             onApply = { fields ->
                 change(fields.apply(edit, clipboard!!, focus.raw), null)
@@ -859,7 +860,7 @@ internal fun StudioWorkspace(
             ctrl && ev.key == Key.Z -> { if (canUndoAction) performUndo(); true }
             ctrl && ev.key == Key.Y -> { if (canRedoAction) performRedo(); true }
             ctrl && ev.key == Key.S -> { if (dirty && canSave) save(); true }
-            ctrl && ev.key == Key.C && p != null -> { clipboard = edit; lib.notice(if (edit.maskStack.rasterIds.isEmpty()) "已复制全部调整" else "已复制可复用调整，智能蒙版仅用于本照片"); true }
+            ctrl && ev.key == Key.C && p != null -> { clipboard = AdjustmentTransfer(edit,focus?.raw); lib.notice(if (edit.maskStack.rasterIds.isEmpty()) "已复制全部调整" else "已复制可复用调整，智能蒙版仅用于本照片"); true }
             ctrl && ev.key == Key.V && shift && p != null && clipboard != null -> { selectivePasteOpen = true; true }
             ctrl && ev.key == Key.V && p != null && clipboard != null -> {
                 clipboard?.let { src -> change(PasteFields.all().apply(edit, src, p.raw), null) }
@@ -940,7 +941,7 @@ internal fun StudioWorkspace(
                     onAutoWb=autoWb,autoWbBusy=autoWbBusy,canAutoWb=canAutoWb,
                     previousRecipe = previousRecipe,
                     clipboard = clipboard,
-                    copy = { clipboard = edit; lib.notice(if (edit.maskStack.rasterIds.isEmpty()) "已复制全部调整" else "已复制可复用调整，智能蒙版仅用于本照片") },
+                    copy = { clipboard = AdjustmentTransfer(edit,focus?.raw); lib.notice(if (edit.maskStack.rasterIds.isEmpty()) "已复制全部调整" else "已复制可复用调整，智能蒙版仅用于本照片") },
                     onSelectivePaste = { selectivePasteOpen = true },
                     onPinGrade = { focus?.let { lib.pinGrade(it, edit) } },
                     onOpenBatchGrade = { batchGradeOpen = true },
@@ -1020,7 +1021,7 @@ internal fun StudioWorkspace(
                         })
                         add(PhoneCommand("顺时针旋转 90°") { change(edit.rotate(1), null) })
                         add(PhoneCommand("逆时针旋转 90°") { change(edit.rotate(3), null) })
-                        add(PhoneCommand("复制调整") { clipboard = edit; lib.notice(if (edit.maskStack.rasterIds.isEmpty()) "已复制全部调整" else "已复制可复用调整，智能蒙版仅用于本照片") })
+                        add(PhoneCommand("复制调整") { clipboard = AdjustmentTransfer(edit,focus?.raw); lib.notice(if (edit.maskStack.rasterIds.isEmpty()) "已复制全部调整" else "已复制可复用调整，智能蒙版仅用于本照片") })
                         add(PhoneCommand("粘贴调整", clipboard != null) { clipboard?.let { src -> change(PasteFields.all().apply(edit, src, p.raw), null) } })
                         add(PhoneCommand("选择性粘贴…", clipboard != null) { selectivePasteOpen = true })
                         add(PhoneCommand("上一张设置", previousRecipe != null) { previousRecipe?.let { prev -> change(PasteFields.all().apply(edit, prev, p.raw), null) } })
