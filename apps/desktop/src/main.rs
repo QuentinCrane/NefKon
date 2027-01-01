@@ -4103,8 +4103,7 @@ impl Workspace {
                     ui,
                     r,
                     response,
-                    edit,
-                    self.shown_edits,
+                    (edit, self.shown_edits),
                     self.preview_state == PreviewState::Ready,
                     &mut self.status,
                 )

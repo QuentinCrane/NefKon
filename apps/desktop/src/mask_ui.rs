@@ -12,6 +12,7 @@ use nefkon_core::{
 
 use crate::smart_mask::{self, Backend, Candidate, Inference};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -43,6 +44,111 @@ impl SmartKey {
             backend,
         })
     }
+}
+type AssetLabels = HashMap<[u8; 32], String>;
+#[derive(Clone, PartialEq, Eq)]
+struct LabelKey {
+    photo: PathBuf,
+    stamp: (u64, Option<SystemTime>),
+    ids: Vec<[u8; 32]>,
+}
+struct LabelTask {
+    key: LabelKey,
+    receiver: mpsc::Receiver<Result<AssetLabels, String>>,
+}
+#[derive(Default)]
+struct LabelState {
+    key: Option<LabelKey>,
+    completed: bool,
+    failed: bool,
+    labels: AssetLabels,
+    task: Option<LabelTask>,
+}
+impl LabelState {
+    fn sync(&mut self, photo: Option<&Path>, edit: &Edits, ctx: &egui::Context) {
+        let mut ids = nefkon_core::mask_assets::referenced_ids(edit);
+        ids.sort_unstable();
+        ids.dedup();
+        let key = photo.filter(|_| !ids.is_empty()).and_then(|p| {
+            Some(LabelKey {
+                photo: p.to_owned(),
+                stamp: stamp(p)?,
+                ids,
+            })
+        });
+        if self.key != key {
+            self.key = key;
+            self.labels.clear();
+            self.completed = false;
+            self.failed = false;
+        }
+        // At most one reader exists. Superseded reads finish without publishing,
+        // and a newly selected recipe queues only the latest key.
+        if let Some(task) = &self.task {
+            match task.receiver.try_recv() {
+                Ok(result) => {
+                    if self.key.as_ref() == Some(&task.key) {
+                        self.completed = true;
+                        match result {
+                            Ok(labels) => self.labels = labels,
+                            Err(_) => self.failed = true,
+                        }
+                    }
+                    self.task = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if self.key.as_ref() == Some(&task.key) {
+                        self.completed = true;
+                        self.failed = true;
+                    }
+                    self.task = None;
+                }
+            }
+        }
+        if !self.completed
+            && let Some(key) = self.key.clone()
+        {
+            let worker_key = key.clone();
+            let ctx = ctx.clone();
+            let (tx, receiver) = mpsc::channel();
+            std::thread::spawn(move || {
+                let result = (|| -> Result<AssetLabels, String> {
+                    let assets = nefkon_core::mask_assets::MaskAssets::load_ids(
+                        &worker_key.photo,
+                        worker_key.ids.iter().copied(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    worker_key
+                        .ids
+                        .iter()
+                        .map(|id| {
+                            let asset = assets.require(id).map_err(|e| e.to_string())?;
+                            Ok((*id, asset.metadata.label.clone()))
+                        })
+                        .collect()
+                })();
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            });
+            self.task = Some(LabelTask { key, receiver });
+        }
+    }
+    fn label(&self, id: &[u8; 32]) -> String {
+        if let Some(label) = self.labels.get(id) {
+            return format!("智能选区 · {label}");
+        }
+        if self.failed {
+            "智能选区 · 记录不可读".into()
+        } else {
+            "智能选区 · 读取名称中".into()
+        }
+    }
+}
+struct SmartSelection {
+    indices: Vec<usize>,
+    label: String,
+    invert: bool,
 }
 struct MaskCommit {
     before: MaskStack,
@@ -118,9 +224,7 @@ impl SmartState {
         &mut self,
         key: SmartKey,
         result: Arc<Inference>,
-        indices: Vec<usize>,
-        label: String,
-        invert: bool,
+        selection: SmartSelection,
         commit: MaskCommit,
         ctx: &egui::Context,
     ) {
@@ -135,8 +239,13 @@ impl SmartState {
                 if cancel.load(Ordering::Acquire) {
                     return Err("已取消".into());
                 }
-                let candidate = merge_candidates(&result.candidates, &indices, &label, invert)
-                    .ok_or("没有可用的非空选区")?;
+                let candidate = merge_candidates(
+                    &result.candidates,
+                    &selection.indices,
+                    &selection.label,
+                    selection.invert,
+                )
+                .ok_or("没有可用的非空选区")?;
                 if cancel.load(Ordering::Acquire) {
                     return Err("已取消".into());
                 }
@@ -184,9 +293,7 @@ impl SmartState {
                 self.cache = Some((task.key, Arc::new(result)));
             }
             SmartReply::Asset(Ok(id)) => {
-                let Some(commit) = task.commit else {
-                    return None;
-                };
+                let commit = task.commit?;
                 if commit.before != edit.masks {
                     self.message = "蒙版已变更，请重新选择识别结果".into();
                     return None;
@@ -328,6 +435,7 @@ pub(super) struct State {
     )>,
     draft: Option<Draft>,
     smart: SmartState,
+    asset_labels: LabelState,
 }
 impl Default for State {
     fn default() -> Self {
@@ -344,6 +452,7 @@ impl Default for State {
             preview: None,
             draft: None,
             smart: SmartState::default(),
+            asset_labels: LabelState::default(),
         }
     }
 }
@@ -436,15 +545,14 @@ impl State {
             if previous != self.smart.backend {
                 self.smart.cancel();
             }
-            if ui.button("选择本地 ONNX 模型").clicked() {
-                if let Some(path) = rfd::FileDialog::new()
+            if ui.button("选择本地 ONNX 模型").clicked()
+                && let Some(path) = rfd::FileDialog::new()
                     .add_filter("ONNX", &["onnx"])
                     .pick_file()
-                {
-                    self.smart.cancel();
-                    self.smart.model = Some(path);
-                    self.smart.message.clear();
-                }
+            {
+                self.smart.cancel();
+                self.smart.model = Some(path);
+                self.smart.message.clear();
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -626,9 +734,11 @@ impl State {
             self.smart.persist(
                 key,
                 result,
-                indices,
-                label,
-                invert,
+                SmartSelection {
+                    indices,
+                    label,
+                    invert,
+                },
                 MaskCommit {
                     before: edit.masks,
                     selected: self.selected,
@@ -681,6 +791,7 @@ impl State {
             }
         }
         self.smart_panel(ui, edit, photo);
+        self.asset_labels.sync(photo, edit, ui.ctx());
         if !edit.masks.layers[self.selected].active {
             ui.weak("新建蒙版后在照片上拖动，或添加色彩 / 亮度范围。");
             return;
@@ -827,12 +938,12 @@ impl State {
                 MaskOp::Intersect => "∩",
             };
             let shape = match c.shape {
-                MaskShape::Linear { .. } => "线性",
-                MaskShape::Radial { .. } => "径向",
-                MaskShape::Brush { .. } => "画笔",
-                MaskShape::Luminance { .. } => "亮度范围",
-                MaskShape::Color { .. } => "色彩范围",
-                MaskShape::Raster { .. } => "智能选区",
+                MaskShape::Linear { .. } => "线性".into(),
+                MaskShape::Radial { .. } => "径向".into(),
+                MaskShape::Brush { .. } => "画笔".into(),
+                MaskShape::Luminance { .. } => "亮度范围".into(),
+                MaskShape::Color { .. } => "色彩范围".into(),
+                MaskShape::Raster { content_sha256 } => self.asset_labels.label(&content_sha256),
             };
             if ui
                 .selectable_label(self.component == Some(i), format!("{op} {shape} {}", i + 1))
