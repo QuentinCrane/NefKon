@@ -508,18 +508,17 @@ class Library(app: Application) : AndroidViewModel(app) {
         val tree = uri?.toString()
         val generation = state.value.generation + 1
         infoCache.evictAll()
-        batchGradeUndo = null
-        canUndoBatchGrade.value = false
-        groupUndo.clear()
-        groupRedo.clear()
-        canUndoGroupTweak.value = false
-        canRedoGroupTweak.value = false
         synchronized(cache){
             state.value = Album(message = "正在读取…", scanning = true, tree = tree, generation = generation)
+            canUndoBatchGrade.value=false;canUndoGroupTweak.value=false;canRedoGroupTweak.value=false
             cache.evictAll()
             proofStatus.evictAll()
         }
-        viewModelScope.launch(storage) { undo.clear(); redo.clear(); history.value = 0; redoCount.value = 0 }
+        viewModelScope.launch(storage) {
+            batchGradeUndo=null;groupUndo.clear();groupRedo.clear()
+            canUndoBatchGrade.value=false;canUndoGroupTweak.value=false;canRedoGroupTweak.value=false
+            undo.clear();redo.clear();history.value=0;redoCount.value=0
+        }
         scan = viewModelScope.launch(Dispatchers.IO) {
             fun publish(shelf: Shelf, message: String, scanning: Boolean, restoreSession: Boolean = false) {
                 ensureActive()
@@ -833,37 +832,77 @@ class Library(app: Application) : AndroidViewModel(app) {
 
     fun changeBatch(photos: List<Photo>, modify: (Mark) -> Mark) {
         if (photos.isEmpty()) return
+        val generation=state.value.generation
         viewModelScope.launch(storage) {
+            val batch=DeferredMarkWrites(generation)
+            if(!batch.active())return@launch
             val beforeList = mutableListOf<Pair<Photo, Mark>>()
             var blockedProtected = 0
-            for (p in photos) {
-                val before = state.value.marks[p.key] ?: continue
-                var after = modify(before)
-                if (after.protected && after.stars < 0) {
-                    after = after.copy(stars = before.stars.coerceAtLeast(0))
-                    blockedProtected++
+            try {
+                for (p in photos) {
+                    ensureActive();if(!batch.active())break
+                    val before = batch.current(p) ?: continue
+                    var after = modify(before)
+                    if (after.protected && after.stars < 0) {
+                        after = after.copy(stars = before.stars.coerceAtLeast(0))
+                        blockedProtected++
+                    }
+                    if (after == before) continue
+                    if (batch.save(p, after)) beforeList += p to before
                 }
-                if (after == before) continue
-                if (save(p, after)) beforeList += p to before
+            } finally { batch.publish() }
+            batch.finish {
+                if (beforeList.isNotEmpty()) recordStep(beforeList)
+                if (blockedProtected > 0) notice("已跳过 $blockedProtected 张受保护照片的待删除标记")
             }
-            if (beforeList.isNotEmpty()) recordStep(beforeList)
-            if (blockedProtected > 0) notice("已跳过 $blockedProtected 张受保护照片的待删除标记")
         }
     }
 
-    private fun save(p: Photo, m: Mark): Boolean {
-        return try {
-            db.save(p, m)
-            state.update { a ->
-                if (p.key !in a.marks) a else a.copy(
-                    marks = a.marks + (p.key to m.copy(offline = a.mark(p).offline, hasXmp = a.mark(p).hasXmp))
-                )
-            }
-            true
-        } catch (_: Exception) {
-            notice("记录未保存，请检查可用空间")
-            false
+    private fun persistMark(p:Photo,m:Mark):Boolean=try {
+        db.save(p,m);true
+    }catch(_:Exception){
+        notice("记录未保存，请检查可用空间");false
+    }
+
+    /** All use is inside the serial storage dispatcher. The actual gallery
+     * map is copied at most once per bounded batch, never once per DB write. */
+    private inner class DeferredMarkWrites(private val generation:Long) {
+        private val buffer=MarkBatchBuffer()
+        fun active()=state.value.generation==generation
+        fun current(p:Photo):Mark? {
+            val album=state.value
+            return if(album.generation==generation)buffer.current(album.marks,p.key) else null
         }
+        fun save(p:Photo,m:Mark):Boolean {
+            val album=state.value
+            if(album.generation!=generation || p.key !in album.marks || !persistMark(p,m))return false
+            buffer.stage(p.key,m)
+            if(buffer.size>=MarkBatchBuffer.PUBLISH_LIMIT)publish()
+            return true
+        }
+        fun publish(){
+            if(buffer.size==0)return
+            state.update{album->
+                if(album.generation!=generation)album else {
+                    val merged=buffer.merge(album.marks)
+                    if(merged===album.marks)album else album.copy(marks=merged)
+                }
+            }
+            buffer.clear()
+        }
+        fun finish(history:()->Unit) {
+            synchronized(cache){if(active())history()}
+        }
+    }
+
+    private fun save(p:Photo,m:Mark):Boolean {
+        val generation=state.value.generation
+        if(!persistMark(p,m))return false
+        state.update{album->
+            if(album.generation!=generation || p.key !in album.marks)album else
+                album.copy(marks=album.marks+(p.key to m.copy(offline=album.mark(p).offline,hasXmp=album.mark(p).hasXmp)))
+        }
+        return true
     }
 
     internal suspend fun inspect(p: Photo, recipe: Recipe? = null,demand:VisualDemand=visualDemand.value): ShootingInfo? {
@@ -954,104 +993,135 @@ class Library(app: Application) : AndroidViewModel(app) {
 
     fun applyBatchGrade(sample: GradeSample, fields: PasteFields, targets: List<Photo>) {
         if (!fields.any()) return
+        val generation=state.value.generation
         viewModelScope.launch(storage) {
+            val batch=DeferredMarkWrites(generation)
+            if(!batch.active())return@launch
             val undoOriginals = mutableListOf<Pair<Photo, Recipe>>()
             val historyItems = mutableListOf<Pair<Photo, Mark>>()
             var skipped = 0
             val seen = HashSet<String>()
-            for (p in targets) {
-                if (p.key == sample.photo.key || !seen.add(p.key)) { skipped++; continue }
-                val before = state.value.marks[p.key] ?: continue
-                if (before.protected) { skipped++; continue }
-                val afterRecipe = fields.apply(before.recipe, sample.recipe, p.raw,sample.photo.raw)
-                if (afterRecipe == before.recipe) { skipped++; continue }
-                val afterMark = before.copy(recipe = afterRecipe, edited = afterRecipe != Recipe())
-                if (save(p, afterMark)) {
-                    undoOriginals += p to before.recipe
-                    historyItems += p to before
+            try {
+                for (p in targets) {
+                    ensureActive();if(!batch.active())break
+                    if (p.key == sample.photo.key || !seen.add(p.key)) { skipped++; continue }
+                    val before = batch.current(p) ?: continue
+                    if (before.protected) { skipped++; continue }
+                    val afterRecipe = fields.apply(before.recipe, sample.recipe, p.raw,sample.photo.raw)
+                    if (afterRecipe == before.recipe) { skipped++; continue }
+                    val afterMark = before.copy(recipe = afterRecipe, edited = afterRecipe != Recipe())
+                    if (batch.save(p, afterMark)) {
+                        undoOriginals += p to before.recipe
+                        historyItems += p to before
+                    }
                 }
+            } finally { batch.publish() }
+            batch.finish {
+                if (undoOriginals.isNotEmpty()) {
+                    batchGradeUndo = BatchGradeUndo(fields, sample.recipe,sample.photo.raw, undoOriginals)
+                    canUndoBatchGrade.value = true
+                    recordStep(historyItems)
+                }
+                notice("已套用调色 ${undoOriginals.size} 张，跳过 $skipped 张")
             }
-            if (undoOriginals.isNotEmpty()) {
-                batchGradeUndo = BatchGradeUndo(fields, sample.recipe,sample.photo.raw, undoOriginals)
-                canUndoBatchGrade.value = true
-                recordStep(historyItems)
-            }
-            notice("已套用调色 ${undoOriginals.size} 张，跳过 $skipped 张")
         }
     }
 
     fun applyPresetBatch(preset: AdjustmentPreset, targets: List<Photo>) {
         if (targets.isEmpty()) return
+        val generation=state.value.generation
         viewModelScope.launch(storage) {
+            val batch=DeferredMarkWrites(generation)
+            if(!batch.active())return@launch
             val historyItems = mutableListOf<Pair<Photo, Mark>>()
             var skipped = 0
-            for (p in targets) {
-                val before = state.value.marks[p.key] ?: continue
-                if (before.protected) { skipped++; continue }
-                val afterRecipe = preset.applyTo(before.recipe, p.raw)
-                if (afterRecipe == before.recipe) { skipped++; continue }
-                val afterMark = before.copy(recipe = afterRecipe, edited = afterRecipe != Recipe())
-                if (save(p, afterMark)) historyItems += p to before
+            try {
+                for (p in targets) {
+                    ensureActive();if(!batch.active())break
+                    val before = batch.current(p) ?: continue
+                    if (before.protected) { skipped++; continue }
+                    val afterRecipe = preset.applyTo(before.recipe, p.raw)
+                    if (afterRecipe == before.recipe) { skipped++; continue }
+                    val afterMark = before.copy(recipe = afterRecipe, edited = afterRecipe != Recipe())
+                    if (batch.save(p, afterMark)) historyItems += p to before
+                }
+            } finally { batch.publish() }
+            batch.finish {
+                if (historyItems.isNotEmpty()) recordStep(historyItems)
+                notice("预设「${preset.name}」已套用 ${historyItems.size} 张，跳过 $skipped 张")
             }
-            if (historyItems.isNotEmpty()) recordStep(historyItems)
-            notice("预设「${preset.name}」已套用 ${historyItems.size} 张，跳过 $skipped 张")
         }
     }
 
     fun undoBatchGrade() {
-        val entry = batchGradeUndo ?: return
-        batchGradeUndo = null
-        canUndoBatchGrade.value = false
+        val generation=state.value.generation
         viewModelScope.launch(storage) {
+            val batch=DeferredMarkWrites(generation)
+            if(!batch.active())return@launch
+            val entry=batchGradeUndo ?: return@launch
+            batchGradeUndo=null;canUndoBatchGrade.value=false
             val remaining = mutableListOf<Pair<Photo, Recipe>>()
             val historyItems = mutableListOf<Pair<Photo, Mark>>()
-            for ((p, orig) in entry.originals) {
-                val now = state.value.marks[p.key]
-                if (now == null || now.protected) { remaining += p to orig; continue }
-                val restored = PasteFields.reverseBatchGrade(entry.fields, entry.applied, orig, now.recipe, p.raw,entry.sourceRaw)
-                if (restored == null) { remaining += p to orig; continue }
-                val afterMark = now.copy(recipe = restored, edited = restored != Recipe())
-                if (save(p, afterMark)) historyItems += p to now else remaining += p to orig
+            try {
+                for ((p, orig) in entry.originals) {
+                    ensureActive();if(!batch.active())break
+                    val now = batch.current(p)
+                    if (now == null || now.protected) { remaining += p to orig; continue }
+                    val restored = PasteFields.reverseBatchGrade(entry.fields, entry.applied, orig, now.recipe, p.raw,entry.sourceRaw)
+                    if (restored == null) { remaining += p to orig; continue }
+                    val afterMark = now.copy(recipe = restored, edited = restored != Recipe())
+                    if (batch.save(p, afterMark)) historyItems += p to now else remaining += p to orig
+                }
+            } finally { batch.publish() }
+            batch.finish {
+                if (remaining.isNotEmpty()) {
+                    batchGradeUndo = entry.copy(originals = remaining)
+                    canUndoBatchGrade.value = true
+                }
+                if (historyItems.isNotEmpty()) recordStep(historyItems)
+                notice("已撤销批量调色 ${historyItems.size} 张，跳过 ${remaining.size} 张")
             }
-            if (remaining.isNotEmpty()) {
-                batchGradeUndo = entry.copy(originals = remaining)
-                canUndoBatchGrade.value = true
-            }
-            if (historyItems.isNotEmpty()) recordStep(historyItems)
-            notice("已撤销批量调色 ${historyItems.size} 张，跳过 ${remaining.size} 张")
         }
     }
 
     // Burst Culling group tweak & undo/redo (apps/desktop/src/cull.rs)
     fun applyGroupTweak(group: List<Photo>, fields: List<Boolean>, values: List<Float>, relative: Boolean) {
+        val generation=state.value.generation
         viewModelScope.launch(storage) {
+            val batch=DeferredMarkWrites(generation)
+            if(!batch.active())return@launch
             val applied = HashMap<String, Recipe>()
             val originals = HashMap<String, Recipe>()
             val changedPhotos = mutableListOf<Photo>()
             val historyItems = mutableListOf<Pair<Photo, Mark>>()
-            for (p in group) {
-                val before = state.value.marks[p.key] ?: continue
-                if (before.protected) continue
-                val afterRecipe = BurstLogic.applyGroupTweak(before.recipe, fields, values, relative)
-                if (afterRecipe == before.recipe) continue
-                val afterMark = before.copy(recipe = afterRecipe, edited = afterRecipe != Recipe())
-                if (save(p, afterMark)) {
-                    originals[p.key] = before.recipe
-                    applied[p.key] = afterRecipe
-                    changedPhotos += p
-                    historyItems += p to before
+            try {
+                for (p in group) {
+                    ensureActive();if(!batch.active())break
+                    val before = batch.current(p) ?: continue
+                    if (before.protected) continue
+                    val afterRecipe = BurstLogic.applyGroupTweak(before.recipe, fields, values, relative)
+                    if (afterRecipe == before.recipe) continue
+                    val afterMark = before.copy(recipe = afterRecipe, edited = afterRecipe != Recipe())
+                    if (batch.save(p, afterMark)) {
+                        originals[p.key] = before.recipe
+                        applied[p.key] = afterRecipe
+                        changedPhotos += p
+                        historyItems += p to before
+                    }
                 }
-            }
-            if (changedPhotos.isNotEmpty()) {
-                groupRedo.clear()
-                groupUndo.addLast(GroupTweakEntry(fields, applied, originals, changedPhotos))
-                if (groupUndo.size > 32) groupUndo.removeFirst()
-                canUndoGroupTweak.value = groupUndo.isNotEmpty()
-                canRedoGroupTweak.value = false
-                recordStep(historyItems)
-                notice("已更新 ${changedPhotos.size} / ${group.size} 张的整组微调，保留评级与裁切")
-            } else {
-                notice("本组没有需要修改的照片")
+            } finally { batch.publish() }
+            batch.finish {
+                if (changedPhotos.isNotEmpty()) {
+                    groupRedo.clear()
+                    groupUndo.addLast(GroupTweakEntry(fields, applied, originals, changedPhotos))
+                    if (groupUndo.size > 32) groupUndo.removeFirst()
+                    canUndoGroupTweak.value = groupUndo.isNotEmpty()
+                    canRedoGroupTweak.value = false
+                    recordStep(historyItems)
+                    notice("已更新 ${changedPhotos.size} / ${group.size} 张的整组微调，保留评级与裁切")
+                } else {
+                    notice("本组没有需要修改的照片")
+                }
             }
         }
     }
@@ -1060,13 +1130,17 @@ class Library(app: Application) : AndroidViewModel(app) {
     fun redoGroupTweak() = stepGroupTweak(redoDirection = true)
 
     private fun stepGroupTweak(redoDirection: Boolean) {
-        val from = if (redoDirection) groupRedo else groupUndo
-        val to = if (redoDirection) groupUndo else groupRedo
-        val entry = from.lastOrNull() ?: return
+        val generation=state.value.generation
         viewModelScope.launch(storage) {
+            val batch=DeferredMarkWrites(generation)
+            if(!batch.active())return@launch
+            val from=if(redoDirection)groupRedo else groupUndo
+            val to=if(redoDirection)groupUndo else groupRedo
+            val entry=from.lastOrNull() ?: return@launch
             val plan = mutableListOf<Triple<Photo, Mark, Recipe>>()
             for (p in entry.photos) {
-                val now = state.value.marks[p.key] ?: run { notice("整组未改动 · 照片已不在当前目录"); return@launch }
+                ensureActive();if(!batch.active())return@launch
+                val now = batch.current(p) ?: run { notice("整组未改动 · 照片已不在当前目录"); return@launch }
                 if (now.protected) { notice("整组未改动 · ${p.name} 已受保护"); return@launch }
                 val expected = if (redoDirection) entry.originalByKey[p.key] else entry.appliedByKey[p.key]
                 val target = if (redoDirection) entry.appliedByKey[p.key] else entry.originalByKey[p.key]
@@ -1079,17 +1153,22 @@ class Library(app: Application) : AndroidViewModel(app) {
                 plan += Triple(p, now, restored)
             }
             val historyItems = mutableListOf<Pair<Photo, Mark>>()
-            for ((p, now, restored) in plan) {
-                if (save(p, now.copy(recipe = restored, edited = restored != Recipe()))) {
-                    historyItems += p to now
+            try {
+                for ((p, now, restored) in plan) {
+                    ensureActive();if(!batch.active())break
+                    if (batch.save(p, now.copy(recipe = restored, edited = restored != Recipe()))) {
+                        historyItems += p to now
+                    }
                 }
+            } finally { batch.publish() }
+            batch.finish {
+                from.removeLast()
+                to.addLast(entry)
+                canUndoGroupTweak.value = groupUndo.isNotEmpty()
+                canRedoGroupTweak.value = groupRedo.isNotEmpty()
+                if (historyItems.isNotEmpty()) recordStep(historyItems)
+                notice("${if (redoDirection) "已重做" else "已撤销"} ${historyItems.size} 张的整组微调")
             }
-            from.removeLast()
-            to.addLast(entry)
-            canUndoGroupTweak.value = groupUndo.isNotEmpty()
-            canRedoGroupTweak.value = groupRedo.isNotEmpty()
-            if (historyItems.isNotEmpty()) recordStep(historyItems)
-            notice("${if (redoDirection) "已重做" else "已撤销"} ${historyItems.size} 张的整组微调")
         }
     }
 
@@ -1123,19 +1202,27 @@ class Library(app: Application) : AndroidViewModel(app) {
     fun redo() = restore(redo, undo)
 
     private fun restore(from: ArrayDeque<ChangeStep>, to: ArrayDeque<ChangeStep>) {
+        val generation=state.value.generation
         viewModelScope.launch(storage) {
+            val batch=DeferredMarkWrites(generation)
+            if(!batch.active())return@launch
             val step = from.lastOrNull() ?: return@launch
             val reverseItems = mutableListOf<Pair<Photo, Mark>>()
-            for ((p, before) in step.items) {
-                val current = state.value.marks[p.key] ?: continue
-                if (save(p, before)) reverseItems += p to current
+            try {
+                for ((p, before) in step.items) {
+                    ensureActive();if(!batch.active())break
+                    val current = batch.current(p) ?: continue
+                    if (batch.save(p, before)) reverseItems += p to current
+                }
+            } finally { batch.publish() }
+            batch.finish {
+                if (reverseItems.isNotEmpty()) {
+                    from.removeLast()
+                    to.addLast(ChangeStep(reverseItems))
+                }
+                history.value = undo.size
+                redoCount.value = redo.size
             }
-            if (reverseItems.isNotEmpty()) {
-                from.removeLast()
-                to.addLast(ChangeStep(reverseItems))
-            }
-            history.value = undo.size
-            redoCount.value = redo.size
         }
     }
 
