@@ -213,6 +213,46 @@ impl Plane {
         top + (bot - top) * fy
     }
 }
+trait CalibrationPixels: Sync {
+    fn dimensions(&self) -> (u32, u32);
+    fn pixel(&self, x: u32, y: u32) -> [u16; 3];
+    fn green_plane(&self) -> Result<Plane>;
+}
+
+impl CalibrationPixels for Rgb16 {
+    fn dimensions(&self) -> (u32, u32) {
+        self.dimensions()
+    }
+    fn pixel(&self, x: u32, y: u32) -> [u16; 3] {
+        self[(x, y)].0
+    }
+    fn green_plane(&self) -> Result<Plane> {
+        let (w, h) = self.dimensions();
+        let input = self.as_raw();
+        Ok(Plane::half(w as usize, h as usize, |i| {
+            input[3 * i + 1] as f32 / 65535.
+        }))
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl CalibrationPixels for render::CalibrationView<'_> {
+    fn dimensions(&self) -> (u32, u32) {
+        self.dimensions()
+    }
+    fn pixel(&self, x: u32, y: u32) -> [u16; 3] {
+        self.pixel(x, y)
+    }
+    fn green_plane(&self) -> Result<Plane> {
+        let (w, h) = self.dimensions();
+        Ok(Plane {
+            w: w as usize / 2,
+            h: h as usize / 2,
+            data: self.green_half()?,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Shift {
     r: f32,
@@ -225,6 +265,96 @@ impl Shift {
         [self.r, self.r * self.t, self.r * self.t * self.t]
     }
 }
+type GradientSample = (f32, f32, f32, f32);
+
+#[cfg(any(test, not(all(target_os = "macos", target_arch = "aarch64"))))]
+fn correlation_reference(a: &Plane, patch: &[GradientSample], ox: f32, oy: f32, norm: f32) -> f32 {
+    let mut p = 0.;
+    let mut q = 0.;
+    for &(u, v, gx, gy) in patch {
+        let (i, j) = (u - ox, v - oy);
+        let ax = a.sample(i + 1., j) - a.sample(i - 1., j);
+        let ay = a.sample(i, j + 1.) - a.sample(i, j - 1.);
+        p += gx * ax + gy * ay;
+        q += ax * ax + ay * ay;
+    }
+    p / (norm * q + 1e-12).sqrt()
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn correlation_reuse(a: &Plane, patch: &[GradientSample], ox: f32, oy: f32, norm: f32) -> f32 {
+    let mut p = 0.;
+    let mut q = 0.;
+    // The 11x11 patch grid is spaced by two pixels: the right/bottom
+    // sample of a point is the left/top sample of the next point. Reuse
+    // only bit-identical coordinates; adding one after the offset can
+    // round differently from subtracting one after offsetting the next
+    // coordinate, particularly near float exponent boundaries.
+    let mut previous_bottom = [(0u32, 0u32, 0f32); 11];
+    debug_assert_eq!(patch.len(), 121);
+    for (row, samples) in patch.as_chunks::<11>().0.iter().enumerate() {
+        let mut previous_right = (0u32, 0u32, 0f32);
+        for (col, &(u, v, gx, gy)) in samples.iter().enumerate() {
+            let (i, j) = (u - ox, v - oy);
+            let (left_x, right_x, top_y, bottom_y) = (i - 1., i + 1., j - 1., j + 1.);
+            let right = a.sample(right_x, j);
+            let left = if col > 0
+                && (previous_right.0, previous_right.1) == (left_x.to_bits(), j.to_bits())
+            {
+                previous_right.2
+            } else {
+                a.sample(left_x, j)
+            };
+            previous_right = (right_x.to_bits(), j.to_bits(), right);
+            let bottom = a.sample(i, bottom_y);
+            let previous = previous_bottom[col];
+            let top = if row > 0 && (previous.0, previous.1) == (i.to_bits(), top_y.to_bits()) {
+                previous.2
+            } else {
+                a.sample(i, top_y)
+            };
+            previous_bottom[col] = (i.to_bits(), bottom_y.to_bits(), bottom);
+            let ax = right - left;
+            let ay = bottom - top;
+            p += gx * ax + gy * ay;
+            q += ax * ax + ay * ay;
+        }
+    }
+    p / (norm * q + 1e-12).sqrt()
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn correlation_reuse_preserves_every_score_bit_at_fractional_boundaries() {
+    let (w, h) = (2080, 128);
+    let plane = Plane {
+        w,
+        h,
+        data: (0..w * h)
+            .map(|i| ((i as u32).wrapping_mul(2654435761) % 65537) as f32 / 65537.)
+            .collect(),
+    };
+    for x in [32, 64, 128, 256, 512, 1024, 2048] {
+        let mut patch = Vec::new();
+        let mut norm = 0.;
+        for v in (40..=60).step_by(2) {
+            for u in (x - 10..=x + 10).step_by(2) {
+                let gx = plane.at(u + 1, v) - plane.at(u - 1, v);
+                let gy = plane.at(u, v + 1) - plane.at(u, v - 1);
+                norm += gx * gx + gy * gy;
+                patch.push((u as f32, v as f32, gx, gy));
+            }
+        }
+        for n in -100..=100 {
+            let ox = n as f32 * 0.0811;
+            let oy = n as f32 * 0.02713;
+            let expected = correlation_reference(&plane, &patch, ox, oy, norm).to_bits();
+            let actual = correlation_reuse(&plane, &patch, ox, oy, norm).to_bits();
+            assert_eq!(expected, actual, "at x={x} ox={ox} oy={oy}");
+        }
+    }
+}
+
 fn shift(a: &Plane, b: &Plane, x: usize, y: usize) -> Option<Shift> {
     let dx = x as f32 - (a.w - 1) as f32 * 0.5;
     let dy = y as f32 - (a.h - 1) as f32 * 0.5;
@@ -248,16 +378,14 @@ fn shift(a: &Plane, b: &Plane, x: usize, y: usize) -> Option<Shift> {
     }
     let score = |s: f32| {
         let (ox, oy) = (dx * s / r, dy * s / r);
-        let mut p = 0.;
-        let mut q = 0.;
-        for &(u, v, gx, gy) in &patch {
-            let (i, j) = (u - ox, v - oy);
-            let ax = a.sample(i + 1., j) - a.sample(i - 1., j);
-            let ay = a.sample(i, j + 1.) - a.sample(i, j - 1.);
-            p += gx * ax + gy * ay;
-            q += ax * ax + ay * ay;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            correlation_reuse(a, &patch, ox, oy, norm)
         }
-        p / (norm * q + 1e-12).sqrt()
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            correlation_reference(a, &patch, ox, oy, norm)
+        }
     };
     let limit = (r * 0.185).ceil().min(300.) as i32;
     let mut best = 0.;
@@ -285,16 +413,27 @@ fn shift(a: &Plane, b: &Plane, x: usize, y: usize) -> Option<Shift> {
     })
 }
 fn estimate_warp(a: &Plane, b: &Plane) -> ([f32; 3], usize) {
-    let mut pts = Vec::new();
-    for j in 0..17 {
-        for i in 0..25 {
-            let x = 18 + (a.w - 37) * i / 24;
-            let y = 18 + (a.h - 37) * j / 16;
-            if let Some(p) = shift(a, b, x, y) {
-                pts.push(p);
-            }
-        }
-    }
+    let point = |index: usize| {
+        let (i, j) = (index % 25, index / 25);
+        let x = 18 + (a.w - 37) * i / 24;
+        let y = 18 + (a.h - 37) * j / 16;
+        shift(a, b, x, y)
+    };
+    // 425 independent correlation searches dominate the fitter. Preserve the
+    // original order for the robust polynomial (including float accumulation).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let pts = {
+        use rayon::prelude::*;
+        (0..17 * 25)
+            .into_par_iter()
+            .map(point)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+    };
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let pts: Vec<_> = (0..17 * 25).filter_map(point).collect();
     let n = pts.len();
     if n < 25
         || pts.iter().filter(|p| p.t > 0.45).count() < 6
@@ -334,16 +473,11 @@ fn estimate_warp(a: &Plane, b: &Plane) -> ([f32; 3], usize) {
 
 // Small area means suppress JPEG ringing, noise and residual subpixel shifts.
 type Pair = ([u16; 3], [u16; 3], f32);
-fn patches(
-    a: &Rgb16,
-    b: &RgbImage,
-    fit: &CameraFit,
-) -> (Vec<Pair>, Vec<Pair>, Vec<Pair>, Vec<Pair>) {
+type PatchSets = (Vec<Pair>, Vec<Pair>, Vec<Pair>, Vec<Pair>);
+fn patches(a: &impl CalibrationPixels, b: &RgbImage, fit: &CameraFit) -> PatchSets {
     let (w, h) = a.dimensions();
-    let (mut train, mut tune, mut check, mut test) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let step = (w.max(h) / 340).max(6) as usize;
-    for y in (4..h - 4).step_by(step) {
+    let row = |y: u32, (train, tune, check, test): &mut PatchSets| {
         for x in (4..w - 4).step_by(step) {
             let mapped = fit.map(
                 [x as f32 / (w - 1) as f32, y as f32 / (h - 1) as f32],
@@ -356,7 +490,7 @@ fn patches(
             let mut target = [0u32; 3];
             for j in 0..5 {
                 for i in 0..5 {
-                    let p = a[(u + i - 2, v + j - 2)];
+                    let p = a.pixel(u + i - 2, v + j - 2);
                     let q = b[(x + i - 2, y + j - 2)];
                     for c in 0..3 {
                         source[c] += p[c] as u32;
@@ -386,8 +520,35 @@ fn patches(
                 }
             }
         }
+    };
+    // Measurement points are independent, but fitting sums depend on their
+    // original row-major order. Collect indexed row results then concatenate
+    // in that same order. Native Windows/shared scalar allocation is unchanged.
+    let mut result = PatchSets::default();
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use rayon::prelude::*;
+        let ys: Vec<_> = (4..h - 4).step_by(step).collect();
+        let rows: Vec<_> = ys
+            .into_par_iter()
+            .map(|y| {
+                let mut chunk = PatchSets::default();
+                row(y, &mut chunk);
+                chunk
+            })
+            .collect();
+        for (mut a, mut b, mut c, mut d) in rows {
+            result.0.append(&mut a);
+            result.1.append(&mut b);
+            result.2.append(&mut c);
+            result.3.append(&mut d);
+        }
     }
-    (train, tune, check, test)
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    for y in (4..h - 4).step_by(step) {
+        row(y, &mut result);
+    }
+    result
 }
 // Compare sensor brightness at equal preview levels. This factors out
 // the unknown global camera tone curve before estimating radial falloff.
@@ -591,7 +752,7 @@ fn residual(fit: &CameraFit, samples: &[Pair]) -> f64 {
 
 // Compare high-frequency colour variation in flat, aligned patches. The
 // preview measures the noise floor only. Neither pixels nor masks are stored.
-fn chroma_noise(a: &Rgb16, b: &RgbImage, fit: &CameraFit) -> Option<ChromaNoise> {
+fn chroma_noise(a: &impl CalibrationPixels, b: &RgbImage, fit: &CameraFit) -> Option<ChromaNoise> {
     let (w, h) = a.dimensions();
     let mut raw = Vec::new();
     let mut preview = Vec::new();
@@ -639,7 +800,7 @@ fn chroma_noise(a: &Rgb16, b: &RgbImage, fit: &CameraFit) -> Option<ChromaNoise>
             let t = (2. * x - 1.).powi(2) * fit.horizontal
                 + (2. * y - 1.).powi(2) * (1. - fit.horizontal);
             if let Some(value) = measure(u, v, &|i, j| {
-                let rgb = adjusted(a[(i, j)].0, t, fit.corner_ev);
+                let rgb = adjusted(a.pixel(i, j), t, fit.corner_ev);
                 fit.color(rgb.map(|n| lut[usize::from(n)]))
             }) {
                 raw.push(value);
@@ -772,19 +933,22 @@ fn aligned_tone_evidence(pairs: &[Pair]) -> bool {
     va.sqrt() >= 500. && vb.sqrt() >= 500. && correlation.is_finite() && correlation >= 0.97
 }
 
-fn measure(a: &Rgb16, b: &RgbImage) -> Result<Measurement> {
+fn measure(a: &impl CalibrationPixels, b: &RgbImage) -> Result<Measurement> {
     let (w, h) = a.dimensions();
     if b.dimensions() != (w, h) || w.min(h) < 256 || w.max(h) > w.min(h) * 6 {
         return Err("嵌入预览与显影尺寸或方向不匹配".into());
     }
-    let plane =
-        |input: &[u16]| Plane::half(w as usize, h as usize, |i| input[3 * i + 1] as f32 / 65535.);
-    let (radial, matched) = estimate_warp(
-        &plane(a.as_raw()),
-        &Plane::half(w as usize, h as usize, |i| {
+    let preview_plane = || {
+        Plane::half(w as usize, h as usize, |i| {
             b.as_raw()[3 * i + 1] as f32 / 255.
-        }),
-    );
+        })
+    };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let (source_plane, target_plane) = rayon::join(|| a.green_plane(), preview_plane);
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let (source_plane, target_plane) = (a.green_plane(), preview_plane());
+    let (radial, matched) = estimate_warp(&source_plane?, &target_plane);
+    drop(target_plane);
     let color_only = matched < 12;
     let radial = if color_only { [0.; 3] } else { radial };
     let mut fit = CameraFit {
@@ -899,6 +1063,13 @@ pub(crate) fn estimate_with_preview(
         )
     });
     let (linear, dimensions) = render::develop_owned(raw, None)?;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let measurement = {
+        let view = linear.calibration_view()?;
+        let b = decode::preview(path)?.into_rgb8();
+        measure(&view, &b)?
+    };
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     let a = linear.render(0.)?;
     // If this optional additional allocation fails, the calibration itself can
     // still succeed. The caller will use the prior sparse preparation fallback.
@@ -915,8 +1086,12 @@ pub(crate) fn estimate_with_preview(
         drop(linear);
         None
     };
-    let b = decode::preview(path)?.into_rgb8();
-    let mut measurement = measure(&a, &b)?;
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let measurement = {
+        let b = decode::preview(path)?.into_rgb8();
+        measure(&a, &b)?
+    };
+    let mut measurement = measurement;
     if measurement.fit.tone
         && let Ok(source) = crate::photo::read(path)
         && source.model == "NIKON Z 30"
@@ -934,6 +1109,37 @@ pub(crate) fn estimate_with_preview(
 mod tests {
     use super::*;
     use crate::catalog::Edits;
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires user-owned NEF; compares identical calibration both paths"]
+    fn fused_calibration_real_measurement_matches_reference() -> Result<()> {
+        let path =
+            std::path::PathBuf::from(std::env::var_os("NEFKON_BENCH_NEF").ok_or("missing NEF")?);
+        let (raw, _) = decode::sensor_with_bits(&path)?;
+        let (linear, _) = render::develop_owned(raw, None)?;
+        let preview = decode::preview(&path)?.into_rgb8();
+        let now = std::time::Instant::now();
+        let reference = linear.render(0.)?;
+        let original = measure(&reference, &preview)?;
+        let old = now.elapsed();
+        drop(reference);
+        let now = std::time::Instant::now();
+        let new = measure(&linear.calibration_view()?, &preview)?;
+        let elapsed = now.elapsed();
+        assert_eq!(original.fit, new.fit);
+        assert_eq!(original.matched, new.matched);
+        assert_eq!(original.held_out, new.held_out);
+        assert_eq!(original.before.to_bits(), new.before.to_bits());
+        assert_eq!(original.after.to_bits(), new.after.to_bits());
+        eprintln!(
+            "calibration source={} reference_ms={:.3} fused_ms={:.3} fit_equal=true",
+            path.display(),
+            old.as_secs_f64() * 1000.,
+            elapsed.as_secs_f64() * 1000.
+        );
+        Ok(())
+    }
 
     pub(super) fn model() -> CameraFit {
         CameraFit {

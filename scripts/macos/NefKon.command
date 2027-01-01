@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 # Prefer the isolated latest package when available, without replacing a running test app.
 if [[ -z "${NEFKON_MACOS_ARTIFACTS:-}" ]]; then
-    for edition in r40-optimized r39-aligned; do
+    for edition in r41-mac-pipeline r40-optimized r39-aligned; do
         if [[ -x "$PWD/artifacts/macos/local/$edition/NefKon.app/Contents/MacOS/NefKon" ]]; then
             export NEFKON_MACOS_ARTIFACTS="$PWD/artifacts/macos/local/$edition"
             break

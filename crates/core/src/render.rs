@@ -141,6 +141,187 @@ pub struct LinearRgb {
     pixels: LinearPixels,
 }
 
+/// Borrow the unquantized calibration frame. Only the green alignment plane
+/// and the exact pixels requested by the fitter are converted to sRGB16.
+/// The full-resolution RGB16 display/export pipeline is not materialized.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) struct CalibrationView<'a> {
+    source: &'a LinearRgb,
+    table: &'static [u32],
+    ow: usize,
+    oh: usize,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl CalibrationView<'_> {
+    pub(crate) fn dimensions(&self) -> (u32, u32) {
+        (self.ow as u32, self.oh as u32)
+    }
+
+    #[inline(always)]
+    fn linear_pixel(&self, x: usize, y: usize) -> [f32; 3] {
+        use image::metadata::Orientation as O;
+        let (w, h) = (self.source.width as usize, self.source.height as usize);
+        let (sx, sy) = match self.source.orientation {
+            O::NoTransforms => (x, y),
+            O::FlipHorizontal => (w - 1 - x, y),
+            O::Rotate180 => (w - 1 - x, h - 1 - y),
+            O::FlipVertical => (x, h - 1 - y),
+            O::Rotate90FlipH => (y, x),
+            O::Rotate90 => (y, h - 1 - x),
+            O::Rotate270FlipH => (w - 1 - y, h - 1 - x),
+            O::Rotate270 => (w - 1 - y, x),
+        };
+        self.source.pixels[sy * w + sx]
+    }
+
+    #[inline(always)]
+    pub(crate) fn pixel(&self, x: u32, y: u32) -> [u16; 3] {
+        self.linear_pixel(x as usize, y as usize)
+            .map(|p| transfer::encode(self.table, p))
+    }
+
+    // Preserve the reference's oriented addition order. Tiling the transpose
+    // makes neighboring oriented rows access neighboring native source samples.
+    pub(crate) fn green_half(&self) -> Result<Vec<f32>> {
+        use rayon::prelude::*;
+        let (w, h) = (self.ow, self.oh);
+        let (hw, hh) = (w / 2, h / 2);
+        let mut out = vec![0.; hw * hh];
+        let read = |x, y| -> Result<f32> {
+            let p = self.linear_pixel(x, y);
+            if !p.iter().all(|v| v.is_finite()) {
+                return Err("non-finite linear sample".into());
+            }
+            Ok(f32::from(transfer::encode(self.table, p[1])) / 65535.)
+        };
+        const TILE: usize = 16;
+        if hw > 0 {
+            out.par_chunks_mut(hw * TILE).enumerate().try_for_each(
+                |(band, output)| -> Result<()> {
+                    for x0 in (0..hw).step_by(TILE) {
+                        let x1 = (x0 + TILE).min(hw);
+                        for (row, dst) in output.chunks_exact_mut(hw).enumerate() {
+                            let y = 2 * (band * TILE + row);
+                            for (col, out) in dst.iter_mut().enumerate().take(x1).skip(x0) {
+                                let x = 2 * col;
+                                *out = 0.25
+                                    * (read(x, y)?
+                                        + read(x + 1, y)?
+                                        + read(x, y + 1)?
+                                        + read(x + 1, y + 1)?);
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        // The old full RGB16 conversion rejects nonfinite values even on
+        // the odd trailing row/column omitted by the half-resolution plane.
+        if w % 2 != 0 {
+            for y in 0..h {
+                read(w - 1, y)?;
+            }
+        }
+        if h % 2 != 0 {
+            for x in 0..w {
+                read(x, h - 1)?;
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl LinearRgb {
+    pub(crate) fn calibration_view(&self) -> Result<CalibrationView<'_>> {
+        use image::metadata::Orientation as O;
+        let (w, h) = (self.width as usize, self.height as usize);
+        if w.checked_mul(h) != Some(self.pixels.len()) || w == 0 || h == 0 {
+            return Err("invalid calibration source dimensions".into());
+        }
+        let (ow, oh) = match self.orientation {
+            O::Rotate90 | O::Rotate270 | O::Rotate90FlipH | O::Rotate270FlipH => (h, w),
+            _ => (w, h),
+        };
+        Ok(CalibrationView {
+            source: self,
+            table: transfer::table(),
+            ow,
+            oh,
+        })
+    }
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn calibration_samples_match_real_rgb16_for_all_orientations_and_odd_edges() {
+    use image::metadata::Orientation as O;
+    for orientation in [
+        O::NoTransforms,
+        O::FlipHorizontal,
+        O::Rotate180,
+        O::FlipVertical,
+        O::Rotate90FlipH,
+        O::Rotate90,
+        O::Rotate270FlipH,
+        O::Rotate270,
+    ] {
+        for (w, h) in [(35u32, 37u32), (557, 559)] {
+            let mut pixels: Vec<[f32; 3]> = (0..w * h)
+                .map(|i| {
+                    let value =
+                        |j: u32| (j.wrapping_mul(2654435761) % 65537) as f32 / 60000. - 0.025;
+                    [
+                        value(i),
+                        value(i.wrapping_add(123)),
+                        value(i.wrapping_add(987)),
+                    ]
+                })
+                .collect();
+            let source = LinearRgb {
+                orientation,
+                width: w,
+                height: h,
+                pixels: LinearPixels::Vec(std::mem::take(&mut pixels)),
+            };
+            let full = source.render(0.).unwrap();
+            let view = source.calibration_view().unwrap();
+            assert_eq!(view.dimensions(), full.dimensions());
+            let (ow, oh) = full.dimensions();
+            for y in 0..oh {
+                for x in 0..ow {
+                    assert_eq!(full[(x, y)].0, view.pixel(x, y), "{orientation:?}: {x},{y}");
+                }
+            }
+            let mut expected = Vec::new();
+            for y in 0..oh / 2 {
+                for x in 0..ow / 2 {
+                    let read = |x, y| f32::from(full[(x, y)].0[1]) / 65535.;
+                    expected.push(
+                        0.25 * (read(2 * x, 2 * y)
+                            + read(2 * x + 1, 2 * y)
+                            + read(2 * x, 2 * y + 1)
+                            + read(2 * x + 1, 2 * y + 1)),
+                    );
+                }
+            }
+            assert_eq!(expected, view.green_half().unwrap());
+        }
+    }
+    let mut pixels = vec![[0.5; 3]; 35 * 37];
+    pixels[35 * 37 - 1][2] = f32::NAN;
+    let source = LinearRgb {
+        orientation: O::NoTransforms,
+        width: 35,
+        height: 37,
+        pixels: LinearPixels::Vec(pixels),
+    };
+    assert!(source.render(0.).is_err());
+    assert!(source.calibration_view().unwrap().green_half().is_err());
+}
+
 impl Drop for LinearRgb {
     fn drop(&mut self) {
         if let LinearPixels::Vec(v) = &mut self.pixels
@@ -1333,7 +1514,7 @@ impl LinearRgb {
         })
     }
 
-    /// Consume a calibration frame after full-resolution RGB16 output.
+    /// Consume a calibration frame after the full-resolution measurement.
     /// Sparse source indices never precede the destination index, so compact
     /// in place and release surplus capacity on ordinary Vec-backed hosts.
     pub(crate) fn into_sampled_preview(self, long_edge: u32) -> Result<Self> {

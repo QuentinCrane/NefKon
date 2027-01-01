@@ -764,32 +764,50 @@ impl Cache {
                     r.edit.effective().ev
                 )
             };
-            let mask_preview = r.mask_overlay.and_then(|request| {
-                if r.embedded || active.load(Ordering::Acquire) != r.id {
-                    return None;
-                }
-                mask_preview::build(request, |layer| {
-                    if active.load(Ordering::Acquire) != r.id {
-                        return Ok(None);
-                    }
-                    let raster = decoded.clone();
-                    match layer {
-                        Some(index) => render::adjust_rgb_mask_preview_with_assets(
-                            raster, &r.edit, index, &assets,
-                        ),
-                        None => render::adjust_rgb_mask_base_preview_with_assets(
-                            raster, &r.edit, &assets,
-                        ),
-                    }
-                    .map(Some)
-                })
-                .ok()
-                .flatten()
-            });
             let fast = if !r.full_pixels {
                 mac_raster::preview(&decoded, &r.edit, limit.min(2048))
             } else {
                 None
+            };
+            // The independent raster path otherwise renders up to three full
+            // frames merely to inspect one mask. Reuse the normal pre-mask
+            // stage for overlay and eyedropper, just as the RAW path does.
+            let combined = r.mask_overlay.filter(|request| {
+                fast.is_none()
+                    && !r.embedded
+                    && request.layer < nefkon_core::masks::MAX_LAYERS
+                    && r.edit.independent_effective().appearance() != Edits::default()
+                    && decoded.color_space() == image::metadata::Cicp::SRGB
+                    && matches!(
+                        &decoded,
+                        image::DynamicImage::ImageRgb8(_) | image::DynamicImage::ImageRgb16(_)
+                    )
+            });
+            let mut mask_preview = if combined.is_some() {
+                None
+            } else {
+                r.mask_overlay.and_then(|request| {
+                    if r.embedded || active.load(Ordering::Acquire) != r.id {
+                        return None;
+                    }
+                    mask_preview::build(request, |layer| {
+                        if active.load(Ordering::Acquire) != r.id {
+                            return Ok(None);
+                        }
+                        let raster = decoded.clone();
+                        match layer {
+                            Some(index) => render::adjust_rgb_mask_preview_with_assets(
+                                raster, &r.edit, index, &assets,
+                            ),
+                            None => render::adjust_rgb_mask_base_preview_with_assets(
+                                raster, &r.edit, &assets,
+                            ),
+                        }
+                        .map(Some)
+                    })
+                    .ok()
+                    .flatten()
+                })
             };
             let mut rendered = if let Some(image) = fast {
                 let label = info(decoded.width(), decoded.height());
@@ -817,7 +835,30 @@ impl Cache {
                 {
                     retain_source(decoded.clone());
                 }
-                let img = render::adjust_rgb_with_assets(decoded, &r.edit, &assets)?;
+                let img = if let Some(request) = combined {
+                    let cancelled = || active.load(Ordering::Acquire) != r.id;
+                    match mask_preview::combined_raster(
+                        request, decoded, &r.edit, &assets, &cancelled,
+                    ) {
+                        Ok((image, preview)) => {
+                            mask_preview = preview;
+                            image::DynamicImage::ImageRgb16(image)
+                        }
+                        Err(_) if cancelled() => return Ok(()),
+                        Err(_) => {
+                            // An optional plane must not prevent the ordinary
+                            // edited preview. Recover from the retained source
+                            // or re-open only on the exceptional path.
+                            let decoded = match self.raster.as_ref() {
+                                Some((source, _)) => source.clone(),
+                                None => decode::raster(&r.path, None)?.0,
+                            };
+                            render::adjust_rgb_with_assets(decoded, &r.edit, &assets)?
+                        }
+                    }
+                } else {
+                    render::adjust_rgb_with_assets(decoded, &r.edit, &assets)?
+                };
                 if active.load(Ordering::Acquire) != r.id {
                     return Ok(());
                 }
