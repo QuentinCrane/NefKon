@@ -300,15 +300,6 @@ impl Workspace {
                     self.set_view(mode);
                 }
             }
-            if mac_os_fullscreen && self.show_toolbar {
-                let button=chrome::hit(ui,"收起工具栏",vec2(24.,24.),false);
-                chrome::triangle(ui.painter(),button.rect.center(),true,true,Color32::from_gray(180));
-                if button.on_hover_text("收起工具栏  ⌥⌘T").clicked() {
-                    self.show_toolbar=false;
-                    self.save_toolbar_state();
-                    ctx.request_repaint();
-                }
-            }
             if !self.grid {
                 let caption = if self.reference.is_some() {
                     "退出锁定参考"

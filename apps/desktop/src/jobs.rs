@@ -31,6 +31,7 @@ pub struct Request {
     pub edit: Edits,
     pub embedded: bool,
     pub full_pixels: bool,
+    pub preview_edge: u32,
     pub mode: Mode,
     pub mask_overlay: Option<MaskOverlayRequest>,
 }
@@ -488,6 +489,7 @@ struct Cache {
     mode: Mode,
     info: String,
     full_pixels: bool,
+    preview_edge: u32,
     ready: std::collections::VecDeque<(FrameKey, Frame)>,
     source_info: Option<FileStamp>,
     #[cfg(test)]
@@ -680,6 +682,11 @@ impl Cache {
             nefkon_core::mask_assets::MaskAssets::load(&r.path, &r.edit)?
         };
         let provider = choice.as_ref().map(|c| c.source.provider);
+        let preview_edge=if !r.full_pixels && r.mask_overlay.is_none()
+            && choice.as_ref().is_some_and(|c|c.requires_verified_render())
+            && engines.select(Mode::AlternateRequired,&r.path,&r.edit).is_ok_and(|c|c.requires_verified_render()) {
+            r.preview_edge.clamp(512,2048)
+        } else {2048};
         // Release the previous linear buffer even on fitted frame hits or
         // switching to a raster file, before allocating any new pixels.
         if self.data.is_some()
@@ -688,6 +695,7 @@ impl Cache {
                 || fingerprint.is_none()
                 || self.source_info != fingerprint
                 || r.full_pixels != self.full_pixels
+                || preview_edge != self.preview_edge
                 || self.raw_denoise != r.edit.effective().raw_denoise
                 || self.ai_denoise != r.edit.effective().ai_denoise
                 || self.ai_model != r.edit.effective().ai_model
@@ -926,7 +934,7 @@ impl Cache {
                 let quality = if r.full_pixels {
                     Quality::Full
                 } else {
-                    Quality::Preview(2048)
+                    Quality::Preview(preview_edge)
                 };
                 if r.edit.effective().ai_denoise > 0 {
                     let cancelled = || active.load(Ordering::Acquire) != r.id;
@@ -972,6 +980,7 @@ impl Cache {
             self.file = r.path.clone();
             self.source_info = fingerprint;
             self.full_pixels = r.full_pixels;
+            self.preview_edge=preview_edge;
         }
         if let Some(data) = &self.data
             && active.load(Ordering::Acquire) == r.id
@@ -1568,6 +1577,7 @@ fn macos_raster_edit_latency() {
     let mut baseline = Vec::new();
     for id in 0..=11 {
         let r = Request {
+                preview_edge: 2048,
             mask_overlay: None,
             id,
             path: path.clone(),
@@ -1661,6 +1671,7 @@ fn ai_frames_cannot_bypass_verified_engine_cache() {
     let ctx = Context::default();
     let stamp = FileStamp::read(&path);
     let mut request = Request {
+                preview_edge: 2048,
         mask_overlay: None,
         id: 1,
         path,
@@ -1697,6 +1708,7 @@ fn replaced_raster_during_render_is_retried_before_publication() {
     let active = AtomicU64::new(1);
     let (tx, rx) = mpsc::channel();
     let req = Request {
+                preview_edge: 2048,
         mask_overlay: None,
         id: 1,
         path: path.clone(),
@@ -1773,6 +1785,7 @@ fn mask_overlay_is_separate_from_raster_image_histogram_and_normal_cache() {
     let engine = Registry::default();
     let mut cache = Cache::default();
     let mut req = Request {
+                preview_edge: 2048,
         id: 1,
         path,
         edit,
@@ -1836,6 +1849,7 @@ fn macos_sdk_edit_cost() -> Result<()> {
         jobs.generation.store(id, Ordering::Release);
         jobs.preview
             .send(Request {
+                preview_edge: 2048,
                 id,
                 path: path.clone(),
                 edit,

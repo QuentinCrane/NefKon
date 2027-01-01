@@ -14,6 +14,9 @@
 #include <vector>
 #include <array>
 #include <unistd.h>
+#include <poll.h>
+#include <iostream>
+#include <memory>
 
 namespace {
 using std::runtime_error;
@@ -307,7 +310,12 @@ void text_file(const char *path, const string &text) {
     out.write(text.data(), text.size());
     out.finish();
 }
-void render(const Session &s, const char *icc, unsigned edge, const char *path) {
+struct RenderTarget {
+    string profile;
+    Code w=0,h=0;
+    bool left=false,right=false;
+};
+RenderTarget setup(const Session &s, const char *icc, unsigned edge) {
     std::ifstream input(icc, std::ios::binary | std::ios::ate);
     auto len = input.tellg();
     require(len > 0 && len <= 4 * 1024 * 1024, "invalid ICC length");
@@ -343,6 +351,16 @@ void render(const Session &s, const char *icc, unsigned edge, const char *path) 
     require(w && h && w <= 32767 && h <= 32767 && w * h <= 100000000 && info.ulByteDepth == 2 &&
                 info.ulColor == kNkfl_Color_RGB,
             "expected RGB16");
+    return {std::move(profile),w,h,left,right};
+}
+void pixels(const Session &s,const RenderTarget &target,const char *path) {
+    auto w=target.w,h=target.h;
+    auto left=target.left,right=target.right;
+    const auto &profile=target.profile;
+    auto info=s.parameter<NkflImageInfoParam>();
+    call(kNkfl_Cmd_GetImageInfo,&info);
+    require(info.ulWidth==w && info.ulHeight==h && info.ulByteDepth==2 &&
+            info.ulColor==kNkfl_Color_RGB,"preview dimensions changed");
     std::vector<uint16_t> rgb(w * h * 3);
     auto image = s.parameter<NkflImageParam>();
     image.rectArea.right = w;
@@ -380,6 +398,73 @@ void render(const Session &s, const char *icc, unsigned edge, const char *path) 
         }
     }
     out.finish();
+}
+void render(const Session &s,const char *icc,unsigned edge,const char *path) {
+    auto target=setup(s,icc,edge);
+    pixels(s,target,path);
+}
+// The host only enables this protocol for a specifically verified camera and
+// simple raw adjustments. A different set of controls starts a clean session.
+bool simple_preview(const Options &opts) {
+    for (const auto &item:opts)
+        if (item.first!="wb" && item.first!="kelvin" && item.first!="tint")
+            return false;
+    return true;
+}
+bool same_keys(const Options &a,const Options &b) {
+    if (a.size()!=b.size()) return false;
+    for (const auto &item:a) if (!b.count(item.first)) return false;
+    return true;
+}
+void preview_series(char *source,unsigned edge,const char *icc,const string &dir,FILE *protocol) {
+    require(edge>0 && edge<=2048,"preview size");
+    std::unique_ptr<Session> session;
+    RenderTarget target;
+    NkflRawDevelopment_ExpComp original{};
+    Options previous;
+    uint64_t last=0;
+    double previousEv=0.;
+    while (true) {
+        // No idle SDK handles left resident. EOF is also normal retirement.
+        pollfd input{STDIN_FILENO,POLLIN,0};
+        const auto ready=poll(&input,1,8000);
+        if (ready<=0 || !(input.revents&POLLIN)) return;
+        string line;
+        if (!std::getline(std::cin,line)) return;
+        require(!line.empty() && line.size()<=18 && line.find_first_not_of("0123456789")==string::npos,"invalid preview request");
+        auto seq=std::stoull(line);
+        require(seq>last,"preview sequence");last=seq;
+        string prefix=dir+"/request-"+line;
+        std::ifstream inputFile(prefix+".txt");
+        string evLine;
+        require(bool(std::getline(inputFile,evLine)),"missing preview exposure");
+        double ev=number(evLine);
+        Options opts;
+        string entry;
+        while(std::getline(inputFile,entry)) {
+            auto pos=entry.find('=');
+            require(entry.size()<=512 && opts.size()<32 && pos!=string::npos &&
+                opts.emplace(entry.substr(0,pos),entry.substr(pos+1)).second,"invalid preview option");
+        }
+        require(inputFile.eof() && simple_preview(opts),"unsupported preview options");
+        if (!session || !same_keys(previous,opts)) {
+            session.reset();
+            session=std::make_unique<Session>(source);
+            original=session->read<NkflRawDevelopment_ExpComp>(kNkfl_RawDevelopment_ExpComp);
+            configure(*session,opts,ev);
+            target=setup(*session,icc,edge);
+        } else {
+            if (ev!=previousEv) {
+                auto exp=original;
+                exp.dbExpComp=ev==0?original.dbExpComp:ev;
+                session->set(kNkfl_RawDevelopment_ExpComp,exp);
+            }
+            if (opts!=previous) configure(*session,opts,0.);
+        }
+        previous=opts;previousEv=ev;
+        pixels(*session,target,(prefix+".rgb16").c_str());
+        require(fprintf(protocol,"OK %llu\n",seq)>0 && fflush(protocol)==0,"preview reply failed");
+    }
 }
 string probe(const Session &s) {
     std::ostringstream out;
@@ -484,8 +569,8 @@ string probe(const Session &s) {
 }
 const char *manifest = R"(schema=1
 adapter_name="NefKon Mac / Nikon Image SDK 1.47.1"
-adapter_version="1.0"
-render_protocols=[1,2]
+adapter_version="1.1"
+render_protocols=[1,2,3]
 runtime_name="libImgSDK.dylib"
 runtime_version="1390.3.0.0"
 required_files=["libImgSDK.dylib","Elm.framework","libRCSigProc.dylib","libtbb.dylib","libtbbmalloc.dylib","libboost_atomic-clang-darwin170-mt-1_82.dylib","libboost_filesystem-clang-darwin170-mt-1_82.dylib","libboost_system-clang-darwin170-mt-1_82.dylib","libboost_thread-clang-darwin170-mt-1_82.dylib","prm.bin"]
@@ -493,10 +578,23 @@ required_files=["libImgSDK.dylib","Elm.framework","libRCSigProc.dylib","libtbb.d
 } // namespace
 int main(int argc, char **argv) try {
     require(argc >= 3, "missing arguments");
-    Library library;
     string action = argv[1];
+    // Some SDK releases print diagnostics to stdout during initialization.
+    // Reserve the original pipe for structured responses before loading SDK.
+    std::unique_ptr<FILE,decltype(&fclose)> protocol(nullptr,&fclose);
+    if (action=="--nefkon-preview-v3") {
+        const int reply=dup(STDOUT_FILENO);
+        require(reply>=0 && dup2(STDERR_FILENO,STDOUT_FILENO)>=0,"preview pipe setup");
+        protocol.reset(fdopen(reply,"w"));
+        require(bool(protocol),"preview reply channel");
+    }
+    Library library;
     if (action == "--nefkon-provider-info-v1" && argc == 3) {
         text_file(argv[2], manifest);
+    } else if (action == "--nefkon-preview-v3" && argc == 6) {
+        double edge=number(argv[3]);
+        require(edge>0 && edge<=2048 && floor(edge)==edge,"invalid preview size");
+        preview_series(argv[2],static_cast<unsigned>(edge),argv[4],argv[5],protocol.get());
     } else if (action == "--nefkon-probe-v1" && argc == 5) {
         Session session(argv[2]);
         std::ifstream options(argv[4]);

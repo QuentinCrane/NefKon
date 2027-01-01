@@ -43,6 +43,9 @@ impl Guard {
         }
         Some(files)
     }
+    pub(super) fn preview_v3(&self) -> bool {
+        self.registered.as_ref().is_some_and(|p|p.info.render_protocols == [1,2,3])
+    }
     pub(super) fn identity(&self) -> Result<Identity> {
         let Some(provider) = self.registered.as_ref() else {
             // Legacy explicit process override has no enumerated runtime manifest.

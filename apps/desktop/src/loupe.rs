@@ -249,6 +249,7 @@ impl Workspace {
             ..Default::default()
         });
         let req = Request {
+                preview_edge: 2048,
             mask_overlay: None,
             id: pane.request,
             path: stamp.path.clone(),

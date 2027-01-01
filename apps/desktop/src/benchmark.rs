@@ -833,3 +833,61 @@ fn mac_exposure_provider_latency() {
     }
     assert!(std::fs::read(&path).unwrap()==std::fs::read(&input).unwrap());
 }
+
+/// Cross-check the real enrolled legacy and v3 adapters on the same local
+/// copied RAW. No downloaded SDK or synthetic output is used.
+#[cfg(any(target_os="macos",windows))]
+#[test]
+#[ignore="requires separate explicitly enrolled legacy and v3 SDK configs"]
+fn sdk_preview_session_real_exact_and_cancel() {
+    use std::sync::atomic::{AtomicBool,Ordering};
+    let path=PathBuf::from(std::env::var_os("NEFKON_BENCH_INPUT").unwrap());
+    let before=std::fs::read(&path).unwrap();
+    let registry=|key| {
+        let pref=PathBuf::from(std::env::var_os(key).unwrap());
+        match nefkon_core::local_provider::load(Some(&pref),None) {
+            nefkon_core::local_provider::State::Ready(p)=>Registry::with_local_provider(p).unwrap(),
+            _=>panic!("SDK not enrolled")
+        }
+    };
+    let old=registry("NEFKON_BENCH_SDK_OLD_PREF");
+    let new=registry("NEFKON_BENCH_SDK_PREF");
+    let mode=Mode::AlternateRequired;
+    let zero=Edits::default();
+    let selected=new.select(mode,&path,&zero).unwrap();
+    let warm=selected.prepare_for_view(&path,Quality::Preview(2048)).unwrap();
+    let reference=old.select(mode,&path,&zero).unwrap().prepare_for_view(&path,Quality::Preview(2048)).unwrap();
+    let mut seq=vec![zero,Edits{ev:0.5,..zero},Edits{ev:-0.5,..zero},zero];
+    // Explicit WB/tint group, several different values and a return to as-shot.
+    for (ev,k,t) in [(0.1,4100,-2.),(-0.4,5200,1.),(0.6,6100,2.),(0.,4500,0.)] {
+        seq.push(Edits{ev,native_wb:3,native_kelvin:k,native_tint:Some(t),..zero});
+    }
+    seq.push(zero);
+    // Complex options deliberately use the clean legacy path.
+    seq.push(Edits{native_picture:1,ev:0.3,..zero});
+    seq.push(Edits{ev:-0.25,..zero});
+    for (i,e) in seq.iter().enumerate() {
+        let t=Instant::now();
+        let expected=reference.render(e).unwrap();
+        let legacy=t.elapsed().as_secs_f64()*1000.;
+        let t=Instant::now();
+        let actual=warm.render(e).unwrap();
+        let live=t.elapsed().as_secs_f64()*1000.;
+        assert!(expected==actual,"exact SDK stage {i}");
+        println!("SDK_EXACT stage={i} legacy_ms={legacy:.3} v3_ms={live:.3}");
+    }
+    let flag=AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(||{std::thread::sleep(Duration::from_millis(40));flag.store(true,Ordering::Release);});
+        let cancelled=warm.render_controlled(&Edits{ev:1.17,..zero},&||flag.load(Ordering::Acquire));
+        assert!(cancelled.is_err(),"superseded SDK frame published");
+    });
+    let target=Edits{ev:-0.72,..zero};
+    assert!(reference.render(&target).unwrap()==warm.render(&target).unwrap(),"post-cancel or idle SDK output");
+    // Retire from idle, then request another uncached value. Current source unchanged.
+    std::thread::sleep(Duration::from_secs(9));
+    let target=Edits{ev:0.83,..zero};
+    assert!(reference.render(&target).unwrap()==warm.render(&target).unwrap(),"post-cancel or idle SDK output");
+    assert!(std::fs::read(&path).unwrap()==before,"source changed");
+    println!("SDK_EXACT PASS stage_count={} + stale cancel + idle re-open; source intact",seq.len());
+}

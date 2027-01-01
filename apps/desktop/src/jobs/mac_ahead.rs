@@ -183,6 +183,7 @@ mod tests {
             slot
         };
         let mut r = Request {
+                preview_edge: 2048,
             mask_overlay: None,
             id: 1,
             path: path.clone(),

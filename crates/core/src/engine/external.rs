@@ -4,6 +4,7 @@ use super::{Independent, Prepared, Provider, Quality, Source};
 mod preview_cache;
 mod runtime_guard;
 mod source_guard;
+mod preview_session;
 use crate::{Result, Rgb16, catalog::Edits, decode};
 use preview_cache::{Cache, Key};
 use runtime_guard::Guard;
@@ -117,6 +118,18 @@ fn split_edits(e: &Edits) -> Result<(Edits, Edits)> {
     post.native_portrait = Edits::default().native_portrait;
     post.native_grain = Edits::default().native_grain;
     Ok((base, post))
+}
+// moxcms encodes the current timestamp on every call. The working
+// transfer curves and primaries are constant; canonicalize only creation
+// metadata, retaining the existing CICP/tag content. This both avoids ICC
+// rebuilds and makes same-color-space session identity truly stable.
+fn external_working_profile() -> Result<&'static [u8]> {
+    static PROFILE:std::sync::OnceLock<std::result::Result<Vec<u8>,String>>=std::sync::OnceLock::new();
+    PROFILE.get_or_init(|| {
+        let mut bytes=moxcms::ColorProfile::new_srgb().encode().map_err(|e|e.to_string())?;
+        bytes[24..36].copy_from_slice(&[0x07,0xeb,0,1,0,1,0,0,0,0,0,0]);
+        Ok(bytes)
+    }).as_ref().map(Vec::as_slice).map_err(|e|e.clone().into())
 }
 fn supports_edits(e: &Edits) -> bool {
     split_edits(e).is_ok_and(|(_, post)| post == Edits::default())
@@ -232,6 +245,7 @@ struct ExternalPrepared {
     guard: Arc<Guard>,
     base_cache: Arc<Mutex<Cache>>,
     source_hashes: Arc<Hashes>,
+    preview: Mutex<Option<preview_session::Session>>,
 }
 impl ExternalPrepared {
     fn new(
@@ -253,6 +267,52 @@ impl ExternalPrepared {
             guard,
             base_cache,
             source_hashes,
+            preview: Mutex::new(None),
+        }
+    }
+    fn execute_preview(&self,e:&Edits,profile:&[u8],before:&Snapshot,
+        fingerprint:&str,edge:u32,cancelled:&dyn Fn()->bool)->Result<Rgb16> {
+        let opts=crate::native_raw::request(&e.effective())?;
+        let simple=opts.lines().all(|line|line.split_once('=').is_some_and(|(k,_)|matches!(k,"wb"|"kelvin"|"tint")));
+        if !self.guard.preview_v3() || !simple || edge>2048
+            || std::env::var_os("NEFKON_DISABLE_SDK_PREVIEW_V3").is_some() {
+            // Complex controls, unsupported model, or legacy adapter retain
+            // the previously proven clean-session implementation.
+            if let Ok(mut session)=self.preview.lock(){*session=None;}
+            return self.execute(e,profile,before,cancelled);
+        }
+        let t=std::env::var_os("NEFKON_EXTERNAL_TIMING").is_some().then(std::time::Instant::now);
+        let mut slot=self.preview.lock().map_err(|_|"native preview lock")?;
+        let start=slot.as_mut().is_none_or(|s|!s.matches(before,fingerprint,profile,edge));
+        if start {
+            *slot=None;
+            // Restrict the reuse path to the tested camera family. Recheck on
+            // every new verified source identity; the existing session already
+            // proved its copied RAW is from this family.
+            if !crate::photo::read(&self.source).is_ok_and(|p|matches!(p.model.trim(),"NIKON Z 30"|"Z 30")) {
+                return self.execute(e,profile,before,cancelled);
+            }
+            match preview_session::Session::new(&self.executable,&self.source,before,
+                fingerprint.to_owned(),profile,edge,cancelled) {
+                Ok(s)=>*slot=Some(s),
+                Err(_) if !cancelled()=>return self.execute(e,profile,before,cancelled),
+                Err(e)=>return Err(e),
+            }
+        }
+        let result=slot.as_mut().unwrap().render(e,cancelled);
+        match result {
+            Ok(i)=>{
+                if let Some(t)=t { eprintln!("external-preview-v3 edge={edge} cold={start} elapsed_ms={:.3}",t.elapsed().as_secs_f64()*1000.); }
+                Ok(i)
+            },
+            Err(error) if cancelled()=>{
+                // Keep only an in-flight request which the newest preview
+                // can drain; never publish the superseded result.
+                if error.to_string()!="render cancelled"
+                    || slot.as_ref().is_some_and(|s|!s.cancelled_pending()) {*slot=None;}
+                Err(error)
+            },
+            Err(_)=>{*slot=None;self.execute(e,profile,before,cancelled)}
         }
     }
     fn execute(
@@ -504,11 +564,11 @@ impl ExternalPrepared {
         if hybrid && !self.automatic {
             return Err("strict external mode does not permit independent post-processing".into());
         }
-        let srgb = moxcms::ColorProfile::new_srgb().encode()?;
+        let srgb=external_working_profile()?;
         let profile = if !hybrid {
-            target.map_or(srgb.as_slice(), |t| t.icc())
+            target.map_or(srgb, |t| t.icc())
         } else {
-            &srgb
+            srgb
         };
         *self.actual.lock().map_err(|_| "external result lock")? = None;
         *self.dimensions.lock().map_err(|_| "external result lock")? = None;
@@ -538,7 +598,7 @@ impl ExternalPrepared {
                 if let Some(raster) = hit {
                     (*raster).clone()
                 } else {
-                    let image = self.execute(&base, profile, &source_hash, cancelled)?;
+                    let image=self.execute_preview(&base,profile,&source_hash,&runtime.fingerprint,edge,cancelled)?;
                     if Cache::fits(&image) {
                         pending = Some((key, Arc::new(image.clone())));
                     }
