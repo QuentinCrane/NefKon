@@ -1059,12 +1059,16 @@ impl Cache {
                 }
                 // Keep the source for unsupported LUT operations as well, but cap
                 // duplicate source storage and do not retain on native/full view.
-                if !r.full_pixels
+                let decoded = if !r.full_pixels
                     && fingerprint.is_some()
                     && decoded.as_bytes().len() <= mac_raster::CACHE_BYTES
                 {
-                    retain_source(decoded.clone());
-                }
+                    let input = mac_raster::editing_input(&decoded, &r.edit);
+                    retain_source(decoded);
+                    input
+                } else {
+                    decoded
+                };
                 let img = if let Some(request) = combined {
                     let cancelled = || active.load(Ordering::Acquire) != r.id;
                     match mask_preview::combined_raster(
