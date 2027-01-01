@@ -330,6 +330,19 @@ fn main() -> Result<()> {
             args[4].to_str().ok_or("invalid control")?, args[5].to_str().ok_or("invalid EV")?,
             command == "measure-reference-icc",
         )?,
+        (Some("builtin-icc"), 3) => {
+            use nefkon_core::color::BuiltinRgb;
+            use std::io::Write;
+            let space = match args[1].to_str() {
+                Some("p3") => BuiltinRgb::DisplayP3,
+                Some("adobe-rgb") => BuiltinRgb::AdobeRgb,
+                _ => return Err("choose p3 or adobe-rgb".into()),
+            };
+            let target = space.target()?;
+            std::fs::OpenOptions::new().write(true).create_new(true)
+                .open(Path::new(&args[2]))?.write_all(target.icc())?;
+            println!("Built-in ICC SHA-256 {}", target.fingerprint());
+        }
         (Some("verify-icc"), 4) => {
             let mut source = Reference::open(Path::new(&args[1]))?;
             let target = nefkon_core::color::Target::open(Path::new(&args[2]))?;
@@ -577,11 +590,12 @@ fn main() -> Result<()> {
         (Some("render-recipe-with"),5)=>{
             let mode=match args[1].to_str(){Some("rust")=>Mode::Independent,Some("camera")=>Mode::CameraMatched,Some("auto")=>Mode::Auto,Some("alternate")=>Mode::AlternateRequired,_=>return Err("choose rust, camera, auto or alternate".into())};
             let path=Path::new(&args[2]);let edit=nefkon_core::recipe::load(path)?.1.ok_or("no independent recipe")?;
+            let assets=nefkon_core::mask_assets::MaskAssets::load(path,&edit)?;
             let selected=engines.select(mode,path,&edit)?;
             let prepared=selected.prepare(path,Quality::Full)?;
             let target=nefkon_core::color::Target::open(Path::new(&args[4]))?;
-            let pixels=if let Some(pixels)=prepared.render_target(&edit,&target)? {pixels} else {
-                let mut pixels=prepared.render(&edit)?;target.convert(&mut pixels)?;pixels
+            let pixels=if let Some(pixels)=prepared.render_target_with_assets(&edit,&target,&assets)? {pixels} else {
+                let mut pixels=prepared.render_with_assets(&edit,&assets)?;target.convert(&mut pixels)?;pixels
             };
             let actual=prepared.actual_source().unwrap_or_else(||selected.source.clone());
             println!("{}",actual.label());
@@ -607,10 +621,11 @@ fn main() -> Result<()> {
         (Some("render-recipe"), 3..=5) => {
             let p=Path::new(&args[1]);
             let e=nefkon_core::recipe::load(p)?.1.ok_or("no independent recipe")?;
+            let assets=nefkon_core::mask_assets::MaskAssets::load(p,&e)?;
             let pixels=if decode::is_raw(p) {
-                  engines.select(Mode::Independent,p,&e)?.prepare(p,Quality::Full)?.render(&e)?
+                  engines.select(Mode::Independent,p,&e)?.prepare(p,Quality::Full)?.render_with_assets(&e,&assets)?
               } else {
-                  render::adjust_rgb(decode::preview(p)?,&e)?.into_rgb16()
+                  render::adjust_rgb_with_assets(decode::preview(p)?,&e,&assets)?.into_rgb16()
               };
             let edge=args.get(4).map(|v|v.to_str().ok_or("invalid size")?.parse::<u32>().map_err(|_|"invalid size")).transpose()?;
             let pixels=render::limit_edge(pixels,edge)?;
@@ -957,7 +972,7 @@ fn main() -> Result<()> {
         }
         _ => return Err(concat!(
             "nefkon-lab embedded-xmp JPEG_OR_TIFF | estimate-camera RAW [NEW_DIR] | probe RAW | profile RAW | compare-preview RAW | verify-consistency RAW | diagnose-color REF.tif TEST.tif | inspect-curves FILE.nksc | diff-sidecars BEFORE.nksc AFTER.nksc | exchange-curves PHOTO.NEF NEW_DIR | exchange-marks PHOTO.NEF RATING LABEL NEW_DIR | exchange-copy PHOTO.NEF EV NEW_DIR | sidecar FILE.nksc | render RAW EV OUT.tif|OUT.jpg [sRGB.icm] ",
-            "| bench RAW [ITERATIONS] | engines | render-with rust|camera|auto|alternate RAW EV OUT [sRGB.icm] | render-with-profile rust|camera|auto|alternate RAW EV OUT TARGET.icc [STYLE] | render-recipe-with MODE RAW OUT TARGET.icc | focus PHOTO [recipe] | metadata PHOTO | video-info MP4|MOV | recipe PHOTO | render-recipe PHOTO OUT [sRGB.icm [MAX_EDGE]] | inspect REF.tif | compare REF.tif TEST.tif | diagnose REF.tif TEST.tif | qa-report EXPECTED.tif ACTUAL.tif [--heatmap OUT.png] [--json OUT.json] [--csv OUT.csv] | qa-raw-vs-ref PHOTO.NEF REF.tif [--ev EV] [--camera-fit] [--heatmap OUT.png] [--json OUT.json] [--csv OUT.csv] | measure-reference RAW REF.tif sRGB.icm PT|VI 0|1 | measure-reference-icc RAW REF.tif TARGET.icc PT|VI 0|1 | verify-icc SRGB.tif TARGET.icc RESULT.tif | verify-curves STRAIGHT.tif CURVES.nksc CURVED.tif"
+            "| bench RAW [ITERATIONS] | engines | render-with rust|camera|auto|alternate RAW EV OUT [sRGB.icm] | render-with-profile rust|camera|auto|alternate RAW EV OUT TARGET.icc [STYLE] | render-recipe-with MODE RAW OUT TARGET.icc | focus PHOTO [recipe] | metadata PHOTO | video-info MP4|MOV | recipe PHOTO | render-recipe PHOTO OUT [sRGB.icm [MAX_EDGE]] | inspect REF.tif | compare REF.tif TEST.tif | diagnose REF.tif TEST.tif | qa-report EXPECTED.tif ACTUAL.tif [--heatmap OUT.png] [--json OUT.json] [--csv OUT.csv] | qa-raw-vs-ref PHOTO.NEF REF.tif [--ev EV] [--camera-fit] [--heatmap OUT.png] [--json OUT.json] [--csv OUT.csv] | measure-reference RAW REF.tif sRGB.icm PT|VI 0|1 | measure-reference-icc RAW REF.tif TARGET.icc PT|VI 0|1 | builtin-icc p3|adobe-rgb OUT.icc | verify-icc SRGB.tif TARGET.icc RESULT.tif | verify-curves STRAIGHT.tif CURVES.nksc CURVED.tif"
         )
         .into()),
     }

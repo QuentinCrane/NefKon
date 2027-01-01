@@ -1,12 +1,12 @@
 //! Reversible photo/independent-record file operations with no-overwrite semantics.
-use crate::{Result, recipe};
+use crate::{Result, mask_assets, recipe};
 #[cfg(windows)]
 mod case_rename;
 #[cfg(windows)]
 mod cross_volume;
 use std::{
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 pub fn validate_leaf(s: &str) -> Result<()> {
@@ -44,6 +44,19 @@ use crate::xmp::preset::local_path as metadata;
 // An orphan record can silently supply adjustments to an unrelated photo.
 // Check every destination, including record types absent from the source.
 pub fn occupied_path(target: &Path) -> Result<Option<PathBuf>> {
+    let parent = target.parent().ok_or("missing parent")?;
+    if parent
+        .components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case("NefKon Masks"))
+    {
+        return Err("photo destination cannot be inside the AI mask asset directory".into());
+    }
+    let masks_root = parent.join("NefKon Masks");
+    match fs::symlink_metadata(&masks_root) {
+        Ok(_) => check_record_directory(&masks_root, &parent.canonicalize()?)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
     let name = target.file_name().ok_or("missing destination name")?;
     let versions = target
         .parent()
@@ -55,6 +68,7 @@ pub fn occupied_path(target: &Path) -> Result<Option<PathBuf>> {
         recipe::path_for(target)?,
         metadata(target)?,
         versions,
+        mask_assets::asset_dir(target)?,
         crate::nikon::sidecar_for(target).ok_or("invalid target")?,
     ] {
         match fs::symlink_metadata(&path) {
@@ -69,6 +83,70 @@ pub fn occupied_path(target: &Path) -> Result<Option<PathBuf>> {
 fn vacant(target: &Path) -> Result<()> {
     if let Some(path) = occupied_path(target)? {
         return Err(format!("目标照片或记录已存在，未覆盖 {}", path.display()).into());
+    }
+    Ok(())
+}
+
+/// Read and validate the complete immutable per-photo asset inventory. Named
+/// versions and undo snapshots can refer to assets outside the active recipe;
+/// never garbage collect them as a side effect of a move or copy.
+fn mask_inventory(source: &Path) -> Result<Vec<PathBuf>> {
+    let mut referenced = std::collections::HashSet::new();
+    let mut collect = |edit: crate::catalog::Edits| {
+        referenced.extend(mask_assets::referenced_ids(&edit));
+    };
+    if let Some(edit) = recipe::load(source)?.1 {
+        collect(edit);
+    }
+    for name in recipe::versions(source)? {
+        collect(recipe::load_version(source, &name)?);
+    }
+    let dir = mask_assets::asset_dir(source)?;
+    match fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && referenced.is_empty() => {
+            return Ok(vec![]);
+        }
+        Err(e) => return Err(e.into()),
+        Ok(_) => {}
+    }
+    let root = source
+        .parent()
+        .ok_or("missing source parent")?
+        .canonicalize()?;
+    let shared = dir.parent().ok_or("missing mask folder")?;
+    check_record_directory(shared, &root)?;
+    let shared = shared.canonicalize()?;
+    check_record_directory(&dir, &shared)?;
+    let hash = mask_assets::sha256_file(source)?;
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let id = mask_assets::id_from_filename(&entry.file_name())
+            .ok_or("unknown mask directory entry; preserve original")?;
+        if !entry.file_type()?.is_file() {
+            return Err("mask asset must be a regular file".into());
+        }
+        mask_assets::verify_asset(source, id, hash)?;
+        referenced.remove(&id);
+        files.push(entry.path());
+    }
+    if !referenced.is_empty() {
+        return Err("referenced AI mask is missing; preserve original photo".into());
+    }
+    Ok(files)
+}
+
+fn check_record_directory(dir: &Path, parent: &Path) -> Result<()> {
+    let m = fs::symlink_metadata(dir)?;
+    if !m.is_dir() || m.file_type().is_symlink() || dir.canonicalize()?.parent() != Some(parent) {
+        return Err("record folder redirected outside photo library".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if m.file_attributes() & 0x400 != 0 {
+            return Err("record folder reparse point".into());
+        }
     }
     Ok(())
 }
@@ -120,6 +198,11 @@ fn files(source: &Path, target: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
             }
         }
     }
+    let target_masks = mask_assets::asset_dir(target)?;
+    for from in mask_inventory(source)? {
+        let name = from.file_name().ok_or("invalid mask name")?;
+        pairs.push((from.clone(), target_masks.join(name)));
+    }
     if pairs.iter().any(|(_, t)| t.exists()) {
         return Err("target photo or independent record already exists".into());
     }
@@ -155,6 +238,7 @@ pub fn save_as(source: &Path, target: &Path, edits: crate::catalog::Edits) -> Re
         .ok_or("choose an existing destination folder")?;
     let root = parent.canonicalize()?;
     let dest = root.join(leaf);
+    crate::mask_assets::MaskAssets::load(source, &edits)?;
     let target_recipe = recipe::path_for(&dest)?;
     copy_to(
         source,
@@ -176,8 +260,44 @@ fn copy_to(
         pairs.retain(|(_, dst)| dst != path);
         pairs.push((recipe::path_for(source)?, path.clone()));
     }
+    // Hash-bind an asset-bearing copy to the exact staged original bytes.
+    let source_masks = mask_assets::asset_dir(source)?;
+    let target_masks = mask_assets::asset_dir(&target)?;
+    let expected = if pairs
+        .iter()
+        .any(|(s, _)| s.parent() == Some(source_masks.as_path()))
+    {
+        let hash = mask_assets::sha256_file(source)?;
+        for (from, _) in &pairs {
+            if from.parent() == Some(source_masks.as_path()) {
+                let id = mask_assets::id_from_filename(
+                    from.file_name().ok_or("missing mask file name")?,
+                )
+                .ok_or("invalid mask file name")?;
+                mask_assets::verify_asset(source, id, hash)?;
+            }
+        }
+        Some(hash)
+    } else {
+        None
+    };
     // Stage every file first. A failed read or invalid directory cannot publish a
     // partially copied photo. Commit the photo last so browsers see its records.
+    let target_mask_ids = pairs
+        .iter()
+        .filter(|(_, t)| t.parent() == Some(target_masks.as_path()))
+        .map(|(_, t)| {
+            mask_assets::id_from_filename(t.file_name().unwrap())
+                .expect("already validated mask name")
+        })
+        .collect::<std::collections::HashSet<_>>();
+    let target_versions = target
+        .parent()
+        .unwrap()
+        .join("NefKon Versions")
+        .join(target.file_name().unwrap());
+    let target_recipe = recipe::path_for(&target)?;
+    let mut mask_dir_created = false;
     let mut staged = Vec::new();
     for (s, t) in pairs {
         let parent = t.parent().ok_or("missing target parent")?;
@@ -186,7 +306,18 @@ fn copy_to(
         {
             return Err("target records redirect outside selected folder".into());
         }
-        fs::create_dir_all(parent)?;
+        if parent == target_masks {
+            let shared = target_masks.parent().ok_or("missing mask root")?;
+            prepare_record_folder(root, shared)?;
+            check_record_directory(shared, root)?;
+            if !mask_dir_created {
+                fs::create_dir(parent)?;
+                mask_dir_created = true;
+            }
+            check_record_directory(parent, &shared.canonicalize()?)?;
+        } else {
+            fs::create_dir_all(parent)?;
+        }
         if !parent.canonicalize()?.starts_with(root) {
             return Err("target records redirect outside selected folder".into());
         }
@@ -200,6 +331,39 @@ fn copy_to(
         }
         file.flush()?;
         file.as_file().sync_all()?;
+        if let Some(expected_sha) = if s == source {
+            expected
+        } else if t.parent() == Some(target_masks.as_path()) {
+            Some(
+                mask_assets::id_from_filename(t.file_name().ok_or("missing mask name")?)
+                    .ok_or("invalid target mask filename")?,
+            )
+        } else {
+            None
+        } && mask_assets::sha256_file(file.path())? != expected_sha
+        {
+            return Err("staged photo or mask changed during copy".into());
+        }
+        // A concurrent editor may have published a newer recipe while
+        // the copy was staged. Never publish a photo whose staged recipe or
+        // version references an asset outside the verified staged inventory.
+        if t == target_recipe || t.parent() == Some(target_versions.as_path()) {
+            let mut data = Vec::new();
+            File::open(file.path())?
+                .take(65537)
+                .read_to_end(&mut data)?;
+            if data.len() > 65536 {
+                return Err("oversized staged recipe; original preserved".into());
+            }
+            let edit = recipe::decode_toml(&data)?;
+            for id in mask_assets::referenced_ids(&edit) {
+                if !target_mask_ids.contains(&id) {
+                    return Err(
+                        "staged recipe refers to an uncopied mask; original preserved".into(),
+                    );
+                }
+            }
+        }
         staged.push((file, t));
     }
     if let Err(error) = publish_copy(staged, |_| Ok(())) {
@@ -209,6 +373,13 @@ fn copy_to(
         let version_dir = root
             .join("NefKon Versions")
             .join(target.file_name().ok_or("missing name")?);
+        if mask_dir_created {
+            return Err(format!(
+                "{error}; verify retained mask directory {}",
+                target_masks.display()
+            )
+            .into());
+        }
         if version_dir.exists() {
             return Err(format!(
                 "{error}; verify retained version directory {}",
@@ -402,12 +573,19 @@ pub(crate) fn relocate_checked(
     let old_versions = source_versions.join(source.file_name().ok_or("missing name")?);
     let versions = destination.join("NefKon Versions");
     let new_versions = versions.join(new_name);
+    let old_masks = mask_assets::asset_dir(source)?;
+    let new_masks = mask_assets::asset_dir(&target)?;
     let mut created_versions = false;
+    let mut created_masks = false;
     // Preflight every destination before linking any bytes, so directory errors cannot leave aliases.
     for (_, t) in photo_pairs {
         let parent = t.parent().ok_or("missing renamed record directory")?;
         if parent == new_versions {
             created_versions = true;
+            continue;
+        }
+        if parent == new_masks {
+            created_masks = true;
             continue;
         }
         if parent != destination {
@@ -424,6 +602,14 @@ pub(crate) fn relocate_checked(
             return Err("version directory redirected".into());
         }
         fs::create_dir(&new_versions)?;
+    }
+    if created_masks {
+        let shared = new_masks.parent().ok_or("missing mask destination root")?;
+        prepare_record_folder(&root, shared)?;
+        check_record_directory(shared, &root)?;
+        // The per-photo directory must be absent (even an empty orphan is a conflict).
+        fs::create_dir(&new_masks)?;
+        check_record_directory(&new_masks, &shared.canonicalize()?)?;
     }
     let mut made: Vec<&Path> = Vec::new();
     // Publish the new photo after its records. Retire the old photo first.
@@ -456,6 +642,13 @@ pub(crate) fn relocate_checked(
                         &new_versions
                     });
                 }
+                if created_masks {
+                    let _ = fs::remove_dir(if result.is_ok() {
+                        &old_masks
+                    } else {
+                        &new_masks
+                    });
+                }
                 return result.map(|()| target);
             }
             for p in made.iter().rev() {
@@ -463,6 +656,9 @@ pub(crate) fn relocate_checked(
             }
             if created_versions {
                 let _ = fs::remove_dir(&new_versions);
+            }
+            if created_masks {
+                let _ = fs::remove_dir(&new_masks);
             }
             return Err(format!("rename cannot safely create target link: {e}").into());
         }
@@ -484,6 +680,9 @@ pub(crate) fn relocate_checked(
                     let _ = fs::remove_dir(&new_versions);
                 }
             }
+            if restored && created_masks {
+                let _ = fs::remove_dir(&new_masks);
+            }
             return Err(format!(
                 "rename incomplete; data preserved in linked paths; restoration {restored}: {e}"
             )
@@ -493,6 +692,9 @@ pub(crate) fn relocate_checked(
     }
     if created_versions {
         let _ = fs::remove_dir(old_versions);
+    }
+    if created_masks {
+        let _ = fs::remove_dir(old_masks);
     }
     drop(locks);
     Ok(target)
@@ -521,6 +723,156 @@ fn prepare_record_folder(root: &Path, dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn fixture_mask(
+        photo: &Path,
+        label: &str,
+        pixels: [u8; 4],
+    ) -> Result<(crate::catalog::Edits, mask_assets::MaskAssetId)> {
+        use crate::masks::{MaskOp, MaskShape};
+        let id = mask_assets::store(
+            photo,
+            &mask_assets::MaskMetadata {
+                source_sha256: mask_assets::sha256_file(photo)?,
+                model_sha256: [7; 32],
+                model_id: "fixture".into(),
+                model_version: "v1".into(),
+                label: label.into(),
+                preprocess: "full-frame".into(),
+                source_width: 4,
+                source_height: 4,
+                width: 2,
+                height: 2,
+            },
+            &pixels,
+        )?;
+        let mut edit = crate::catalog::Edits::default();
+        let layer = edit.masks.add_layer().ok_or("fixture layer")?;
+        edit.masks
+            .push_component(layer, MaskOp::Add, MaskShape::Raster { content_sha256: id })
+            .ok_or("fixture component")?;
+        edit.masks.layers[layer].adjustments.ev = 1.;
+        Ok((edit, id))
+    }
+
+    #[test]
+    fn mask_asset_handoff_save_as_and_relocation_preserve_history_and_orphans() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let src = new_folder(temp.path(), "source")?;
+        let dst = new_folder(temp.path(), "destination")?;
+        let ordinary = new_folder(temp.path(), "ordinary")?;
+        let photo = src.join("Photo.NEF");
+        fs::write(&photo, b"camera bytes")?;
+        let (first, id1) = fixture_mask(&photo, "sky", [0, 30, 128, 255])?;
+        let (second, id2) = fixture_mask(&photo, "person", [255, 1, 0, 0])?;
+        recipe::save(&photo, &Default::default(), second)?;
+        recipe::save_version(&photo, "historical", first)?;
+        // An immutable unreferenced sidecar may still be required by a live
+        // undo state. Preserve it, don't garbage-collect it during transfer.
+        let (live, id3) = fixture_mask(&photo, "undo", [4, 5, 6, 7])?;
+        let keep = |p: &Path| -> Result<()> {
+            for id in [id1, id2, id3] {
+                assert_eq!(
+                    mask_assets::sha256_file(&mask_assets::asset_path(p, id)?)?,
+                    id
+                );
+            }
+            assert_eq!(recipe::load_version(p, "historical")?, first);
+            mask_assets::MaskAssets::load(p, &first)?;
+            if let Some(current) = recipe::load(p)?.1 {
+                mask_assets::MaskAssets::load(p, &current)?;
+            }
+            Ok(())
+        };
+        let pure = crate::ingest::copy_directory(&src, &ordinary, true, |_, _, _| {})?;
+        assert_eq!(pure.copied, 1);
+        assert!(!mask_assets::asset_dir(&ordinary.join("Photo.NEF"))?.exists());
+        let result = crate::ingest::copy_library(&src, &dst, true, || false, |_, _, _| {})?;
+        assert_eq!(result.copied, 1);
+        assert!(result.errors.is_empty());
+        let copied = dst.join("Photo.NEF");
+        keep(&copied)?;
+        assert_eq!(recipe::load(&copied)?.1, Some(second));
+        let saved = dst.join("Saved.NEF");
+        save_as(&photo, &saved, live)?;
+        keep(&saved)?;
+        assert_eq!(recipe::load(&saved)?.1, Some(live));
+        assert_eq!(recipe::load(&photo)?.1, Some(second));
+        let renamed = rename_photo(&copied, "Renamed.NEF")?;
+        assert!(!copied.exists());
+        assert!(!mask_assets::asset_dir(&copied)?.exists());
+        keep(&renamed)?;
+        assert_eq!(recipe::load(&renamed)?.1, Some(second));
+        let moved = src.join("Renamed.NEF");
+        relocate_checked(&renamed, moved.clone(), None, None)?;
+        assert!(!renamed.exists());
+        assert!(!mask_assets::asset_dir(&renamed)?.exists());
+        keep(&moved)?;
+        assert_eq!(fs::read(&photo)?, b"camera bytes");
+        assert_eq!(fs::read(&saved)?, b"camera bytes");
+        assert_eq!(fs::read(&moved)?, b"camera bytes");
+        Ok(())
+    }
+
+    #[test]
+    fn raster_asset_tamper_and_wrong_source_prevent_publish() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let source = d.path().join("first.NEF");
+        let other = d.path().join("other.NEF");
+        fs::write(&source, b"first bytes")?;
+        fs::write(&other, b"different camera bytes")?;
+        let (mut edit, id) = fixture_mask(&source, "subject", [0, 0, 255, 128])?;
+        let snapshot = recipe::save(&source, &Default::default(), edit)?;
+        let original_recipe = fs::read(recipe::path_for(&source)?)?;
+        let asset = mask_assets::asset_path(&source, id)?;
+        let bytes = fs::read(&asset)?;
+        let unrelated = mask_assets::asset_path(&other, id)?;
+        fs::create_dir_all(unrelated.parent().unwrap())?;
+        fs::write(&unrelated, &bytes)?;
+        assert!(recipe::save(&other, &Default::default(), edit).is_err());
+        assert!(recipe::save_version(&other, "wrong source", edit).is_err());
+        assert!(!recipe::path_for(&other)?.exists());
+        edit.masks.layers[0].disabled = true;
+        fs::write(&asset, b"tampered")?;
+        assert!(recipe::save(&source, &snapshot, edit).is_err());
+        assert!(recipe::save_version(&source, "tampered", edit).is_err());
+        assert_eq!(fs::read(recipe::path_for(&source)?)?, original_recipe);
+        let output = d.path().join("Copy.NEF");
+        assert!(save_as(&source, &output, edit).is_err());
+        assert!(rename_photo(&source, "Copy.NEF").is_err());
+        assert!(!output.exists());
+        assert_eq!(fs::read(&source)?, b"first bytes");
+        fs::write(&asset, &bytes)?;
+        // Even an empty orphan destination mask directory cannot be reused.
+        let orphan = mask_assets::asset_dir(&output)?;
+        fs::create_dir_all(&orphan)?;
+        assert!(save_as(&source, &output, edit).is_err());
+        assert!(rename_photo(&source, "Copy.NEF").is_err());
+        assert!(orphan.is_dir());
+        assert_eq!(mask_assets::sha256_file(&asset)?, id);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn case_only_rename_preserves_mask_assets_and_recipe_binding() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let source = d.path().join("Before.NEF");
+        fs::write(&source, b"camera source")?;
+        let (edit, id) = fixture_mask(&source, "sky", [0, 0, 200, 255])?;
+        recipe::save(&source, &Default::default(), edit)?;
+        recipe::save_version(&source, "version", edit)?;
+        let renamed = rename_photo(&source, "before.nef")?;
+        assert_eq!(renamed, d.path().join("before.nef"));
+        assert_eq!(recipe::load(&renamed)?.1, Some(edit));
+        assert_eq!(recipe::load_version(&renamed, "version")?, edit);
+        mask_assets::MaskAssets::load(&renamed, &edit)?;
+        assert_eq!(
+            mask_assets::sha256_file(&mask_assets::asset_path(&renamed, id)?)?,
+            id
+        );
+        Ok(())
+    }
+
     #[test]
     fn copy_publish_late_collision_preserves_foreign_photo_and_reports_or_rolls_back() -> Result<()>
     {

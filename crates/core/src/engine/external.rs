@@ -371,16 +371,123 @@ impl Prepared for ExternalPrepared {
         *self.dimensions.lock().ok()?
     }
     fn render(&self, e: &Edits) -> Result<Rgb16> {
-        self.render_profile(e, None, &|| false)
+        self.render_profile(
+            e,
+            None,
+            &|| false,
+            &crate::mask_assets::MaskAssets::default(),
+        )
     }
     fn render_controlled(&self, e: &Edits, cancelled: &dyn Fn() -> bool) -> Result<Rgb16> {
-        self.render_profile(e, None, cancelled)
+        self.render_profile(
+            e,
+            None,
+            cancelled,
+            &crate::mask_assets::MaskAssets::default(),
+        )
+    }
+    fn render_mask_preview(
+        &self,
+        e: &Edits,
+        layer: Option<usize>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Rgb16>> {
+        if !self.automatic || cancelled() {
+            return Ok(None);
+        }
+        let (base, mut post) = split_edits(e)?;
+        // Effective output strips dormant, zero-adjustment layers; an editing
+        // overlay must instead show their authored shape, without publishing
+        // the mask into a strict or bypassed output.
+        if !e.bypass && e.disabled_groups & 32 == 0 {
+            post.masks = e.masks;
+        }
+        let rgb = self.render_profile(
+            &base,
+            None,
+            cancelled,
+            &crate::mask_assets::MaskAssets::default(),
+        )?;
+        if cancelled() || self.actual_source().is_some_and(|s| s.fallback.is_some()) {
+            return Ok(None);
+        }
+        let img = image::DynamicImage::ImageRgb16(rgb);
+        let result = match layer {
+            Some(index) => crate::render::adjust_rgb_mask_preview(img, &post, index)?,
+            None => crate::render::adjust_rgb_mask_base_preview(img, &post)?,
+        };
+        Ok(Some(result))
+    }
+    fn render_with_assets(
+        &self,
+        e: &Edits,
+        assets: &crate::mask_assets::MaskAssets,
+    ) -> Result<Rgb16> {
+        self.render_profile(e, None, &|| false, assets)
+    }
+    fn render_controlled_with_assets(
+        &self,
+        e: &Edits,
+        assets: &crate::mask_assets::MaskAssets,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Rgb16> {
+        self.render_profile(e, None, cancelled, assets)
+    }
+    fn render_target_with_assets(
+        &self,
+        e: &Edits,
+        target: &crate::color::Target,
+        assets: &crate::mask_assets::MaskAssets,
+    ) -> Result<Option<Rgb16>> {
+        if self.quality != Quality::Full {
+            return Ok(None);
+        }
+        self.render_profile(e, Some(target), &|| false, assets)
+            .map(Some)
+    }
+    fn render_mask_preview_with_assets(
+        &self,
+        e: &Edits,
+        layer: Option<usize>,
+        assets: &crate::mask_assets::MaskAssets,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Rgb16>> {
+        if !self.automatic || cancelled() {
+            return Ok(None);
+        }
+        let (base, mut post) = split_edits(e)?;
+        if !e.bypass && e.disabled_groups & 32 == 0 {
+            post.masks = e.masks;
+        }
+        let rgb = self.render_profile(
+            &base,
+            None,
+            cancelled,
+            &crate::mask_assets::MaskAssets::default(),
+        )?;
+        if cancelled() || self.actual_source().is_some_and(|s| s.fallback.is_some()) {
+            return Ok(None);
+        }
+        let img = image::DynamicImage::ImageRgb16(rgb);
+        let result = match layer {
+            Some(index) => {
+                crate::render::adjust_rgb_mask_preview_with_assets(img, &post, index, assets)?
+            }
+            None => crate::render::adjust_rgb_mask_base_preview_with_assets(img, &post, assets)?,
+        };
+        Ok(Some(result))
     }
     fn render_target(&self, e: &Edits, target: &crate::color::Target) -> Result<Option<Rgb16>> {
         if self.quality != Quality::Full {
             return Ok(None);
         }
-        self.render_profile(e, Some(target), &|| false).map(Some)
+        self.render_profile(
+            e,
+            Some(target),
+            &|| false,
+            &crate::mask_assets::MaskAssets::default(),
+        )
+        .map(Some)
     }
 }
 
@@ -390,6 +497,7 @@ impl ExternalPrepared {
         e: &Edits,
         target: Option<&crate::color::Target>,
         cancelled: &dyn Fn() -> bool,
+        assets: &crate::mask_assets::MaskAssets,
     ) -> Result<Rgb16> {
         let (base, post) = split_edits(e)?;
         let hybrid = post != Edits::default();
@@ -443,8 +551,12 @@ impl ExternalPrepared {
                 return Err("render cancelled".into());
             }
             if hybrid {
-                image = crate::render::adjust_rgb(image::DynamicImage::ImageRgb16(image), &post)?
-                    .into_rgb16();
+                image = crate::render::adjust_rgb_with_assets(
+                    image::DynamicImage::ImageRgb16(image),
+                    &post,
+                    assets,
+                )?
+                .into_rgb16();
                 if let Some(target) = target {
                     target.convert(&mut image)?;
                 }
@@ -475,9 +587,11 @@ impl ExternalPrepared {
             Ok(image) => Ok(image),
             Err(error) if self.automatic && !cancelled() => {
                 let data = Independent.prepare(&self.source, self.quality)?;
-                let mut result = data.render_controlled(e, cancelled).map_err(|fallback| {
-                    format!("external worker failed: {error}; Rust fallback failed: {fallback}")
-                })?;
+                let mut result = data
+                    .render_controlled_with_assets(e, assets, cancelled)
+                    .map_err(|fallback| {
+                        format!("external worker failed: {error}; Rust fallback failed: {fallback}")
+                    })?;
                 *self.actual.lock().map_err(|_| "external result lock")? = Some(Source {
                     provider: "rust",
                     fallback: Some(if crate::native_raw::active(&e.effective()) {
@@ -653,4 +767,38 @@ mod tests {
         fs::write(f.path(), &good).unwrap();
         assert!(read_frame(f.path(), b"abc", 0).is_err());
     }
+}
+
+#[test]
+fn actual_independent_masks_require_post_processing_but_dormant_masks_do_not() {
+    use crate::masks::{MaskOp, MaskShape};
+    let mut e = Edits::default();
+    let layer = e.masks.add_layer().unwrap();
+    e.masks
+        .push_component(
+            layer,
+            MaskOp::Add,
+            MaskShape::Linear {
+                start: [0.25, 0.5],
+                end: [0.75, 0.5],
+            },
+        )
+        .unwrap();
+    assert!(
+        supports_edits(&e),
+        "zero-adjustment authored mask must not change strict output"
+    );
+    e.masks.layers[layer].adjustments.ev = 1.;
+    assert!(
+        !supports_edits(&e),
+        "strict native cannot silently ignore an effective mask"
+    );
+    let (base, post) = split_edits(&e).unwrap();
+    assert!(base.masks.is_empty());
+    assert_eq!(post.masks, e.masks);
+    e.masks.layers[layer].disabled = true;
+    assert!(supports_edits(&e));
+    e.masks.layers[layer].disabled = false;
+    e.disabled_groups |= 32;
+    assert!(supports_edits(&e));
 }

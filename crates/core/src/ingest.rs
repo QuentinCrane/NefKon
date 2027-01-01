@@ -102,7 +102,11 @@ fn inventory_report(
                 continue;
             }
             if ty.is_dir() && recursive {
-                pending.push(p);
+                // Immutable mask sidecars are not photos or a separate import
+                // tree. Only copy_library follows them alongside their owner.
+                if !entry.file_name().eq_ignore_ascii_case("NefKon Masks") {
+                    pending.push(p);
+                }
             } else if ty.is_file() && supported(&p) {
                 report.files.push(p.strip_prefix(&root)?.to_owned());
             }
@@ -155,8 +159,63 @@ pub fn copy_with_preset(
     adjustments: Option<Edits>,
     preset: Option<&crate::xmp::preset::Preset>,
     cancelled: impl Fn() -> bool,
+    progress: impl FnMut(usize, usize, &Path),
+) -> Result<Report> {
+    copy_with_mode(
+        source,
+        destination,
+        recursive,
+        TransferMode::Original {
+            adjustments: adjustments.as_ref(),
+            preset,
+        },
+        cancelled,
+        progress,
+    )
+}
+
+/// Preserve independent edit recipes, named versions and local metadata.
+/// Existing photos are skipped without backfilling or changing their records.
+pub fn copy_library(
+    source: &Path,
+    destination: &Path,
+    recursive: bool,
+    cancelled: impl Fn() -> bool,
+    progress: impl FnMut(usize, usize, &Path),
+) -> Result<Report> {
+    copy_with_mode(
+        source,
+        destination,
+        recursive,
+        TransferMode::PreserveRecords,
+        cancelled,
+        progress,
+    )
+}
+
+enum TransferMode<'a> {
+    Original {
+        adjustments: Option<&'a Edits>,
+        preset: Option<&'a crate::xmp::preset::Preset>,
+    },
+    PreserveRecords,
+}
+
+fn copy_with_mode(
+    source: &Path,
+    destination: &Path,
+    recursive: bool,
+    mode: TransferMode<'_>,
+    cancelled: impl Fn() -> bool,
     mut progress: impl FnMut(usize, usize, &Path),
 ) -> Result<Report> {
+    let (adjustments, preset, preserve_records) = match mode {
+        TransferMode::Original {
+            adjustments,
+            preset,
+        } => (adjustments.copied(), preset, false),
+        TransferMode::PreserveRecords => (None, None, true),
+    };
     if let Some(preset) = preset {
         preset.validate()?;
     }
@@ -182,6 +241,14 @@ pub fn copy_with_preset(
     }
     if let Some(edit) = adjustments {
         edit.validate()?;
+        if edit.masks.components[..edit.masks.count as usize]
+            .iter()
+            .any(|c| matches!(c.shape, crate::masks::MaskShape::Raster { .. }))
+        {
+            return Err(
+                "AI mask belongs to its original photo; remove it from the import preset".into(),
+            );
+        }
     }
     let inventory = match inventory_report(&root, recursive, &cancelled, |p| fs::read_dir(p)) {
         Err(_) if cancelled() => {
@@ -224,6 +291,14 @@ pub fn copy_with_preset(
                 if !cur.canonicalize()?.starts_with(&target) {
                     return Err("destination subfolder redirects outside selected folder".into());
                 }
+            }
+            if preserve_records {
+                // Stage every independent record with the photo and publish it last.
+                if already_imported(&dst)? {
+                    return Ok(false);
+                }
+                crate::file_ops::copy_photo(&src, parent)?;
+                return Ok(true);
             }
             let mut input = File::open(src_real)?;
             let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
@@ -424,6 +499,132 @@ mod tests {
             assert_eq!(fs::read(&input)?, b"camera bytes");
             assert_eq!(fs::read(&orphan)?, b"existing orphan");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn library_handoff_keeps_records_and_original_import_unchanged() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let src = t.path().join("input");
+        let dst = t.path().join("library");
+        let ordinary = t.path().join("ordinary");
+        fs::create_dir_all(src.join("nested"))?;
+        let edits = Edits {
+            ev: 0.75,
+            rating: 4,
+            label: 5,
+            protected: true,
+            ..Default::default()
+        };
+        let previous = Edits { ev: -0.5, ..edits };
+        for relative in ["a.NEF", "nested/b.JPG", "nested/c.tif"] {
+            let photo = src.join(relative);
+            fs::write(&photo, relative.as_bytes())?;
+            if relative != "nested/c.tif" {
+                recipe::save(&photo, &Default::default(), edits)?;
+                recipe::save_version(&photo, "First draft", previous)?;
+                let metadata = crate::xmp::preset::local_path(&photo)?;
+                fs::create_dir_all(metadata.parent().unwrap())?;
+                fs::write(metadata, b"<x:xmpmeta xmlns:x='adobe:ns:meta/'/>")?;
+            }
+        }
+        let private = crate::nikon::sidecar_for(&src.join("a.NEF")).unwrap();
+        fs::create_dir_all(private.parent().unwrap())?;
+        fs::write(&private, b"private")?;
+        let r = copy_directory(&src, &ordinary, true, |_, _, _| {})?;
+        assert_eq!((r.copied, r.skipped, r.errors.len()), (3, 0, 0));
+        assert!(recipe::load(&ordinary.join("a.NEF"))?.1.is_none());
+        assert!(recipe::versions(&ordinary.join("a.NEF"))?.is_empty());
+        assert!(!crate::xmp::preset::local_path(&ordinary.join("a.NEF"))?.exists());
+        let r = copy_library(&src, &dst, true, || false, |_, _, _| {})?;
+        assert_eq!(
+            (r.copied, r.skipped, r.errors.len(), r.applied, r.metadata),
+            (3, 0, 0, 0, 0)
+        );
+        for relative in ["a.NEF", "nested/b.JPG", "nested/c.tif"] {
+            let source = src.join(relative);
+            let target = dst.join(relative);
+            assert_eq!(fs::read(&source)?, fs::read(&target)?);
+            if relative == "nested/c.tif" {
+                assert!(recipe::load(&target)?.1.is_none());
+                continue;
+            }
+            assert_eq!(recipe::load(&target)?.1, Some(edits));
+            let (snapshot, source_edits) = recipe::load(&source)?;
+            assert_eq!(source_edits, Some(edits));
+            snapshot.verify(&target)?;
+            assert_eq!(recipe::load_version(&target, "First draft")?, previous);
+            assert_eq!(recipe::load_version(&source, "First draft")?, previous);
+            assert_eq!(
+                fs::read(crate::xmp::preset::local_path(&source)?)?,
+                fs::read(crate::xmp::preset::local_path(&target)?)?,
+            );
+        }
+        assert_eq!(fs::read(&private)?, b"private");
+        assert!(
+            !crate::nikon::sidecar_for(&dst.join("a.NEF"))
+                .unwrap()
+                .exists()
+        );
+        let r = copy_library(&src, &dst, true, || false, |_, _, _| {})?;
+        assert_eq!((r.copied, r.skipped, r.errors.len()), (0, 3, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn library_handoff_skips_existing_photos_and_rejects_orphan_records() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let src = t.path().join("input");
+        let dst = t.path().join("output");
+        fs::create_dir_all(&src)?;
+        fs::create_dir_all(&dst)?;
+        for name in ["existing.NEF", "orphan.JPG", "valid.NEF"] {
+            fs::write(src.join(name), b"original")?;
+            recipe::save(
+                &src.join(name),
+                &Default::default(),
+                Edits {
+                    ev: 1.0,
+                    ..Default::default()
+                },
+            )?;
+        }
+        fs::write(dst.join("existing.NEF"), b"existing")?;
+        let orphan = crate::xmp::preset::local_path(&dst.join("orphan.JPG"))?;
+        fs::create_dir_all(orphan.parent().unwrap())?;
+        fs::write(&orphan, b"existing metadata")?;
+        let r = copy_library(&src, &dst, true, || false, |_, _, _| {})?;
+        assert_eq!((r.copied, r.skipped, r.errors.len()), (1, 1, 1));
+        assert_eq!(fs::read(dst.join("existing.NEF"))?, b"existing");
+        assert!(recipe::load(&dst.join("existing.NEF"))?.1.is_none());
+        assert_eq!(fs::read(&orphan)?, b"existing metadata");
+        assert!(!dst.join("orphan.JPG").exists());
+        assert!(recipe::load(&dst.join("valid.NEF"))?.1.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn library_handoff_cancel_then_resume_preserves_complete_records() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let src = t.path().join("input");
+        let dst = t.path().join("output");
+        fs::create_dir_all(&src)?;
+        let edits = Edits {
+            ev: 1.0,
+            ..Default::default()
+        };
+        for name in ["a.NEF", "b.JPG", "c.tif"] {
+            fs::write(src.join(name), b"original")?;
+            recipe::save(&src.join(name), &Default::default(), edits)?;
+        }
+        let stop = std::cell::Cell::new(false);
+        let r = copy_library(&src, &dst, true, || stop.get(), |_, _, _| stop.set(true))?;
+        assert!(r.cancelled);
+        assert_eq!((r.copied, r.skipped, r.errors.len()), (1, 0, 0));
+        assert_eq!(recipe::load(&dst.join("a.NEF"))?.1, Some(edits));
+        assert!(!dst.join("b.JPG").exists());
+        let r = copy_library(&src, &dst, true, || false, |_, _, _| {})?;
+        assert_eq!((r.copied, r.skipped, r.errors.len()), (2, 1, 0));
         Ok(())
     }
 

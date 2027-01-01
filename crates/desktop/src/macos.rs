@@ -61,6 +61,20 @@ pub fn move_window(title: &str, mut bounds: [i32; 4]) -> bool {
     window(title, &mut bounds, true)
 }
 
+/// Read the macOS accessibility preference without changing it. The native
+/// bridge reports unknown when it cannot query AppKit on the UI thread.
+pub fn client_area_animations_enabled() -> Option<bool> {
+    unsafe extern "C" {
+        fn nk_reduced_motion() -> i32;
+    }
+    // SAFETY: no argument or retained reference; AppKit rejects off-main-thread calls.
+    match unsafe { nk_reduced_motion() } {
+        0 => Some(true),
+        1 => Some(false),
+        _ => None,
+    }
+}
+
 /// Refresh command availability and drain the native photo menu on the UI thread.
 pub fn photo_menu(title: &str, copy: bool, paste: bool) -> (bool, bool) {
     unsafe extern "C" {

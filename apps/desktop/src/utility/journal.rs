@@ -241,6 +241,36 @@ mod tests {
     }
 
     #[test]
+    fn generated_profile_queue_retains_identity_and_rejects_changed_fingerprint() {
+        use super::super::color::BuiltinFile;
+        use nefkon_core::color::BuiltinRgb;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("built-in.toml");
+        let mut q = queue();
+        assert!(q.form.builtin_icc.is_none());
+        q.form.builtin_icc = Some(BuiltinFile::new(BuiltinRgb::DisplayP3));
+        assert!(q.validate().is_err());
+        let original = q.form.output_color(false).unwrap();
+        let expected = original.icc().unwrap().to_vec();
+        let mut j = Journal::begin(&path, &q, false).unwrap();
+        j.complete(1).unwrap();
+        drop(j);
+        let mut restored = Journal::restore::<ExportQueue>(&path).unwrap().unwrap();
+        assert_eq!(restored.items, q.items[1..]);
+        assert_eq!(
+            restored.form.output_color(true).unwrap().icc().unwrap(),
+            expected
+        );
+        restored.form.embed = false;
+        assert!(restored.validate().is_err());
+        restored.form.embed = true;
+        let mut serialized = toml::Value::try_from(&restored.form).unwrap();
+        serialized["builtin_icc"]["sha256"] = toml::Value::String("0".repeat(64));
+        let mut changed: super::super::ExportForm = serialized.try_into().unwrap();
+        assert!(changed.output_color(true).is_err());
+    }
+
+    #[test]
     fn restart_retries_only_confirmed_remainder_and_rejects_stale_windows() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("queue.toml");

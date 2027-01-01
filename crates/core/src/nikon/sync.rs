@@ -485,6 +485,7 @@ impl RenamePlan {
                 "NefKon Edits",
                 "NefKon Metadata",
                 "NefKon Versions",
+                "NefKon Masks",
             ]
             .iter()
             .any(|name| c.as_os_str().eq_ignore_ascii_case(name))

@@ -135,6 +135,11 @@ impl Workspace {
     }
 
     fn apply_grade(&mut self, sample: &Sample, fields: PasteFields, targets: Vec<PathBuf>) {
+        if fields.local && sample.edits.masks.contains_raster() {
+            self.status =
+                "智能蒙版与源照片绑定；跨图套用请取消局部修饰，并在目标照片重新识别。".into();
+            return;
+        }
         if !fields.any() {
             return;
         }

@@ -249,6 +249,7 @@ mod tests {
                 resolved_edits: None,
                 source: None,
                 stamp: None,
+                mask_preview: None,
             };
             tx.send(jobs::Event::Preview(
                 ws.id,

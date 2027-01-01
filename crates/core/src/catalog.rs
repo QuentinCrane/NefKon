@@ -178,6 +178,9 @@ pub struct Edits {
     pub grain_seed: u32,
     pub negative: bool,
     pub local: [LocalPoint; 8],
+    /// Bounded independent adjustment masks in pre-geometry image coordinates.
+    #[serde(default, skip_serializing_if = "crate::masks::MaskStack::is_empty")]
+    pub masks: crate::masks::MaskStack,
     pub turns: u8,
     pub straighten: f32,
     pub perspective: [f32; 2],
@@ -262,7 +265,7 @@ impl PasteFields {
             distortion,
             vignette
         );
-        transfer!(self.local, 32, patches, local);
+        transfer!(self.local, 32, patches, local, masks);
         transfer!(
             self.color,
             0,
@@ -399,6 +402,7 @@ impl Edits {
             || self.disabled_groups & !63 != 0
             || !(0.0..=1.).contains(&self.dynamic_tone)
             || !(0.0..=1.).contains(&self.grain)
+            || !self.masks.valid()
             || self.local.iter().any(|p| {
                 !p.position.iter().all(|v| v.is_finite())
                     || !p.radius.is_finite()
@@ -505,6 +509,10 @@ impl Edits {
             }
             if e.disabled_groups & 32 != 0 {
                 e.local = [LocalPoint::default(); 8];
+                e.patches = [ClonePatch::default(); 8];
+                e.masks = crate::masks::MaskStack::default();
+            } else {
+                e.masks = e.masks.effective();
             }
             e.disabled_groups = 0;
             e
@@ -1446,6 +1454,19 @@ mod tests {
                 LocalPoint::default(),
                 LocalPoint::default(),
             ],
+            masks: {
+                let mut masks = crate::masks::MaskStack::default();
+                let i = masks.add_layer().unwrap();
+                masks.layers[i].adjustments.ev = 0.5;
+                masks
+                    .push_component(
+                        i,
+                        crate::masks::MaskOp::Add,
+                        crate::masks::MaskShape::default(),
+                    )
+                    .unwrap();
+                masks
+            },
             turns: 1,
             straighten: 2.5,
             perspective: [0.1, -0.2],
@@ -1525,6 +1546,7 @@ mod tests {
             grain_seed: 99,
             negative: false,
             local: [LocalPoint::default(); 8],
+            masks: Default::default(),
             turns: 3,
             straighten: -1.5,
             perspective: [-0.2, 0.15],
@@ -1612,6 +1634,7 @@ mod tests {
             grain_seed,
             negative,
             local,
+            masks,
             turns,
             straighten,
             perspective,
@@ -1688,6 +1711,7 @@ mod tests {
         assert_eq!(grain_seed, source.grain_seed);
         assert_eq!(negative, source.negative);
         assert_eq!(local, source.local);
+        assert_eq!(masks, source.masks);
         assert_eq!(turns, source.turns);
         assert_eq!(straighten, source.straighten);
         assert_eq!(perspective, source.perspective);

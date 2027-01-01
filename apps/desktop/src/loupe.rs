@@ -165,6 +165,7 @@ impl Workspace {
             ..Default::default()
         });
         let req = Request {
+            mask_overlay: None,
             id: pane.request,
             path: stamp.path.clone(),
             edit: stamp.edits,

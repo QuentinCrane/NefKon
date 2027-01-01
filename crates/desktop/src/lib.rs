@@ -665,11 +665,13 @@ pub fn rounded_window_preference(_: &str) -> Option<bool> {
 #[cfg(windows)]
 pub use native::{configure_snap_target, snap_target_hovered};
 
-/// Read Windows accessibility preference for client-area animations (no settings change).
-/// None if the OS did not return a value or if called from another platform.
+/// Read the host accessibility preference for client-area animations (no settings change).
+/// None if the OS did not return a value or if called from an unsupported platform.
 #[cfg(windows)]
 pub use native::client_area_animations_enabled;
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub use native::client_area_animations_enabled;
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn client_area_animations_enabled() -> Option<bool> {
     None
 }
