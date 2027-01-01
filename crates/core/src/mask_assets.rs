@@ -408,9 +408,7 @@ mod tests {
         fs::write(&target, bytes)?;
         assert!(MaskAssets::load_ids(&photo, [id]).is_err());
         assert!(store(&photo, &meta, &[0, 255, 0, 255]).is_err());
-        let missing = MaskAssets::load_ids(&photo, [[6; 32]])
-            .err()
-            .expect("missing asset must fail");
+        let missing = MaskAssets::load_ids(&photo, [[6; 32]]).expect_err("missing asset must fail");
         assert!(missing.to_string().contains("AI mask asset"));
         Ok(())
     }
