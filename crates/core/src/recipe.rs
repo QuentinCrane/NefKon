@@ -162,6 +162,31 @@ pub(crate) fn encoded(edits: Edits) -> Result<Vec<u8>> {
     })?
     .into_bytes())
 }
+// Explicit unlock on all exits matters on Unix when another thread forks
+// an AI/SDK child during save: a duplicated open file description may retain
+// a flock until that child execs. Closing only our fd is insufficient.
+struct RecipeLock(File);
+impl RecipeLock {
+    fn acquire(path: &Path) -> Result<Self> {
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        lock.try_lock()
+            .map_err(|_| "recipe busy in another editor")?;
+        Ok(Self(lock))
+    }
+}
+impl Drop for RecipeLock {
+    fn drop(&mut self) {
+        // If explicit unlock fails, closing still provides the OS fallback.
+        // Do not report a completed atomic save as a failure at this point.
+        let _ = self.0.unlock();
+    }
+}
+
 pub fn save(photo: &Path, old: &Snapshot, e: Edits) -> Result<Snapshot> {
     let b = encoded(e)?;
     // Verify every authored raster reference including disabled layers before publishing.
@@ -170,15 +195,8 @@ pub fn save(photo: &Path, old: &Snapshot, e: Edits) -> Result<Snapshot> {
     let dir = target.parent().ok_or("invalid recipe path")?;
     fs::create_dir_all(dir)?;
     verify_folder(photo, dir)?;
-    // Keep the lock inode; the OS releases the advisory lock when a process exits.
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(target.with_extension("lock"))?;
-    lock.try_lock()
-        .map_err(|_| "recipe busy in another editor")?;
+    // Keep the lock inode and reject genuine simultaneous writers.
+    let _lock = RecipeLock::acquire(&target.with_extension("lock"))?;
     if bytes(&target)? != old.0 {
         return Err("recipe changed on disk; reopen before saving".into());
     }
@@ -291,6 +309,48 @@ mod tests {
         assert!(save_version(&photo, "one", Edits::default()).is_err());
         assert!(!outside.join("photo.NEF").exists());
         assert_eq!(fs::read(&photo)?, b"camera");
+        Ok(())
+    }
+
+    #[test]
+    fn locked_recipe_preserves_winner_and_retries_after_release() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let photo = d.path().join("locked.NEF");
+        fs::write(&photo, b"source")?;
+        let target = path_for(&photo)?;
+        fs::create_dir_all(target.parent().unwrap())?;
+        let (old, _) = load(&photo)?;
+        let lock_path = target.with_extension("lock");
+        let held = RecipeLock::acquire(&lock_path)?;
+        assert!(save(&photo, &old, Edits::default()).is_err());
+        assert!(!target.exists());
+        drop(held);
+        let winning = Edits {
+            ev: 1.0,
+            ..Default::default()
+        };
+        let _ = save(&photo, &old, winning)?;
+        let before = fs::read(&target)?;
+        assert!(save(&photo, &old, Edits::default()).is_err());
+        assert_eq!(fs::read(&target)?, before);
+        assert_eq!(fs::read(&photo)?, b"source");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_unlocks_even_if_a_descriptor_is_still_inherited() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let path = d.path().join("forked.lock");
+        let held = RecipeLock::acquire(&path)?;
+        let inherited = held.0.try_clone()?;
+        assert!(RecipeLock::acquire(&path).is_err());
+        drop(held);
+        // A live duplicate models the open description inherited across fork.
+        // Without explicit unlock on drop, this second acquisition fails.
+        let fresh = RecipeLock::acquire(&path)?;
+        drop(inherited);
+        drop(fresh);
         Ok(())
     }
 

@@ -284,3 +284,84 @@ fn folder_switch_refresh_back_forward_and_failure_preserve_selection() {
     s.ready();
     assert_eq!(s.ws.selected.as_ref(), Some(&image));
 }
+
+#[test]
+fn rapid_selection_batches_and_reopen_preserve_identity() {
+    let mut s = Session::new();
+    let first = s._folder.path().join("测试 0.png");
+    let original = std::fs::read(&first).unwrap();
+    // Exercise many superseded requests and eight stable landing frames.
+    for round in 0..8 {
+        for offset in 0..24 {
+            let index = (round + offset) % 4;
+            let path = s._folder.path().join(format!("测试 {index}.png"));
+            s.ws.select(Some(path));
+            s.update(Default::default(), vec![]);
+        }
+        let index = round % 4;
+        let path = s._folder.path().join(format!("测试 {index}.png"));
+        s.ws.select(Some(path.clone()));
+        s.ready();
+        assert_eq!(s.ws.selected.as_ref(), Some(&path));
+        assert_eq!(
+            s.ws.preview_pixels.as_ref().unwrap().pixels[0],
+            Color32::from_rgb(64 * index as u8, 72, 96)
+        );
+    }
+    s.ws.select(Some(first.clone()));
+    s.ready();
+    s.command(Key::Num4, false);
+    assert!(s.ws.flush());
+    s.ws.open(first.clone());
+    s.ready();
+    assert_eq!(s.ws.selected.as_ref(), Some(&first));
+    assert_eq!(s.ws.edits[&first].rating, 4);
+    assert_eq!(std::fs::read(first).unwrap(), original);
+}
+
+#[test]
+fn locked_recipe_blocks_close_and_retries_without_losing_edit() {
+    let mut s = Session::new();
+    let path = s.ws.selected.clone().unwrap();
+    let recipe = nefkon_core::recipe::path_for(&path).unwrap();
+    std::fs::create_dir_all(recipe.parent().unwrap()).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(recipe.with_extension("lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    let source = std::fs::read(&path).unwrap();
+    s.command(Key::Num3, false);
+    let mut input = egui::RawInput::default();
+    input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let out = s.ctx.run(input, |ctx| {
+        s.ws.update(ctx, &mut eframe::Frame::_new_kittest())
+    });
+    assert!(
+        out.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::CancelClose)
+    );
+    assert!(s.ws.save_error && s.ws.dirty.contains(&path));
+    assert_eq!(s.ws.edits[&path].rating, 3);
+    assert!(!recipe.exists());
+    lock.unlock().unwrap();
+    s.command(Key::S, false);
+    assert!(!s.ws.save_error && s.ws.dirty.is_empty());
+    assert_eq!(
+        nefkon_core::recipe::load(&path).unwrap().1.unwrap().rating,
+        3
+    );
+    s.ws.open(path.clone());
+    s.ready();
+    assert_eq!(s.ws.edits[&path].rating, 3);
+    assert_eq!(std::fs::read(path).unwrap(), source);
+}
