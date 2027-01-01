@@ -164,6 +164,8 @@ pub(crate) fn encoded(edits: Edits) -> Result<Vec<u8>> {
 }
 pub fn save(photo: &Path, old: &Snapshot, e: Edits) -> Result<Snapshot> {
     let b = encoded(e)?;
+    // Verify every authored raster reference including disabled layers before publishing.
+    crate::mask_assets::MaskAssets::load(photo, &e)?;
     let target = path_for(photo)?;
     let dir = target.parent().ok_or("invalid recipe path")?;
     fs::create_dir_all(dir)?;
@@ -228,6 +230,7 @@ pub fn versions(photo: &Path) -> Result<Vec<String>> {
 }
 pub fn save_version(photo: &Path, name: &str, edits: Edits) -> Result<()> {
     edits.validate()?;
+    crate::mask_assets::MaskAssets::load(photo, &edits)?;
     let path = version_path(photo, name)?;
     let parent = path.parent().ok_or("missing version folder")?;
     let root = parent.parent().ok_or("missing versions root")?;

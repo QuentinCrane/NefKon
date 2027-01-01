@@ -83,6 +83,18 @@ pub(super) fn pairs(source: &Path, target: &Path) -> Result<Vec<(PathBuf, PathBu
         }
         pairs.push((s, t));
     }
+    let masks_from = mask_assets::asset_dir(source)?;
+    let masks_to = mask_assets::asset_dir(target)?;
+    alias_or_vacant(&masks_from, &masks_to)?;
+    // Validate all immutable assets and version references first, then move
+    // the entire per-photo directory as one journalled native transaction.
+    let _ = mask_inventory(source)?;
+    if masks_from.try_exists()? {
+        let shared = masks_from.parent().ok_or("missing masks root")?;
+        check_record_directory(shared, &root)?;
+        check_record_directory(&masks_from, &shared.canonicalize()?)?;
+        pairs.push((masks_from, masks_to));
+    }
     alias_or_vacant(
         &crate::nikon::sidecar_for(source).ok_or("missing sidecar")?,
         &crate::nikon::sidecar_for(target).ok_or("missing target sidecar")?,

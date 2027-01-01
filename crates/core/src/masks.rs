@@ -1,7 +1,10 @@
 //! Independent, non-destructive local masks in EXIF-oriented, pre-crop image space.
 //! No raster-sized allocations. Shapes and adjustments are bounded so recipes,
 //! undo snapshots and background render messages stay Copy and predictable.
-use crate::Rgb16;
+use crate::{
+    Result, Rgb16,
+    mask_assets::{MaskAsset, MaskAssets},
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +47,8 @@ pub enum MaskShape {
         tolerance: f32,
         feather: f32,
     },
+    /// Immutable, source-bound semantic probability raster.
+    Raster { content_sha256: [u8; 32] },
 }
 impl Default for MaskShape {
     fn default() -> Self {
@@ -117,6 +122,7 @@ impl MaskShape {
                 tolerance,
                 feather,
             } => target.into_iter().all(unit) && (0.001..=1.).contains(&tolerance) && unit(feather),
+            Self::Raster { content_sha256 } => content_sha256 != [0; 32],
         }
     }
     /// Coordinates are normalized EXIF-oriented image coordinates, before manual
@@ -210,6 +216,9 @@ impl MaskShape {
                     .sqrt();
                 feathered(d / tolerance, feather)
             }
+            // Standalone geometry API has no assets. The rendering sampler
+            // resolves raster references explicitly before entering the kernel.
+            Self::Raster { .. } => 0.,
         }
     }
     /// Conservative normalized image bounding rectangle; None means entire image.
@@ -391,6 +400,29 @@ impl MaskStack {
         }
         render
     }
+    pub fn contains_raster(&self) -> bool {
+        self.components[..usize::from(self.count).min(MAX_COMPONENTS)]
+            .iter()
+            .any(|c| matches!(c.shape, MaskShape::Raster { .. }))
+    }
+    pub fn requires_assets(&self) -> bool {
+        self.components[..usize::from(self.count).min(MAX_COMPONENTS)]
+            .iter()
+            .any(|c| {
+                matches!(c.shape, MaskShape::Raster { .. })
+                    && self.layers.get(c.layer as usize).is_some_and(|l| {
+                        l.active && !l.disabled && l.adjustments != MaskAdjustments::default()
+                    })
+            })
+    }
+    pub fn verify_assets(&self, assets: &MaskAssets) -> Result<()> {
+        for c in &self.components[..usize::from(self.count).min(MAX_COMPONENTS)] {
+            if let MaskShape::Raster { content_sha256 } = c.shape {
+                assets.require(&content_sha256)?;
+            }
+        }
+        Ok(())
+    }
     /// Validated once-per-overlay sampler. Reuse for all mesh vertices;
     /// validation and component collection do not repeat per pixel.
     pub fn sampler(&self, layer: usize, aspect: f32) -> Option<MaskSampler<'_>> {
@@ -398,45 +430,77 @@ impl MaskStack {
             return None;
         }
         let mask = self.layers.get(layer).filter(|l| l.active)?;
+        let components = self.components[..self.count as usize]
+            .iter()
+            .filter(|c| c.layer as usize == layer)
+            .map(|c| {
+                if matches!(c.shape, MaskShape::Raster { .. }) {
+                    None
+                } else {
+                    Some(ResolvedComponent {
+                        component: c,
+                        raster: None,
+                    })
+                }
+            })
+            .collect::<Option<Vec<_>>>()?;
         Some(MaskSampler {
-            components: self.components[..self.count as usize]
-                .iter()
-                .filter(|c| c.layer as usize == layer)
-                .collect(),
+            components,
             invert: mask.invert,
             sx: aspect.max(1.),
             sy: (1. / aspect).max(1.),
         })
     }
+    pub fn sampler_with_assets<'a>(
+        &'a self,
+        layer: usize,
+        aspect: f32,
+        assets: &'a MaskAssets,
+    ) -> Result<Option<MaskSampler<'a>>> {
+        if !self.valid() || !aspect.is_finite() || aspect <= 0. {
+            return Err("invalid mask sampler geometry".into());
+        }
+        let Some(mask) = self.layers.get(layer).filter(|l| l.active) else {
+            return Ok(None);
+        };
+        let components = self.components[..self.count as usize]
+            .iter()
+            .filter(|c| c.layer as usize == layer)
+            .map(|c| resolve(c, assets))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(MaskSampler {
+            components,
+            invert: mask.invert,
+            sx: aspect.max(1.),
+            sy: (1. / aspect).max(1.),
+        }))
+    }
     /// Layer alpha in [0,1]. Ordered soft union (max), difference
     /// a*(1-b), intersection a*b; inversion at layer end. Empty layer=0.
     pub fn weight(&self, layer: usize, point: [f32; 2], rgb: [f32; 3], aspect: f32) -> f32 {
-        if !self.valid()
-            || !point_valid(point)
-            || !rgb.into_iter().all(unit)
-            || !aspect.is_finite()
-            || aspect <= 0.
-        {
-            return 0.;
-        }
-        let Some(l) = self.layers.get(layer).filter(|l| l.active) else {
-            return 0.;
-        };
-        let cs = self.components[..self.count as usize]
-            .iter()
-            .filter(|c| c.layer as usize == layer);
-        combine(
-            cs,
-            l.invert,
-            point,
-            rgb,
-            aspect.max(1.),
-            (1. / aspect).max(1.),
-        )
+        self.sampler(layer, aspect)
+            .map_or(0., |s| s.weight(point, rgb))
     }
 }
+#[derive(Clone, Copy)]
+struct ResolvedComponent<'a> {
+    component: &'a MaskComponent,
+    raster: Option<&'a MaskAsset>,
+}
+fn resolve<'a>(
+    component: &'a MaskComponent,
+    assets: &'a MaskAssets,
+) -> Result<ResolvedComponent<'a>> {
+    let raster = if let MaskShape::Raster { content_sha256 } = component.shape {
+        Some(assets.require(&content_sha256)?)
+    } else {
+        None
+    };
+    Ok(ResolvedComponent { component, raster })
+}
+
 pub struct MaskSampler<'a> {
-    components: Vec<&'a MaskComponent>,
+    components: Vec<ResolvedComponent<'a>>,
     invert: bool,
     sx: f32,
     sy: f32,
@@ -457,7 +521,7 @@ impl MaskSampler<'_> {
     }
 }
 fn combine<'a>(
-    components: impl Iterator<Item = &'a MaskComponent>,
+    components: impl Iterator<Item = ResolvedComponent<'a>>,
     invert: bool,
     p: [f32; 2],
     base: [f32; 3],
@@ -468,8 +532,10 @@ fn combine<'a>(
     let mut any = false;
     for c in components {
         any = true;
-        let b = c.shape.sample(p, base, sx, sy);
-        alpha = match c.operation {
+        let b = c
+            .raster
+            .map_or_else(|| c.component.shape.sample(p, base, sx, sy), |r| r.alpha(p));
+        alpha = match c.component.operation {
             MaskOp::Add => alpha.max(b),
             MaskOp::Subtract => alpha * (1. - b),
             MaskOp::Intersect => alpha * b,
@@ -484,14 +550,19 @@ fn combine<'a>(
     }
 }
 /// Produce the exact selected layer alpha from the same pre-mask base pixels.
-pub(crate) fn write_alpha(img: &mut Rgb16, stack: &MaskStack, layer: usize) {
+pub(crate) fn write_alpha_with_assets(
+    img: &mut Rgb16,
+    stack: &MaskStack,
+    layer: usize,
+    assets: &MaskAssets,
+) -> Result<()> {
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
-        return;
+        return Ok(());
     }
-    let Some(sampler) = stack.sampler(layer, w as f32 / h as f32) else {
+    let Some(sampler) = stack.sampler_with_assets(layer, w as f32 / h as f32, assets)? else {
         img.as_mut().fill(0);
-        return;
+        return Ok(());
     };
     let dx = 1. / w.saturating_sub(1).max(1) as f32;
     let dy = 1. / h.saturating_sub(1).max(1) as f32;
@@ -514,17 +585,26 @@ pub(crate) fn write_alpha(img: &mut Rgb16, stack: &MaskStack, layer: usize) {
             .enumerate()
             .for_each(|(y, pixels)| row(y, pixels));
     }
+    Ok(())
 }
 struct PreparedLayer<'a> {
     layer: MaskLayer,
-    components: Vec<&'a MaskComponent>,
+    components: Vec<ResolvedComponent<'a>>,
     bounds: [f32; 4],
 }
 /// Apply per layer in index order. All range decisions see the same base pixel,
 /// never any previous layer's adjusted color. Per-pixel blending uses no masks
 /// or image-sized temporary arrays; only small borrowed component lists.
+#[cfg(test)]
 pub(crate) fn apply(img: &mut Rgb16, stack: &MaskStack) {
     apply_impl::<true>(img, stack);
+}
+pub(crate) fn apply_with_assets(
+    img: &mut Rgb16,
+    stack: &MaskStack,
+    assets: &MaskAssets,
+) -> Result<()> {
+    apply_resolved::<true>(img, stack, assets).map(|_| ())
 }
 
 // Find the exact half-open index interval using the same rounded coordinate
@@ -553,13 +633,22 @@ fn index_span(len: usize, step: f32, lower: f32, upper: f32) -> std::ops::Range<
 /// BOUNDED=false is the prior full-frame traversal retained as an exact
 /// reference in tests. Both use identical per-layer bounds and pixel math.
 /// Return visited pixels for benchmark reporting, not a timing claim.
+#[cfg(test)]
 fn apply_impl<const BOUNDED: bool>(img: &mut Rgb16, stack: &MaskStack) -> u64 {
+    apply_resolved::<BOUNDED>(img, stack, &MaskAssets::default()).unwrap()
+}
+fn apply_resolved<const BOUNDED: bool>(
+    img: &mut Rgb16,
+    stack: &MaskStack,
+    assets: &MaskAssets,
+) -> Result<u64> {
     if !stack.affects_image() {
-        return 0;
+        return Ok(0);
     }
+    stack.verify_assets(assets)?;
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
-        return 0;
+        return Ok(0);
     }
     let sx = w as f32 / w.min(h) as f32;
     let sy = h as f32 / w.min(h) as f32;
@@ -567,26 +656,27 @@ fn apply_impl<const BOUNDED: bool>(img: &mut Rgb16, stack: &MaskStack) -> u64 {
         .layers
         .iter()
         .enumerate()
-        .filter_map(|(i, l)| {
+        .map(|(i, l)| -> Result<Option<PreparedLayer<'_>>> {
             if !l.active || l.disabled || l.adjustments == MaskAdjustments::default() {
-                return None;
+                return Ok(None);
             }
             let components: Vec<_> = stack.components[..stack.count as usize]
                 .iter()
                 .filter(|c| c.layer as usize == i)
-                .collect();
+                .map(|c| resolve(c, assets))
+                .collect::<Result<Vec<_>>>()?;
             if components.is_empty() {
-                return None;
+                return Ok(None);
             }
             let mut bounds = [1., 1., 0., 0.];
             if l.invert {
                 bounds = [0., 0., 1., 1.];
             } else {
                 for c in &components {
-                    if c.operation != MaskOp::Add {
+                    if c.component.operation != MaskOp::Add {
                         continue;
                     }
-                    if let Some(b) = c.shape.bounds(sx, sy) {
+                    if let Some(b) = c.component.shape.bounds(sx, sy) {
                         bounds = [
                             f32::min(bounds[0], b[0]),
                             f32::min(bounds[1], b[1]),
@@ -599,12 +689,15 @@ fn apply_impl<const BOUNDED: bool>(img: &mut Rgb16, stack: &MaskStack) -> u64 {
                     }
                 }
             }
-            Some(PreparedLayer {
+            Ok(Some(PreparedLayer {
                 layer: *l,
                 components,
                 bounds,
-            })
+            }))
         })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
         .collect();
     let stride = w as usize * 3;
     let dx = 1. / w.saturating_sub(1).max(1) as f32;
@@ -628,7 +721,7 @@ fn apply_impl<const BOUNDED: bool>(img: &mut Rgb16, stack: &MaskStack) -> u64 {
         (0..w as usize, 0..h as usize)
     };
     if xs.is_empty() || ys.is_empty() {
-        return 0;
+        return Ok(0);
     }
     let visited = xs.len() as u64 * ys.len() as u64;
     let apply_row = |y: usize, row: &mut [u16]| {
@@ -677,7 +770,7 @@ fn apply_impl<const BOUNDED: bool>(img: &mut Rgb16, stack: &MaskStack) -> u64 {
             .enumerate()
             .for_each(|(y, row)| apply_row(ys.start + y, row));
     }
-    visited
+    Ok(visited)
 }
 
 #[cfg(test)]

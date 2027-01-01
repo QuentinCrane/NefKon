@@ -99,6 +99,69 @@ pub trait Prepared: Send {
     ) -> Result<Option<Rgb16>> {
         Ok(None)
     }
+    /// Verified, per-photo raster mask assets are passed explicitly.
+    /// Unknown providers must not silently omit a local AI selection.
+    fn render_with_assets(
+        &self,
+        edits: &Edits,
+        _assets: &crate::mask_assets::MaskAssets,
+    ) -> Result<Rgb16> {
+        if edits.masks.requires_assets() {
+            return Err("renderer does not support raster masks".into());
+        }
+        self.render(edits)
+    }
+    fn render_controlled_with_assets(
+        &self,
+        edits: &Edits,
+        assets: &crate::mask_assets::MaskAssets,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Rgb16> {
+        if cancelled() {
+            return Err("render cancelled".into());
+        }
+        let image = self.render_with_assets(edits, assets)?;
+        if cancelled() {
+            return Err("render cancelled".into());
+        }
+        Ok(image)
+    }
+    fn render_mask_preview_with_assets(
+        &self,
+        edits: &Edits,
+        layer: Option<usize>,
+        assets: &crate::mask_assets::MaskAssets,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Rgb16>> {
+        if edits.masks.contains_raster() {
+            return Ok(None);
+        }
+        let _ = assets;
+        self.render_mask_preview(edits, layer, cancelled)
+    }
+    fn render_target_with_assets(
+        &self,
+        edits: &Edits,
+        target: &crate::color::Target,
+        _assets: &crate::mask_assets::MaskAssets,
+    ) -> Result<Option<Rgb16>> {
+        if edits.masks.requires_assets() {
+            return Ok(None);
+        }
+        self.render_target(edits, target)
+    }
+    fn render_with_progress_and_assets(
+        &self,
+        edits: &Edits,
+        report: &render::Reporter<'_>,
+        assets: &crate::mask_assets::MaskAssets,
+    ) -> Result<Rgb16> {
+        if edits.masks.requires_assets() {
+            self.render_with_assets(edits, assets)
+        } else {
+            self.render_with_progress(edits, report)
+        }
+    }
     /// Optional direct, validated target-profile render for full-resolution
     /// output only. None preserves the normal sRGB working-space contract.
     /// The caller must not apply the target transform a second time.
@@ -210,6 +273,61 @@ impl Prepared for RustPrepared {
         let image = match layer {
             Some(index) => self.rgb.render_mask_preview(edits, index)?,
             None => self.rgb.render_mask_base_preview(edits)?,
+        };
+        if cancelled() {
+            return Err("render cancelled".into());
+        }
+        Ok(Some(image))
+    }
+    fn render_with_assets(
+        &self,
+        edits: &Edits,
+        assets: &crate::mask_assets::MaskAssets,
+    ) -> Result<Rgb16> {
+        self.render_with_progress_and_assets(edits, &|_| {}, assets)
+    }
+    fn render_with_progress_and_assets(
+        &self,
+        edits: &Edits,
+        report: &render::Reporter<'_>,
+        assets: &crate::mask_assets::MaskAssets,
+    ) -> Result<Rgb16> {
+        let e = edits.effective();
+        if e.raw_denoise != self.raw_denoise
+            || e.ai_denoise != self.ai_denoise
+            || (self.ai_denoise > 0
+                && (e.ai_model != self.ai_model || e.ai_detail != self.ai_detail))
+        {
+            return Err("RAW denoise amount changed, prepare again".into());
+        }
+        self.rgb
+            .render_with_progress_and_assets(edits, report, assets)
+    }
+    fn render_mask_preview_with_assets(
+        &self,
+        edits: &Edits,
+        layer: Option<usize>,
+        assets: &crate::mask_assets::MaskAssets,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Rgb16>> {
+        if cancelled() {
+            return Err("render cancelled".into());
+        }
+        let e = edits.effective();
+        if e.raw_denoise != self.raw_denoise
+            || e.ai_denoise != self.ai_denoise
+            || (self.ai_denoise > 0
+                && (e.ai_model != self.ai_model || e.ai_detail != self.ai_detail))
+        {
+            return Err("RAW denoise amount changed, prepare again".into());
+        }
+        let image = match layer {
+            Some(index) => self
+                .rgb
+                .render_mask_preview_with_assets(edits, index, assets)?,
+            None => self
+                .rgb
+                .render_mask_base_preview_with_assets(edits, assets)?,
         };
         if cancelled() {
             return Err("render cancelled".into());

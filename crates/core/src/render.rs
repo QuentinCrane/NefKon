@@ -196,6 +196,26 @@ pub fn adjust_rgb_with_progress(
     edit: &Edits,
     report: &Reporter<'_>,
 ) -> Result<image::DynamicImage> {
+    adjust_rgb_with_progress_and_assets(
+        img,
+        edit,
+        report,
+        &crate::mask_assets::MaskAssets::default(),
+    )
+}
+pub fn adjust_rgb_with_assets(
+    img: image::DynamicImage,
+    edit: &Edits,
+    assets: &crate::mask_assets::MaskAssets,
+) -> Result<image::DynamicImage> {
+    adjust_rgb_with_progress_and_assets(img, edit, &|_| {}, assets)
+}
+pub fn adjust_rgb_with_progress_and_assets(
+    img: image::DynamicImage,
+    edit: &Edits,
+    report: &Reporter<'_>,
+    assets: &crate::mask_assets::MaskAssets,
+) -> Result<image::DynamicImage> {
     // Validate the original record even when bypass/disabled groups would
     // hide malformed fields. RAW and raster paths must reject the same data.
     edit.validate()?;
@@ -214,6 +234,7 @@ pub fn adjust_rgb_with_progress(
         report,
         |_, p| p.map(|v| table[usize::from(v)]),
         None,
+        assets,
     )?;
     Ok(image::DynamicImage::ImageRgb16(out))
 }
@@ -226,6 +247,19 @@ pub fn adjust_rgb_mask_preview(
     edit: &Edits,
     layer: usize,
 ) -> Result<Rgb16> {
+    adjust_rgb_mask_preview_with_assets(
+        img,
+        edit,
+        layer,
+        &crate::mask_assets::MaskAssets::default(),
+    )
+}
+pub fn adjust_rgb_mask_preview_with_assets(
+    img: image::DynamicImage,
+    edit: &Edits,
+    layer: usize,
+    assets: &crate::mask_assets::MaskAssets,
+) -> Result<Rgb16> {
     let table = linear_table();
     render_into(
         img.into_rgb16(),
@@ -234,12 +268,20 @@ pub fn adjust_rgb_mask_preview(
         &|_| {},
         |_, p| p.map(|v| table[usize::from(v)]),
         Some(MaskPreviewKind::Alpha(layer)),
+        assets,
     )
 }
 
 /// True pre-mask working sRGB16, transformed to final display geometry.
 /// Used for precisely sampling a color-range selector. No detail or grain.
 pub fn adjust_rgb_mask_base_preview(img: image::DynamicImage, edit: &Edits) -> Result<Rgb16> {
+    adjust_rgb_mask_base_preview_with_assets(img, edit, &crate::mask_assets::MaskAssets::default())
+}
+pub fn adjust_rgb_mask_base_preview_with_assets(
+    img: image::DynamicImage,
+    edit: &Edits,
+    assets: &crate::mask_assets::MaskAssets,
+) -> Result<Rgb16> {
     let table = linear_table();
     render_into(
         img.into_rgb16(),
@@ -248,6 +290,7 @@ pub fn adjust_rgb_mask_base_preview(img: image::DynamicImage, edit: &Edits) -> R
         &|_| {},
         |_, p| p.map(|v| table[usize::from(v)]),
         Some(MaskPreviewKind::BaseColor),
+        assets,
     )
 }
 
@@ -1497,6 +1540,21 @@ impl LinearRgb {
         self.render_with_progress(e, &|_| {})
     }
     pub(crate) fn render_with_progress(&self, e: &Edits, report: &Reporter<'_>) -> Result<Rgb16> {
+        self.render_with_progress_and_assets(e, report, &crate::mask_assets::MaskAssets::default())
+    }
+    pub fn render_edits_with_assets(
+        &self,
+        e: &Edits,
+        assets: &crate::mask_assets::MaskAssets,
+    ) -> Result<Rgb16> {
+        self.render_with_progress_and_assets(e, &|_| {}, assets)
+    }
+    pub fn render_with_progress_and_assets(
+        &self,
+        e: &Edits,
+        report: &Reporter<'_>,
+        assets: &crate::mask_assets::MaskAssets,
+    ) -> Result<Rgb16> {
         e.validate()?;
         let effective = e.independent_effective();
         let simple_only = effective.camera_fit.is_none_or(|c| {
@@ -1582,12 +1640,25 @@ impl LinearRgb {
             report,
             |i, _| self.pixels[i],
             None,
+            assets,
         )
     }
 
     /// Selected alpha in the same geometry and prepared resolution as render_edits.
     /// This explicit path cannot affect the normal preview or full image output.
     pub fn render_mask_preview(&self, edit: &Edits, layer: usize) -> Result<Rgb16> {
+        self.render_mask_preview_with_assets(
+            edit,
+            layer,
+            &crate::mask_assets::MaskAssets::default(),
+        )
+    }
+    pub fn render_mask_preview_with_assets(
+        &self,
+        edit: &Edits,
+        layer: usize,
+        assets: &crate::mask_assets::MaskAssets,
+    ) -> Result<Rgb16> {
         render_into(
             Rgb16::new(self.width, self.height),
             self.orientation,
@@ -1595,10 +1666,18 @@ impl LinearRgb {
             &|_| {},
             |i, _| self.pixels[i],
             Some(MaskPreviewKind::Alpha(layer)),
+            assets,
         )
     }
 
     pub fn render_mask_base_preview(&self, edit: &Edits) -> Result<Rgb16> {
+        self.render_mask_base_preview_with_assets(edit, &crate::mask_assets::MaskAssets::default())
+    }
+    pub fn render_mask_base_preview_with_assets(
+        &self,
+        edit: &Edits,
+        assets: &crate::mask_assets::MaskAssets,
+    ) -> Result<Rgb16> {
         render_into(
             Rgb16::new(self.width, self.height),
             self.orientation,
@@ -1606,6 +1685,7 @@ impl LinearRgb {
             &|_| {},
             |i, _| self.pixels[i],
             Some(MaskPreviewKind::BaseColor),
+            assets,
         )
     }
 }
@@ -1869,6 +1949,7 @@ fn render_into(
     report: &Reporter<'_>,
     sample: impl Fn(usize, [u16; 3]) -> [f32; 3] + Sync,
     preview: Option<MaskPreviewKind>,
+    assets: &crate::mask_assets::MaskAssets,
 ) -> Result<Rgb16> {
     e.validate()?;
     if matches!(preview, Some(MaskPreviewKind::Alpha(i)) if i >= crate::masks::MAX_LAYERS) {
@@ -1880,6 +1961,7 @@ fn render_into(
     let mask_bypass = e.bypass || e.disabled_groups & 32 != 0;
     let (width, height) = pixels.dimensions();
     let mut effective = e.independent_effective();
+    effective.masks.verify_assets(assets)?;
     let portrait_vivid = effective.style == 2
         && effective
             .camera_fit
@@ -2007,13 +2089,13 @@ fn render_into(
             if mask_bypass {
                 oriented.as_mut().fill(0);
             } else {
-                crate::masks::write_alpha(&mut oriented, authored_mask, layer);
+                crate::masks::write_alpha_with_assets(&mut oriented, authored_mask, layer, assets)?;
             }
             oriented
         }
         Some(MaskPreviewKind::BaseColor) => oriented,
         None => {
-            crate::masks::apply(&mut oriented, &e.masks);
+            crate::masks::apply_with_assets(&mut oriented, &e.masks, assets)?;
             let mut img = detail(oriented, e, report);
             if e.grain != 0. {
                 report(Progress::Grain);

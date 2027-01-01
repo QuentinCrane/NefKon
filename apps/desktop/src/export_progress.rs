@@ -164,6 +164,13 @@ impl Progress {
         output: &OutputColor,
     ) -> Result<(Rgb16, String)> {
         let report = |step| self.rendering(step);
+        let assets = nefkon_core::mask_assets::MaskAssets::load(source, edit)?;
+        let verify_assets = || -> Result<()> {
+            if edit.masks.contains_raster() {
+                nefkon_core::mask_assets::MaskAssets::load(source, edit)?;
+            }
+            Ok(())
+        };
         let (pixels, label) = if decode::is_raw(source) {
             self.stage(Step::Read, "正在解析 RAW");
             let selected = engines.select(mode, source, edit)?;
@@ -174,17 +181,18 @@ impl Progress {
             // convert again or change independent editing/resize semantics.
             if resize.is_none()
                 && let OutputColor::Custom(target) = output
-                && let Some(pixels) = prepared.render_target(edit, target)?
+                && let Some(pixels) = prepared.render_target_with_assets(edit, target, &assets)?
             {
                 let label = prepared
                     .actual_source()
                     .unwrap_or_else(|| selected.source.clone())
                     .label();
                 self.stage(Step::Edit, "正在准备输出文件");
+                verify_assets()?;
                 return Ok((pixels, label));
             }
             (
-                prepared.render_with_progress(edit, &report)?,
+                prepared.render_with_progress_and_assets(edit, &report, &assets)?,
                 prepared
                     .actual_source()
                     .unwrap_or_else(|| selected.source.clone())
@@ -198,10 +206,11 @@ impl Progress {
             verify_raster_export_color(color)?;
             if color == decode::RasterColor::Original {
                 // Avoid a lossy wide-gamut -> sRGB -> wide-gamut round trip.
+                verify_assets()?;
                 return Ok((input.into_rgb16(), "RGB · 保留原配置".to_owned()));
             }
             self.stage(Step::Edit, "正在调整色彩");
-            let image = render::adjust_rgb_with_progress(input, edit, &report)?;
+            let image = render::adjust_rgb_with_progress_and_assets(input, edit, &report, &assets)?;
             (image.into_rgb16(), "RGB · sRGB".to_owned())
         };
         let mut pixels = if let Some((edge, short)) = resize {
@@ -215,6 +224,7 @@ impl Progress {
             target.convert(&mut pixels)?;
         }
         self.stage(Step::Edit, "正在准备输出文件");
+        verify_assets()?;
         Ok((pixels, label))
     }
 

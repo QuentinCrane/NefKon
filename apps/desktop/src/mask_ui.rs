@@ -10,6 +10,291 @@ use nefkon_core::{
     masks::{MaskAdjustments, MaskOp, MaskShape, MaskStack},
 };
 
+use crate::smart_mask::{self, Backend, Candidate, Inference};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::SystemTime,
+};
+#[derive(Clone, PartialEq, Eq)]
+struct SmartKey {
+    photo: PathBuf,
+    source_stamp: (u64, Option<SystemTime>),
+    model: Option<PathBuf>,
+    model_stamp: Option<(u64, Option<SystemTime>)>,
+    backend: Backend,
+}
+fn stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    std::fs::metadata(path)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()))
+}
+impl SmartKey {
+    fn new(photo: &Path, model: Option<PathBuf>, backend: Backend) -> Option<Self> {
+        Some(Self {
+            photo: photo.to_owned(),
+            source_stamp: stamp(photo)?,
+            model_stamp: model.as_ref().and_then(|p| stamp(p)),
+            model,
+            backend,
+        })
+    }
+}
+struct MaskCommit {
+    before: MaskStack,
+    selected: usize,
+    operation: MaskOp,
+}
+enum SmartReply {
+    Analysis(Result<Inference, String>),
+    Asset(Result<[u8; 32], String>),
+}
+struct SmartTask {
+    key: SmartKey,
+    stop: Arc<AtomicBool>,
+    receiver: mpsc::Receiver<SmartReply>,
+    commit: Option<MaskCommit>,
+}
+#[derive(Default)]
+struct SmartState {
+    backend: Backend,
+    model: Option<PathBuf>,
+    cache: Option<(SmartKey, Arc<Inference>)>,
+    task: Option<SmartTask>,
+    message: String,
+}
+impl SmartState {
+    fn cancel(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.stop.store(true, Ordering::Release);
+        }
+    }
+    fn selected_photo_changed(&mut self) {
+        self.cancel();
+        self.message.clear();
+    }
+    fn key(&self, photo: &Path) -> Option<SmartKey> {
+        SmartKey::new(
+            photo,
+            self.model.clone().or_else(smart_mask::default_model_path),
+            self.backend,
+        )
+    }
+    fn launch(&mut self, key: SmartKey, ctx: &egui::Context) {
+        if self.cache.as_ref().is_some_and(|(k, _)| k == &key) {
+            self.message = "已使用当前照片的识别结果".into();
+            return;
+        }
+        self.cancel();
+        let worker_key = key.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&stop);
+        let ctx = ctx.clone();
+        let (tx, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = smart_mask::infer(
+                &worker_key.photo,
+                worker_key.model.as_deref(),
+                worker_key.backend,
+                &|| cancel.load(Ordering::Acquire),
+            )
+            .map_err(|e| e.to_string());
+            let _ = tx.send(SmartReply::Analysis(result));
+            ctx.request_repaint();
+        });
+        self.task = Some(SmartTask {
+            key,
+            stop,
+            receiver,
+            commit: None,
+        });
+        self.message = "正在识别照片中的对象…".into();
+    }
+    fn persist(
+        &mut self,
+        key: SmartKey,
+        result: Arc<Inference>,
+        indices: Vec<usize>,
+        label: String,
+        invert: bool,
+        commit: MaskCommit,
+        ctx: &egui::Context,
+    ) {
+        self.cancel();
+        let worker_key = key.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&stop);
+        let ctx = ctx.clone();
+        let (tx, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<[u8; 32], String> {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("已取消".into());
+                }
+                let candidate = merge_candidates(&result.candidates, &indices, &label, invert)
+                    .ok_or("没有可用的非空选区")?;
+                if cancel.load(Ordering::Acquire) {
+                    return Err("已取消".into());
+                }
+                smart_mask::persist(&worker_key.photo, &candidate).map_err(|e| e.to_string())
+            })();
+            let _ = tx.send(SmartReply::Asset(result));
+            ctx.request_repaint();
+        });
+        self.task = Some(SmartTask {
+            key,
+            stop,
+            receiver,
+            commit: Some(commit),
+        });
+        self.message = "正在保存所选智能蒙版…".into();
+    }
+    fn poll(&mut self, key: &SmartKey, edit: &mut Edits) -> Option<(usize, usize)> {
+        if self.task.as_ref().is_some_and(|t| &t.key != key) {
+            self.cancel();
+        }
+        let reply = match self.task.as_ref()?.receiver.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.task = None;
+                self.message = "智能蒙版任务未完成".into();
+                return None;
+            }
+        };
+        let task = self.task.take()?;
+        if &task.key != key || task.stop.load(Ordering::Acquire) {
+            return None;
+        }
+        match reply {
+            SmartReply::Analysis(Ok(result)) => {
+                self.message = if result.candidates.is_empty() {
+                    "没有识别到可用对象".into()
+                } else {
+                    format!(
+                        "已识别 {} 个区域 · {:.1} 秒",
+                        result.candidates.len(),
+                        result.elapsed_ms / 1000.
+                    )
+                };
+                self.cache = Some((task.key, Arc::new(result)));
+            }
+            SmartReply::Asset(Ok(id)) => {
+                let Some(commit) = task.commit else {
+                    return None;
+                };
+                if commit.before != edit.masks {
+                    self.message = "蒙版已变更，请重新选择识别结果".into();
+                    return None;
+                }
+                let selected = if edit.masks.layers[commit.selected].active {
+                    commit.selected
+                } else if let Some(i) = edit.masks.add_layer() {
+                    i
+                } else {
+                    self.message = "蒙版层已满".into();
+                    return None;
+                };
+                if let Some(i) = edit.masks.push_component(
+                    selected,
+                    commit.operation,
+                    MaskShape::Raster { content_sha256: id },
+                ) {
+                    self.message = "已添加智能蒙版".into();
+                    return Some((selected, i));
+                } else {
+                    self.message = "蒙版组件已满，最多 32 个".into();
+                }
+            }
+            SmartReply::Analysis(Err(e)) | SmartReply::Asset(Err(e)) => {
+                self.message = format!("智能蒙版：{e}");
+            }
+        }
+        None
+    }
+}
+impl Drop for SmartState {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+fn merge_candidates(
+    candidates: &[Candidate],
+    indices: &[usize],
+    label: &str,
+    invert: bool,
+) -> Option<Candidate> {
+    let mut result = candidates.get(*indices.first()?)?.clone();
+    if result.alpha.len() != result.metadata.width as usize * result.metadata.height as usize
+        || !result.alpha.iter().any(|&a| a > 0)
+    {
+        return None;
+    }
+    for &i in &indices[1..] {
+        let c = candidates.get(i)?;
+        if c.metadata.source_sha256 != result.metadata.source_sha256
+            || c.metadata.model_sha256 != result.metadata.model_sha256
+            || c.metadata.width != result.metadata.width
+            || c.metadata.height != result.metadata.height
+            || c.metadata.source_width != result.metadata.source_width
+            || c.metadata.source_height != result.metadata.source_height
+            || c.alpha.len() != result.alpha.len()
+        {
+            return None;
+        }
+        for (a, b) in result.alpha.iter_mut().zip(&c.alpha) {
+            *a = (*a).max(*b);
+        }
+    }
+    if invert {
+        for a in &mut result.alpha {
+            *a = 255 - *a;
+        }
+    }
+    if !result.alpha.iter().any(|&a| a > 0) {
+        return None;
+    }
+    result.label = label.to_owned();
+    result.metadata.label = label.to_owned();
+    result.coverage =
+        result.alpha.iter().filter(|&&a| a > 127).count() as f64 / result.alpha.len() as f64;
+    if invert || indices.len() > 1 {
+        result.instance_index = None;
+    }
+    Some(result)
+}
+fn class_name(id: u32) -> Option<&'static str> {
+    Some(match id {
+        1 => "人物",
+        187 => "天空",
+        184 => "树木",
+        193 => "草地",
+        148 => "河流",
+        155 => "海面",
+        178 => "水域",
+        192 => "山体",
+        154 => "沙地",
+        159 => "积雪",
+        198 => "岩石",
+        119 => "花朵",
+        194 => "泥土",
+        _ => return None,
+    })
+}
+fn candidate_name(c: &Candidate) -> String {
+    let mut result = class_name(c.category_id)
+        .map(|s| format!("{s} ({})", c.label))
+        .unwrap_or_else(|| c.label.clone());
+    if let Some(i) = c.instance_index {
+        result.push_str(&format!(" · 实例 {i}"));
+    }
+    result
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Tool {
     #[default]
@@ -42,6 +327,7 @@ pub(super) struct State {
         Option<std::sync::Arc<egui::ColorImage>>,
     )>,
     draft: Option<Draft>,
+    smart: SmartState,
 }
 impl Default for State {
     fn default() -> Self {
@@ -57,15 +343,20 @@ impl Default for State {
             picking: false,
             preview: None,
             draft: None,
+            smart: SmartState::default(),
         }
     }
 }
 impl State {
     pub(super) fn clear(&mut self) {
+        self.smart.cancel();
         self.draft = None;
         self.component = None;
         self.picking = false;
         self.preview = None;
+    }
+    pub(super) fn photo_changed(&mut self) {
+        self.smart.selected_photo_changed();
     }
     pub(super) fn invalidate_preview(&mut self) {
         self.preview = None;
@@ -126,7 +417,234 @@ impl State {
             *status = "蒙版组件已满，最多 32 个".into();
         }
     }
-    pub(super) fn panel(&mut self, ui: &mut Ui, edit: &mut Edits, status: &mut String) {
+    fn smart_panel(&mut self, ui: &mut Ui, edit: &mut Edits, photo: Option<&Path>) {
+        ui.separator();
+        ui.label(egui::RichText::new("AI 对象识别").strong());
+        let Some(photo) = photo else {
+            ui.weak("请先选择照片");
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
+            let previous = self.smart.backend;
+            ui.selectable_value(&mut self.smart.backend, Backend::Cpu, "CPU");
+            if cfg!(windows) {
+                ui.selectable_value(&mut self.smart.backend, Backend::Cuda, "CUDA");
+            }
+            if cfg!(target_os = "macos") {
+                ui.selectable_value(&mut self.smart.backend, Backend::CoreMl, "Core ML（实验）");
+            }
+            if previous != self.smart.backend {
+                self.smart.cancel();
+            }
+            if ui.button("选择本地 ONNX 模型").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("ONNX", &["onnx"])
+                    .pick_file()
+                {
+                    self.smart.cancel();
+                    self.smart.model = Some(path);
+                    self.smart.message.clear();
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.hyperlink_to(
+                "获取识别模型（172 MB）",
+                "https://huggingface.co/Xenova/detr-resnet-50-panoptic/resolve/ea24b2d4e0bfae31f0a1299ba3fb892a2df064de/onnx/model.onnx",
+            );
+            ui.weak("使用本地 AI 运行环境");
+        });
+        let model = self
+            .smart
+            .model
+            .clone()
+            .or_else(smart_mask::default_model_path);
+        if let Some(path) = model.as_ref() {
+            ui.weak(format!(
+                "模型：{}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ))
+            .on_hover_text(path.display().to_string());
+        } else {
+            ui.weak("尚未选择识别模型");
+        }
+        if self.smart.backend == Backend::CoreMl {
+            ui.weak("Core ML 仍待实体 Mac 验证。");
+        }
+        let Some(key) = self.smart.key(photo) else {
+            ui.weak("照片不可读取");
+            self.smart.cancel();
+            return;
+        };
+        if let Some((layer, index)) = self.smart.poll(&key, edit) {
+            self.selected = layer;
+            self.component = Some(index);
+            self.draft = None;
+            self.picking = false;
+            Self::activate(edit);
+        }
+        let busy = self.smart.task.is_some();
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!busy, egui::Button::new("识别照片对象"))
+                .clicked()
+            {
+                self.smart.launch(key.clone(), ui.ctx());
+            }
+            if busy && ui.button("取消识别 / 保存").clicked() {
+                self.smart.cancel();
+                self.smart.message = "已取消智能蒙版任务".into();
+            }
+        });
+        if busy {
+            ui.spinner();
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(150));
+        }
+        if !self.smart.message.is_empty() {
+            ui.weak(&self.smart.message);
+        }
+        let Some((_, result)) = self.smart.cache.as_ref().filter(|(k, _)| k == &key) else {
+            return;
+        };
+        let result = Arc::clone(result);
+        ui.small(format!(
+            "{} · {:.0} ms",
+            result.backend.name().to_uppercase(),
+            result.inference_ms
+        ))
+        .on_hover_text(format!(
+            "加载 {:.0} ms，推理 {:.0} ms，后处理 {:.0} ms；节点 {:?}；内存 {} MiB",
+            result.load_ms,
+            result.inference_ms,
+            result.post_ms,
+            result.provider_nodes,
+            result.peak_rss_bytes_observed.unwrap_or(0) / 1_048_576
+        ));
+        if result.candidates.is_empty() {
+            return;
+        }
+        let can_add = !busy
+            && edit.masks.count < nefkon_core::masks::MAX_COMPONENTS as u8
+            && (edit.masks.layers[self.selected].active
+                || edit.masks.layers.iter().any(|l| !l.active));
+        let mut requested: Option<(Vec<usize>, String, bool)> = None;
+        let mut group = |ui: &mut Ui, label: &str, indices: Vec<usize>, invert: bool| {
+            if !indices.is_empty() && ui.add_enabled(can_add, egui::Button::new(label)).clicked() {
+                requested = Some((indices, label.to_owned(), invert));
+            }
+        };
+        let all_subjects: Vec<_> = result
+            .candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.isthing)
+            .map(|(i, _)| i)
+            .collect();
+        let people: Vec<_> = result
+            .candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.category_id == 1)
+            .map(|(i, _)| i)
+            .collect();
+        ui.label("主体");
+        ui.horizontal_wrapped(|ui| {
+            group(ui, "所有人物", people, false);
+            group(ui, "全部已识别主体", all_subjects.clone(), false);
+            group(ui, "主体反选（背景区域）", all_subjects.clone(), true);
+        });
+        if all_subjects.is_empty() {
+            ui.weak("未识别到主体；不生成背景反选。");
+        } else {
+            ui.weak("主体反选包含未识别区域，并非语义背景识别。");
+        }
+        let landscape_groups: [(&str, &[u32]); 7] = [
+            ("天空", &[187]),
+            ("树木", &[184]),
+            ("草地", &[193]),
+            ("水域", &[148, 155, 178]),
+            ("山体", &[192]),
+            ("地面与岩石", &[154, 159, 194, 198]),
+            (
+                "已识别风景",
+                &[187, 184, 193, 148, 155, 178, 192, 154, 159, 194, 198, 119],
+            ),
+        ];
+        ui.label("风景");
+        let has_landscape = result
+            .candidates
+            .iter()
+            .any(|c| landscape_groups[6].1.contains(&c.category_id));
+        ui.horizontal_wrapped(|ui| {
+            for (label, ids) in landscape_groups {
+                let indices = result
+                    .candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| ids.contains(&c.category_id))
+                    .map(|(i, _)| i)
+                    .collect();
+                group(ui, label, indices, false);
+            }
+        });
+        if !has_landscape {
+            ui.weak("未识别到支持的风景区域");
+        }
+        ui.collapsing(
+            format!("单个识别区域（{}）", result.candidates.len()),
+            |ui| {
+                for (i, c) in result.candidates.iter().enumerate() {
+                    let label = candidate_name(c);
+                    if ui
+                        .add_enabled(
+                            can_add,
+                            egui::Button::new(format!(
+                                "{label} · {:.0}% / {:.1}%",
+                                c.confidence * 100.,
+                                c.coverage * 100.
+                            )),
+                        )
+                        .clicked()
+                    {
+                        requested = Some((vec![i], label, false));
+                    }
+                }
+            },
+        );
+        ui.weak(format!(
+            "{} · 推理 {:.0} ms",
+            result.backend.name(),
+            result.inference_ms
+        ));
+        if let Some((indices, label, invert)) = requested {
+            let operation = if edit.masks.layers[self.selected].active {
+                self.operation
+            } else {
+                MaskOp::Add
+            };
+            self.smart.persist(
+                key,
+                result,
+                indices,
+                label,
+                invert,
+                MaskCommit {
+                    before: edit.masks,
+                    selected: self.selected,
+                    operation,
+                },
+                ui.ctx(),
+            );
+        }
+    }
+    pub(super) fn panel(
+        &mut self,
+        ui: &mut Ui,
+        edit: &mut Edits,
+        status: &mut String,
+        photo: Option<&Path>,
+    ) {
         self.select_valid(&edit.masks);
         ui.label(egui::RichText::new("蒙版").strong());
         ui.horizontal_wrapped(|ui| {
@@ -163,6 +681,7 @@ impl State {
                 self.picking = false;
             }
         }
+        self.smart_panel(ui, edit, photo);
         if !edit.masks.layers[self.selected].active {
             ui.weak("新建蒙版后在照片上拖动，或添加色彩 / 亮度范围。");
             return;
@@ -171,7 +690,9 @@ impl State {
             let mut enabled = !edit.masks.layers[self.selected].disabled;
             if ui.checkbox(&mut enabled, "启用此蒙版").changed() {
                 edit.masks.layers[self.selected].disabled = !enabled;
-                if enabled { Self::activate(edit); }
+                if enabled {
+                    Self::activate(edit);
+                }
             }
             ui.checkbox(&mut edit.masks.layers[self.selected].invert, "反选整层");
             if ui.button("删除当前蒙版").clicked() {
@@ -240,11 +761,28 @@ impl State {
             });
         }
         ui.horizontal_wrapped(|ui| {
-            if ui.button("添加默认形状").on_hover_text("将当前工具的形状放在照片中心，在组件中可直接调整坐标。").clicked() {
+            if ui
+                .button("添加默认形状")
+                .on_hover_text("将当前工具的形状放在照片中心，在组件中可直接调整坐标。")
+                .clicked()
+            {
                 let shape = match self.tool {
-                    Tool::Linear => MaskShape::Linear { start: [0.25, 0.5], end: [0.75, 0.5] },
-                    Tool::Radial => MaskShape::Radial { center: [0.5, 0.5], radii: [0.2, 0.24], feather: self.feather },
-                    Tool::Brush => MaskShape::Brush { start: [0.45, 0.5], end: [0.55, 0.5], radius: self.radius, feather: self.feather, flow: self.flow },
+                    Tool::Linear => MaskShape::Linear {
+                        start: [0.25, 0.5],
+                        end: [0.75, 0.5],
+                    },
+                    Tool::Radial => MaskShape::Radial {
+                        center: [0.5, 0.5],
+                        radii: [0.2, 0.24],
+                        feather: self.feather,
+                    },
+                    Tool::Brush => MaskShape::Brush {
+                        start: [0.45, 0.5],
+                        end: [0.55, 0.5],
+                        radius: self.radius,
+                        feather: self.feather,
+                        flow: self.flow,
+                    },
                 };
                 self.add_component(edit, shape, status);
             }
@@ -289,6 +827,7 @@ impl State {
                 MaskShape::Brush { .. } => "画笔",
                 MaskShape::Luminance { .. } => "亮度范围",
                 MaskShape::Color { .. } => "色彩范围",
+                MaskShape::Raster { .. } => "智能选区",
             };
             if ui
                 .selectable_label(self.component == Some(i), format!("{op} {shape} {}", i + 1))
@@ -360,7 +899,16 @@ impl State {
                             100.,
                             1.,
                         );
-                        nx_slider(ui, "笔刷透明度", "mask-brush-flow", flow, 1., 100., 100., 1.);
+                        nx_slider(
+                            ui,
+                            "笔刷透明度",
+                            "mask-brush-flow",
+                            flow,
+                            1.,
+                            100.,
+                            100.,
+                            1.,
+                        );
                     }
                     MaskShape::Luminance { low, high, feather } => {
                         nx_slider(ui, "亮度下限", "mask-light-low", low, 0., 100., 100., 1.);
@@ -378,6 +926,9 @@ impl State {
                             100.,
                             1.,
                         );
+                    }
+                    MaskShape::Raster { .. } => {
+                        ui.weak("已保存的模型概率蒙版，可通过添加、减去和相交精修。");
                     }
                     MaskShape::Color {
                         target,
@@ -681,7 +1232,7 @@ fn has_range(stack: &MaskStack, layer: usize) -> bool {
         c.layer as usize == layer
             && matches!(
                 c.shape,
-                MaskShape::Color { .. } | MaskShape::Luminance { .. }
+                MaskShape::Color { .. } | MaskShape::Luminance { .. } | MaskShape::Raster { .. }
             )
     })
 }
@@ -857,5 +1408,52 @@ mod tests {
         );
         state.clear();
         assert_eq!(state.request(&edit), None);
+    }
+}
+
+#[cfg(test)]
+mod smart_selection_tests {
+    use super::*;
+    fn candidate(id: u32, alpha: Vec<u8>, source: [u8; 32]) -> Candidate {
+        Candidate {
+            label: "fixture".into(),
+            category_id: id,
+            isthing: id == 1,
+            instance_index: Some(1),
+            confidence: 0.9,
+            coverage: 0.5,
+            metadata: nefkon_core::mask_assets::MaskMetadata {
+                source_sha256: source,
+                model_sha256: [8; 32],
+                model_id: "fixture".into(),
+                model_version: "1".into(),
+                label: "fixture".into(),
+                preprocess: "full".into(),
+                source_width: 2,
+                source_height: 2,
+                width: 2,
+                height: 2,
+            },
+            alpha,
+        }
+    }
+    #[test]
+    fn smart_group_merges_actual_candidates_and_inverts_only_nonempty_subject() {
+        let a = candidate(1, vec![255, 0, 128, 0], [7; 32]);
+        let b = candidate(1, vec![0, 255, 64, 0], [7; 32]);
+        let both = vec![a, b];
+        let merged = merge_candidates(&both, &[0, 1], "所有人物", false).unwrap();
+        assert_eq!(merged.alpha, [255, 255, 128, 0]);
+        assert_eq!(merged.metadata.label, "所有人物");
+        assert_eq!(merged.instance_index, None);
+        let inverted = merge_candidates(&both, &[0, 1], "主体反选", true).unwrap();
+        assert_eq!(inverted.alpha, [0, 0, 127, 255]);
+        assert!(merge_candidates(&both, &[], "空选区", true).is_none());
+        let empty = vec![candidate(1, vec![0; 4], [7; 32])];
+        assert!(merge_candidates(&empty, &[0], "主体反选", true).is_none());
+        let wrong = vec![both[0].clone(), candidate(1, vec![255; 4], [6; 32])];
+        assert!(merge_candidates(&wrong, &[0, 1], "不同原片", false).is_none());
+        assert_eq!(class_name(187), Some("天空"));
+        assert_eq!(class_name(99999), None);
     }
 }

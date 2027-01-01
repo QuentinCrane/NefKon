@@ -150,6 +150,37 @@ impl Prepared for MatchedPrepared {
         self.data
             .render_mask_preview(&with_baseline(edit, self.fit), layer, cancelled)
     }
+    fn render_with_assets(
+        &self,
+        edit: &Edits,
+        assets: &crate::mask_assets::MaskAssets,
+    ) -> Result<Rgb16> {
+        self.data
+            .render_with_assets(&with_baseline(edit, self.fit), assets)
+    }
+    fn render_with_progress_and_assets(
+        &self,
+        edit: &Edits,
+        report: &render::Reporter<'_>,
+        assets: &crate::mask_assets::MaskAssets,
+    ) -> Result<Rgb16> {
+        self.data
+            .render_with_progress_and_assets(&with_baseline(edit, self.fit), report, assets)
+    }
+    fn render_mask_preview_with_assets(
+        &self,
+        edit: &Edits,
+        layer: Option<usize>,
+        assets: &crate::mask_assets::MaskAssets,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Rgb16>> {
+        self.data.render_mask_preview_with_assets(
+            &with_baseline(edit, self.fit),
+            layer,
+            assets,
+            cancelled,
+        )
+    }
     fn render_with_progress(&self, edit: &Edits, report: &render::Reporter<'_>) -> Result<Rgb16> {
         self.data
             .render_with_progress(&with_baseline(edit, self.fit), report)

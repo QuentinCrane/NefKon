@@ -2231,6 +2231,7 @@ dependencies = [
  "nefkon-apple",
  "nefkon-core",
  "nefkon-desktop",
+ "nefkon-windows-worker-job",
  "rayon",
  "rfd",
  "serde",

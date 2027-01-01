@@ -436,6 +436,10 @@ impl Job {
                 break;
             };
             let raw = decode::is_raw(&item.path);
+            if raw && l.quick && item.edits.masks.requires_assets() {
+                return Err("智能蒙版打印需要完整显影，请关闭快速打印".into());
+            }
+            let assets = crate::mask_assets::MaskAssets::load(&item.path, &item.edits)?;
             let mut img = if raw && !l.quick {
                 let quality = if preview {
                     Quality::Preview(1536)
@@ -444,14 +448,16 @@ impl Job {
                 };
                 let provider = engines.select(self.mode, &item.path, &item.edits)?;
                 image::DynamicImage::ImageRgb16(
-                    provider.prepare(&item.path, quality)?.render(&item.edits)?,
+                    provider
+                        .prepare(&item.path, quality)?
+                        .render_with_assets(&item.edits, &assets)?,
                 )
             } else {
                 let source = decode::preview(&item.path)?;
                 if raw {
                     source
                 } else {
-                    render::adjust_rgb(source, &item.edits)?
+                    render::adjust_rgb_with_assets(source, &item.edits, &assets)?
                 }
             };
             if cancel() {

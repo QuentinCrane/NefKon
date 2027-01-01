@@ -590,11 +590,12 @@ fn main() -> Result<()> {
         (Some("render-recipe-with"),5)=>{
             let mode=match args[1].to_str(){Some("rust")=>Mode::Independent,Some("camera")=>Mode::CameraMatched,Some("auto")=>Mode::Auto,Some("alternate")=>Mode::AlternateRequired,_=>return Err("choose rust, camera, auto or alternate".into())};
             let path=Path::new(&args[2]);let edit=nefkon_core::recipe::load(path)?.1.ok_or("no independent recipe")?;
+            let assets=nefkon_core::mask_assets::MaskAssets::load(path,&edit)?;
             let selected=engines.select(mode,path,&edit)?;
             let prepared=selected.prepare(path,Quality::Full)?;
             let target=nefkon_core::color::Target::open(Path::new(&args[4]))?;
-            let pixels=if let Some(pixels)=prepared.render_target(&edit,&target)? {pixels} else {
-                let mut pixels=prepared.render(&edit)?;target.convert(&mut pixels)?;pixels
+            let pixels=if let Some(pixels)=prepared.render_target_with_assets(&edit,&target,&assets)? {pixels} else {
+                let mut pixels=prepared.render_with_assets(&edit,&assets)?;target.convert(&mut pixels)?;pixels
             };
             let actual=prepared.actual_source().unwrap_or_else(||selected.source.clone());
             println!("{}",actual.label());
@@ -620,10 +621,11 @@ fn main() -> Result<()> {
         (Some("render-recipe"), 3..=5) => {
             let p=Path::new(&args[1]);
             let e=nefkon_core::recipe::load(p)?.1.ok_or("no independent recipe")?;
+            let assets=nefkon_core::mask_assets::MaskAssets::load(p,&e)?;
             let pixels=if decode::is_raw(p) {
-                  engines.select(Mode::Independent,p,&e)?.prepare(p,Quality::Full)?.render(&e)?
+                  engines.select(Mode::Independent,p,&e)?.prepare(p,Quality::Full)?.render_with_assets(&e,&assets)?
               } else {
-                  render::adjust_rgb(decode::preview(p)?,&e)?.into_rgb16()
+                  render::adjust_rgb_with_assets(decode::preview(p)?,&e,&assets)?.into_rgb16()
               };
             let edge=args.get(4).map(|v|v.to_str().ok_or("invalid size")?.parse::<u32>().map_err(|_|"invalid size")).transpose()?;
             let pixels=render::limit_edge(pixels,edge)?;

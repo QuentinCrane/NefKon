@@ -371,7 +371,15 @@ impl Utility {
             let result = if f.preserve_records {
                 ingest::copy_library(&src, &dest, f.recursive, cancelled, progress)
             } else {
-                ingest::copy_with_preset(&src, &dest, f.recursive, f.edits, f.preset.as_ref(), cancelled, progress)
+                ingest::copy_with_preset(
+                    &src,
+                    &dest,
+                    f.recursive,
+                    f.edits,
+                    f.preset.as_ref(),
+                    cancelled,
+                    progress,
+                )
             };
             let msg = match result {
                 Ok(r) => {
@@ -388,10 +396,15 @@ impl Utility {
                     };
                     let mut summary = format!(
                         "{title}：复制 {}，跳过重名 {}，错误 {}{detail}",
-                        r.copied, r.skipped, r.errors.len(),
+                        r.copied,
+                        r.skipped,
+                        r.errors.len(),
                     );
                     if !f.preserve_records {
-                        summary.push_str(&format!("，套用调整 {} 张，写入独立 XMP {} 份", r.applied, r.metadata));
+                        summary.push_str(&format!(
+                            "，套用调整 {} 张，写入独立 XMP {} 份",
+                            r.applied, r.metadata
+                        ));
                     }
                     Message::Done(summary, Some(dest))
                 }

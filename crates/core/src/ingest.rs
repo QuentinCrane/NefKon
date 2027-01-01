@@ -102,7 +102,11 @@ fn inventory_report(
                 continue;
             }
             if ty.is_dir() && recursive {
-                pending.push(p);
+                // Immutable mask sidecars are not photos or a separate import
+                // tree. Only copy_library follows them alongside their owner.
+                if !entry.file_name().eq_ignore_ascii_case("NefKon Masks") {
+                    pending.push(p);
+                }
             } else if ty.is_file() && supported(&p) {
                 report.files.push(p.strip_prefix(&root)?.to_owned());
             }
@@ -237,6 +241,14 @@ fn copy_with_mode(
     }
     if let Some(edit) = adjustments {
         edit.validate()?;
+        if edit.masks.components[..edit.masks.count as usize]
+            .iter()
+            .any(|c| matches!(c.shape, crate::masks::MaskShape::Raster { .. }))
+        {
+            return Err(
+                "AI mask belongs to its original photo; remove it from the import preset".into(),
+            );
+        }
     }
     let inventory = match inventory_report(&root, recursive, &cancelled, |p| fs::read_dir(p)) {
         Err(_) if cancelled() => {
