@@ -13,15 +13,60 @@ const UPLOADS: usize = 8;
 const MAX_DRAIN: usize = UPLOADS * 8;
 const AHEAD: usize = 24;
 
+/// Reuse raw demand path storage across root frames. Prefixes are compared
+/// in order; a stable pair of viewports creates no new PathBuf allocations.
+#[derive(Default)]
+struct FrameDraft {
+    next: usize,
+    changed: bool,
+}
+impl FrameDraft {
+    fn record(&mut self, previous: &mut Vec<PathBuf>, path: &Path) {
+        if let Some(p)=previous.get_mut(self.next) {
+            if p.as_path()!=path {
+                p.clear();
+                p.push(path);
+                self.changed=true;
+            }
+        } else {
+            previous.push(path.to_owned());
+            self.changed=true;
+        }
+        self.next+=1;
+    }
+    fn finish(self, previous: &mut Vec<PathBuf>) -> bool {
+        let changed=self.changed || self.next!=previous.len();
+        previous.truncate(self.next);
+        changed
+    }
+}
+#[derive(Default)]
+struct FrameSnapshot {
+    raw: Vec<PathBuf>,
+    selected: Option<PathBuf>,
+    ordered: Vec<PathBuf>,
+    valid: bool,
+}
+
 #[derive(Default)]
 struct Queue {
     generation: u64,
     pending: VecDeque<PathBuf>,
-    // Includes completed images until the UI acknowledges them.
-    active: HashSet<PathBuf>,
-    // Per-path invalidation counter bumped when an active decode is evicted or replaced.
-    revisions: HashMap<PathBuf, u64>,
+    // Only outstanding work, including completed images until the UI acknowledges.
+    // A generation-scoped monotonic ticket replaces retained per-path revision history.
+    active: HashMap<PathBuf, u64>,
+    next_revision: u64,
     closed: bool,
+}
+
+impl Queue {
+    fn start(&mut self, path: &Path) -> Option<u64> {
+        if self.active.contains_key(path) { return None; }
+        self.next_revision = self.next_revision.wrapping_add(1).max(1);
+        let revision = self.next_revision;
+        self.active.insert(path.to_owned(), revision);
+        Some(revision)
+    }
 }
 
 struct ResultImage {
@@ -94,8 +139,7 @@ fn worker(pool: Pool, send: mpsc::SyncSender<ResultImage>, ctx: Context) {
                     return;
                 }
                 let path = q.pending.pop_front().unwrap();
-                if q.active.insert(path.clone()) {
-                    let revision = q.revisions.get(&path).copied().unwrap_or(0);
+                if let Some(revision) = q.start(&path) {
                     break (q.generation, revision, path);
                 }
             }
@@ -129,7 +173,8 @@ pub(super) struct Thumbnails {
     wanted: HashSet<PathBuf>,
     epoch: u64,
     last: Option<(Range<usize>, Option<PathBuf>)>,
-    frame_wants: Option<Vec<PathBuf>>,
+    frame_wants: Option<FrameDraft>,
+    frame_snapshot: FrameSnapshot,
 }
 
 impl Drop for Thumbnails {
@@ -158,6 +203,7 @@ impl Thumbnails {
             epoch: 0,
             last: None,
             frame_wants: None,
+            frame_snapshot: FrameSnapshot::default(),
         }
     }
 
@@ -166,15 +212,18 @@ impl Thumbnails {
         q.generation += 1;
         q.pending.clear();
         q.active.clear();
-        q.revisions.clear();
+        q.next_revision = 0;
         self.cache.clear();
         self.expected_stamps.clear();
         self.wanted.clear();
         self.last = None;
+        self.frame_snapshot = FrameSnapshot::default();
+        if self.frame_wants.is_some() { self.frame_wants = Some(FrameDraft::default()); }
     }
 
     pub fn invalidate_order(&mut self) {
         self.last = None;
+        self.frame_snapshot.valid = false;
     }
 
     pub fn retain(&mut self, mut keep: impl FnMut(&Path) -> bool) {
@@ -182,13 +231,10 @@ impl Thumbnails {
         self.expected_stamps.retain(|p, _| keep(p));
         self.wanted.retain(|p| keep(p));
         self.last = None;
+        self.frame_snapshot.valid = false;
         let mut q = self.pool.0.lock().unwrap();
         q.pending.retain(|p| keep(p));
-        let dropped: Vec<PathBuf> = q.active.iter().filter(|p| !keep(p)).cloned().collect();
-        for p in dropped {
-            q.active.remove(&p);
-            *q.revisions.entry(p).or_insert(0) += 1;
-        }
+        q.active.retain(|p, _| keep(p));
     }
 
     pub fn evict(&mut self, path: &Path) {
@@ -196,11 +242,10 @@ impl Thumbnails {
         self.expected_stamps.remove(path);
         self.wanted.remove(path);
         self.last = None;
+        self.frame_snapshot.valid = false;
         let mut q = self.pool.0.lock().unwrap();
         q.pending.retain(|p| p != path);
-        if q.active.remove(path) {
-            *q.revisions.entry(path.to_owned()).or_insert(0) += 1;
-        }
+        q.active.remove(path);
     }
 
     pub fn sync_stamp(&mut self, path: &Path, current: crate::jobs::FileStamp) {
@@ -210,12 +255,11 @@ impl Thumbnails {
             }
             self.cache.remove(path);
             self.last = None;
+            self.frame_snapshot.valid = false;
             self.expected_stamps.insert(path.to_owned(), current);
             let mut q = self.pool.0.lock().unwrap();
             q.pending.retain(|p| p != path);
-            if q.active.remove(path) {
-                *q.revisions.entry(path.to_owned()).or_insert(0) += 1;
-            }
+            q.active.remove(path);
             q.pending.push_front(path.to_owned());
             self.wanted.insert(path.to_owned());
             drop(q);
@@ -223,7 +267,7 @@ impl Thumbnails {
             return;
         }
         let q = self.pool.0.lock().unwrap();
-        if q.active.contains(path) {
+        if q.active.contains_key(path) {
             self.expected_stamps.insert(path.to_owned(), current);
         }
     }
@@ -265,58 +309,71 @@ impl Thumbnails {
     /// Gather demand from all visible panes in one root frame. Do not let a
     /// detached browser clear the filmstrip's work queue, or vice versa.
     pub fn begin_frame(&mut self) {
-        self.frame_wants = Some(Vec::new());
+        // An interrupted frame may have rewritten part of raw storage but
+        // never committed its worker queue. Force the next frame to replan.
+        if self.frame_wants.is_some() { self.frame_snapshot.valid = false; }
+        self.frame_wants = Some(FrameDraft::default());
     }
     pub fn end_frame(&mut self, selected: Option<&Path>) {
-        let Some(mut paths) = self.frame_wants.take() else {
-            return;
-        };
-        if let Some(p) = selected {
-            paths.insert(0, p.to_owned());
-        }
+        let Some(draft) = self.frame_wants.take() else { return; };
+        let raw_changed = draft.finish(&mut self.frame_snapshot.raw);
+        let selection_changed = self.frame_snapshot.selected.as_deref() != selected;
+        let was_valid = self.frame_snapshot.valid;
+        if was_valid && !raw_changed && !selection_changed { return; }
+        if selection_changed { self.frame_snapshot.selected = selected.map(Path::to_owned); }
         let mut wanted = HashSet::new();
-        paths.retain(|p| wanted.insert(p.clone()));
-        if wanted == self.wanted {
+        let ordered: Vec<_> = self.frame_snapshot.selected.iter()
+            .chain(self.frame_snapshot.raw.iter())
+            .filter(|path| wanted.insert((*path).clone()))
+            .cloned().collect();
+        self.frame_snapshot.valid = true;
+        // Priority changes even if membership doesn't. For example selecting
+        // another photo in the same viewport must move it to the queue front.
+        if was_valid && ordered == self.frame_snapshot.ordered && wanted == self.wanted {
             return;
         }
+        self.frame_snapshot.ordered = ordered;
         self.epoch += 1;
         self.wanted = wanted;
         let mut q = self.pool.0.lock().unwrap();
         q.pending.clear();
-        for p in paths {
-            if let Some(entry) = self.cache.get_mut(&p) {
+        for p in &self.frame_snapshot.ordered {
+            if let Some(entry) = self.cache.get_mut(p) {
                 entry.0 = self.epoch;
-            } else if !q.active.contains(&p) {
-                q.pending.push_back(p);
+            } else if !q.active.contains_key(p) {
+                q.pending.push_back(p.clone());
             }
         }
         let wake = !q.pending.is_empty();
         drop(q);
         self.evict_lru();
-        if wake {
-            self.pool.1.notify_all();
-        }
+        if wake { self.pool.1.notify_all(); }
     }
     pub fn plan(&mut self, items: &[Item], range: Range<usize>, selected: Option<&Path>) {
         let start = range.start.min(items.len());
         let end = range.end.clamp(start, items.len());
         let range = start..end;
-        if let Some(paths) = &mut self.frame_wants {
-            self.last = Some((range.clone(), selected.map(Path::to_owned)));
-            if let Some(p) = selected {
-                paths.push(p.to_owned());
+        if let Some(draft) = &mut self.frame_wants {
+            if let Some((last_range, last_selected)) = &mut self.last {
+                *last_range = range.clone();
+                if last_selected.as_deref() != selected {
+                    *last_selected = selected.map(Path::to_owned);
+                }
+            } else {
+                self.last = Some((range.clone(), selected.map(Path::to_owned)));
             }
-            paths.extend(items[range.clone()].iter().map(|v| v.path.clone()));
+            let raw = &mut self.frame_snapshot.raw;
+            if let Some(p) = selected { draft.record(raw,p); }
+            for item in &items[range.clone()] { draft.record(raw,&item.path); }
             for i in 0..AHEAD {
-                if let Some(item) = items.get(range.end + i) {
-                    paths.push(item.path.clone());
-                }
-                if let Some(j) = range.start.checked_sub(i + 1) {
-                    paths.push(items[j].path.clone());
-                }
+                if let Some(item) = items.get(range.end + i) { draft.record(raw,&item.path); }
+                if let Some(j) = range.start.checked_sub(i + 1) { draft.record(raw,&items[j].path); }
             }
             return;
         }
+        // Non-root direct plans also mutate the queue/order: the next root
+        // frame must not reuse a snapshot from before that change.
+        self.frame_snapshot.valid = false;
         if self
             .last
             .as_ref()
@@ -335,7 +392,7 @@ impl Thumbnails {
             }
             if let Some(entry) = self.cache.get_mut(path) {
                 entry.0 = self.epoch;
-            } else if !q.active.contains(path) {
+            } else if !q.active.contains_key(path) {
                 q.pending.push_back(path.to_owned());
             }
         };
@@ -372,8 +429,7 @@ impl Thumbnails {
             drained += 1;
             {
                 let mut q = self.pool.0.lock().unwrap();
-                let expected_rev = q.revisions.get(&result.path).copied().unwrap_or(0);
-                if q.generation != result.generation || expected_rev != result.revision {
+                if q.generation != result.generation || q.active.get(&result.path) != Some(&result.revision) {
                     continue;
                 }
                 q.active.remove(&result.path);
@@ -384,7 +440,7 @@ impl Thumbnails {
                 if self.wanted.contains(&result.path) {
                     let mut q = self.pool.0.lock().unwrap();
                     q.pending.retain(|p| p != &result.path);
-                    if !q.active.contains(&result.path) {
+                    if !q.active.contains_key(&result.path) {
                         q.pending.push_front(result.path);
                         drop(q);
                         self.pool.1.notify_all();
@@ -468,6 +524,7 @@ mod tests {
             epoch: 0,
             last: None,
             frame_wants: None,
+            frame_snapshot: FrameSnapshot::default(),
         };
         let items = files(1000);
         t.begin_frame();
@@ -502,6 +559,7 @@ mod tests {
             epoch: 0,
             last: None,
             frame_wants: None,
+            frame_snapshot: FrameSnapshot::default(),
         };
         let items = files(10_000);
         t.plan(&items, 0..32, None);
@@ -515,10 +573,11 @@ mod tests {
         }
         t.clear();
         t.plan(&items, 0..1, None);
+        let live = t.pool.0.lock().unwrap().start(&items[2].path).unwrap();
         for (generation, i) in [(0, 0), (1, 9000), (1, 2)] {
             tx.send(ResultImage {
                 generation,
-                revision: 0,
+                revision: if i == 2 { live } else { 0 },
                 path: items[i].path.clone(),
                 stamp: None,
                 image: None,
@@ -543,15 +602,17 @@ mod tests {
             epoch: 0,
             last: None,
             frame_wants: None,
+            frame_snapshot: FrameSnapshot::default(),
         };
         let items = files(600);
         let ctx = Context::default();
         t.plan(&items, 500..504, None);
         // Simulate 12 stale decodes from rapid scrolling ahead of 4 visible images.
         for item in &items[..12] {
+            let revision = t.pool.0.lock().unwrap().start(&item.path).unwrap();
             tx.send(ResultImage {
                 generation: 0,
-                revision: 0,
+                revision,
                 path: item.path.clone(),
                 stamp: None,
                 image: Some(egui::ColorImage::filled([8, 8], egui::Color32::RED)),
@@ -559,9 +620,10 @@ mod tests {
             .unwrap();
         }
         for item in &items[500..504] {
+            let revision = t.pool.0.lock().unwrap().start(&item.path).unwrap();
             tx.send(ResultImage {
                 generation: 0,
-                revision: 0,
+                revision,
                 path: item.path.clone(),
                 stamp: None,
                 image: Some(egui::ColorImage::filled([8, 8], egui::Color32::GREEN)),
@@ -580,15 +642,12 @@ mod tests {
         assert_eq!(t.cache.len(), 4);
 
         // Simulate an active in-flight decode whose path gets evicted before completion.
-        {
-            let mut q = t.pool.0.lock().unwrap();
-            q.active.insert(items[500].path.clone());
-        }
+        let stale = t.pool.0.lock().unwrap().start(&items[500].path).unwrap();
         t.evict(&items[500].path);
         t.plan(&items, 500..501, None);
         tx.send(ResultImage {
             generation: 0,
-            revision: 0,
+            revision: stale,
             path: items[500].path.clone(),
             stamp: None,
             image: Some(egui::ColorImage::filled([8, 8], egui::Color32::BLUE)),
@@ -613,6 +672,7 @@ mod tests {
             epoch: 0,
             last: None,
             frame_wants: None,
+            frame_snapshot: FrameSnapshot::default(),
         };
         let items = files(500);
         // Populate 420 cached entries across epochs 1..=420 (higher epoch = more recent).
@@ -658,22 +718,23 @@ mod tests {
             epoch: 0,
             last: None,
             frame_wants: None,
+            frame_snapshot: FrameSnapshot::default(),
         };
         let items = vec![Item {
             path: a.clone(),
             jpeg: None,
         }];
         t.plan(&items, 0..1, Some(&a));
-        {
+        let revision = {
             let mut q = t.pool.0.lock().unwrap();
             q.pending.clear();
-            q.active.insert(a.clone());
-        }
+            q.start(&a).unwrap()
+        };
         // Viewer already decoded card B's newer stamp while thumbnail worker was still decoding card A.
         t.sync_stamp(&a, stamp_b);
         tx.send(ResultImage {
             generation: 0,
-            revision: 0,
+            revision,
             path: a.clone(),
             stamp: Some(stamp_a),
             image: Some(egui::ColorImage::filled([8, 8], egui::Color32::RED)),
@@ -686,6 +747,137 @@ mod tests {
         );
         let q = t.pool.0.lock().unwrap();
         assert_eq!(q.pending.front(), Some(&a));
+    }
+
+    #[test]
+    fn unchanged_root_demand_reuses_paths_and_selection_reprioritizes_same_set() {
+        let (_tx, ready)=mpsc::sync_channel(1);
+        let mut t=Thumbnails {
+            pool:Pool::default(),ready,cache:HashMap::new(),expected_stamps:HashMap::new(),
+            wanted:HashSet::new(),epoch:0,last:None,frame_wants:None,frame_snapshot:FrameSnapshot::default(),
+        };
+        let items=files(200);
+        t.begin_frame();t.plan(&items,40..50,None);t.end_frame(Some(&items[43].path));
+        let wanted=t.wanted.clone();
+        let age=t.epoch;
+        let buffer=t.frame_snapshot.raw.as_ptr();
+        let pending=|t:&Thumbnails|t.pool.0.lock().unwrap().pending.front().cloned();
+        assert_eq!(pending(&t),Some(items[43].path.clone()));
+        t.begin_frame();t.plan(&items,40..50,None);t.end_frame(Some(&items[43].path));
+        assert_eq!(t.epoch,age);
+        assert_eq!(t.frame_snapshot.raw.as_ptr(),buffer);
+        // Selection changes inside the same demand set: the previous set-only
+        // equality returned prematurely, leaving the newly selected photo behind.
+        t.begin_frame();t.plan(&items,40..50,None);t.end_frame(Some(&items[47].path));
+        assert_eq!(t.wanted,wanted);
+        assert_eq!(pending(&t),Some(items[47].path.clone()));
+        assert!(t.epoch>age);
+        t.evict(&items[47].path);
+        assert!(!t.wanted.contains(&items[47].path));
+        t.begin_frame();t.plan(&items,40..50,None);t.end_frame(Some(&items[47].path));
+        assert_eq!(pending(&t),Some(items[47].path.clone()));
+        assert!(t.wanted.contains(&items[47].path));
+        // An interrupted frame must not make mutated raw path storage look
+        // valid while the real worker queue still holds the earlier demand.
+        t.begin_frame();t.plan(&items,120..130,None);
+        t.begin_frame();t.plan(&items,120..130,None);t.end_frame(Some(&items[125].path));
+        assert_eq!(pending(&t),Some(items[125].path.clone()));
+        assert!(!t.wanted.contains(&items[47].path));
+    }
+
+    #[test]
+    #[ignore = "release diagnostic of actual root thumbnail demand construction"]
+    fn benchmark_actual_frame_demand_reuse() {
+        use std::{hint::black_box,time::Instant};
+        let items:Vec<Item>=(0..50000).map(|i|Item {
+            path:PathBuf::from(format!("E:/synthetic-workspace/long-photo-directory/raw/NIKON-Z30/2026/December/DSC_{i:06}.NEF")),
+            jpeg:None,
+        }).collect();
+        let new=|| {
+            let (_tx,ready)=mpsc::sync_channel(1);
+            Thumbnails {pool:Pool::default(),ready,cache:HashMap::new(),expected_stamps:HashMap::new(),wanted:HashSet::new(),epoch:0,last:None,frame_wants:None,frame_snapshot:FrameSnapshot::default()}
+        };
+        // Actual previous path collection and set-only plan semantics,
+        // with the same empty texture cache and locked worker queue.
+        let old_frame=|t:&mut Thumbnails, ranges:[Range<usize>;2],selected:&Path|{
+            let mut paths=Vec::new();
+            for range in ranges {
+                paths.push(selected.to_owned());
+                paths.extend(items[range.clone()].iter().map(|v|v.path.clone()));
+                for i in 0..AHEAD {
+                    if let Some(item)=items.get(range.end+i){paths.push(item.path.clone());}
+                    if let Some(j)=range.start.checked_sub(i+1){paths.push(items[j].path.clone());}
+                }
+            }
+            paths.insert(0,selected.to_owned());
+            let mut wanted=HashSet::new();
+            paths.retain(|p|wanted.insert(p.clone()));
+            if wanted==t.wanted{return;}
+            t.epoch+=1;t.wanted=wanted;
+            let mut q=t.pool.0.lock().unwrap();q.pending.clear();
+            for p in paths {
+                if let Some(entry)=t.cache.get_mut(&p){entry.0=t.epoch;}
+                else if !q.active.contains_key(&p){q.pending.push_back(p);}
+            }
+            drop(q);t.evict_lru();
+        };
+        for (label,mode) in [("steady",0),("selection",1),("scroll",2),("mixed",3)] {
+            let mut times=[Vec::new(),Vec::new()];
+            for n in 0..12{
+                for i in [n%2,1-n%2] {
+                    let mut t=new();
+                    let now=Instant::now();
+                    for f in 0..500{
+                        let shift=match mode{2=>f/2,3=>f/40,_=>0};
+                        let selected=&items[201+shift+if mode==1||mode==3{f%32}else{0}].path;
+                        let ranges=[200+shift..280+shift,24000+shift..24024+shift];
+                        if i==0 {old_frame(&mut t,ranges,selected);}
+                        else {t.begin_frame();for range in ranges {t.plan(&items,range,Some(selected));}t.end_frame(Some(selected));}
+                        black_box(&t);
+                    }
+                    if n>=2{times[i].push(now.elapsed().as_secs_f64()*1000./500.);}
+                }
+            }
+            for t in &mut times {t.sort_by(f64::total_cmp);}
+            println!("{label} actual demand CPU old={:.6}ms new={:.6}ms per frame",times[0][5],times[1][5]);
+        }
+    }
+
+    #[test]
+    fn request_tickets_are_bounded_and_stale_completion_cannot_steal_current_work() {
+        let (tx, ready) = mpsc::sync_channel(4);
+        let mut t = Thumbnails {
+            pool:Pool::default(),ready,cache:HashMap::new(),expected_stamps:HashMap::new(),
+            wanted:HashSet::new(),epoch:0,last:None,frame_wants:None,frame_snapshot:FrameSnapshot::default(),
+        };
+        // Unique invalidated paths used to leave permanent revision entries.
+        for i in 0..50_000 {
+            let p=PathBuf::from(format!("evicted-{i}.jpg"));
+            t.pool.0.lock().unwrap().start(&p).unwrap();
+            t.evict(&p);
+        }
+        {
+            let q=t.pool.0.lock().unwrap();
+            assert!(q.active.is_empty());
+            assert!(q.active.capacity()<32);
+            assert_eq!(q.next_revision,50_000);
+        }
+        let items=files(1);
+        let path=items[0].path.clone();
+        t.plan(&items,0..1,None);
+        let stale=t.pool.0.lock().unwrap().start(&path).unwrap();
+        t.evict(&path);
+        t.plan(&items,0..1,None);
+        let live=t.pool.0.lock().unwrap().start(&path).unwrap();
+        assert_ne!(stale,live);
+        tx.send(ResultImage {generation:0,revision:stale,path:path.clone(),stamp:None,image:None}).unwrap();
+        t.receive(&Context::default());
+        assert!(!t.cache.contains_key(&path));
+        assert_eq!(t.pool.0.lock().unwrap().active.get(&path),Some(&live));
+        tx.send(ResultImage {generation:0,revision:live,path:path.clone(),stamp:None,image:Some(egui::ColorImage::filled([8,8],egui::Color32::GREEN))}).unwrap();
+        t.receive(&Context::default());
+        assert!(t.get(&path).is_some());
+        assert!(t.pool.0.lock().unwrap().active.is_empty());
     }
 
     #[test]
