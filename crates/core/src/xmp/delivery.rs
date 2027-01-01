@@ -4,7 +4,7 @@ use super::{FIELDS, Packet, preset::Local};
 use crate::Result;
 use image::{ImageDecoder, ImageReader};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, io::Write, path::Path};
+use std::{collections::BTreeMap, io::{self, Write}, path::Path};
 
 const XAP: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 
@@ -74,6 +74,128 @@ pub fn read_embedded(photo: &Path) -> Result<Option<Packet>> {
     Ok(Some(Packet::parse(String::from_utf8(buffer)?)?))
 }
 
+/// Insert the bounded APP1 XMP packet after the encoder's leading JFIF/EXIF
+/// markers. Only four marker header bytes are buffered, even when a marker
+/// body, marker header, or SOI is split across arbitrary writes. Once XMP is
+/// inserted, the rest of the JPEG is forwarded unchanged.
+pub(crate) struct JpegXmpWriter<'a, W> {
+    out: W,
+    packet: &'a [u8],
+    length: [u8; 2],
+    header: [u8; 4],
+    used: usize,
+    remaining: usize,
+    soi: bool,
+    inserted: bool,
+    failed: bool,
+}
+impl<'a, W: Write> JpegXmpWriter<'a, W> {
+    pub(crate) fn new(out: W, packet: &'a [u8]) -> Result<Self> {
+        let length = packet.len().checked_add(2 + XAP.len())
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or("XMP too large for JPEG")?.to_be_bytes();
+        Ok(Self { out, packet, length, header: [0; 4], used: 0, remaining: 0,
+            soi: false, inserted: false, failed: false })
+    }
+    fn invalid(message: &'static str) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, message)
+    }
+    fn emit_xmp(&mut self) -> io::Result<()> {
+        self.out.write_all(&[0xff, 0xe1])?;
+        self.out.write_all(&self.length)?;
+        self.out.write_all(XAP)?;
+        self.out.write_all(self.packet)?;
+        self.out.write_all(&self.header[..self.used])?;
+        self.used = 0;
+        self.inserted = true;
+        Ok(())
+    }
+    fn feed(&mut self, mut input: &[u8]) -> io::Result<()> {
+        while !input.is_empty() {
+            if self.inserted {
+                return self.out.write_all(input);
+            }
+            if self.remaining != 0 {
+                let n = self.remaining.min(input.len());
+                self.out.write_all(&input[..n])?;
+                self.remaining -= n;
+                input = &input[n..];
+                continue;
+            }
+            let need = if self.soi { 4 } else { 2 };
+            let n = (need - self.used).min(input.len());
+            self.header[self.used..self.used+n].copy_from_slice(&input[..n]);
+            self.used += n;
+            input = &input[n..];
+            if self.used < need {
+                continue;
+            }
+            if !self.soi {
+                if self.header[..2] != [0xff, 0xd8] {
+                    return Err(Self::invalid("invalid JPEG header"));
+                }
+                self.out.write_all(&self.header[..2])?;
+                self.soi = true;
+                self.used = 0;
+            } else if let [0xff, 0xe0 | 0xe1, hi, lo] = self.header {
+                let size = u16::from_be_bytes([hi, lo]) as usize;
+                if size < 2 {
+                    return Err(Self::invalid("invalid JPEG marker size"));
+                }
+                self.out.write_all(&self.header)?;
+                self.remaining = size - 2;
+                self.used = 0;
+            } else {
+                self.emit_xmp()?;
+            }
+        }
+        Ok(())
+    }
+    /// Finish is mandatory: validate the leading marker sizes and handle a
+    /// final short non-APP header exactly as the complete-buffer inserter.
+    /// The caller publishes the private temporary output only on success.
+    pub(crate) fn finish(mut self) -> io::Result<()> {
+        if self.failed {
+            return Err(Self::invalid("JPEG XMP stream previously failed"));
+        }
+        if !self.soi {
+            return Err(Self::invalid("invalid JPEG header"));
+        }
+        if self.remaining != 0 {
+            return Err(Self::invalid("invalid JPEG marker size"));
+        }
+        if !self.inserted {
+            self.emit_xmp()?;
+        }
+        self.out.flush()
+    }
+}
+impl<W: Write> Write for JpegXmpWriter<'_, W> {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        if self.failed {
+            return Err(Self::invalid("JPEG XMP stream previously failed"));
+        }
+        let result = self.feed(input);
+        if result.is_err() {
+            // The inner writer might have accepted a prefix before failing.
+            // Never attempt to replay that write or insert another packet.
+            self.failed = true;
+        }
+        result.map(|()| input.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        if self.failed {
+            return Err(Self::invalid("JPEG XMP stream previously failed"));
+        }
+        let result = self.out.flush();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}
+
+#[cfg(test)]
 // This only sees the stream produced by our own encoder. Keep JFIF and EXIF
 // ahead of XMP, preserve ICC and entropy-coded data byte-for-byte.
 pub(crate) fn write_jpeg(mut out: impl Write, jpeg: &[u8], packet: &[u8]) -> Result<()> {
@@ -107,6 +229,54 @@ mod tests {
         photo::Photo,
     };
     use std::fs;
+    #[test]
+    fn jpeg_stream_preserves_marker_order_and_every_possible_chunk_boundary() {
+        let mut jpeg = vec![0xff,0xd8,0xff,0xe0,0,4,41,42,0xff,0xe1,0xff,0xff];
+        jpeg.extend((0..65533).map(|n| (n%251) as u8));
+        jpeg.extend_from_slice(&[0xff,0xe1,0,2,0xff,0xe2,0,4,61,62,0xff,0xda,0,5,71,72,73,0xff,0,0xff,0xd9]);
+        let short = [0xff,0xd8,0xff,0xd9];
+        let naked = [0xff,0xd8,0xff,0xdb,0,4,81,82,0xff,0xd9];
+        let packet = b"<x:xmpmeta xmlns:x='adobe:ns:meta/'/>";
+        for source in [jpeg.as_slice(),short.as_slice(),naked.as_slice()] {
+            let mut expected=Vec::new();
+            super::write_jpeg(&mut expected,source,packet).unwrap();
+            for chunk in [1,2,3,4,5,7,64,4096,65536,100000] {
+                let mut got=Vec::new();
+                let mut out=JpegXmpWriter::new(&mut got,packet).unwrap();
+                for bytes in source.chunks(chunk) {
+                    out.write_all(bytes).unwrap();
+                    // Even an early flush cannot misplace a partial marker.
+                    if chunk > 1 {out.flush().unwrap();}
+                }
+                out.finish().unwrap();
+                assert!(got==expected,"JPEG stream differs for chunk {chunk}");
+            }
+        }
+    }
+    #[test]
+    fn jpeg_stream_rejects_malformed_prefix_oversized_packet_and_replay_after_failure() {
+        for input in [&[0xff][..], &[1,2][..], &[0xff,0xd8,0xff,0xe1,0,1][..], &[0xff,0xd8,0xff,0xe0,0,5,9][..]] {
+            let mut out=JpegXmpWriter::new(Vec::new(),b"packet").unwrap();
+            if out.write_all(input).is_ok() {assert!(out.finish().is_err());}
+        }
+        assert!(JpegXmpWriter::new(Vec::new(),&vec![0;65536]).is_err());
+        struct Limit(usize);
+        impl Write for Limit {
+            fn write(&mut self,buf:&[u8])->io::Result<usize>{
+                if self.0==0 {return Err(io::Error::new(io::ErrorKind::StorageFull,"test full"));}
+                let n=buf.len().min(self.0);self.0-=n;Ok(n)
+            }
+            fn flush(&mut self)->io::Result<()>{Ok(())}
+        }
+        for limit in [1,3,8,20] {
+            let mut out=JpegXmpWriter::new(Limit(limit),b"ABCDE").unwrap();
+            let jpeg=[0xff,0xd8,0xff,0xe0,0,2,0xff,0xdb,0,3,1,0xff,0xd9];
+            assert!(out.write_all(&jpeg).is_err());
+            assert!(out.write_all(b"retry").is_err());
+            assert!(out.flush().is_err());
+            assert!(out.finish().is_err());
+        }
+    }
     #[test]
     fn exported_xmp_is_bounded_and_excludes_arbitrary_xml_or_private_properties() {
         let tmp = tempfile::tempdir().unwrap();
