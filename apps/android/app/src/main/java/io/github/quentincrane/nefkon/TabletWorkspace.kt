@@ -15,6 +15,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
@@ -332,6 +336,10 @@ internal fun StudioWorkspace(
 ) {
     var phoneTools by rememberSaveable { mutableStateOf(true) }
     var phoneGroup by rememberSaveable { mutableStateOf(phoneGroups.first()) }
+    var phoneInspectorTab by rememberSaveable { mutableIntStateOf(0) }
+    var phoneRatingOverride by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    var phoneStripOverride by rememberSaveable{mutableStateOf<Boolean?>(null)}
+    val mobileAdjustmentLayout by lib.adjustmentLayout.collectAsState()
     var sources by remember { mutableStateOf(false) }
     val p = a.selected
     val base = a.base
@@ -385,6 +393,11 @@ internal fun StudioWorkspace(
     var activeLocal by remember(p) { mutableIntStateOf(0) }
     var activePatch by remember(p) { mutableIntStateOf(0) }
     var showLocalMask by remember(p) { mutableStateOf(false) }
+    var maskOverlayLayer by remember(p,base) { mutableStateOf<Int?>(null) }
+    var maskOverlay by remember(p,base) { mutableStateOf<Pair<MaskLayerOverlayKey,Bitmap>?>(null) }
+    var maskOverlayError by remember(p,base) { mutableStateOf(false) }
+    var maskOverlayRetry by remember(p,base) { mutableIntStateOf(0) }
+    var overlayTaskToken by remember(p,base) { mutableLongStateOf(0L) }
     var pendingCloneSource by remember(p, canvasTool) { mutableStateOf<Pair<Float, Float>?>(null) }
 
     // Cancel-safe denoise transaction (Task 5)
@@ -420,6 +433,78 @@ internal fun StudioWorkspace(
     var rendered by remember(focus) { mutableStateOf<Recipe?>(null) }
     var renderedMode by remember(focus) { mutableStateOf<DevelopMode?>(null) }
     var renderedStatus by remember(focus) { mutableStateOf<DevelopStatus?>(null) }
+    var renderedSourceHash by remember(focus) { mutableStateOf<String?>(null) }
+    var renderedEdge by remember(focus) { mutableIntStateOf(0) }
+    var renderedColor by remember(focus) { mutableIntStateOf(0) }
+
+    // A view-only coverage request belongs to the single-image editor. Retain
+    // only one plane and reuse it across local strength-only slider edits.
+    val maskOverlayAllowed=p!=null && base==null && !original && !detail && !beforeAfter &&
+        pinnedSnapshot==null && comparedVersionRecipe==null
+    val selectedLayer=maskOverlayLayer?.let { edit.maskStack.layers.getOrNull(it) }
+    val layerAvailable=maskOverlayAllowed && !edit.bypass && edit.isGroupEnabled(GROUP_LOCAL) &&
+        selectedLayer?.active==true && !selectedLayer.disabled
+    LaunchedEffect(layerAvailable,maskOverlayLayer) {
+        if(maskOverlayLayer!=null && !layerAvailable) maskOverlayLayer=null
+    }
+    val wantedMaskOverlay=remember(layerAvailable,image,renderedSourceHash,maskOverlayLayer,p,edit,developMode,renderedEdge,previewColorSpace) {
+        if(layerAvailable) {
+            val bmp=image; val sha=renderedSourceHash; val layer=maskOverlayLayer
+            if(bmp!=null && sha!=null && layer!=null)
+                MaskLayerOverlayKey.of(p.key,sha,edit,developMode,renderedEdge,previewColorSpace,layer,bmp.width,bmp.height)
+            else null
+        } else null
+    }
+    val readyMaskOverlay=wantedMaskOverlay?.takeIf { ready && rendered==edit && renderedMode==developMode && renderedColor==previewColorSpace }
+    LaunchedEffect(wantedMaskOverlay,readyMaskOverlay,maskOverlayRetry) {
+        if(overlayTaskToken!=0L){lib.studio.cancelMaskOverlay();overlayTaskToken=0L}
+        if(wantedMaskOverlay==null){maskOverlay=null;maskOverlayError=false;return@LaunchedEffect}
+        if(maskOverlay?.first!=wantedMaskOverlay){maskOverlay=null;maskOverlayError=false}
+        if(readyMaskOverlay==null || maskOverlay?.first==wantedMaskOverlay)return@LaunchedEffect
+        val photo=p ?: return@LaunchedEffect
+        val token=lib.studio.cancelMaskOverlay()
+        if(token==0L){maskOverlayError=true;return@LaunchedEffect}
+        overlayTaskToken=token;maskOverlayError=false
+        var unpublished:Bitmap?=null
+        try {
+            val result=lib.studio.maskLayerOverlay(photo,wantedMaskOverlay,token,renderBudget.nativeLruSlots)
+            unpublished=result
+            ensureActive()
+            maskOverlay=wantedMaskOverlay to result;unpublished=null
+        } catch(e:CancellationException){throw e}
+        catch(_:Exception){maskOverlayError=true}
+        catch(_:OutOfMemoryError){maskOverlayError=true}
+        finally {unpublished?.recycle();if(overlayTaskToken==token)overlayTaskToken=0L}
+    }
+    val shownMaskOverlay=remember(maskOverlay,wantedMaskOverlay,image,rendered,renderedSourceHash,renderedMode,renderedColor) {
+        maskOverlay?.takeIf { (key,_) ->
+            val bmp=image
+            bmp!=null && key==wantedMaskOverlay && key.matchesRendered(rendered,renderedSourceHash,bmp.width,bmp.height,renderedMode,renderedColor)
+        }?.second
+    }
+    val overlayContext=LocalContext.current
+    DisposableEffect(overlayContext,p?.key,base?.key) {
+        fun release() {
+            if(overlayTaskToken!=0L)lib.studio.cancelMaskOverlay()
+            overlayTaskToken=0L;maskOverlayLayer=null;maskOverlay=null;maskOverlayError=false
+        }
+        val owner=overlayContext as? LifecycleOwner
+        val observer=LifecycleEventObserver { _, event -> if(event==Lifecycle.Event.ON_STOP)release() }
+        val callbacks=object:android.content.ComponentCallbacks2 {
+            override fun onConfigurationChanged(newConfig:android.content.res.Configuration)=Unit
+            @Suppress("DEPRECATION")
+            override fun onTrimMemory(level:Int){if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)release()}
+            @Suppress("OVERRIDE_DEPRECATION","DEPRECATION")
+            override fun onLowMemory(){release()}
+        }
+        owner?.lifecycle?.addObserver(observer)
+        val app=overlayContext.applicationContext
+        app.registerComponentCallbacks(callbacks)
+        onDispose {
+            app.unregisterComponentCallbacks(callbacks);owner?.lifecycle?.removeObserver(observer)
+            if(overlayTaskToken!=0L)lib.studio.cancelMaskOverlay()
+        }
+    }
 
     // Neighbor preview prefetch when thermal & memory budget allow
     LaunchedEffect(p?.key, sequence) {
@@ -451,6 +536,7 @@ internal fun StudioWorkspace(
             val wait=pace.waitMs(android.os.SystemClock.elapsedRealtime(),if(heavy) 110L else latestPreviewBudget.debounceMs)
             if(wait>0) delay(wait)
             val requested=latestProof
+            val requestedBudget=latestPreviewBudget
             if(completed && lastRecipe==requested) {
                 ready=true
                 return@collect
@@ -464,8 +550,8 @@ internal fun StudioWorkspace(
                     val frame=when {
                         requested==null || p==null -> null
                         latestDirty -> lib.studio.previewFrame(selected,requested,mode=developMode,
-                            maxEdge=latestPreviewBudget.previewEdge,colorSpaceWire=previewColorSpace,
-                            lruSlots=latestPreviewBudget.nativeLruSlots)
+                            maxEdge=requestedBudget.previewEdge,colorSpaceWire=previewColorSpace,
+                            lruSlots=requestedBudget.nativeLruSlots)
                         else -> lib.proofFrame(selected,requested,developMode,previewColorSpace)
                     }
                     val result=frame?.bitmap ?: lib.load(selected,if(p==null) 0 else 1)
@@ -474,6 +560,7 @@ internal fun StudioWorkspace(
                     rendered=requested
                     renderedMode=developMode
                     renderedStatus=frame?.status
+                    renderedSourceHash=frame?.sourceHash;renderedEdge=requestedBudget.previewEdge;renderedColor=previewColorSpace
                     completed=true;lastRecipe=requested
                     // Intermediate same-photo frames are useful while adjusting;
                     // only the exact latest recipe is marked ready/saveable.
@@ -508,7 +595,21 @@ internal fun StudioWorkspace(
         }
     }
 
+    var autoJob by remember { mutableStateOf<Job?>(null) }
+    var autoTicket by remember { mutableStateOf<AutoToneTicket?>(null) }
+    var autoSerial by remember { mutableLongStateOf(0L) }
+    val autoBusy=autoTicket!=null
+    fun cancelAutoTone() {
+        if(autoTicket==null)return
+        autoSerial++
+        lib.studio.cancelAutoTone()
+        autoJob?.cancel();autoJob=null;autoTicket=null
+    }
+    DisposableEffect(p?.key,p?.revision,base?.key,developMode){
+        onDispose{cancelAutoTone()}
+    }
     fun navigate(action: () -> Unit) {
+        cancelAutoTone()
         if (saving) return
         if (dirty) {
             original = false
@@ -517,6 +618,7 @@ internal fun StudioWorkspace(
     }
 
     fun save(after: (() -> Unit)? = null) {
+        cancelAutoTone()
         if (p == null || !ready || rendered != edit || renderedMode != developMode || original || saving) return
         saving = true
         scope.launch {
@@ -535,6 +637,7 @@ internal fun StudioWorkspace(
     val canSave = ready && rendered == edit && renderedMode == developMode && !original && !saving
     val change: (Recipe, String?) -> Unit = { recipe, coalesceKey ->
         if (!saving && p != null) {
+            cancelAutoTone()
             original = false
             comparedVersionRecipe = null
             if (recipe.rawDenoise != edit.rawDenoise && denoiseTx.inProgress) lib.studio.cancelActiveRender()
@@ -549,6 +652,42 @@ internal fun StudioWorkspace(
         }
     }
 
+    val canAuto=p!=null && base==null && !saving && !denoiseBusy && AutoToneMerge.allowed(edit) &&
+        !beforeAfter && comparedVersionRecipe==null && pinnedSnapshot==null
+    val autoTone:()->Unit = {
+        if(autoTicket!=null) cancelAutoTone()
+        else if(canAuto) {
+            val photo=p
+            val ticket=AutoToneTicket(photo.key,photo.revision,developMode,edit)
+            val serial=++autoSerial
+            autoTicket=ticket
+            autoJob=scope.launch {
+                try {
+                    val proposed=lib.studio.recommendAutoTone(photo,edit,developMode,
+                        renderBudget.previewEdge,renderBudget.nativeLruSlots)
+                    ensureActive()
+                    val album=lib.state.value
+                    val active=album.selected
+                    val saved=active?.let{album.mark(it).recipe}?:Recipe()
+                    val current=if(lib.liveDraftKey.value==active?.key)lib.liveDraft.value?:saved else saved
+                    if(serial==autoSerial && autoTicket==ticket &&
+                        ticket.matches(active?.key,active?.revision,lib.developMode.value,current,album.base==null && !saving)) {
+                        autoTicket=null;autoJob=null
+                        if(proposed!=null) {
+                            if(proposed!=current)change(proposed,null)
+                        } else lib.notice("未能完成自动调整")
+                    }
+                } catch(e:CancellationException){throw e}
+                catch(e:Exception){if(serial==autoSerial)lib.notice("自动调整未完成")}
+                finally{if(serial==autoSerial){autoTicket=null;autoJob=null}}
+            }
+        }
+    }
+    val toggleMonochrome:()->Unit={
+        if(p!=null && base==null && !saving && !edit.bypass && edit.isGroupEnabled(GROUP_STYLE)) {
+            change(edit.copy(monochrome=!edit.monochrome),null)
+        }
+    }
     val cancelDenoise: () -> Unit = {
         lib.studio.cancelActiveRender()
         val prev = denoiseTx.cancel()
@@ -562,6 +701,7 @@ internal fun StudioWorkspace(
     val canUndoAction = !saving && ((p != null && draftCanUndo) || (!dirty && undo > 0))
     val canRedoAction = !saving && ((p != null && draftCanRedo) || (!dirty && redo > 0))
     fun performUndo() {
+        cancelAutoTone()
         if (saving) return
         if (p != null && draftCanUndo) {
             original = false
@@ -571,6 +711,7 @@ internal fun StudioWorkspace(
         }
     }
     fun performRedo() {
+        cancelAutoTone()
         if (saving) return
         if (p != null && draftCanRedo) {
             original = false
@@ -655,6 +796,7 @@ internal fun StudioWorkspace(
     }
     fun back() {
         when {
+            autoTicket!=null -> cancelAutoTone()
             canvasTool != CanvasTool.None -> { canvasTool = CanvasTool.None; pendingCloneSource = null }
             detail -> detail = false
             hidden -> hidden = false
@@ -662,6 +804,8 @@ internal fun StudioWorkspace(
             pinnedSnapshot != null -> pinnedSnapshot = null
             beforeAfter -> beforeAfter = false
             base != null -> lib.compare(null, p!!)
+            p != null && !tablet && phoneInspectorTab!=0 -> phoneInspectorTab=0
+            p != null && !tablet && phoneTools -> phoneTools=false
             p != null -> navigate { view = Viewport(); lib.select(null) }
             else -> clear()
         }
@@ -724,37 +868,36 @@ internal fun StudioWorkspace(
     }
 
     BoxWithConstraints(Modifier.fillMaxSize().background(Color(0xff111111)).then(keyboardModifier)) {
-        val phone = !tablet
-        val landscapePhone = phone && maxWidth >= 540.dp && maxWidth > maxHeight
-        val portrait = if (phone) !landscapePhone else maxHeight > maxWidth * 1.13f
-        val spacious = tablet && maxWidth >= 980.dp && !portrait
-        val tiny = maxWidth < 760.dp
-        var left by key(tablet, spacious, p == null) { rememberSaveable { mutableStateOf(spacious || p == null) } }
-        var right by key(tablet, spacious, p == null) { rememberSaveable { mutableStateOf(spacious || p != null) } }
-        val showLeft = tablet && left && !hidden && !detail
-        val showRight = !hidden && !detail && if (phone)
-            p != null && base == null && phoneTools && !beforeAfter && pinnedSnapshot == null && comparedVersionRecipe == null && (landscapePhone || maxHeight >= 330.dp)
-        else right && (!showLeft || spacious)
-        val leftWidth = (maxWidth * .176f).coerceIn(164.dp, 260.dp)
-        val rightWidth = if (phone) (maxWidth * .39f).coerceIn(244.dp, 352.dp) else (maxWidth * .26f).coerceIn(256.dp, 372.dp)
-        val showStrip = strip && (tablet || maxHeight >= if (landscapePhone) 310.dp else 480.dp)
-        val filmHeight = when {
-            landscapePhone -> 58.dp
-            phone -> if (maxHeight >= 730.dp) 74.dp else 60.dp
-            maxHeight < 540.dp -> 62.dp
-            maxHeight < 690.dp -> 84.dp
-            else -> 100.dp
-        }
+        val phonePlan=MobileWorkspacePlan.forWindow(maxWidth.value.toInt(),maxHeight.value.toInt(),phoneTools,strip,phoneRatingOverride,phoneStripOverride)
+        val phone = !phonePlan.tablet
+        val landscapePhone = phone && phonePlan.sideDock
+        val portrait = if(phone)!landscapePhone else maxHeight>maxWidth*1.13f
+        val spacious = !phone && maxWidth>=980.dp && !portrait
+        val tiny = maxWidth<760.dp
+        var left by key(phone,spacious,p==null){rememberSaveable{mutableStateOf(spacious||p==null)}}
+        var right by key(phone,spacious,p==null){rememberSaveable{mutableStateOf(spacious||p!=null)}}
+        val showLeft = !phone && left && !hidden && !detail
+        val comparable=p!=null && base==null && !beforeAfter && pinnedSnapshot==null && comparedVersionRecipe==null
+        val showRight = !hidden && !detail && if(phone)
+            comparable && phoneTools && (landscapePhone || maxHeight>=330.dp)
+        else right && (!showLeft||spacious)
+        val leftWidth=(maxWidth*.176f).coerceIn(164.dp,260.dp)
+        val rightWidth=if(phone)phonePlan.paneWidth.dp else (maxWidth*.26f).coerceIn(256.dp,372.dp)
+        val filmHeight=phonePlan.filmHeight.dp
+        val showStrip=filmHeight>0.dp
+        val showRating=!phone || phonePlan.ratingVisible
 
         val inspector: @Composable (Boolean) -> Unit = { horizontal ->
             if (phone && p != null) {
                 PhoneInspector(
                     p = p, mark = mark, image = image, info = info, lib = lib, edit = edit,
-                    group = phoneGroup, pick = { phoneGroup = it }, change = change,
+                    group=phoneGroup,pick={phoneGroup=it},viewTab=phoneInspectorTab,onViewTab={phoneInspectorTab=it},
+                    closePanel={phoneTools=false;phoneInspectorTab=0;canvasTool=CanvasTool.None},change=change,
                     canvasTool = canvasTool, onCanvasTool = { canvasTool = it },
                     activeLocal = activeLocal, onSelectLocal = { activeLocal = it },
                     activePatch = activePatch, onSelectPatch = { activePatch = it },
                     showLocalMask = showLocalMask, onToggleLocalMask = { showLocalMask = it },
+                    maskOverlayLayer=maskOverlayLayer, onLayerOverlay=if(maskOverlayAllowed) { index -> maskOverlayLayer=index } else null,
                     denoiseBusy = denoiseBusy, onCancelDenoise = cancelDenoise,
                     onBatchApplyPreset = { pendingBatchPreset = it },
                     onCompareRecipe = { r ->
@@ -782,12 +925,14 @@ internal fun StudioWorkspace(
                     activeLocal = activeLocal, onSelectLocal = { activeLocal = it },
                     activePatch = activePatch, onSelectPatch = { activePatch = it },
                     showLocalMask = showLocalMask, onToggleLocalMask = { showLocalMask = it },
+                    maskOverlayLayer=maskOverlayLayer, onLayerOverlay=if(maskOverlayAllowed) { index -> maskOverlayLayer=index } else null,
                     denoiseBusy = denoiseBusy, onCancelDenoise = cancelDenoise,
                     displayColor = displayColor,
                     horizontal = horizontal
                 )
             }
         }
+        val movableInspector=remember { movableContentOf { content: @Composable () -> Unit -> content() } }
         val navigation: @Composable () -> Unit = {
             Navigator(
                 a, image, folder,
@@ -810,7 +955,7 @@ internal fun StudioWorkspace(
 
         val bottom = showRight && portrait && p != null
         val aspect = remember(p, image != null) { image?.let { it.width.toFloat() / it.height } ?: 1.5f }
-        val bottomHeight = if (phone) phonePanelHeight(maxWidth, maxHeight, if (showStrip) filmHeight else 0.dp, aspect)
+        val bottomHeight = if (phone) phonePanelHeight(maxWidth,maxHeight,filmHeight,aspect,if(showRating)48.dp else 0.dp)
         else (maxHeight * .32f).coerceIn(220.dp, 380.dp)
 
         if (detail && p != null) {
@@ -867,7 +1012,14 @@ internal fun StudioWorkspace(
                     add(PhoneCommand("撤销", canUndoAction) { performUndo() })
                     add(PhoneCommand("重做", canRedoAction) { performRedo() })
                     if (p != null) {
-                        add(PhoneCommand(if (strip) "隐藏胶片条" else "显示胶片条") { strip = !strip })
+                        add(PhoneCommand(if(showRating)"收起评分栏" else "显示评分栏"){
+                            phoneRatingOverride=!showRating
+                            if(!showRating && this@BoxWithConstraints.maxHeight<500.dp){phoneTools=false;phoneInspectorTab=0;canvasTool=CanvasTool.None}
+                        })
+                        add(PhoneCommand(if(showStrip)"隐藏胶片栏" else "显示胶片栏",showStrip || this@BoxWithConstraints.maxHeight>=400.dp || landscapePhone && this@BoxWithConstraints.maxHeight>=330.dp){
+                            strip=!showStrip;phoneStripOverride=!showStrip
+                            if(!showStrip && this@BoxWithConstraints.maxHeight<690.dp){phoneTools=false;phoneInspectorTab=0;canvasTool=CanvasTool.None}
+                        })
                         add(PhoneCommand("适窗") { view = Viewport() })
                         add(PhoneCommand("上一张") { move(-1) })
                         add(PhoneCommand("下一张") { move(1) })
@@ -885,6 +1037,10 @@ internal fun StudioWorkspace(
                     DeskTab("图库", active = p == null, click = toGallery)
                     DeskTab("单图", active = p != null && base == null, enabled = focus != null, click = toSingle)
                     DeskTab("对比", active = base != null, enabled = sequence.size >= 2, click = compare)
+                    if(p!=null && base==null){
+                        DeskButton(if(autoBusy)"取消自动" else "自动",icon=StudioIcon.Effects,showLabel=true,active=autoBusy,enabled=canAuto || autoBusy,click=autoTone)
+                        DeskButton("黑白",icon=StudioIcon.Monochrome,showLabel=true,active=edit.monochrome,enabled=!saving && !edit.bypass && edit.isGroupEnabled(GROUP_STYLE),click=toggleMonochrome)
+                    }
                     Spacer(Modifier.padding(horizontal = 3.dp).width(1.dp).height(20.dp).background(rule))
                     if (p == null) {
                         DeskButton("目录") { sources = true }
@@ -901,7 +1057,7 @@ internal fun StudioWorkspace(
                             when {
                                 comparedVersionRecipe != null -> comparedVersionRecipe = null
                                 beforeAfter -> beforeAfter = false
-                                else -> phoneTools = !phoneTools
+                                else -> {phoneTools = !phoneTools;if(!phoneTools){phoneInspectorTab=0;canvasTool=CanvasTool.None}}
                             }
                         }
                     }
@@ -985,12 +1141,16 @@ internal fun StudioWorkspace(
                 Column(Modifier.weight(1f).fillMaxHeight()) {
                     if (p == null) gallery(focus)
                     else {
-                        if (tablet && !hidden) Row(
+                        if (!phone && !hidden) Row(
                             Modifier.fillMaxWidth().background(deskBar).horizontalScroll(rememberScrollState()),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
+                                if(base==null){
+                                    DeskButton(if(autoBusy)"取消自动" else "自动",icon=StudioIcon.Effects,showLabel=true,active=autoBusy,enabled=canAuto || autoBusy,click=autoTone)
+                                    DeskButton("黑白",icon=StudioIcon.Monochrome,showLabel=true,active=edit.monochrome,enabled=!saving && !edit.bypass && edit.isGroupEnabled(GROUP_STYLE),click=toggleMonochrome)
+                                }
                                 DeskButton("胶片", icon = StudioIcon.Film, active = strip) { strip = !strip }
                                 DeskButton("拍摄信息", icon = StudioIcon.Info, active = showShootingCard) { lib.setShowShootingCard(!showShootingCard) }
                                 DeskButton("对焦框", icon = StudioIcon.Focus, active = showFocusBox) { lib.setShowFocusBox(!showFocusBox) }
@@ -1099,6 +1259,7 @@ internal fun StudioWorkspace(
                                         activeLocal = activeLocal,
                                         activePatch = activePatch,
                                         showLocalMask = showLocalMask,
+                                        layerMaskOverlay = shownMaskOverlay,
                                         pendingCloneSource = pendingCloneSource,
                                         onSelectLocal = { activeLocal = it },
                                         onSelectPatch = { activePatch = it },
@@ -1171,23 +1332,37 @@ internal fun StudioWorkspace(
                                     else LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.BottomCenter))
                                 }
                             }
+                            if(maskOverlayLayer!=null && maskOverlayAllowed) {
+                                Row(Modifier.align(Alignment.BottomStart).padding(8.dp).clip(controlShape).background(ink.copy(alpha=.85f)).padding(start=9.dp),verticalAlignment=Alignment.CenterVertically) {
+                                    Text(when {
+                                        maskOverlayError -> "蒙版覆盖暂不可用"
+                                        shownMaskOverlay==null -> "载入蒙版…"
+                                        else -> "蒙版 ${(maskOverlayLayer ?: 0)+1}"
+                                    },fontSize=12.sp,color=Color.White)
+                                    if(maskOverlayError) DeskButton("重试") { maskOverlayRetry++ }
+                                    DeskButton("关闭覆盖",active=true) { maskOverlayLayer=null }
+                                }
+                            }
                         }
                         if (!hidden) {
                             if (showStrip) Filmstrip(lib, sequence, p, base, filmHeight, select)
-                            RatingBar(p, mark, lib, index, sequence.size, move, phone)
+                            if(showRating)RatingBar(p,mark,lib,index,sequence.size,move,phone)
                         }
                     }
                 }
-                NefKonSidePanel(visible = showRight && !bottom, fromEnd = true) {
+                if(!bottom)NefKonSidePanel(visible=showRight,fromEnd=true) {
                     Row {
                         VerticalDivider(color = rule)
-                        Box(Modifier.width(rightWidth)) { inspector(false) }
+                        Box(Modifier.width(rightWidth)){movableInspector{inspector(false)}}
                     }
                 }
             }
             if (bottom) {
                 HorizontalDivider(color = rule)
-                Box(Modifier.height(bottomHeight)) { inspector(true) }
+                Box(Modifier.height(bottomHeight)){movableInspector{inspector(true)}}
+            } else if(phone && portrait && comparable && !hidden && !detail && this@BoxWithConstraints.maxHeight>=330.dp) {
+                HorizontalDivider(color=rule)
+                MobileToolRail(mobileAdjustmentLayout,phoneGroup,false,{key -> phoneGroup=key;phoneInspectorTab=0;phoneTools=true})
             }
         }
     }

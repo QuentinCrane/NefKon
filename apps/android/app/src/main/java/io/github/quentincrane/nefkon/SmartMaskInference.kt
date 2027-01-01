@@ -5,6 +5,10 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.File
 import java.nio.ByteBuffer
@@ -13,6 +17,8 @@ import java.nio.FloatBuffer
 import java.security.MessageDigest
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.exp
@@ -31,23 +37,36 @@ internal object SmartMaskInference {
     private val started = java.util.concurrent.atomic.AtomicBoolean(false)
     private val executor = ScheduledThreadPoolExecutor(1) { r -> Thread(r, "nefkon-mask").apply { isDaemon = true } }.apply { removeOnCancelPolicy = true }
     private var idleExpiry: java.util.concurrent.ScheduledFuture<*>? = null
-    private data class Identity(val path: String, val length: Long, val modified: Long)
+    private data class Identity(val path: String, val length: Long, val modified: Long, val fileKey: Any?)
     private data class Loaded(val identity: Identity, val session: OrtSession, val options: OrtSession.SessionOptions)
     private var loaded: Loaded? = null // confined to executor
+    private val epoch = AtomicLong()
+    private val requestSerial = AtomicLong()
+    private val runLock = Any()
+    private var activeRun: Pair<Long, OrtSession.RunOptions>? = null // protected by runLock
+    private val results = SmartMaskResultCache() // confined to executor
+    private var resultEpoch = -1L
+    private const val INPUT_POLICY = "mobile-cpu-rgb768-512-bilinear-normalize-v1;score.5-alpha.5-overlap.8;mask64x64"
+    private data class PreparedInput(val width:Int,val height:Int,val rgb:IntArray,val rgbSha:String)
+    private data class SourceIdentity(val sha:String,val width:Int,val height:Int)
+    private data class VerifiedModel(val identity: Identity, val sha: String)
     private val env by lazy { OrtEnvironment.getEnvironment() }
 
-    private fun identity(file: File) = Identity(file.canonicalPath, file.length(), file.lastModified())
+    private fun identity(file: File): Identity {
+        val canonical = file.canonicalFile
+        val attr = java.nio.file.Files.readAttributes(canonical.toPath(),java.nio.file.attribute.BasicFileAttributes::class.java)
+        require(attr.isRegularFile) { "Invalid model file" }
+        return Identity(canonical.path,attr.size(),attr.lastModifiedTime().toMillis(),attr.fileKey())
+    }
     private fun drop() {
         idleExpiry?.cancel(false); idleExpiry = null
         val old = loaded ?: return
         loaded = null
         try { old.session.close() } finally { old.options.close() }
     }
-    private fun session(file: File, check: () -> Unit): OrtSession {
+    private fun verifiedModel(file: File, check: () -> Unit): VerifiedModel {
         val id = identity(file)
-        require(file.isFile && id.length == MODEL_BYTES) { "Invalid model size" }
-        loaded?.takeIf { it.identity == id }?.let { return it.session }
-        drop()
+        require(id.length == MODEL_BYTES) { "Invalid model size" }
         val sha = MessageDigest.getInstance("SHA-256")
         file.inputStream().use { stream ->
             val buffer = ByteArray(1024 * 1024)
@@ -58,7 +77,14 @@ internal object SmartMaskInference {
                 sha.update(buffer, 0, count)
             }
         }
-        require(sha.digest().joinToString("") { "%02x".format(it.toInt() and 255) } == MODEL_SHA256 && identity(file) == id) { "Invalid model fingerprint" }
+        val digest = sha.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+        require(digest == MODEL_SHA256 && identity(file) == id) { "Invalid model fingerprint" }
+        return VerifiedModel(id,digest)
+    }
+    private fun session(file: File, model: VerifiedModel, check: () -> Unit): OrtSession {
+        val id = model.identity
+        loaded?.takeIf { it.identity == id }?.let { return it.session }
+        drop()
         val options = OrtSession.SessionOptions()
         try {
             options.setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(1, 4))
@@ -79,70 +105,112 @@ internal object SmartMaskInference {
         } catch (t: Throwable) { options.close(); throw t }
     }
 
-    suspend fun release(): Unit = suspendCancellableCoroutine { continuation ->
-        if (!started.get()) { continuation.resume(Unit); return@suspendCancellableCoroutine }
-        executor.execute {
-            try { drop(); if (continuation.isActive) continuation.resume(Unit) }
-            catch (e: Exception) { if (continuation.isActive) continuation.resumeWithException(e) }
+    suspend fun release() {
+        // A trim/model change/background invalidates queued or executing work
+        // immediately, even before the serialized executor drains.
+        epoch.incrementAndGet()
+        synchronized(runLock) { runCatching { activeRun?.second?.setTerminate(true) } }
+        if (!started.get()) return
+        suspendCancellableCoroutine<Unit> { continuation ->
+            executor.execute {
+                try { results.clear(); drop(); if (continuation.isActive) continuation.resume(Unit) }
+                catch (e: Exception) { if (continuation.isActive) continuation.resumeWithException(e) }
+            }
         }
     }
 
-    suspend fun recognize(model: File, source: Bitmap): List<MobileMaskCandidate> =
+    private suspend fun prepare(source: Bitmap): PreparedInput = withContext(Dispatchers.Default) {
+        val context = currentCoroutineContext()
+        val (w,h) = MaskPostprocess.dimensions(source.width,source.height)
+        val scaled = Bitmap.createScaledBitmap(source,w,h,true)
+        try {
+            val rgb = IntArray(w*h)
+            scaled.getPixels(rgb,0,w,0,0,w,h)
+            PreparedInput(w,h,rgb,smartMaskRgbDigest(rgb) { context.ensureActive() })
+        } finally { if (scaled !== source) scaled.recycle() }
+    }
+
+    // Existing cold/warm benchmark deliberately bypasses the result cache.
+    suspend fun recognize(model: File, source: Bitmap): List<MobileMaskCandidate> {
+        val generation = epoch.get()
+        val input = prepare(source)
+        return recognizePrepared(model,input,null,generation).candidates
+    }
+    suspend fun recognize(model: File, source: SmartMaskSource): MobileMaskRecognition {
+        val generation = epoch.get()
+        // The executor receives only an owned array; cancellation can safely
+        // return to the UI without freeing a bitmap still in use by ORT.
+        val lease = source.acquire() ?: throw java.util.concurrent.CancellationException()
+        val input = lease.use { prepare(it.value) }
+        return recognizePrepared(model,input,SourceIdentity(source.sourceSha256,source.sourceWidth,source.sourceHeight),generation)
+    }
+    private suspend fun recognizePrepared(model: File,input: PreparedInput,source: SourceIdentity?,generation:Long): MobileMaskRecognition =
         suspendCancellableCoroutine { continuation ->
             started.set(true)
-            val lock = Any()
-            var active: OrtSession.RunOptions? = null
-            fun check() { if (!continuation.isActive) throw java.util.concurrent.CancellationException() }
-            continuation.invokeOnCancellation { synchronized(lock) { runCatching { active?.setTerminate(true) } } }
+            val request = requestSerial.incrementAndGet()
+            val valid = AtomicBoolean(true)
+            fun check() { if (!continuation.isActive || !valid.get() || epoch.get()!=generation) throw java.util.concurrent.CancellationException() }
+            continuation.invokeOnCancellation {
+                valid.set(false)
+                synchronized(runLock) { if(activeRun?.first==request) runCatching { activeRun?.second?.setTerminate(true) } }
+                executor.execute { results.removeInvalid() }
+            }
             executor.execute {
                 idleExpiry?.cancel(false); idleExpiry = null
                 try {
                     check()
-                    val session = session(model, ::check)
-                    val (w,h) = MaskPostprocess.dimensions(source.width, source.height)
-                    val input = ByteBuffer.allocateDirect(3*w*h*4).order(ByteOrder.nativeOrder()).asFloatBuffer()
-                    val scaled = Bitmap.createScaledBitmap(source, w, h, true)
-                    try {
-                        val rgb = IntArray(w*h)
-                        scaled.getPixels(rgb, 0, w, 0, 0, w, h)
-                        val mean = floatArrayOf(.485f,.456f,.406f)
-                        val std = floatArrayOf(.229f,.224f,.225f)
-                        for (ch in 0..2) for (pixel in rgb) input.put((((pixel shr (16-8*ch)) and 255)/255f-mean[ch])/std[ch])
-                    } finally { if (scaled !== source) scaled.recycle() }
-                    input.rewind()
-                    val valid = ByteBuffer.allocateDirect(64*64*8).order(ByteOrder.nativeOrder()).asLongBuffer()
-                    repeat(64*64) { valid.put(1L) }; valid.rewind()
+                    if (resultEpoch != generation) { results.clear(); drop(); resultEpoch = generation }
+                    // Full pinned-weight digest is deliberately rechecked before
+                    // serving cached results; no size/mtime-only cache identity.
+                    val verified = verifiedModel(model,::check)
+                    val w=input.width;val h=input.height
+                    val key=source?.let { SmartMaskCacheKey(it.sha,input.rgbSha,verified.sha,it.width,it.height,w,h,INPUT_POLICY) }
+                    key?.let { cachedKey -> results.get(cachedKey)?.let { cached ->
+                        check()
+                        require(identity(model)==verified.identity) { "Model changed during recognition" }
+                        continuation.resume(MobileMaskRecognition(cached,true))
+                        return@execute
+                    } }
+                    val session = session(model,verified,::check)
+                    val tensorInput=ByteBuffer.allocateDirect(3*w*h*4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+                    MaskInputNormalization.fill(input.rgb,tensorInput,::check)
+                    val fit=ByteBuffer.allocateDirect(64*64*8).order(ByteOrder.nativeOrder()).asLongBuffer()
+                    repeat(64*64){fit.put(1L)};fit.rewind()
                     check()
-                    val result = OnnxTensor.createTensor(env,input,longArrayOf(1,3,h.toLong(),w.toLong())).use { pixels ->
-                        OnnxTensor.createTensor(env,valid,longArrayOf(1,64,64)).use { mask ->
+                    val result = OnnxTensor.createTensor(env,tensorInput,longArrayOf(1,3,h.toLong(),w.toLong())).use { pixels ->
+                        OnnxTensor.createTensor(env,fit,longArrayOf(1,64,64)).use { mask ->
                             OrtSession.RunOptions().use { run ->
-                                synchronized(lock) { check(); active = run }
+                                synchronized(runLock) { check(); activeRun=request to run }
                                 try {
                                     session.run(mapOf("pixel_values" to pixels,"pixel_mask" to mask),setOf("logits","pred_masks"),run).use { outputs ->
                                         check()
-                                        val logits = outputs.get("logits").get() as OnnxTensor
-                                        val masks = outputs.get("pred_masks").get() as OnnxTensor
+                                        val logits=outputs.get("logits").get() as OnnxTensor
+                                        val masks=outputs.get("pred_masks").get() as OnnxTensor
                                         require((logits.info as TensorInfo).shape.contentEquals(longArrayOf(1,100,251)))
                                         require((masks.info as TensorInfo).shape.contentEquals(longArrayOf(1,100,((h+3)/4).toLong(),((w+3)/4).toLong())))
-                                        MaskPostprocess.select(logits.floatBuffer, masks.floatBuffer, w,h,::check)
+                                        MaskPostprocess.select(logits.floatBuffer,masks.floatBuffer,w,h,::check)
                                     }
-                                } finally { synchronized(lock) { active = null } }
+                                } finally { synchronized(runLock) { activeRun=null } }
                             }
                         }
                     }
                     check()
-                    require(loaded?.identity == identity(model)) { "Model changed during inference" }
-                    continuation.resume(result)
+                    require(loaded?.identity==identity(model)) { "Model changed during inference" }
+                    if(key!=null) results.put(key,result,valid)
+                    check()
+                    continuation.resume(MobileMaskRecognition(result,false))
                 } catch (e: Exception) {
+                    valid.set(false);results.removeInvalid()
                     if (continuation.isActive) continuation.resumeWithException(e)
                 } catch (oom: OutOfMemoryError) {
-                    drop()
+                    valid.set(false);results.clear();runCatching { drop() }
                     if(continuation.isActive) continuation.resumeWithException(IllegalStateException("Insufficient memory for AI recognition",oom))
                 } finally {
-                    if (loaded != null) idleExpiry = executor.schedule({ drop() }, 18, TimeUnit.SECONDS)
+                    if (loaded != null) idleExpiry=executor.schedule({drop()},18,TimeUnit.SECONDS)
                 }
             }
         }
+
 }
 
 /** Same panoptic competition, confidence cutoffs, sparse COCO labels and ordering as desktop. */
@@ -154,7 +222,35 @@ internal object MaskPostprocess {
         return maxOf(1,round(w*factor).toInt()) to maxOf(1,round(h*factor).toInt())
     }
     private fun probability(x:Float):Float = (1.0/(1.0+exp(-x.coerceIn(-88f,88f).toDouble()))).toFloat()
-    internal fun select(logits:FloatBuffer,masks:FloatBuffer,w:Int,h:Int,check:()->Unit={}):List<MobileMaskCandidate> {
+    private fun softAlpha(p:Float):Byte=if(p>.5f)round(((p-.5f)*2f).coerceIn(0f,1f)*255f).toInt().toByte() else 0
+    private fun horizontal(probabilities:FloatArray,offset:Int,x0:IntArray,x1:IntArray,ax:FloatArray,invAx:FloatArray,dst:FloatArray){
+        for(x in dst.indices)dst[x]=probabilities[offset+x0[x]]*invAx[x]+probabilities[offset+x1[x]]*ax[x]
+    }
+    /** Shared row cache; the callback is inlined so no per-pixel dispatch or
+     * allocation is needed by either exact single-query or competition path. */
+    private inline fun visitRows(probabilities:FloatArray,x0:IntArray,x1:IntArray,ax:FloatArray,invAx:FloatArray,
+                                 y0:IntArray,y1:IntArray,ay:FloatArray,horizontalA:FloatArray,horizontalB:FloatArray,
+                                 check:()->Unit,visit:(Int,FloatArray,FloatArray,Float,Float)->Unit){
+        var low=horizontalA;var high=horizontalB
+        var cachedLow=-1;var cachedHigh=-1
+        for(y in ay.indices){
+            if(y%32==0)check()
+            val lo=y0[y];val hi=y1[y]
+            if(cachedLow!=lo){
+                if(cachedHigh==lo){
+                    val former=low;low=high;high=former
+                    val formerOffset=cachedLow;cachedLow=cachedHigh;cachedHigh=formerOffset
+                }else{horizontal(probabilities,lo,x0,x1,ax,invAx,low);cachedLow=lo}
+            }
+            if(hi!=cachedLow && hi!=cachedHigh){horizontal(probabilities,hi,x0,x1,ax,invAx,high);cachedHigh=hi}
+            val upper=if(hi==cachedLow)low else high
+            val fy=ay[y];visit(y,low,upper,fy,1-fy)
+        }
+    }
+    internal fun select(logitInput:FloatBuffer,maskInput:FloatBuffer,w:Int,h:Int,check:()->Unit={}):List<MobileMaskCandidate> {
+        // Absolute indexing is relative to the supplied remaining window, not its backing storage.
+        val logits=if(logitInput.position()==0)logitInput else logitInput.slice()
+        val masks=if(maskInput.position()==0)maskInput else maskInput.slice()
         require(w in 1..768 && h in 1..768)
         val mw=(w+3)/4; val mh=(h+3)/4
         require(logits.remaining()==100*251 && masks.remaining()==100*mw*mh)
@@ -169,7 +265,6 @@ internal object MaskPostprocess {
         }
         val candidates=(0 until 100).filter { scores[it]>.5f && labels[it] in names }
         if(candidates.isEmpty())return emptyList()
-        val best=FloatArray(w*h);val winner=IntArray(w*h){-1}
         val probabilities=FloatArray(mw*mh)
         // Pixel-center bilinear enlargement with edge clamp (Pillow F-mode resize).
         val x0=IntArray(w);val x1=IntArray(w);val ax=FloatArray(w)
@@ -177,11 +272,34 @@ internal object MaskPostprocess {
         for(x in 0 until w){val f=(x+.5)*mw/w-.5;val i=floor(f).toInt();x0[x]=i.coerceIn(0,mw-1);x1[x]=(i+1).coerceIn(0,mw-1);ax[x]=(f-i).toFloat()}
         for(y in 0 until h){val f=(y+.5)*mh/h-.5;val i=floor(f).toInt();y0[y]=i.coerceIn(0,mh-1)*mw;y1[y]=(i+1).coerceIn(0,mh-1)*mw;ay[y]=(f-i).toFloat()}
         fun prepare(q:Int){for(i in probabilities.indices)probabilities[i]=probability(masks.get(q*probabilities.size+i))}
-        fun sample(x:Int,y:Int):Float{
-            val a=probabilities[y0[y]+x0[x]]*(1-ax[x])+probabilities[y0[y]+x1[x]]*ax[x]
-            val b=probabilities[y1[y]+x0[x]]*(1-ax[x])+probabilities[y1[y]+x1[x]]*ax[x]
-            return a*(1-ay[y])+b*ay[y]
+        // The two model rows used by consecutive output y positions repeat.
+        // Retain just their horizontal interpolants (2*w floats), preserving
+        // the original Float multiply/add order, including clamped edge rows.
+        val horizontalA=FloatArray(w);val horizontalB=FloatArray(w)
+        val invAx=FloatArray(w){1-ax[it]}
+        // No competing query means every positive weighted sample wins. Keep
+        // the exact original support, winning coverage and nonzero tests while
+        // writing the sole result plane directly; no full score/winner buffers,
+        // no duplicate alpha staging plane and no scatter/sort are necessary.
+        if(candidates.size==1){
+            val q=candidates.single();check();prepare(q)
+            val alpha=ByteArray(w*h)
+            var support=0;var won=0;var nonzero=false
+            visitRows(probabilities,x0,x1,ax,invAx,y0,y1,ay,horizontalA,horizontalB,check){y,low,upper,fy,invFy->
+                for(x in 0 until w){
+                    val p=low[x]*invFy+upper[x]*fy;val weighted=p*scores[q]
+                    if(weighted>=.5f)support++
+                    if(weighted>0f){won++;val a=softAlpha(p);alpha[y*w+x]=a;if(a.toInt()!=0)nonzero=true}
+                }
+            }
+            check()
+            if(won==0 || support==0 || won.toDouble()/support<=.8 || !nonzero)return emptyList()
+            val c=labels[q];val thing=c<=90
+            return listOf(MobileMaskCandidate(c,names.getValue(c),thing,if(thing)q else null,scores[q],listOf(q),alpha,w,h))
         }
+        val best=FloatArray(w*h)
+        // DETR has exactly 100 queries: signed byte safely represents -1..99.
+        val winner=ByteArray(w*h){-1}
         // Each query's sigmoid + bilinear probability is computed once. Keep
         // the winning soft alpha (one byte per pixel) alongside its weighted
         // competition score. This avoids a second full-resolution resample
@@ -192,20 +310,21 @@ internal object MaskPostprocess {
         for(q in candidates){
             check();prepare(q)
             var count=0
-            for(y in 0 until h){if(y%32==0)check();for(x in 0 until w){
-                val i=y*w+x;val p=sample(x,y);val weighted=p*scores[q]
-                if(weighted>=.5f)count++
-                if(weighted>best[i]){
-                    best[i]=weighted;winner[i]=q
-                    winningAlpha[i]=if(p>.5f)round(((p-.5f)*2f).coerceIn(0f,1f)*255f).toInt().toByte() else 0
+            visitRows(probabilities,x0,x1,ax,invAx,y0,y1,ay,horizontalA,horizontalB,check){y,low,upper,fy,invFy->
+                for(x in 0 until w){
+                    val i=y*w+x;val p=low[x]*invFy+upper[x]*fy;val weighted=p*scores[q]
+                    if(weighted>=.5f)count++
+                    if(weighted>best[i]){
+                        best[i]=weighted;winner[i]=q.toByte();winningAlpha[i]=softAlpha(p)
+                    }
                 }
-            }}
+            }
             support[q]=count
         }
         val won=IntArray(100);val nonzero=BooleanArray(100)
         for(i in winner.indices){
             if(i%65536==0)check()
-            val q=winner[i]
+            val q=winner[i].toInt()
             if(q>=0){won[q]++;if(winningAlpha[i].toInt()!=0)nonzero[q]=true}
         }
         val accepted=candidates.filter{q->won[q]>0&&support[q]>0&&won[q].toDouble()/support[q]>.8&&nonzero[q]}
@@ -221,7 +340,7 @@ internal object MaskPostprocess {
         }
         for(i in winner.indices){
             if(i%65536==0)check()
-            val q=winner[i]
+            val q=winner[i].toInt()
             if(q>=0)planes[q]?.set(i,winningAlpha[i])
         }
         val objects=mutableListOf<MobileMaskCandidate>();val stuff=mutableMapOf<Int,MobileMaskCandidate>()

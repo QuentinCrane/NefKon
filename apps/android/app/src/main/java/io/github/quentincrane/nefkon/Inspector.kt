@@ -22,7 +22,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import kotlinx.coroutines.*
 import kotlin.math.abs
-import kotlin.math.sqrt
 
 internal val deskBar = Color(0xff25272a)
 internal val deskPanel = Color(0xff202225)
@@ -155,32 +154,14 @@ internal fun DeskMenu(title: String, names: List<String>, current: Int, field: B
     }
 }
 
-// Sample the same preview the user is viewing. No extra file read or full RAW decode.
-private fun distribution(image: Bitmap): Array<FloatArray> {
-    val channels = Array(3) { FloatArray(128) }
-    val row = IntArray(image.width)
-    val step = (maxOf(image.width, image.height) / 320).coerceAtLeast(1)
-    for (y in 0 until image.height step step) {
-        image.getPixels(row, 0, image.width, 0, y, image.width, 1)
-        for (x in row.indices step step) {
-            val pixel = row[x]
-            channels[0][(pixel ushr 17) and 127]++
-            channels[1][(pixel ushr 9) and 127]++
-            channels[2][(pixel ushr 1) and 127]++
-        }
-    }
-    val peak = channels.maxOf { it.max() }.coerceAtLeast(1f)
-    channels.forEach { values -> for (i in values.indices) values[i] = sqrt(values[i] / peak) }
-    return channels
-}
-
 @Composable
 internal fun Histogram(image: Bitmap?, compact: Boolean = false, overlay: Boolean = false) {
-    var bins by remember { mutableStateOf<Array<FloatArray>?>(null) }
+    val generation=BitmapPreviewStatistics.generation(image)
+    var bins by remember(image,generation) { mutableStateOf(image?.let{BitmapPreviewStatistics.cachedRgb(it,generation)}) }
     var channel by rememberSaveable { mutableIntStateOf(0) }
     val names = listOf("RGB", "红色", "绿色", "蓝色")
-    LaunchedEffect(image) {
-        bins = image?.let { withContext(Dispatchers.Default) { distribution(it) } }
+    LaunchedEffect(image,generation) {
+        if(bins==null)bins=image?.let{BitmapPreviewStatistics.rgb(it,generation)}
     }
     if (!compact && !overlay) Row(Modifier.fillMaxWidth().padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
         Text("直方图", Modifier.weight(1f), fontSize = 14.sp)
@@ -284,27 +265,28 @@ internal fun FloatParam(
         return
     }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val showReset = maxWidth >= 288.dp
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                if (modified) "• $label" else label,
-                Modifier.weight(1f),
-                maxLines = 1,
-                fontSize = 13.sp,
-                overflow = TextOverflow.Ellipsis,
-                color = if (!enabled) Color(0xff747679) else if (modified) Color.White else muted
-            )
-            DeskButton("减小$label", icon = StudioIcon.Minus, enabled = enabled) { nudge(-1) }
-            Box(
-                Modifier.width(72.dp).height(48.dp).clip(controlShape)
-                    .clickable(enabled = enabled, onClickLabel = "归零") { onChange(resetValue) },
-                contentAlignment = Alignment.Center
-            ) { number() }
-            DeskButton("增大$label", icon = StudioIcon.Plus, enabled = enabled) { nudge(1) }
-            if (showReset) DeskButton("复位$label", icon = StudioIcon.Reset, enabled = enabled && modified) { onChange(resetValue) }
+        val narrow=maxWidth<288.dp
+        Column(Modifier.fillMaxWidth()) {
+            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+                Text(if(modified) "• $label" else label,Modifier.weight(1f),
+                    maxLines=if(narrow)2 else 1,fontSize=13.sp,overflow=TextOverflow.Ellipsis,
+                    color=if(!enabled)Color(0xff747679) else if(modified)Color.White else muted)
+                if(!narrow)DeskButton("减小$label",icon=StudioIcon.Minus,enabled=enabled){nudge(-1)}
+                Box(Modifier.width(72.dp).height(48.dp).clip(controlShape)
+                    .clickable(enabled=enabled,onClickLabel="复位"){onChange(resetValue)},
+                    contentAlignment=Alignment.Center){number()}
+                if(!narrow) {
+                    DeskButton("增大$label",icon=StudioIcon.Plus,enabled=enabled){nudge(1)}
+                    DeskButton("复位$label",icon=StudioIcon.Reset,enabled=enabled && modified){onChange(resetValue)}
+                }
+            }
+            if(narrow)Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+                DeskButton("减小$label",icon=StudioIcon.Minus,enabled=enabled){nudge(-1)}
+                Box(Modifier.weight(1f)){StyledSlider(label,clamped,range,step,resetValue,rail,enabled,onChange)}
+                DeskButton("增大$label",icon=StudioIcon.Plus,enabled=enabled){nudge(1)}
+            } else StyledSlider(label,clamped,range,step,resetValue,rail,enabled,onChange)
         }
     }
-    StyledSlider(label, clamped, range, step, resetValue, rail, enabled, onChange)
 }
 
 @Composable
@@ -433,6 +415,8 @@ internal fun Inspector(
     onSelectPatch: (Int) -> Unit,
     showLocalMask: Boolean = false,
     onToggleLocalMask: ((Boolean) -> Unit)? = null,
+    maskOverlayLayer:Int?=null,
+    onLayerOverlay:((Int?)->Unit)?=null,
     denoiseBusy: Boolean = false,
     onCancelDenoise: (() -> Unit)? = null,
     displayColor: DisplayColorInfo? = null,
@@ -486,13 +470,12 @@ internal fun Inspector(
                     DeskButton("选择性粘贴", enabled = clipboard != null, click = onSelectivePaste)
                 }
                 HorizontalDivider(color = rule)
-                Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    DeskTab("尼康工坊", active = !compact) { lib.setAdjustmentLayout(AdjustmentLayout.Workshop) }
-                    DeskTab("Lightroom", active = compact) { lib.setAdjustmentLayout(AdjustmentLayout.Lightroom) }
+                Row(Modifier.fillMaxWidth().padding(horizontal=6.dp).horizontalScroll(rememberScrollState()),verticalAlignment=Alignment.CenterVertically) {
+                    Text(if(compact)"Lightroom 工具" else "工坊工具",color=muted,fontSize=12.sp)
                     if (p.raw) DeskMenu(developMode.title, DevelopMode.entries.map { it.title }, developMode.ordinal) {
                         lib.setDevelopMode(DevelopMode.entries[it])
                     }
-                    Spacer(Modifier.weight(1f))
+                    Spacer(Modifier.width(4.dp))
                     DeskButton(if (advancedTools) "全部参数" else "常用参数", active = advancedTools) { advancedTools = !advancedTools }
                     DeskButton("排序", icon = StudioIcon.Sort, active = sortingTools) { sortingTools = !sortingTools }
                 }
@@ -606,6 +589,8 @@ internal fun Inspector(
                                 onSelectPatch = onSelectPatch,
                                 showLocalMask = showLocalMask,
                                 onToggleLocalMask = onToggleLocalMask,
+                                maskOverlayLayer=maskOverlayLayer,
+                                onLayerOverlay=onLayerOverlay,
                                 denoiseBusy = denoiseBusy,
                                 onCancelDenoise = onCancelDenoise,
                                 onBatchApplyPreset = onBatchApplyPreset,
@@ -628,28 +613,6 @@ internal fun Inspector(
                                         }
                                     }
                                 },
-                                onAutoTone = {
-                                    scope.launch {
-                                        val tone = lib.studio.analyzeTone(p, edit, lib.developMode.value)
-                                        if (tone != null) {
-                                            updateBlock(
-                                                edit.copy(
-                                                    ev = (edit.ev + tone.suggestedEv).coerceIn(-5f, 5f),
-                                                    highlights = if (tone.suggestedHighlights != 0f) tone.suggestedHighlights else edit.highlights,
-                                                    shadows = if (tone.suggestedShadows != 0f) tone.suggestedShadows else edit.shadows
-                                                ).setGroupEnabled(GROUP_EXPOSURE, true).copy(bypass = false),
-                                                null
-                                            )
-                                            lib.notice(
-                                                (if (p.raw) "自动影调：EV %+.2f · 高光 %.0f%% · 阴影 %.0f%%（高光剪切 %.1f%%）" else "自动亮度：调整 %+.2f · 高光 %.0f%% · 阴影 %.0f%%（高光剪切 %.1f%%）").format(
-                                                    tone.suggestedEv, tone.suggestedHighlights * 100f, tone.suggestedShadows * 100f, tone.highlightClipPct
-                                                )
-                                            )
-                                        } else {
-                                            lib.notice("无法分析当前照片影调")
-                                        }
-                                    }
-                                }
                             )
                         }
                     }
@@ -689,13 +652,13 @@ internal fun Inspector(
 }
 
 internal fun blockHasChanges(block: ToolBlock, e: Recipe): Boolean = when (block) {
-    ToolBlock.Basic -> e.ev != 0f || e.warmth != 0f || e.tint != 0f || e.wbPreset != 0 || e.wbKelvin != 0 ||
+    ToolBlock.Basic -> e.monochrome || e.bwMix.any{it!=0f} || e.ev != 0f || e.warmth != 0f || e.tint != 0f || e.wbPreset != 0 || e.wbKelvin != 0 ||
         (e.disabledGroups and (GROUP_EXPOSURE or GROUP_WB)) != 0
     ToolBlock.Picture -> e.style != 0 || e.quickSharp != 0f || e.midSharp != 0f || e.sharpness != 0f ||
         e.clarity != 0f || e.contrast != 0f || e.highlights != 0f || e.shadows != 0f ||
         e.toneEnds.any { it != 0f } || (e.disabledGroups and GROUP_STYLE) != 0
-    ToolBlock.Dynamic -> e.dynamicTone != 0f || e.brightness != 0f
-    ToolBlock.Color -> e.brightness != 0f || e.shadows != 0f || e.highlights != 0f || e.contrast != 0f ||
+    ToolBlock.Dynamic -> e.dynamicToneExplicit || e.nativeAdl>1 || e.dynamicTone != 0f || e.brightness != 0f
+    ToolBlock.Color -> e.monochrome || e.bwMix.any{it!=0f} || e.brightness != 0f || e.shadows != 0f || e.highlights != 0f || e.contrast != 0f ||
         e.saturation != 0f || e.dehaze != 0f
     ToolBlock.Curve -> e.mid != 0f || e.levels.any { it != 0f } ||
         e.curves.any { row -> row.any { it != 0f } } || e.freeCurves.any { it.active && it.nodes.isNotEmpty() } ||
@@ -729,19 +692,19 @@ internal fun ToolBlockBody(
     onSelectPatch: (Int) -> Unit,
     showLocalMask: Boolean,
     onToggleLocalMask: ((Boolean) -> Unit)?,
+    maskOverlayLayer:Int?,
+    onLayerOverlay:((Int?)->Unit)?,
     denoiseBusy: Boolean,
     onCancelDenoise: (() -> Unit)?,
     onBatchApplyPreset: ((AdjustmentPreset) -> Unit)?,
     onCompareRecipe: ((Recipe) -> Unit)?,
-    onAutoWb: () -> Unit,
-    onAutoTone: () -> Unit
+    onAutoWb: () -> Unit
 ) {
     val active = !edit.bypass
     val capability = PhotoEditCapability.of(p.raw)
     when (block) {
         ToolBlock.Basic -> {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                DeskButton(capability.autoToneLabel, active = false, enabled = active, click = onAutoTone)
                 if (capability.rawControls) DeskButton("自动白平衡", active = false, enabled = active, click = onAutoWb)
             }
             if (compact) {
@@ -770,8 +733,11 @@ internal fun ToolBlockBody(
                 FloatParam("纹理", edit.midSharp * 100f, -100f..100f, 1f, 0, "%", enabled = styleEnabled) { change(edit.copy(midSharp = it / 100f), "mid_sharp") }
                 FloatParam("清晰度", edit.clarity * 100f, -100f..100f, 1f, 0, "%", enabled = styleEnabled) { change(edit.copy(clarity = it / 100f), "clarity") }
                 FloatParam("去朦胧", edit.dehaze * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(dehaze = it / 100f), "dehaze") }
+                MonochromeMixPanel(edit,styleEnabled,change=change)
+                if(!edit.monochrome) {
                 FloatParam("鲜艳度", edit.colorBoost * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(colorBoost = it / 100f), "color_boost") }
                 FloatParam("饱和度", edit.saturation * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(saturation = it / 100f), "saturation") }
+                }
             } else {
                 CheckRow(capability.exposureToggle, edit.isGroupEnabled(GROUP_EXPOSURE), active) {
                     change(edit.setGroupEnabled(GROUP_EXPOSURE, it), null)
@@ -816,24 +782,16 @@ internal fun ToolBlockBody(
             }
         }
         ToolBlock.Dynamic -> {
-            if (compact) {
-                FloatParam("亮度", edit.brightness * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(brightness = it / 100f), "brightness") }
-            }
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                BuiltinPresets.dynamicLevels.forEach { (label, v) ->
-                    DeskButton(label, active = abs(edit.dynamicTone - v) < 0.01f, enabled = active) {
-                        change(edit.copy(dynamicTone = v), null)
-                    }
-                }
-            }
-            FloatParam("独立动态范围", edit.dynamicTone * 100f, 0f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(dynamicTone = it / 100f), "dynamic_tone") }
+            FloatParam("亮度",edit.brightness*100f,-100f..100f,1f,0,"%",enabled=active){change(edit.copy(brightness=it/100f),"brightness")}
+            DynamicTonePanel(edit,p.raw,active,change=change)
         }
         ToolBlock.Color -> {
             FloatParam("亮度", edit.brightness * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(brightness = it / 100f), "brightness") }
             FloatParam("阴影", edit.shadows * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(shadows = it / 100f), "shadows") }
             FloatParam("高光", edit.highlights * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(highlights = it / 100f), "highlights") }
             FloatParam("对比度", edit.contrast * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(contrast = it / 100f), "contrast") }
-            FloatParam("饱和度", edit.saturation * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(saturation = it / 100f), "saturation") }
+            MonochromeMixPanel(edit,active && edit.isGroupEnabled(GROUP_STYLE),change=change)
+            if(!edit.monochrome)             FloatParam("饱和度", edit.saturation * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(saturation = it / 100f), "saturation") }
             FloatParam("去雾", edit.dehaze * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(dehaze = it / 100f), "dehaze") }
             DeskButton("重置亮度与色彩") {
                 change(edit.copy(brightness = 0f, shadows = 0f, highlights = 0f, contrast = 0f, saturation = 0f, dehaze = 0f), null)
@@ -879,7 +837,7 @@ internal fun ToolBlockBody(
             }
         }
         ToolBlock.Local -> {
-            SmartMaskPanel(p, lib, edit, change)
+            SmartMaskPanel(p, lib, edit, change, maskOverlayLayer, onLayerOverlay)
             LocalRetouchPanel(
                 edit, p.raw, canvasTool, onCanvasTool, activeLocal, onSelectLocal,
                 activePatch, onSelectPatch, showLocalMask, onToggleLocalMask

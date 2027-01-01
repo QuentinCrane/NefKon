@@ -23,6 +23,11 @@ impl CancelRegistry {
             .wrapping_add(1)
     }
 
+    /// Observe the foreground generation without superseding it.
+    pub(super) fn snapshot(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
     /// Returns true if `token` is non-zero and older than the latest cancelled generation.
     pub(super) fn is_cancelled(&self, token: u64) -> bool {
         token != 0 && self.generation.load(Ordering::Acquire) > token
@@ -39,7 +44,9 @@ mod tests {
         let t1 = reg.bump();
         assert!(!reg.is_cancelled(0));
         assert!(!reg.is_cancelled(t1));
+        assert_eq!(reg.snapshot(), t1);
         let t2 = reg.bump();
+        assert_eq!(reg.snapshot(), t2);
         assert!(t2 > t1);
         assert!(reg.is_cancelled(t1));
         assert!(!reg.is_cancelled(t2));

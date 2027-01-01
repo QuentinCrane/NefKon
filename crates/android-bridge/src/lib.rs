@@ -1,6 +1,7 @@
 //! Android's JVM owns the descriptors and bitmaps for the duration of each call.
 #![cfg(target_os = "android")]
 mod cancel;
+mod mask_overlay;
 mod preview_lru;
 mod preview_pixels;
 mod tone_assist;
@@ -317,6 +318,20 @@ impl Source {
         Ok(rgb)
     }
 
+    fn render_mask_layer_rgb16(
+        &self, edit: &Edits, layer: usize, assets: &nefkon_core::mask_assets::MaskAssets,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Rgb16> {
+        if cancelled() { return Err("mask overlay cancelled".into()); }
+        let rgb = match self {
+            Self::Sensor(raw) => raw.render_mask_preview_with_assets(edit, Some(layer), assets, cancelled)?
+                .ok_or("missing mask layer alpha")?,
+            Self::Raster(img) => render::adjust_rgb_mask_preview_with_assets(img.clone(), edit, layer, assets)?,
+        };
+        if cancelled() { return Err("mask overlay cancelled".into()); }
+        Ok(rgb)
+    }
+
     fn render_rgb16(
         &self,
         edit: &Edits,
@@ -413,6 +428,9 @@ struct PreviewKey {
 }
 static PREVIEW: Mutex<PreviewLru<PreviewKey, Source>> = Mutex::new(PreviewLru::new());
 static CANCEL: CancelRegistry = CancelRegistry::new();
+// A transient overlay may be cancelled independently; it never supersedes a foreground image.
+static MASK_OVERLAY_CANCEL: CancelRegistry = CancelRegistry::new();
+static AUTO_TONE_CANCEL: CancelRegistry = CancelRegistry::new();
 
 fn display_p3_preview_target() -> Option<&'static Target> {
     static TARGET: OnceLock<Option<Target>> = OnceLock::new();
@@ -1479,6 +1497,104 @@ unsafe fn analyze_tone_impl(
             analysis.suggested_shadows,
         )
         .into_bytes())
+    });
+    match result {
+        Ok(Ok(bytes)) => unsafe { jni_new_bytes(env, &bytes) },
+        _ => ptr::null_mut(),
+    }
+}
+
+/// A separate cancel generation never supersedes ordinary preview or masks.
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_cancelAutoTone(
+    _env: Handle, _receiver: Handle,
+) -> i64 {
+    AUTO_TONE_CANCEL.bump() as i64
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_recommendAutoTone(
+    env: Handle, _receiver: Handle, fd: i32, hash: Handle, recipe_bytes: Handle,
+    engine_mode: i32, token: i64, cache_slots: i32, max_edge: i32,
+) -> Handle {
+    let result = std::panic::catch_unwind(|| -> Result<Vec<u8>> {
+        let token=token.max(0) as u64;
+        let cancelled=|| AUTO_TONE_CANCEL.is_cancelled(token);
+        if fd<0 || token==0 || cancelled(){return Err("cancelled Auto tone".into());}
+        let raw=unsafe { jni_read_bytes(env,recipe_bytes,65536) }.ok_or("missing recipe")?;
+        let author=recipe::decode_toml(&raw)?;
+        if !nefkon_core::auto_tone::can_apply(&author){return Err("Auto tone disabled".into());}
+        let analysis=sanitize_local_render(nefkon_core::auto_tone::analysis_recipe(author));
+        let engine=local_mode(engine_mode)?;
+        let path=std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
+        let edge=max_edge.clamp(512,1280) as u32;
+        let key=unsafe { source_key(env,hash,engine,analysis.effective().raw_denoise,edge) }?;
+        let rgb={
+            let mut slot=PREVIEW.lock().unwrap_or_else(|e|e.into_inner());
+            if cancelled(){return Err("cancelled Auto tone".into());}
+            let source=slot.get_or_load(key,if cache_slots==2{2}else{1},
+                || Source::open(&path,&analysis,Some(edge),engine))?;
+            source.render_rgb16_controlled(&analysis,&nefkon_core::mask_assets::MaskAssets::default(),&cancelled)?
+        };
+        if cancelled(){return Err("cancelled Auto tone".into());}
+        let recommendation=nefkon_core::auto_tone::recommend(rgb.as_raw().as_chunks::<3>().0)
+            .ok_or("no useful tone recommendation")?;
+        if cancelled(){return Err("cancelled Auto tone".into());}
+        recipe::encode_toml(nefkon_core::auto_tone::apply(author,recommendation))
+    });
+    match result{
+        Ok(Ok(bytes))=>unsafe{jni_new_bytes(env,&bytes)},
+        _=>ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_cancelMaskOverlay(
+    _env: Handle, _receiver: Handle,
+) -> i64 {
+    MASK_OVERLAY_CANCEL.bump() as i64
+}
+
+/// Exact selected-layer coverage from the shared pre-mask working stage, then
+/// the same geometry and 1280px display limit as the regular preview. The
+/// alpha transport is linear gray8 and does not modify the image or recipe.
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_maskLayerAlpha(
+    env: Handle, _receiver: Handle, fd: i32, hash: Handle, recipe_bytes: Handle,
+    engine_mode: i32, overlay_token: i64, cache_slots: i32, max_edge: i32,
+    layer: i32, mask_root: Handle,
+) -> Handle {
+    let result = std::panic::catch_unwind(|| -> Result<Vec<u8>> {
+        let token = overlay_token.max(0) as u64;
+        let foreground = CANCEL.snapshot();
+        let cancelled = || MASK_OVERLAY_CANCEL.is_cancelled(token) || CANCEL.is_cancelled(foreground);
+        if fd < 0 || token == 0 || !(0..4).contains(&layer) || cancelled() {
+            return Err("cancelled or invalid mask source".into());
+        }
+        let raw_bytes = unsafe { jni_read_bytes(env, recipe_bytes, 1024 * 1024) }
+            .ok_or("missing recipe bytes")?;
+        let edit = sanitize_local_render(recipe::decode_toml(&raw_bytes)?);
+        let selected = &edit.masks.layers[layer as usize];
+        // Core intentionally retains authored coverage for disabled layers;
+        // this viewer shows only enabled selections (including zero strength).
+        if edit.bypass || edit.disabled_groups & 32 != 0 || !selected.active || selected.disabled {
+            return Err("mask overlay inactive".into());
+        }
+        let engine = local_mode(engine_mode)?;
+        let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
+        let edge = max_edge.clamp(512, 1280) as u32;
+        let assets = unsafe { local_mask_assets(env, mask_root, hash, &edit) }?;
+        let mut slot = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
+        if cancelled() { return Err("mask overlay cancelled".into()); }
+        let key = unsafe { source_key(env, hash, engine, edit.effective().raw_denoise, edge) }?;
+        let source = slot.get_or_load(key, if cache_slots == 2 { 2 } else { 1 },
+            || Source::open(&path, &edit, Some(edge), engine))?;
+        let mut alpha = source.render_mask_layer_rgb16(&edit, layer as usize, &assets, &cancelled)?;
+        if alpha.width().max(alpha.height()) > 1280 {
+            alpha = DynamicImage::ImageRgb16(alpha).thumbnail(1280, 1280).into_rgb16();
+        }
+        mask_overlay::encode(alpha.width(), alpha.height(), alpha.as_raw().as_chunks::<3>().0, &cancelled)
+            .ok_or_else(|| "invalid or cancelled mask alpha".into())
     });
     match result {
         Ok(Ok(bytes)) => unsafe { jni_new_bytes(env, &bytes) },

@@ -36,19 +36,21 @@ internal fun ManualMaskDialog(
 ) {
     var draft by remember(p.key, request) { mutableStateOf(initial?.let { ManualMaskGeometry.from(it) } ?: ManualMaskGeometry(ManualMaskKind.Linear)) }
     var combine by remember(p.key, request) { mutableStateOf(MaskCombine.entries.firstOrNull { it.wire == initial?.operation } ?: MaskCombine.Add) }
-    var bitmap by remember(p.key) { mutableStateOf<Bitmap?>(null) }
+    var sourceFrame by remember(p.key) { mutableStateOf<SmartMaskSource?>(null) }
+    val bitmap=sourceFrame?.bitmap
     var error by remember(p.key) { mutableStateOf(false) }
     val geometryActive=draft.kind!=ManualMaskKind.ColorRange && draft.kind!=ManualMaskKind.Luminance
     LaunchedEffect(p.key,geometryActive) {
         if(geometryActive && bitmap==null) {
             error=false
-            try { bitmap = lib.studio.smartMaskSource(p).bitmap }
+            try { sourceFrame=lib.studio.smartMaskSource(p) }
             catch (e: CancellationException) { throw e }
             catch (_: Exception) { error = true }
         }
     }
     val source = bitmap
-    DisposableEffect(source) { onDispose { source?.recycle() } }
+    val owner=sourceFrame
+    DisposableEffect(owner) { onDispose { owner?.close() } }
     val mode by lib.developMode.collectAsState()
     var colorFrame by remember(p.key,edit,mode) { mutableStateOf<MaskColorFrame?>(null) }
     var colorError by remember(p.key,edit,mode) { mutableStateOf(false) }

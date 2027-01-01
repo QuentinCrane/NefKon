@@ -13,10 +13,13 @@ import androidx.compose.ui.geometry.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.*
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.*
 import kotlinx.coroutines.*
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 internal data class Viewport(val zoom: Float = 1f, val x: Float = 0f, val y: Float = 0f)
 
@@ -26,42 +29,15 @@ private data class ClippingOverlayData(
     val shadowPct: Float
 )
 
-/** Builds a lightweight highlight (>252 -> red) & shadow (<3 -> blue) clipping mask off the UI thread. */
-private fun buildClippingOverlay(source: Bitmap): ClippingOverlayData? {
-    val sw = source.width
-    val sh = source.height
-    if (sw <= 0 || sh <= 0) return null
-    val scale = (maxOf(sw, sh) / 360).coerceAtLeast(1)
-    val ow = (sw / scale).coerceAtLeast(1)
-    val oh = (sh / scale).coerceAtLeast(1)
-    val row = IntArray(sw)
-    val out = IntArray(ow * oh)
-    var hi = 0
-    var lo = 0
-    var total = 0
-    for (oy in 0 until oh) {
-        val sy = (oy * scale).coerceAtMost(sh - 1)
-        source.getPixels(row, 0, sw, 0, sy, sw, 1)
-        val base = oy * ow
-        for (ox in 0 until ow) {
-            val px = row[(ox * scale).coerceAtMost(sw - 1)]
-            val r = (px ushr 16) and 0xff
-            val g = (px ushr 8) and 0xff
-            val b = px and 0xff
-            total++
-            out[base + ox] = when {
-                r >= 252 || g >= 252 || b >= 252 -> { hi++; 0xb8ff3b30.toInt() }
-                r <= 3 && g <= 3 && b <= 3 -> { lo++; 0xb83080ff.toInt() }
-                else -> 0
-            }
-        }
-    }
-    val bmp = Bitmap.createBitmap(out, ow, oh, Bitmap.Config.ARGB_8888)
-    return ClippingOverlayData(
-        bitmap = bmp,
-        highlightPct = if (total > 0) hi * 100f / total else 0f,
-        shadowPct = if (total > 0) lo * 100f / total else 0f
-    )
+/** Same sampled clipping values, with cooperative cancellation per row. */
+private fun buildClippingOverlay(source: Bitmap,check:()->Unit): ClippingOverlayData? {
+    if(source.isRecycled || source.width<=0 || source.height<=0)return null
+    val sample=PreviewStatisticsMath.clipping(source.width,source.height,{y,row->
+        source.getPixels(row,0,source.width,0,y,source.width,1)
+    },check)
+    check()
+    val bitmap=Bitmap.createBitmap(sample.pixels,sample.width,sample.height,Bitmap.Config.ARGB_8888)
+    return ClippingOverlayData(bitmap,sample.highlightPct,sample.shadowPct)
 }
 
 @Composable
@@ -92,7 +68,8 @@ internal fun CanvasPhoto(
     onSelectLocal: ((Int) -> Unit)? = null,
     onSelectPatch: ((Int) -> Unit)? = null,
     onDragCommit: ((Recipe) -> Unit)? = null,
-    onToolTap: ((nx: Float, ny: Float, sampledRgb: Triple<Int, Int, Int>?) -> Unit)? = null, tapToZoom: Boolean = false
+    onToolTap: ((nx: Float, ny: Float, sampledRgb: Triple<Int, Int, Int>?) -> Unit)? = null, tapToZoom: Boolean = false,
+    layerMaskOverlay:Bitmap?=null
 ) {
     val current by rememberUpdatedState(view)
     val update by rememberUpdatedState(change)
@@ -131,21 +108,26 @@ internal fun CanvasPhoto(
     val activeBitmap = bitmap ?: loadedProof
     val currentBitmap by rememberUpdatedState(activeBitmap)
 
-    var clipOverlay by remember(activeBitmap, showClipping) { mutableStateOf<ClippingOverlayData?>(null) }
-    LaunchedEffect(activeBitmap, showClipping) {
-        val prev = clipOverlay
-        if (!showClipping || activeBitmap == null) {
-            clipOverlay = null
-            prev?.bitmap?.recycle()
-            return@LaunchedEffect
-        }
-        val built = withContext(Dispatchers.Default) { buildClippingOverlay(activeBitmap) }
-        ensureActive()
-        clipOverlay = built
-        prev?.bitmap?.recycle()
-    }
-    DisposableEffect(Unit) {
-        onDispose { clipOverlay?.bitmap?.recycle() }
+    val clippingGeneration=BitmapPreviewStatistics.generation(activeBitmap)
+    var clipOverlay by remember(activeBitmap,clippingGeneration,showClipping) { mutableStateOf<ClippingOverlayData?>(null) }
+    LaunchedEffect(activeBitmap,clippingGeneration,showClipping) {
+        if(!showClipping || activeBitmap==null || clippingGeneration<0)return@LaunchedEffect
+        var unpublished:ClippingOverlayData?=null
+        try {
+            val built=withContext(Dispatchers.Default) {
+                val context=currentCoroutineContext()
+                buildClippingOverlay(activeBitmap){context.ensureActive()}.also{unpublished=it}
+            }
+            ensureActive()
+            if(BitmapPreviewStatistics.generation(activeBitmap)!=clippingGeneration)return@LaunchedEffect
+            clipOverlay=built;unpublished=null
+        } catch(e:CancellationException){throw e}
+        catch(_:IllegalStateException){clipOverlay=null}
+        catch(_:IllegalArgumentException){clipOverlay=null}
+        catch(_:OutOfMemoryError){clipOverlay=null}
+        finally {unpublished?.bitmap?.recycle()}
+        // Published bitmaps retire with Compose/GPU ownership; only never
+        // displayed results may be recycled by the worker on cancellation.
     }
 
     val isLocalDragTool = canvasTool == CanvasTool.LocalPoint || canvasTool == CanvasTool.ClonePatch
@@ -311,12 +293,23 @@ internal fun CanvasPhoto(
                 ?: CircularProgressIndicator()
         }
 
+        // This is a separate transparent plane. The base photo is untouched,
+        // so clipping, histogram, sampled colors and saved edits never see red.
+        layerMaskOverlay?.takeIf { activeBitmap!=null && it.width==activeBitmap.width && it.height==activeBitmap.height }?.let {
+            Image(it.asImageBitmap(),"选中蒙版覆盖",transform.fillMaxSize())
+        }
+
         // Highlight / Shadow clipping zebra overlay
-        if (showClipping) {
-            clipOverlay?.let { ov ->
-                if (!ov.bitmap.isRecycled) {
-                    Image(ov.bitmap.asImageBitmap(), "溢出警示", transform.fillMaxSize())
-                }
+        if(showClipping && activeBitmap!=null) clipOverlay?.let { ov ->
+            val overlayImage=remember(ov.bitmap){ov.bitmap.asImageBitmap()}
+            Canvas(transform.fillMaxSize().semantics{contentDescription="溢出警示"}) {
+                // The sampled plane may have rounded dimensions. Draw it into
+                // the exact photo fit rectangle instead of fitting it separately.
+                val fit=minOf(size.width/activeBitmap.width,size.height/activeBitmap.height)
+                val w=(activeBitmap.width*fit).roundToInt().coerceAtLeast(1)
+                val h=(activeBitmap.height*fit).roundToInt().coerceAtLeast(1)
+                val x=((size.width-w)/2f).roundToInt();val y=((size.height-h)/2f).roundToInt()
+                drawImage(overlayImage,dstOffset=IntOffset(x,y),dstSize=IntSize(w,h),filterQuality=FilterQuality.Low)
             }
         }
 

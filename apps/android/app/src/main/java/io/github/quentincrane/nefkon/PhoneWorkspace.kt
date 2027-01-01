@@ -20,8 +20,8 @@ internal val phoneGroups = listOf("光影", "色彩", "曲线", "LCh", "人像",
 
 // The panel uses the space left by a fitted landscape photo. Keep a useful
 // minimum for portrait photos and short windows, and never cover the canvas.
-internal fun phonePanelHeight(width: Dp, height: Dp, stripHeight: Dp, aspect: Float): Dp {
-    val available = height - 96.dp - 48.dp - stripHeight
+internal fun phonePanelHeight(width: Dp, height: Dp, stripHeight: Dp, aspect: Float, ratingHeight:Dp=48.dp): Dp {
+    val available = (height - 96.dp - ratingHeight - stripHeight).coerceAtLeast(0.dp)
     val maximum = (available * .59f).coerceIn(0.dp, 376.dp)
     val minimum = minOf(maximum, if (available >= 410.dp) 222.dp else 166.dp)
     return (available - width / aspect.coerceIn(.6f, 2.1f)).coerceIn(minimum, maximum)
@@ -37,6 +37,9 @@ internal fun PhoneInspector(
     edit: Recipe,
     group: String,
     pick: (String) -> Unit,
+    viewTab:Int,
+    onViewTab:(Int)->Unit,
+    closePanel:()->Unit,
     change: (Recipe, String?) -> Unit,
     canvasTool: CanvasTool,
     onCanvasTool: (CanvasTool) -> Unit,
@@ -46,6 +49,8 @@ internal fun PhoneInspector(
     onSelectPatch: (Int) -> Unit,
     showLocalMask: Boolean = false,
     onToggleLocalMask: ((Boolean) -> Unit)? = null,
+    maskOverlayLayer:Int?=null,
+    onLayerOverlay:((Int?)->Unit)?=null,
     denoiseBusy: Boolean = false,
     onCancelDenoise: (() -> Unit)? = null,
     onBatchApplyPreset: ((AdjustmentPreset) -> Unit)? = null,
@@ -53,98 +58,82 @@ internal fun PhoneInspector(
     displayColor: DisplayColorInfo? = null
 ) {
     // 0 = tools, 1 = info, 2 = xmp
-    var viewTab by rememberSaveable { mutableIntStateOf(0) }
+    val layout by lib.adjustmentLayout.collectAsState()
+    var histogramExpanded by rememberSaveable { mutableStateOf(false) }
+    var headerMenu by remember { mutableStateOf(false) }
     val developMode by lib.developMode.collectAsState()
     val scope = rememberCoroutineScope()
     val active = !edit.bypass
 
     BoxWithConstraints(Modifier.fillMaxSize().background(deskPanel)) {
-        val small = maxHeight < 213.dp
-        val room = maxHeight - 61.dp - (if (small) 0.dp else 48.dp)
-        val rows = (room / 52.dp).toInt().coerceAtLeast(1)
-        val rowHeight = (room / rows.toFloat()).coerceIn(48.dp, 68.dp)
-        val currentGroup = if (group in phoneGroups) group else phoneGroups.first()
-        val visible = when {
-            maxWidth >= 460.dp -> 6
-            maxWidth >= 367.dp -> 5
-            maxWidth >= 305.dp -> 4
-            else -> 3
+        val rowHeight:Dp?=if(layout==AdjustmentLayout.Lightroom || maxWidth<320.dp)null else 52.dp
+        val currentGroup=MobileTools.selected(layout,group).key
+        val title=when(viewTab) {
+            1->"照片信息"
+            2->"XMP"
+            3->"显影与风格"
+            else->MobileTools.selected(layout,currentGroup).label
         }
-        Column {
-            edit.desktopRenderNotice()?.let {
-                Text(it, Modifier.padding(horizontal = 8.dp, vertical = 3.dp), color = muted, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            }
-            Row(
-                Modifier.fillMaxWidth().padding(start = if (small) 0.dp else 10.dp, end = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (small) DeskMenu(currentGroup, phoneGroups, phoneGroups.indexOf(currentGroup)) {
-                    viewTab = 0; pick(phoneGroups[it])
-                }
-                Box(Modifier.weight(1f)) { Histogram(image, compact = true) }
-                if (p.raw) DeskButton(if (developMode == DevelopMode.CameraMatched) "机内" else "独立", active = developMode == DevelopMode.CameraMatched) {
-                    lib.setDevelopMode(if (developMode == DevelopMode.CameraMatched) DevelopMode.Independent else DevelopMode.CameraMatched)
-                }
-                DeskMenu(looks[edit.style], looks, edit.style) { change(edit.copy(style = it), null) }
-                DeskButton("XMP", active = viewTab == 2) { viewTab = if (viewTab == 2) 0 else 2 }
-                DeskButton(
-                    if (viewTab == 1) "返回" else "信息",
-                    icon = if (viewTab == 1) StudioIcon.Previous else StudioIcon.Info,
-                    active = viewTab == 1
-                ) { viewTab = if (viewTab == 1) 0 else 1 }
-            }
-            if (!small) Row(
-                Modifier.fillMaxWidth().background(deskBar).horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.SpaceEvenly
-            ) {
-                phoneGroups.take(visible).forEach { name ->
-                    DeskTab(name, active = viewTab == 0 && currentGroup == name) { viewTab = 0; pick(name) }
-                }
-                if (visible < phoneGroups.size) {
-                    val rest = phoneGroups.drop(visible)
-                    DeskMenu(
-                        if (currentGroup in rest) currentGroup else "更多",
-                        rest,
-                        rest.indexOf(currentGroup)
-                    ) { viewTab = 0; pick(rest[it]) }
+        Column(Modifier.fillMaxSize()) {
+            Row(Modifier.fillMaxWidth().background(deskBar).padding(start=10.dp,end=2.dp),
+                verticalAlignment=Alignment.CenterVertically) {
+                Text(title,Modifier.weight(1f),fontSize=14.sp,fontWeight=FontWeight.Medium,maxLines=1,overflow=TextOverflow.Ellipsis)
+                if(viewTab==0) {
+                    if(this@BoxWithConstraints.maxWidth>=300.dp) {
+                        DeskButton("直方图",icon=StudioIcon.Histogram,active=histogramExpanded){histogramExpanded=!histogramExpanded}
+                        DeskButton("显影与风格",icon=StudioIcon.Settings){onViewTab(3)}
+                        DeskButton("照片信息",icon=StudioIcon.Info){onViewTab(1)}
+                    } else Box {
+                        DeskButton("检查器选项",icon=StudioIcon.More){headerMenu=true}
+                        DropdownMenu(expanded=headerMenu,onDismissRequest={headerMenu=false},shape=menuShape,containerColor=deskBar) {
+                            DropdownMenuItem(text={Text(if(histogramExpanded)"隐藏直方图" else "显示直方图")},onClick={headerMenu=false;histogramExpanded=!histogramExpanded})
+                            DropdownMenuItem(text={Text("显影与风格")},onClick={headerMenu=false;onViewTab(3)})
+                            DropdownMenuItem(text={Text("照片信息 / XMP")},onClick={headerMenu=false;onViewTab(1)})
+                        }
+                    }
+                    DeskButton("收起工具",icon=StudioIcon.RightPanel,click=closePanel)
+                } else {
+                    DeskButton("返回调整",icon=StudioIcon.Previous,showLabel=this@BoxWithConstraints.maxWidth>=320.dp){onViewTab(0)}
                 }
             }
-            HorizontalDivider(color = rule)
+            HorizontalDivider(color=rule)
             key(currentGroup, viewTab) {
                 Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
                     when (viewTab) {
-                        1 -> PhotoInfo(p, mark, image, info, lib, displayColor)
-                        2 -> XmpPanel(p, lib)
-                        else -> Column(Modifier.padding(start = 13.dp, end = 6.dp, bottom = 8.dp)) {
-                            if (edit.bypass) {
-                                DeskButton("当前已暂停全部调整 · 点击恢复", active = true) { change(edit.copy(bypass = false), null) }
+                        1 -> {
+                            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.Center) {
+                                DeskTab("照片信息",active=true){}
+                                DeskTab("XMP"){onViewTab(2)}
                             }
-                            if (p.raw) NativeParametersCard(edit, active) { change(it, null) }
+                            PhotoInfo(p,mark,image,info,lib,displayColor)
+                        }
+                        2 -> {
+                            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.Center) {
+                                DeskTab("照片信息"){onViewTab(1)}
+                                DeskTab("XMP",active=true){}
+                            }
+                            XmpPanel(p,lib)
+                        }
+                        3 -> Column(Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=4.dp)) {
+                            edit.desktopRenderNotice()?.let{Text(it,color=muted,fontSize=11.sp)}
+                            Histogram(image)
+                            if(p.raw) {
+                                Text("显影引擎",fontSize=12.sp,color=muted)
+                                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                                    DeskButton("相机校准",active=developMode==DevelopMode.CameraMatched){lib.setDevelopMode(DevelopMode.CameraMatched)}
+                                    DeskButton("独立显影",active=developMode==DevelopMode.Independent){lib.setDevelopMode(DevelopMode.Independent)}
+                                }
+                            }
+                            Text("照片风格",fontSize=12.sp,color=muted)
+                            DeskMenu(looks[edit.style], looks, edit.style){change(edit.copy(style=it),null)}
+                            if(p.raw)NativeParametersCard(edit,active){change(it,null)}
+                        }
+                        else -> Column(Modifier.padding(start=12.dp,end=8.dp,bottom=8.dp)) {
+                            if(histogramExpanded)Histogram(image,compact=true)
+                            edit.desktopRenderNotice()?.let{Text(it,color=muted,fontSize=11.sp,maxLines=2,overflow=TextOverflow.Ellipsis)}
+                            if(edit.bypass)DeskButton("恢复全部调整",active=true){change(edit.copy(bypass=false),null)}
                             when (currentGroup) {
                                 "光影" -> {
-                                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                                        DeskButton(PhotoEditCapability.of(p.raw).autoToneLabel, enabled = active) {
-                                            scope.launch {
-                                                val tone = lib.studio.analyzeTone(p, edit, lib.developMode.value)
-                                                if (tone != null) {
-                                                    change(
-                                                        edit.copy(
-                                                            ev = (edit.ev + tone.suggestedEv).coerceIn(-5f, 5f),
-                                                            highlights = if (tone.suggestedHighlights != 0f) tone.suggestedHighlights else edit.highlights,
-                                                            shadows = if (tone.suggestedShadows != 0f) tone.suggestedShadows else edit.shadows
-                                                        ).setGroupEnabled(GROUP_EXPOSURE,true),
-                                                        null
-                                                    )
-                                                    lib.notice("已套用自动影调建议")
-                                                }
-                                            }
-                                        }
-                                        BuiltinPresets.dynamicLevels.forEach { (label, v) ->
-                                            DeskButton("动态:$label", active = abs(edit.dynamicTone - v) < 0.01f, enabled = active) {
-                                                change(edit.copy(dynamicTone = v), null)
-                                            }
-                                        }
-                                    }
                                     if (!edit.isGroupEnabled(GROUP_EXPOSURE)) DeskButton(PhotoEditCapability.of(p.raw).exposureEnable, enabled = active) { change(edit.setGroupEnabled(GROUP_EXPOSURE, true), null) }
                                     FloatParam(PhotoEditCapability.of(p.raw).exposureLabel, edit.ev, -5f..5f, 0.01f, 2, PhotoEditCapability.of(p.raw).exposureUnit, rowHeight, enabled = active && edit.isGroupEnabled(GROUP_EXPOSURE)) { change(PhotoEditCapability.of(p.raw).setExposure(edit,it), "ev") }
                                     FloatParam("阴影", edit.shadows * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(shadows = it / 100f), "shadows") }
@@ -157,7 +146,7 @@ internal fun PhoneInspector(
                                         change(edit.copy(toneEnds = listOf(it / 100f, edit.toneEnds[1])), "black_end")
                                     }
                                     FloatParam("亮度", edit.brightness * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(brightness = it / 100f), "brightness") }
-                                    FloatParam("动态范围", edit.dynamicTone * 100f, 0f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(dynamicTone = it / 100f), "dynamic_tone") }
+                                    DynamicTonePanel(edit,p.raw,active,rowHeight,change)
                                 }
                                 "色彩" -> {
                                     if (!edit.isGroupEnabled(GROUP_WB)) DeskButton(if(p.raw) "启用白平衡" else "启用后期色彩", enabled=active) { change(edit.setGroupEnabled(GROUP_WB,true),null) }
@@ -168,9 +157,12 @@ internal fun PhoneInspector(
                                             else lib.notice("没有足够中性样本供独立白平衡估计")
                                         }
                                     }, change)
+                                    MonochromeMixPanel(edit,active && edit.isGroupEnabled(GROUP_STYLE),rowHeight,change)
+                                    if(!edit.monochrome) {
                                     FloatParam("饱和度", edit.saturation * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(saturation = it / 100f), "saturation") }
                                     FloatParam("鲜艳度", edit.colorBoost * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(colorBoost = it / 100f), "color_boost") }
-                                    FloatParam("去雾", edit.dehaze * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(dehaze = it / 100f), "dehaze") }
+                                    }
+                                    if(layout!=AdjustmentLayout.Lightroom)FloatParam("去雾", edit.dehaze * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(dehaze = it / 100f), "dehaze") }
                                 }
                                 "曲线" -> {
                                     CurveEditorPanel(edit, compact = true, change = { change(it, "curve") }, image = image)
@@ -202,6 +194,16 @@ internal fun PhoneInspector(
                                     FloatParam("快锐化", edit.quickSharp * 2f, -2f..2f, 0.1f, 1, "", rowHeight, enabled = active) { change(edit.copy(quickSharp = it / 2f), "quick_sharp") }
                                     FloatParam("锐化", edit.sharpness.coerceIn(-1f, 1f) * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(sharpness = it / 100f), "sharpness") }
                                     FloatParam("纹理", edit.midSharp * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(midSharp = it / 100f), "mid_sharp") }
+                                    if(layout!=AdjustmentLayout.Lightroom){
+                                    FloatParam("清晰度", edit.clarity * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(clarity = it / 100f), "clarity") }
+                                    FloatParam("颗粒", edit.grain * 100f, 0f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(grain = it / 100f), "grain") }
+                                    if (edit.grain > 0f) DeskButton("重新生成颗粒") {
+                                        change(edit.copy(grainSeed = (edit.grainSeed + 1L) and 0xffffffffL), null)
+                                    }
+                                    }
+                                }
+                                "效果" -> {
+                                    FloatParam("去雾",edit.dehaze*100f,-100f..100f,1f,0,"%",rowHeight,enabled=active){change(edit.copy(dehaze=it/100f),"dehaze")}
                                     FloatParam("清晰度", edit.clarity * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(clarity = it / 100f), "clarity") }
                                     FloatParam("颗粒", edit.grain * 100f, 0f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(grain = it / 100f), "grain") }
                                     if (edit.grain > 0f) DeskButton("重新生成颗粒") {
@@ -209,7 +211,7 @@ internal fun PhoneInspector(
                                     }
                                 }
                                 "局部" -> {
-                                    SmartMaskPanel(p, lib, edit, change)
+                                    SmartMaskPanel(p, lib, edit, change, maskOverlayLayer, onLayerOverlay)
                                     LocalRetouchPanel(
                                         edit, p.raw, canvasTool, onCanvasTool, activeLocal, onSelectLocal,
                                         activePatch, onSelectPatch, showLocalMask, onToggleLocalMask
@@ -254,6 +256,8 @@ internal fun PhoneInspector(
                     }
                 }
             }
+            HorizontalDivider(color=rule)
+            MobileToolRail(layout,currentGroup,viewTab==0,{ key -> onViewTab(0);pick(key) })
         }
     }
 }

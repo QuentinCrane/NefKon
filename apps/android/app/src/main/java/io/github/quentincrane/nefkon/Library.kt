@@ -19,10 +19,10 @@ import kotlinx.coroutines.sync.withPermit
 import kotlin.math.pow
 
 enum class ToolBlock(val title: String, val shortTitle: String, val terms: String) {
-    Basic("基本 / 白平衡与曝光", "基础", "白平衡 wb white balance 色温 冷暖 色调 绿 品红 灰点 kelvin 曝光 曝光度 曝光补偿 ev exposure 自动影调"),
+    Basic("基本 / 白平衡与曝光", "基础", "白平衡 wb white balance 色温 冷暖 色调 绿 品红 灰点 kelvin 曝光 曝光度 曝光补偿 ev exposure 自动影调 自动 auto 黑白 monochrome bw mix"),
     Picture("色彩风格", "色彩风格", "色彩风格 优化校准 profile raw 风格 快速锐化 中等锐化 纹理 清晰度 对比度 高光 阴影 白电平 黑电平 白色色阶 黑色色阶"),
-    Dynamic("动态范围", "动态范围", "动态 d-lighting 动态范围 亮度 高光 阴影"),
-    Color("亮度与色彩 / 去雾", "亮度与色彩", "亮度 色彩 高光 阴影 对比度 饱和度 去雾 去朦胧 dehaze color"),
+    Dynamic("动态范围", "动态范围", "动态 d-lighting 动态范围 亮度 高光 阴影 亮暗平衡 高光阴影 压缩"),
+    Color("亮度与色彩 / 去雾", "亮度与色彩", "亮度 色彩 高光 阴影 对比度 饱和度 去雾 去朦胧 dehaze color 黑白 混色 monochrome bw mix"),
     Curve("色调曲线", "曲线", "曲线 rgb 分通道 色阶 调色 tone curve 自由节点 平滑"),
     Lch("颜色混合与分级", "色彩分级", "色相 色度 色明度 颜色增强 鲜艳度 lch 旋转 颜色分级 分离色调 色轮 grading"),
     Portrait("人像增强", "人像", "皮肤 人像 柔化 肤色 色域"),
@@ -521,6 +521,7 @@ class Library(app: Application) : AndroidViewModel(app) {
                             val id = c.getString(0) ?: continue
                             if (!seen.add(id)) continue
                             val name = c.getString(1) ?: continue
+                            if (!GalleryVisibility.automaticChild(name)) continue
                             if (c.getString(2) == Document.MIME_TYPE_DIR) {
                                 if (name.equals("NefKon Edits", true)) {
                                     val editChildren = DocumentsContract.buildChildDocumentsUriUsingTree(uri, id)

@@ -21,6 +21,8 @@ internal object Native {
     init { System.loadLibrary("nefkon_android") }
     external fun decode(fd: Int, target: Bitmap, mode: Int): Int
     external fun cancelDevelop(): Long
+    external fun cancelMaskOverlay():Long
+    external fun maskLayerAlpha(fd:Int,hash:ByteArray,recipeUtf8:ByteArray,engineMode:Int,overlayToken:Long,cacheSlots:Int,maxEdge:Int,layer:Int,maskRoot:ByteArray):ByteArray?
     external fun developToml(
         fd: Int,
         hash: ByteArray,
@@ -80,6 +82,8 @@ internal object Native {
     ):Int
     external fun smartMaskDimensions(fd:Int,hash:ByteArray):Long
     external fun analyzeToneMasks(fd:Int,hash:ByteArray,recipeUtf8:ByteArray,engineMode:Int,maskRoot:ByteArray):ByteArray?
+    external fun cancelAutoTone():Long
+    external fun recommendAutoTone(fd:Int,hash:ByteArray,recipeUtf8:ByteArray,engineMode:Int,token:Long,cacheSlots:Int,maxEdge:Int):ByteArray?
     external fun inspect(fd: Int, isTiff: Int, recipeUtf8: ByteArray?): ByteArray?
     external fun estimateCameraFit(fd: Int): ByteArray?
     external fun estimateAwb(fd: Int, hash: ByteArray, engineMode: Int): ByteArray?
@@ -92,7 +96,11 @@ internal object Native {
     external fun analyzeTone(fd: Int, hash: ByteArray, recipeUtf8: ByteArray, engineMode: Int): ByteArray?
 }
 
-internal data class SmartMaskSource(val bitmap:Bitmap,val sourceSha256:String,val sourceWidth:Int,val sourceHeight:Int)
+internal class SmartMaskSource(val bitmap:Bitmap,val sourceSha256:String,val sourceWidth:Int,val sourceHeight:Int):AutoCloseable {
+    private val resource = MaskResource(bitmap) { if(!it.isRecycled)it.recycle() }
+    fun acquire() = resource.acquire()
+    override fun close() = resource.close()
+}
 
 data class CameraFitResult(val fit: CameraFitState, val matched: Int)
 data class AwbResult(val kelvin: Int, val warmth: Float, val tint: Float)
@@ -152,8 +160,9 @@ class Studio(private val app: Application, private val db: Archive) {
     }
 
     fun cancelActiveRender(): Long = runCatching { Native.cancelDevelop() }.getOrDefault(0L)
+    internal fun cancelMaskOverlay():Long = runCatching { Native.cancelMaskOverlay() }.getOrDefault(0L)
 
-    private suspend fun stage(p: Photo, verify: Boolean = false): Pair<File, String> {
+    private suspend fun stage(p: Photo, verify: Boolean = false, syncVerified: Boolean = true): Pair<File, String> {
         val context = currentCoroutineContext()
         context.ensureActive()
         val hash = db.hash(p)
@@ -172,7 +181,7 @@ class Studio(private val app: Application, private val db: Archive) {
         val f = File.createTempFile("input-", p.extension, temp)
         try {
             val actual = checkNotNull(resolver.openInputStream(p.uri)).use {
-                digest(it, f, syncDestination = verify) { context.ensureActive() }
+                digest(it, f, syncDestination = verify && syncVerified) { context.ensureActive() }
             }
             check(p.bytes <= 0L || f.length() == p.bytes) { "读取不完整，请检查存储设备" }
             val expected = SourceRevision.expected(p.revision) ?: hash.takeIf { it.isNotEmpty() }
@@ -333,6 +342,32 @@ class Studio(private val app: Application, private val db: Archive) {
         }
     }
 
+    /** Read-only native coverage. Independent overlay cancellation never interrupts the main viewer. */
+    internal suspend fun maskLayerOverlay(p:Photo,key:MaskLayerOverlayKey,token:Long,lruSlots:Int):Bitmap {
+        var produced:Bitmap?=null
+        try {
+            return withContext(Dispatchers.IO) {
+                val context=currentCoroutineContext()
+                val plane=gate.withLock {
+                    context.ensureActive()
+                    val (file,hash)=stage(p)
+                    check(p.key==key.photoKey && hash==key.sourceSha) { "蒙版来源已变化" }
+                    val payload=ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY).use {
+                        Native.maskLayerAlpha(it.fd,sourceDigest(hash),key.coverage.toToml().toByteArray(Charsets.UTF_8),
+                            key.mode.wire,token,lruSlots.coerceIn(1,2),key.edge,key.layer,
+                            db.maskDirectory(hash).absolutePath.toByteArray(Charsets.UTF_8))
+                    }
+                    context.ensureActive()
+                    checkNotNull(MaskLayerPlane.parse(payload)) { "蒙版预览暂不可用" }
+                }
+                check(plane.width==key.width && plane.height==key.height) { "蒙版与画面尺寸不一致" }
+                val pixels=plane.pixels { context.ensureActive() }
+                context.ensureActive()
+                Bitmap.createBitmap(pixels,plane.width,plane.height,Bitmap.Config.ARGB_8888).also { produced=it }
+            }
+        } catch(t:Throwable) { produced?.recycle();throw t }
+    }
+
     internal suspend fun maskColorFrame(p:Photo,edit:Recipe,mode:DevelopMode):MaskColorFrame = withContext(Dispatchers.IO) {
         val token=cancelActiveRender()
         gate.withLock {
@@ -347,23 +382,32 @@ class Studio(private val app: Application, private val db: Archive) {
         }
     }
 
-    internal suspend fun smartMaskSource(p:Photo):SmartMaskSource {
-        val frame=previewFrame(p,Recipe(),mode=DevelopMode.CameraMatched,maxEdge=768)
-        val bitmap=frame.bitmap
+    internal suspend fun smartMaskSource(p:Photo,verifyOriginal:Boolean=false):SmartMaskSource {
+        // Keep ownership through the IO->main handoff, including cancellation
+        // after this worker finishes but before the caller receives the frame.
+        var produced: SmartMaskSource? = null
         try {
-            val dims=withContext(Dispatchers.IO){ gate.withLock {
-                val (file,hash)=stage(p)
-                check(hash==frame.sourceHash) { "Mask source changed" }
-                ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY).use { Native.smartMaskDimensions(it.fd,sourceDigest(hash)) }
-            }}
-            val w=(dims ushr 32).toInt();val h=dims.toInt()
-            check(w>0 && h>0)
-            fun error(a:Int,b:Int)=kotlin.math.abs(a.toLong()*bitmap.height-b.toLong()*bitmap.width)
-            val swap=error(h,w)<error(w,h)
-            val fw=if(swap)h else w;val fh=if(swap)w else h
-            check(error(fw,fh)<=2L*maxOf(fw,fh)) { "Mask frame geometry differs from original" }
-            return SmartMaskSource(bitmap,frame.sourceHash,fw,fh)
-        }catch(t:Throwable){ bitmap.recycle();throw t }
+            return withContext(Dispatchers.IO) {
+                if(verifyOriginal) gate.withLock { stage(p,verify=true,syncVerified=false) }
+                val frame=previewFrame(p,Recipe(),mode=DevelopMode.CameraMatched,maxEdge=768)
+                val bitmap=frame.bitmap
+                try {
+                    val dims=gate.withLock {
+                        val (file,hash)=stage(p)
+                        check(hash==frame.sourceHash) { "Mask source changed" }
+                        ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY).use { Native.smartMaskDimensions(it.fd,sourceDigest(hash)) }
+                    }
+                    val w=(dims ushr 32).toInt();val h=dims.toInt()
+                    check(w>0 && h>0)
+                    fun error(a:Int,b:Int)=kotlin.math.abs(a.toLong()*bitmap.height-b.toLong()*bitmap.width)
+                    val swap=error(h,w)<error(w,h)
+                    val fw=if(swap)h else w;val fh=if(swap)w else h
+                    check(error(fw,fh)<=2L*maxOf(fw,fh)) { "Mask frame geometry differs from original" }
+                    ensureActive()
+                    SmartMaskSource(bitmap,frame.sourceHash,fw,fh).also { produced=it }
+                }catch(t:Throwable){ bitmap.recycle();throw t }
+            }
+        } catch(t:Throwable) { produced?.close();throw t }
     }
 
     internal suspend fun saveSmartMask(p:Photo,source:SmartMaskSource,candidate:MobileMaskCandidate,label:String=candidate.name):String=withContext(Dispatchers.IO){
@@ -377,6 +421,26 @@ class Studio(private val app: Application, private val db: Archive) {
         }
     }
 
+    fun cancelAutoTone(){Native.cancelAutoTone()}
+
+    internal suspend fun recommendAutoTone(p:Photo,edit:Recipe,mode:DevelopMode,maxEdge:Int,cacheSlots:Int):Recipe?=
+        withContext(Dispatchers.IO) {
+            check(AutoToneMerge.allowed(edit))
+            val token=Native.cancelAutoTone()
+            gate.withLock {
+                ensureActive()
+                val (file,hash)=stage(p,verify=true)
+                val bytes=edit.toToml().toByteArray(Charsets.UTF_8)
+                val normalized=Native.normalizeRecipe(bytes)?:return@withLock null
+                val before=Recipe.parseDocument(normalized.toString(Charsets.UTF_8)).recipe
+                val proposed=ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY).use {
+                    Native.recommendAutoTone(it.fd,sourceDigest(hash),bytes,mode.wire,token,cacheSlots,maxEdge)
+                }?:return@withLock null
+                ensureActive()
+                val after=Recipe.parseDocument(proposed.toString(Charsets.UTF_8)).recipe
+                AutoToneMerge.merge(edit,before,after)
+            }
+        }
     suspend fun analyzeTone(
         p: Photo,
         edit: Recipe,

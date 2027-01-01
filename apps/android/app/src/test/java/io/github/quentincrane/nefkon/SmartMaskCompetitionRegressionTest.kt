@@ -34,6 +34,38 @@ class SmartMaskCompetitionRegressionTest {
         }
         return sha.digest().joinToString(""){"%02x".format(it.toInt() and 255)}
     }
+    @Test fun singleQueryDirectOutputMatchesReferenceAcceptanceAndRejection() {
+        val w=9;val h=7;val mw=(w+3)/4;val mh=(h+3)/4
+        for(category in listOf(1,187))for(rejected in listOf(false,true)){
+            val logits=FloatArray(100*251){-18f};val masks=FloatArray(100*mw*mh){-88f}
+            for(q in 0 until 100)logits[q*251+250]=18f
+            logits[99*251+250]=-18f;logits[99*251+category]=18f
+            val values=floatArrayOf(-88f,-.001f,0f,.001f,2f,88f)
+            for(i in 0 until mw*mh)masks[99*mw*mh+i]=if(rejected)-12f else values[i%values.size]
+            val expected=ReferenceMaskPostprocess.select(FloatBuffer.wrap(logits),FloatBuffer.wrap(masks),w,h)
+            val actual=MaskPostprocess.select(FloatBuffer.wrap(logits),FloatBuffer.wrap(masks),w,h)
+            assertEquals(digest(expected),digest(actual));assertEquals(rejected,actual.isEmpty())
+            if(!rejected){assertEquals(category,actual.single().categoryId);assertEquals(if(category==1)99 else null,actual.single().instanceIndex)}
+        }
+    }
+    @Test fun horizontalRowReuseMatchesClampedEdgesAndOddDimensions() {
+        for((w,h,count) in listOf(1 to 17,17 to 1,5 to 3,683 to 512,512 to 683).map { (w,h)->Triple(w,h,3) }) {
+            val (logits,masks)=fixture(w,h,count)
+            val actual=MaskPostprocess.select(FloatBuffer.wrap(logits),FloatBuffer.wrap(masks),w,h)
+            val expected=ReferenceMaskPostprocess.select(FloatBuffer.wrap(logits),FloatBuffer.wrap(masks),w,h)
+            assertEquals("row interpolation $w x $h",digest(expected),digest(actual))
+        }
+    }
+    @Test fun compactWinnerSupportsLastQueryAndEmptySentinel() {
+        val logits=FloatArray(100*251){-18f}
+        val masks=FloatArray(100){-12f}
+        for(q in 0 until 100) logits[q*251+250]=18f
+        assertTrue(MaskPostprocess.select(FloatBuffer.wrap(logits),FloatBuffer.wrap(masks),1,1).isEmpty())
+        logits[99*251+250]=-18f;logits[99*251+1]=18f;masks[99]=12f
+        val only=MaskPostprocess.select(FloatBuffer.wrap(logits),FloatBuffer.wrap(masks),1,1).single()
+        assertEquals(99,only.instanceIndex);assertEquals(listOf(99),only.queries)
+        assertEquals(255,only.alpha.single().toInt() and 255)
+    }
     @Test fun cancellationDuringCompetitionCannotReturnPartialCandidates(){
         val (l,m)=fixture(768,512,12)
         var checks=0

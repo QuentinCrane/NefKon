@@ -16,43 +16,15 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.*
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.hypot
 import kotlin.math.roundToInt
-import kotlin.math.sqrt
 
 private val curveChannelNames = listOf("RGB", "红色", "绿色", "蓝色")
 private val curveChannelColors = listOf(Color(0xffd6d6d6), Color(0xffff8585), Color(0xff9be49a), Color(0xff9dbbff))
-
-private fun curveHistogramBins(image: Bitmap, channel: Int): FloatArray {
-    val bins = FloatArray(64)
-    val row = IntArray(image.width)
-    val step = (maxOf(image.width, image.height) / 160).coerceAtLeast(1)
-    for (y in 0 until image.height step step) {
-        image.getPixels(row, 0, image.width, 0, y, image.width, 1)
-        for (x in row.indices step step) {
-            val px = row[x]
-            val r = (px ushr 16) and 0xff
-            val g = (px ushr 8) and 0xff
-            val b = px and 0xff
-            val v = when (channel) {
-                1 -> r
-                2 -> g
-                3 -> b
-                else -> (0.2126f * r + 0.7152f * g + 0.0722f * b).toInt()
-            }
-            bins[(v ushr 2).coerceIn(0, 63)]++
-        }
-    }
-    val peak = bins.max().coerceAtLeast(1f)
-    for (i in bins.indices) bins[i] = sqrt(bins[i] / peak)
-    return bins
-}
 
 @Composable
 internal fun CurveEditorPanel(
@@ -67,10 +39,12 @@ internal fun CurveEditorPanel(
     val currentChange by rememberUpdatedState(change)
     val free = edit.freeCurves[channel]
     val strokeColor = curveChannelColors[channel]
-    var bgHist by remember { mutableStateOf<FloatArray?>(null) }
-    LaunchedEffect(image, channel) {
-        bgHist = image?.let { withContext(Dispatchers.Default) { curveHistogramBins(it, channel) } }
+    val generation=BitmapPreviewStatistics.generation(image)
+    var curveBins by remember(image,generation) { mutableStateOf(image?.let{BitmapPreviewStatistics.cachedCurves(it,generation)}) }
+    LaunchedEffect(image,generation) {
+        if(curveBins==null)curveBins=image?.let{BitmapPreviewStatistics.curves(it,generation)}
     }
+    val bgHist=curveBins?.get(channel)
 
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
         DeskMenu(curveChannelNames[channel], curveChannelNames, channel) { channel = it; selectedNode = 0 }
