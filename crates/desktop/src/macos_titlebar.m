@@ -264,6 +264,26 @@ uint8_t nk_settings_page(uint8_t current, bool *save) {
     [windows addItemWithTitle:@"缩放" action:@selector(performZoom:) keyEquivalent:@""];
     NSApp.windowsMenu = windows;
 }
+- (void)layoutPages:(NSSegmentedControl *)pages {
+    BOOL compact = NSWidth(self.root.contentView.bounds) < 900.;
+    NSArray *labels = @[@"图库",@"单图",@"对比"];
+    CGFloat targetWidth = compact ? 40. : 72.;
+    if ([pages widthForSegment:0] == targetWidth) return;
+    for (NSInteger i=0;i<3;i++) {
+        NSString *label = compact ? @"" : labels[i];
+        if (![[pages labelForSegment:i] isEqualToString:label])
+            [pages setLabel:label forSegment:i];
+        [pages setWidth:targetWidth forSegment:i];
+        [pages setToolTip:labels[i] forSegment:i];
+    }
+    [pages sizeToFit];
+    [pages invalidateIntrinsicContentSize];
+}
+- (void)resizedWorkspace:(NSNotification *)note {
+    for (NSToolbarItem *item in self.bar.items)
+        if ([item.itemIdentifier isEqual:@"pages"])
+            [self layoutPages:(NSSegmentedControl *)item.view];
+}
 - (NSArray *)toolbarDefaultItemIdentifiers:(NSToolbar *)bar { return self.items; }
 - (NSArray *)toolbarAllowedItemIdentifiers:(NSToolbar *)bar {
     return @[@"left",@"open",@"import",@"video",@"pages",@"external",@"slides",@"print",
@@ -281,14 +301,15 @@ uint8_t nk_settings_page(uint8_t current, bool *save) {
         pages.font = [NSFont systemFontOfSize:13.0];
         [pages setAccessibilityLabel:@"工作区"];
         NSArray *symbols = @[@"square.grid.2x2", @"photo", @"rectangle.split.2x1"];
+        NSArray *labels = @[@"图库",@"单图",@"对比"];
         for (NSInteger i=0;i<3;i++) {
-            [pages setWidth:60 forSegment:i];
             if (@available(macOS 11.0,*)) {
-                [pages setImage:[NSImage imageWithSystemSymbolName:symbols[i] accessibilityDescription:nil]
+                [pages setImage:[NSImage imageWithSystemSymbolName:symbols[i] accessibilityDescription:labels[i]]
                      forSegment:i];
                 [pages setImageScaling:NSImageScaleProportionallyDown forSegment:i];
             }
         }
+        [self layoutPages:pages];
         item.label = @"工作区";
         pages.selectedSegment = self.state.page;
         pages.enabled = self.state.enabled && !self.state.focus;
@@ -363,6 +384,8 @@ uint8_t nk_settings_page(uint8_t current, bool *save) {
         window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
         window.titleVisibility = NSWindowTitleVisible;
         window.movableByWindowBackground = NO;
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(resizedWorkspace:)
+            name:NSWindowDidResizeNotification object:window];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(exitedFullScreen:)
             name:NSWindowDidExitFullScreenNotification object:window];
         [self installMenus];

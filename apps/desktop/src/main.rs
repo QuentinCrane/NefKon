@@ -9169,7 +9169,7 @@ impl eframe::App for Workspace {
                     self.panel_ratios[0] = panel.response.rect.width() / width;
                 }
             }
-            if studio && (!desk || !self.show_toolbar) {
+            if studio && (!desk || !self.show_toolbar || (cfg!(target_os = "macos") && floating)) {
                 let y = ctx.content_rect().center().y - 24.;
                 for (id, x, left, active) in [
                     (

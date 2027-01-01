@@ -270,7 +270,8 @@ impl Workspace {
         // Keep all primary workspace navigation accessible in the content.
         let mac_os_fullscreen = cfg!(target_os = "macos")
             && ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-        let modes: &[ViewMode] = if !self.show_toolbar || mac_os_fullscreen || ctx.content_rect().width() < 580. {
+        let modes: &[ViewMode] = if !self.show_toolbar || mac_os_fullscreen
+            || ctx.content_rect().width() < if cfg!(target_os = "macos") { 700. } else { 580. } {
             &[
                 ViewMode::Grid,
                 ViewMode::List,
