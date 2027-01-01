@@ -77,6 +77,12 @@ const TOPICS: &[SettingTopic] = &[
         title: "界面显示",
         keywords: "比例 缩放 文字 字体 大小 DPI Retina 高分屏 UI scale",
     },
+    #[cfg(windows)]
+    SettingTopic {
+        page: Page::Appearance,
+        title: "图形渲染",
+        keywords: "Vulkan DirectX DX12 GPU 图形 显卡 启动 渲染器",
+    },
     SettingTopic {
         page: Page::Appearance,
         title: "辅助功能",
@@ -723,9 +729,13 @@ impl Workspace {
             .as_ref()
             .ok_or("当前环境没有设置文件目录")?;
         let p = preferences::reset_options(path).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        let renderer_path = path.clone();
         self.apply_preferences(ctx, p, false);
         ctx.set_zoom_factor(f32::from(self.ui_scale) / 100.);
         self.ui_scale_error = None;
+        #[cfg(windows)]
+        display_backend::reset(ctx, &renderer_path).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1214,6 +1224,10 @@ impl Workspace {
                 )
                 .as_ref(),
             );
+        });
+        #[cfg(windows)]
+        group(ui, Icon::Display, "图形渲染", |ui| {
+            display_backend::settings_ui(ui, self.preference_path.as_deref(), self.reference_layout);
         });
         group(ui, Icon::Accessibility, "辅助功能", |ui| {
             let mut reduced = motion::user_reduced_motion(ui.ctx());
