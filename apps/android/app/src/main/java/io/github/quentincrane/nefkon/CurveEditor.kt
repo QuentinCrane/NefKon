@@ -15,6 +15,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.*
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -35,6 +37,7 @@ internal fun CurveEditorPanel(
 ) {
     var channel by rememberSaveable { mutableIntStateOf(0) }
     var selectedNode by rememberSaveable { mutableIntStateOf(0) }
+    var presetsOpen by rememberSaveable { mutableStateOf(false) }
     val currentEdit by rememberUpdatedState(edit)
     val currentChange by rememberUpdatedState(change)
     val free = edit.freeCurves[channel]
@@ -46,12 +49,15 @@ internal fun CurveEditorPanel(
     }
     val bgHist=curveBins?.get(channel)
 
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
         DeskMenu(curveChannelNames[channel], curveChannelNames, channel) { channel = it; selectedNode = 0 }
-        DeskButton("重设当前曲线") { change(edit.resetChannelCurve(channel)) }
+        Row(horizontalArrangement=Arrangement.End,verticalAlignment=Alignment.CenterVertically) {
+            if(channel==0)DeskButton("曲线预设",icon=StudioIcon.Presets,active=presetsOpen){presetsOpen=!presetsOpen}
+            DeskButton("重设当前曲线",icon=StudioIcon.Reset) { change(edit.resetChannelCurve(channel)) }
+        }
     }
     // Quick tonal curve presets for RGB master channel.
-    if (channel == 0) {
+    if (channel == 0 && presetsOpen) {
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
             DeskButton("线性") { change(edit.resetChannelCurve(0)) }
             DeskButton("轻 S") {
@@ -72,7 +78,7 @@ internal fun CurveEditorPanel(
             }
         }
     }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable {
             change(edit.toggleFreeCurve(channel, !free.active))
         }) {
@@ -89,14 +95,14 @@ internal fun CurveEditorPanel(
         }
     }
 
-    val canvasSize = if (compact) 176.dp else 220.dp
     var dragIndex by remember { mutableStateOf<Int?>(null) }
     var dragHud by remember { mutableStateOf<String?>(null) }
 
-    Box(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
-        Box(Modifier.size(canvasSize)) {
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical=8.dp),contentAlignment=Alignment.Center) {
+        Box(Modifier.size(EditorRhythm.curveSide(maxWidth,compact))) {
             Canvas(
                 Modifier.fillMaxSize()
+                    .semantics { contentDescription = "曲线图 ${curveChannelNames[channel]}" }
                     .clip(frameShape)
                     .background(Color(0xff101010))
                     .border(1.dp, rule, frameShape)

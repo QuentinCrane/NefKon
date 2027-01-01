@@ -436,6 +436,7 @@ internal fun Inspector(
     var toolQuery by rememberSaveable { mutableStateOf("") }
     var advancedTools by rememberSaveable { mutableStateOf(false) } // Default to clean 常用 tier
     var sortingTools by rememberSaveable { mutableStateOf(false) }
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
     val layout by lib.adjustmentLayout.collectAsState()
     val developMode by lib.developMode.collectAsState()
     val toolOrder by lib.toolOrder.collectAsState()
@@ -464,49 +465,51 @@ internal fun Inspector(
                 if (p.raw) NativeParametersCard(edit, !edit.bypass) { change(it, null) }
                 val compact = layout == AdjustmentLayout.Lightroom
                 val searching = toolQuery.isNotBlank()
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    DeskButton("逆时针旋转 90°", icon = StudioIcon.RotateLeft) {
-                        lib.recordToolUse(ToolBlock.Crop); change(edit.rotate(3), null)
-                    }
-                    DeskButton("顺时针旋转 90°", icon = StudioIcon.Rotate) {
-                        lib.recordToolUse(ToolBlock.Crop); change(edit.rotate(1), null)
-                    }
-                    DeskButton("重置全部参数", icon = StudioIcon.Reset) { change(Recipe(), null) }
-                    DeskButton("复制调整", icon = StudioIcon.Copy, click = copy)
-                    DeskButton("粘贴调整", icon = StudioIcon.Paste, enabled = clipboard != null) {
-                        clipboard?.let { src -> change(PasteFields.all().apply(edit, src, p.raw), null) }
-                    }
-                    DeskButton("选择性粘贴", enabled = clipboard != null, click = onSelectivePaste)
+                // A small command row gives the photo and adjustment controls visual priority.
+                // Secondary operations remain reachable without adding permanent rows.
+                key(p.uri,p.revision) {
+                    InspectorCommandBar(
+                        advanced=advancedTools, searchActive=searchOpen || searching,
+                        toggleAdvanced={advancedTools=!advancedTools},
+                        toggleSearch={searchOpen=!searchOpen;if(!searchOpen)toolQuery=""},
+                        groups=listOf(
+                            listOf(
+                                EditorCommand("逆时针旋转 90°") {lib.recordToolUse(ToolBlock.Crop);change(edit.rotate(3),null)},
+                                EditorCommand("顺时针旋转 90°") {lib.recordToolUse(ToolBlock.Crop);change(edit.rotate(1),null)}
+                            ),
+                            listOf(
+                                EditorCommand("复制调整",run=copy),
+                                EditorCommand("粘贴调整",clipboard!=null){clipboard?.let{change(PasteFields.all().apply(edit,it,p.raw),null)}},
+                                EditorCommand("选择性粘贴",clipboard!=null,onSelectivePaste),
+                                EditorCommand("上一张设置",previousRecipe!=null){previousRecipe?.let{change(PasteFields.all().apply(edit,it,p.raw),null)}}
+                            ),
+                            listOf(
+                                EditorCommand("设为样片",run=onPinGrade),
+                                EditorCommand("批量调色",run=onOpenBatchGrade),
+                                EditorCommand(if(sortingTools)"关闭工具排序" else "工具排序与推荐"){sortingTools=!sortingTools},
+                                EditorCommand(if(edit.bypass)"恢复全部调整" else "暂停全部调整"){change(edit.copy(bypass=!edit.bypass),null)}
+                            ),
+                            listOf(EditorCommand("重置全部参数"){change(Recipe(),null)})
+                        )
+                    )
                 }
-                HorizontalDivider(color = rule)
-                Row(Modifier.fillMaxWidth().padding(horizontal=6.dp).horizontalScroll(rememberScrollState()),verticalAlignment=Alignment.CenterVertically) {
-                    Text(if(compact)"Lightroom 工具" else "工坊工具",color=muted,fontSize=12.sp)
-                    if (p.raw) DeskMenu(developMode.title, DevelopMode.entries.map { it.title }, developMode.ordinal) {
+                if (p.raw) Row(Modifier.fillMaxWidth().padding(horizontal=12.dp).horizontalScroll(rememberScrollState()), verticalAlignment=Alignment.CenterVertically) {
+                    Text("显影",fontSize=12.sp,color=muted)
+                    DeskMenu(developMode.title, DevelopMode.entries.map { it.title }, developMode.ordinal) {
                         lib.setDevelopMode(DevelopMode.entries[it])
                     }
-                    Spacer(Modifier.width(4.dp))
-                    DeskButton(if (advancedTools) "全部参数" else "常用参数", active = advancedTools) { advancedTools = !advancedTools }
-                    DeskButton("排序", icon = StudioIcon.Sort, active = sortingTools) { sortingTools = !sortingTools }
                 }
-                Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Row(Modifier.clickable { change(edit.copy(bypass = !edit.bypass), null) }, verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = !edit.bypass, onCheckedChange = { change(edit.copy(bypass = !it), null) })
-                        Text(if (edit.bypass) "已暂停全部调整" else "启用调整", fontSize = 12.sp, color = if (edit.bypass) deskOrange else muted)
-                    }
-                    Spacer(Modifier.weight(1f))
-                    DeskButton("设为样片", click = onPinGrade)
-                    DeskButton("批量调色", click = onOpenBatchGrade)
+                if(edit.bypass) DeskButton("已暂停 · 恢复调整", Modifier.fillMaxWidth(),active=true) {
+                    change(edit.copy(bypass=false),null)
                 }
-                OutlinedTextField(
-                    value = toolQuery,
-                    onValueChange = { toolQuery = it },
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
-                    shape = controlShape,
-                    singleLine = true,
-                    placeholder = { Text("搜索工具（如 曝光 / 分级 / 降噪 / 预设）", fontSize = 12.sp) },
-                    trailingIcon = if (searching) {
-                        { TextButton({ toolQuery = "" }) { Text("清除", fontSize = 11.sp) } }
-                    } else null
+                if (searchOpen || searching) OutlinedTextField(
+                    value=toolQuery,
+                    onValueChange={toolQuery=it},
+                    modifier=Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=4.dp),
+                    shape=controlShape,
+                    singleLine=true,
+                    placeholder={Text("搜索曝光、分级、降噪…",fontSize=12.sp)},
+                    trailingIcon=if(searching) {{TextButton({toolQuery=""}){Text("清除",fontSize=11.sp)}}} else null
                 )
 
                 NefKonDisclosure(visible = sortingTools) {
@@ -580,7 +583,7 @@ internal fun Inspector(
                         if (hasChanges) Text("●", color = deskOrange, fontSize = 11.sp)
                     }
                     NefKonDisclosure(visible = isOpen) {
-                        Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                        Column(Modifier.padding(start=14.dp,end=14.dp,top=4.dp,bottom=10.dp)) {
                             ToolBlockBody(
                                 block = block,
                                 compact = compact,
@@ -611,20 +614,7 @@ internal fun Inspector(
                     }
                 }
 
-                HorizontalDivider(color = rule, modifier = Modifier.padding(top = 8.dp))
-                Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = { previousRecipe?.let { prev -> change(PasteFields.all().apply(edit, prev, p.raw), null) } },
-                        enabled = previousRecipe != null,
-                        modifier = Modifier.weight(1f),
-                        shape = controlShape
-                    ) { Text("上一张设置", fontSize = 12.sp) }
-                    OutlinedButton(
-                        onClick = { change(Recipe(), null) },
-                        modifier = Modifier.weight(1f),
-                        shape = controlShape
-                    ) { Text("复位", fontSize = 12.sp) }
-                }
+                Spacer(Modifier.height(16.dp))
             }
         }
     }
@@ -632,7 +622,9 @@ internal fun Inspector(
     if (horizontal) Row(Modifier.fillMaxSize().background(deskPanel)) {
         Column(Modifier.fillMaxWidth(.36f).verticalScroll(rememberScrollState())) { header() }
         VerticalDivider(color = rule)
-        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) { controls() }
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),horizontalAlignment=Alignment.CenterHorizontally) {
+            Column(Modifier.widthIn(max=EditorRhythm.controlWidth).fillMaxWidth()) { controls() }
+        }
     } else BoxWithConstraints(Modifier.fillMaxSize().background(deskPanel)) {
         if (maxHeight >= 440.dp) Column {
             header()

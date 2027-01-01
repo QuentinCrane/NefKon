@@ -99,7 +99,7 @@ internal fun PhoneInspector(
             }
             HorizontalDivider(color=rule)
             key(currentGroup, viewTab) {
-                Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
+                Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),horizontalAlignment=Alignment.CenterHorizontally) {
                     when (viewTab) {
                         1 -> {
                             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.Center) {
@@ -115,7 +115,7 @@ internal fun PhoneInspector(
                             }
                             XmpPanel(p,lib)
                         }
-                        3 -> Column(Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=4.dp)) {
+                        3 -> Column(Modifier.widthIn(max=EditorRhythm.controlWidth).fillMaxWidth().padding(horizontal=14.dp,vertical=8.dp)) {
                             edit.desktopRenderNotice()?.let{Text(it,color=muted,fontSize=11.sp)}
                             Histogram(image)
                             if(p.raw) {
@@ -129,7 +129,7 @@ internal fun PhoneInspector(
                             DeskMenu(looks[edit.style], looks, edit.style){change(edit.copy(style=it),null)}
                             if(p.raw)NativeParametersCard(edit,active){change(it,null)}
                         }
-                        else -> Column(Modifier.padding(start=12.dp,end=8.dp,bottom=8.dp)) {
+                        else -> Column(Modifier.widthIn(max=EditorRhythm.controlWidth).fillMaxWidth().padding(horizontal=EditorRhythm.inset(this@BoxWithConstraints.maxWidth),vertical=6.dp)) {
                             if(histogramExpanded)Histogram(image,compact=true)
                             edit.desktopRenderNotice()?.let{Text(it,color=muted,fontSize=11.sp,maxLines=2,overflow=TextOverflow.Ellipsis)}
                             if(edit.bypass)DeskButton("恢复全部调整",active=true){change(edit.copy(bypass=false),null)}
@@ -140,6 +140,7 @@ internal fun PhoneInspector(
                                     FloatParam("阴影", edit.shadows * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(shadows = it / 100f), "shadows") }
                                     FloatParam("高光", edit.highlights * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(highlights = it / 100f), "highlights") }
                                     FloatParam("对比度", edit.contrast * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(contrast = it / 100f), "contrast") }
+                                    Spacer(Modifier.height(10.dp))
                                     FloatParam("白电平", edit.toneEnds[1] * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) {
                                         change(edit.copy(toneEnds = listOf(edit.toneEnds[0], it / 100f)), "white_end")
                                     }
@@ -147,12 +148,14 @@ internal fun PhoneInspector(
                                         change(edit.copy(toneEnds = listOf(it / 100f, edit.toneEnds[1])), "black_end")
                                     }
                                     FloatParam("亮度", edit.brightness * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(brightness = it / 100f), "brightness") }
+                                    Spacer(Modifier.height(10.dp))
                                     DynamicTonePanel(edit,p.raw,active,rowHeight,change)
                                 }
                                 "色彩" -> {
                                     if (!edit.isGroupEnabled(GROUP_WB)) DeskButton(if(p.raw) "启用白平衡" else "启用后期色彩", enabled=active) { change(edit.setGroupEnabled(GROUP_WB,true),null) }
                                     WhiteBalanceControls(edit,active && edit.isGroupEnabled(GROUP_WB),p.raw,canvasTool,onCanvasTool,
                                         onAutoWb,autoWbBusy,canAutoWb,change)
+                                    Spacer(Modifier.height(10.dp))
                                     MonochromeMixPanel(edit,active && edit.isGroupEnabled(GROUP_STYLE),rowHeight,change)
                                     if(!edit.monochrome) {
                                     FloatParam("饱和度", edit.saturation * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(saturation = it / 100f), "saturation") }
