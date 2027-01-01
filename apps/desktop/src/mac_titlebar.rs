@@ -10,6 +10,19 @@ pub(super) struct Chrome {
     pub(super) separate_settings: bool,
 }
 
+// The full message remains available in the Status menu. A unified AppKit
+// title bar has limited space next to its native controls; avoid turning a
+// routine non-destructive save into an unreadable scrolling paragraph.
+fn native_status_caption(status: &str, save_error: bool) -> &str {
+    if save_error {
+        "保存失败 · 查看状态"
+    } else if status.starts_with("已保存到 NefKon Edits") {
+        "调整已保存"
+    } else {
+        status
+    }
+}
+
 impl Workspace {
     fn native_panel(&self, ctx: &Context, left: bool) -> bool {
         if ui_scale::floating_panels(ctx) {
@@ -66,7 +79,7 @@ impl Workspace {
                 || self.browser.scanning()
                 || self.status_since.elapsed().as_secs() < 4)
         {
-            self.status.as_str()
+            native_status_caption(&self.status, self.save_error)
         } else {
             ""
         };
@@ -148,5 +161,21 @@ impl Workspace {
             }
         }
         (native, action == "copy", action == "paste")
+    }
+}
+
+#[test]
+fn mac_native_save_status_is_concise_without_changing_other_messages() {
+    let saved = "已保存到 NefKon Edits；原图和尼康记录未改动。";
+    assert_eq!(native_status_caption(saved, false), "调整已保存");
+    assert_eq!(native_status_caption(saved, true), "保存失败 · 查看状态");
+    for message in [
+        "",
+        "正在去杂色",
+        "去杂色已完成",
+        "正在导出…",
+        "载入失败：文件已移动",
+    ] {
+        assert_eq!(native_status_caption(message, false), message);
     }
 }
