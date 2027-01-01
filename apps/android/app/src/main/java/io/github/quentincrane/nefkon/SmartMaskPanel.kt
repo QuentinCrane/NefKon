@@ -179,7 +179,7 @@ internal fun SmartMaskPanel(p: Photo, lib: Library, edit: Recipe, change: (Recip
         val components = edit.maskStack.components.withIndex().filter { it.value.layer==index }
         Text("蒙版组件 · ${components.size}", color=muted, fontSize=12.sp)
         components.forEach { (componentIndex, component) ->
-            val geometry = ManualMaskGeometry.from(component)
+            val geometry = remember(component,edit.maskStack.strokePool){ManualMaskGeometry.from(component,edit.maskStack.strokePool)}
             val kind = geometry?.kind?.title ?: if(component.rasterId!=null) "智能蒙版" else "导入组件"
             val operation = MaskCombine.entries.firstOrNull { it.wire==component.operation }?.title ?: component.operation
             Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.spacedBy(4.dp), verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
@@ -205,18 +205,31 @@ internal fun SmartMaskPanel(p: Photo, lib: Library, edit: Recipe, change: (Recip
     }
     HorizontalDivider(color = rule, modifier = Modifier.padding(vertical = 5.dp))
     manual?.let { request ->
-        ManualMaskDialog(p,lib,edit,request,request.component?.let(edit.maskStack.components::getOrNull),onConfirmed={ geometry, combine ->
-            val next = if(request.component!=null) {
-                selected=request.layer ?: selected
-                edit.maskStack.editManual(request.component,geometry,combine)
-            } else {
-                val (layer,stack)=edit.maskStack.addManual(geometry,request.layer,combine)
-                selected=layer
-                stack
+        val expected=remember(p.key,request){edit.maskStack}
+        ManualMaskDialog(p,lib,edit,request,request.component?.let(expected.components::getOrNull),onConfirmed={ geometry, combine ->
+            val album=lib.state.value
+            val saved=album.mark(p).recipe
+            val current=if(lib.liveDraftKey.value==p.key)lib.liveDraft.value ?: saved else saved
+            val prepared=if(album.selected?.key==p.key && album.base==null && !current.bypass && current.maskStack==expected)
+                runCatching {
+                    if(request.component!=null) {
+                        val layer=request.layer ?: error("missing layer")
+                        require(current.isGroupEnabled(GROUP_LOCAL) && current.maskStack.layers[layer].active &&
+                            !current.maskStack.layers[layer].disabled && current.maskStack.components[request.component].layer==layer)
+                        layer to current.maskStack.editManual(request.component,geometry,combine)
+                    } else {
+                        request.layer?.let { layer -> require(current.isGroupEnabled(GROUP_LOCAL) &&
+                            current.maskStack.layers[layer].active && !current.maskStack.layers[layer].disabled) }
+                        current.maskStack.addManual(geometry,request.layer,combine)
+                    }
+                }.getOrNull() else null
+            if(prepared==null)false else {
+                selected=prepared.first
+                change(current.copy(maskStack=prepared.second).setGroupEnabled(GROUP_LOCAL,true),null)
+                if(overlayLayer!=null)onLayerOverlay?.invoke(selected)
+                manual=null
+                true
             }
-            change(edit.copy(maskStack=next).setGroupEnabled(GROUP_LOCAL,true),null)
-            if(overlayLayer!=null)onLayerOverlay?.invoke(selected)
-            manual=null
         },onDismiss={ manual=null })
     }
     if (dialog) key(p.key) {

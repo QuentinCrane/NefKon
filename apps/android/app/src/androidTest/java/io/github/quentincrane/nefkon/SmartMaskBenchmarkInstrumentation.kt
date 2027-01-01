@@ -36,6 +36,12 @@ class SmartMaskBenchmarkInstrumentation : Instrumentation() {
     override fun onStart() {
         val bundle = Bundle()
         try {
+            if(args.getString("mode")=="freehand_stroke") {
+                val result=FreehandStrokeDeviceProbe.run(this)
+                bundle.putString("report",result.toString())
+                finish(Activity.RESULT_OK,bundle)
+                return
+            }
             if(args.getString("mode")=="smart_mask_picker") {
                 val result=SmartMaskPickerDeviceProbe.run(this)
                 bundle.putString("report",result.toString())

@@ -18,7 +18,7 @@ class ManualMaskGeometryTest {
         assertEquals(original.components.first(),s4.components.first())
         val recipe=Recipe(maskStack=s4).setGroupEnabled(GROUP_LOCAL,true)
         assertEquals(s4,Recipe.parse(recipe.toToml()).maskStack)
-        assertEquals(ManualMaskKind.entries.filter { it!=ManualMaskKind.ColorRange }.toSet(),s4.components.mapNotNull { ManualMaskGeometry.from(it)?.kind }.toSet())
+        assertEquals(ManualMaskKind.entries.filter { it!=ManualMaskKind.ColorRange && it!=ManualMaskKind.Stroke }.toSet(),s4.components.mapNotNull { ManualMaskGeometry.from(it)?.kind }.toSet())
         val new=s4.editManual(1,ManualMaskGeometry(ManualMaskKind.Linear,end=MaskPoint(.95f,.2f)),MaskCombine.Add)
         assertEquals(s4.components[0],new.components[0]);assertEquals(s4.components[2],new.components[2])
         assertEquals("add",new.components[1].operation)

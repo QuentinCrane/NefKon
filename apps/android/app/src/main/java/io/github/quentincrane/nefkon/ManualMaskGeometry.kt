@@ -3,7 +3,7 @@ package io.github.quentincrane.nefkon
 /** Android authors the same normalized EXIF-forward geometry used by desktop.
  * Existing opaque components (including raster assets) are not rewritten. */
 internal enum class ManualMaskKind(val title: String) {
-    Linear("线性渐变"), Radial("径向渐变"), Brush("画笔线段"), Luminance("亮度范围"), ColorRange("颜色范围")
+    Linear("线性渐变"), Radial("径向渐变"), Brush("画笔线段"), Stroke("自由画笔"), Luminance("亮度范围"), ColorRange("颜色范围")
 }
 internal enum class MaskCombine(val wire: String, val title: String) {
     Add("add", "添加"), Subtract("subtract", "减去"), Intersect("intersect", "相交")
@@ -22,7 +22,8 @@ internal data class ManualMaskGeometry(
     val low: Float = .2f,
     val high: Float = .8f,
     val target: MaskRgb = MaskRgb(.5f,.5f,.5f),
-    val tolerance: Float = .20f
+    val tolerance: Float = .20f,
+    val stroke:List<Int> = emptyList()
 ) {
     fun valid(): Boolean {
         fun unit(v: Float) = v.isFinite() && v in 0f..1f
@@ -33,11 +34,12 @@ internal data class ManualMaskGeometry(
                 radiusY in .001f..2f && unit(feather)
             ManualMaskKind.Brush -> start.valid() && end.valid() && radiusX in .001f..0.5f &&
                 unit(feather) && unit(flow)
+            ManualMaskKind.Stroke -> stroke.size in 1..BrushStrokePath.STROKE_LIMIT && radiusX in .001f..0.5f && unit(feather) && unit(flow)
             ManualMaskKind.Luminance -> unit(low) && unit(high) && low <= high && unit(feather)
             ManualMaskKind.ColorRange -> target.valid() && tolerance in .001f..1f && unit(feather)
         }
     }
-    fun shape(): List<String> {
+    fun shape(strokeFirst:Int=0): List<String> {
         require(valid())
         val formatter = RecipeDecimalFormatter()
         fun f(x: Float) = formatter.format(x)
@@ -46,12 +48,13 @@ internal data class ManualMaskGeometry(
             ManualMaskKind.Linear -> listOf("kind = \"linear\"", "start = ${p(start)}", "end = ${p(end)}")
             ManualMaskKind.Radial -> listOf("kind = \"radial\"", "center = ${p(start)}", "radii = [${f(radiusX)}, ${f(radiusY)}]", "feather = ${f(feather)}")
             ManualMaskKind.Brush -> listOf("kind = \"brush\"", "start = ${p(start)}", "end = ${p(end)}", "radius = ${f(radiusX)}", "feather = ${f(feather)}", "flow = ${f(flow)}")
+            ManualMaskKind.Stroke -> listOf("kind = \"stroke\"", "first = $strokeFirst", "count = ${stroke.size}", "radius = ${f(radiusX)}", "feather = ${f(feather)}", "flow = ${f(flow)}")
             ManualMaskKind.Luminance -> listOf("kind = \"luminance\"", "low = ${f(low)}", "high = ${f(high)}", "feather = ${f(feather)}")
             ManualMaskKind.ColorRange -> listOf("kind = \"color\"", "target = [${f(target.r)}, ${f(target.g)}, ${f(target.b)}]", "tolerance = ${f(tolerance)}", "feather = ${f(feather)}")
         }
     }
     companion object {
-        fun from(component: DesktopMaskComponent): ManualMaskGeometry? = runCatching {
+        fun from(component: DesktopMaskComponent,strokePool:List<Int> = emptyList()): ManualMaskGeometry? = runCatching {
             val fields = component.shape.associate { it.substringBefore('=').trim() to it.substringAfter('=').trim() }
             fun number(key: String) = fields.getValue(key).toFloat()
             fun point(key: String): MaskPoint {
@@ -72,6 +75,7 @@ internal data class ManualMaskGeometry(
                 "linear" -> ManualMaskGeometry(ManualMaskKind.Linear, start=point("start"), end=point("end"))
                 "radial" -> point("radii").let { ManualMaskGeometry(ManualMaskKind.Radial,start=point("center"),radiusX=it.x,radiusY=it.y,feather=number("feather")) }
                 "brush" -> ManualMaskGeometry(ManualMaskKind.Brush,start=point("start"),end=point("end"),radiusX=number("radius"),feather=number("feather"),flow=number("flow"))
+                "stroke" -> component.strokeRange?.let{ r -> ManualMaskGeometry(ManualMaskKind.Stroke,radiusX=number("radius"),feather=number("feather"),flow=number("flow"),stroke=strokePool.subList(r.first,r.last+1).toList()) }
                 "luminance" -> ManualMaskGeometry(ManualMaskKind.Luminance,low=number("low"),high=number("high"),feather=number("feather"))
                 "color" -> ManualMaskGeometry(ManualMaskKind.ColorRange,target=rgb("target"),tolerance=number("tolerance"),feather=number("feather"))
                 else -> null
@@ -87,19 +91,19 @@ internal fun DesktopMaskStack.addManual(geometry: ManualMaskGeometry, layer: Int
     require(index in layers.indices)
     require(if (layer == null) !layers[index].active && combine == MaskCombine.Add else layers[index].active)
     val next = if(layer == null) layers.toMutableList().also { it[index] = DesktopMaskLayer(active=true) }.toList() else layers
-    return index to copy(layers=next, components=components+DesktopMaskComponent(index, combine.wire, geometry.shape()))
+    return index to copy(layers=next).repack(authoredComponents()+(DesktopMaskComponent(index,combine.wire,geometry.shape()) to geometry.stroke.takeIf{geometry.kind==ManualMaskKind.Stroke}))
 }
 internal fun DesktopMaskStack.editManual(index: Int, geometry: ManualMaskGeometry, combine: MaskCombine): DesktopMaskStack {
     require(index in components.indices)
     val old=components[index]
-    require(ManualMaskGeometry.from(old)!=null)
-    return copy(components=components.toMutableList().also { it[index]=old.copy(operation=combine.wire, shape=geometry.shape()) }.toList())
+    require(ManualMaskGeometry.from(old,strokePool)!=null)
+    return repack(authoredComponents().toMutableList().also { it[index]=old.copy(operation=combine.wire,shape=geometry.shape()) to geometry.stroke.takeIf{geometry.kind==ManualMaskKind.Stroke} })
 }
 internal fun DesktopMaskStack.removeComponent(index: Int): DesktopMaskStack {
     require(index in components.indices)
     val layer=components[index].layer
     val remaining=components.filterIndexed { i,_ -> i!=index }
-    return if(remaining.none { it.layer==layer }) removeLayer(layer) else copy(components=remaining)
+    return if(remaining.none { it.layer==layer }) removeLayer(layer) else repack(authoredComponents().filterIndexed { i,_ -> i!=index })
 }
 
 /** Letterboxing math is independent of the UI and rejects out-of-image touches. */

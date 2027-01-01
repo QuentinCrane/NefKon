@@ -12,6 +12,22 @@ data class DesktopMaskComponent(
     val operation: String = "add",
     val shape: List<String> = listOf("kind = \"linear\"", "start = [0.0, 0.0]", "end = [1.0, 0.0]")
 ) {
+    /** Canonical, ordered reference to the stack's packed freehand point pool. */
+    internal val strokeRange: IntRange? get() {
+        if(shape.none{it.substringBefore('=').trim()=="kind" && it.substringAfter('=').trim()=="\"stroke\""})return null
+        val fields=shape.associate { it.substringBefore('=').trim() to it.substringAfter('=').trim() }
+        require(fields.size==shape.size && fields.keys==setOf("kind","first","count","radius","feather","flow"))
+        val first=fields.getValue("first").toInt()
+        val count=fields.getValue("count").toInt()
+        require(first in 0 until BrushStrokePath.POOL_LIMIT && count in 1..BrushStrokePath.STROKE_LIMIT && first+count<=BrushStrokePath.POOL_LIMIT)
+        require(fields.getValue("radius").toFloat() in .001f..0.5f)
+        require(fields.getValue("feather").toFloat() in 0f..1f && fields.getValue("flow").toFloat() in 0f..1f)
+        return first until first+count
+    }
+    internal fun withStrokeRange(first:Int,count:Int):DesktopMaskComponent = copy(shape=shape.map { line ->
+        when(line.substringBefore('=').trim()) {"first"->"first = $first";"count"->"count = $count";else->line}
+    })
+
     val rasterId: String? get() {
         if (shape.none { it.substringBefore('=').trim()=="kind" && it.substringAfter('=').trim()=="\"raster\"" }) return null
         val raw=shape.single { it.substringBefore('=').trim()=="content_sha256" }.substringAfter('=').trim()
@@ -23,10 +39,41 @@ data class DesktopMaskComponent(
 }
 data class DesktopMaskStack(
     val layers: List<DesktopMaskLayer> = List(4) { DesktopMaskLayer() },
-    val components: List<DesktopMaskComponent> = emptyList()
+    val components: List<DesktopMaskComponent> = emptyList(),
+    val strokePool: List<Int> = emptyList()
 ) {
     val rasterIds: List<String> get() = components.mapNotNull { it.rasterId }.distinct()
     val isEmpty: Boolean get() = this == DesktopMaskStack()
+    internal fun strokePoints(component:DesktopMaskComponent):List<Int>? = component.strokeRange?.let {
+        require(it.last<strokePool.size)
+        strokePool.subList(it.first,it.last+1).toList()
+    }
+    internal fun validateStrokes() {
+        require(strokePool.size<=BrushStrokePath.POOL_LIMIT)
+        var next=0
+        for(c in components) c.strokeRange?.let { range ->
+            require(range.first==next && range.last<strokePool.size)
+            next=range.last+1
+        }
+        require(next==strokePool.size)
+    }
+
+    /** Rewrite only stroke offsets; all other authored fields and operation order remain. */
+    internal fun repack(entries:List<Pair<DesktopMaskComponent,List<Int>?>>):DesktopMaskStack {
+        require(entries.size<=32)
+        val pool=ArrayList<Int>()
+        val next=entries.map{(c,p)->
+            if(p==null){require(c.strokeRange==null);c}
+            else {
+                require(c.strokeRange!=null && p.size in 1..BrushStrokePath.STROKE_LIMIT &&
+                    pool.size+p.size<=BrushStrokePath.POOL_LIMIT)
+                c.withStrokeRange(pool.size,p.size).also{pool.addAll(p)}
+            }
+        }
+        return copy(components=next,strokePool=pool.toList()).also{it.validateStrokes()}
+    }
+    internal fun authoredComponents()=components.map{it to strokePoints(it)}
+
     fun addRaster(assetId: String, ev: Float = 0f, invert: Boolean = false): DesktopMaskStack {
         require(assetId.matches(Regex("[0-9a-f]{64}")) && components.size<32) { "Mask capacity or invalid asset" }
         val index=layers.indexOfFirst { !it.active }
@@ -44,13 +91,14 @@ data class DesktopMaskStack(
     fun removeLayer(index: Int): DesktopMaskStack {
         require(index in layers.indices)
         val next=layers.toMutableList(); next[index]=DesktopMaskLayer()
-        return copy(layers=next.toList(),components=components.filter { it.layer!=index })
+        return repack(authoredComponents().filter { it.first.layer!=index }).copy(layers=next.toList())
     }
     fun toml(number:(Float)->String):String {
         if (isEmpty) return ""
-        require(layers.size==4 && components.size<=32)
+        require(layers.size==4 && components.size<=32);validateStrokes()
         return buildString {
             appendLine("[edits.masks]");appendLine("count = ${components.size}")
+            if(strokePool.isNotEmpty())appendLine("stroke_pool = \"${BrushStrokePath.hex(strokePool)}\"")
             for (layer in layers) {
                 appendLine();appendLine("[[edits.masks.layers]]")
                 appendLine("active = ${layer.active}");appendLine("disabled = ${layer.disabled}");appendLine("invert = ${layer.invert}")
@@ -73,7 +121,7 @@ data class DesktopMaskStack(
          * recipe normalization. Reject malformed/missing fields instead of erasing. */
         fun parse(lines: List<String>): DesktopMaskStack {
             if (lines.isEmpty()) return DesktopMaskStack()
-            var count:Int?=null; var section=""; var li=-1; var ci=-1
+            var count:Int?=null; var strokePool:List<Int>?=null; var section=""; var li=-1; var ci=-1
             val layers=mutableListOf<DesktopMaskLayer>()
             val comps=mutableListOf<DesktopMaskComponent>()
             val shape=mutableListOf<MutableList<String>>()
@@ -93,7 +141,11 @@ data class DesktopMaskStack(
                 }
                 val key=line.substringBefore('=').trim(); val value=line.substringAfter('=').trim()
                 when(section) {
-                    "[edits.masks]" -> { require(key=="count");count=value.toInt() }
+                    "[edits.masks]" -> when(key) {
+                        "count" -> {require(count==null);count=value.toInt()}
+                        "stroke_pool" -> {require(strokePool==null && value.startsWith("\"") && value.endsWith("\""));strokePool=BrushStrokePath.decode(value.removeSurrounding("\""))}
+                        else -> error("Unknown mask stack field")
+                    }
                     "[[edits.masks.layers]]" -> {
                         require(value=="true" || value=="false")
                         val l=layers[li];val b=value.toBoolean()
@@ -113,7 +165,14 @@ data class DesktopMaskStack(
             }
             val n=checkNotNull(count); require(n in 0..32 && layers.size==4 && comps.size==32)
             val active=comps.take(n).mapIndexed { i,c -> c.copy(shape=shape[i].toList()).also { require(it.layer in 0..3 && layers[it.layer].active && it.shape.isNotEmpty());it.rasterId } }
-            return DesktopMaskStack(layers.toList(),active)
+            // Canonical desktop emits inactive slots as default linear geometry.
+            // Do not silently discard meaningful extra authored shapes.
+            for(i in n until 32) {
+                val c=comps[i].copy(shape=shape[i].toList())
+                require(c.layer==0 && c.operation=="add" && c.shape.size==3 && c.shape.map{it.substringBefore('=').trim()}.toSet()==setOf("kind","start","end") &&
+                    ManualMaskGeometry.from(c)==ManualMaskGeometry(ManualMaskKind.Linear,start=MaskPoint(0f,0f),end=MaskPoint(1f,0f)))
+            }
+            return DesktopMaskStack(layers.toList(),active,strokePool.orEmpty()).also{it.validateStrokes()}
         }
     }
 }
