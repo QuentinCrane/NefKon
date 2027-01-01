@@ -1190,8 +1190,7 @@ struct Workspace {
     tool_habits: tool_habits::ToolHabits,
     advanced_tools: bool,
     sorting_tools: bool,
-    lr_basic_open: bool,
-    lr_curve_open: bool,
+    curve_open: bool,
     nav_path_open: bool,
     choose_folder: bool,
     fixed_zoom_percent: Option<f32>,
@@ -1365,182 +1364,7 @@ fn nx_slider(
     factor: f32,
     step: f32,
 ) {
-    if components::mode(ui.ctx()) == Appearance::Studio {
-        components::studio_slider(ui, label, key, v, lo, hi, factor, step);
-        return;
-    }
-    let original = *v;
-    let mut display = *v * factor;
-    let changed = ui
-        .scope(|ui| {
-            ui.spacing_mut().item_spacing.y = if components::reference(ui.ctx()) {
-                2.6
-            } else {
-                1.
-            };
-            ui.spacing_mut().interact_size.y = 13.;
-            let mut label_reset = false;
-            if !label.is_empty() {
-                let title = ui.add(
-                    egui::Label::new(RichText::new(label).size(11.5)).sense(egui::Sense::click()),
-                );
-                label_reset = title.double_clicked();
-                if label_reset {
-                    display = 0_f32.clamp(lo, hi);
-                }
-                title.on_hover_text("双击复位");
-            }
-            let reference = components::reference(ui.ctx());
-            let width = (ui.available_width() - if reference { 84. } else { 80. }).max(45.);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{lo:.0}")).size(9.5).weak());
-                ui.add_space(
-                    (width
-                        - 24.
-                        - format!("{lo:.0}").len() as f32 * 3.
-                        - format!("{hi:.0}").len() as f32 * 3.)
-                        .max(0.),
-                );
-                ui.label(RichText::new(format!("{hi:.0}")).size(9.5).weak());
-            });
-            ui.horizontal(|ui| {
-                ui.spacing_mut().slider_width = width;
-                ui.spacing_mut().slider_rail_height = 3.;
-                ui.visuals_mut().widgets.inactive.bg_fill = Color32::from_gray(74);
-                ui.visuals_mut().widgets.inactive.fg_stroke =
-                    egui::Stroke::new(0_f32, Color32::from_gray(200));
-                let r = ui.add(
-                    egui::Slider::new(&mut display, lo..=hi)
-                        .step_by(f64::from(step))
-                        .show_value(false)
-                        .clamping(egui::SliderClamping::Edits)
-                        .handle_shape(egui::style::HandleShape::Circle),
-                );
-                r.widget_info(|| {
-                    egui::WidgetInfo::slider(ui.is_enabled(), f64::from(display), key)
-                });
-                if r.is_pointer_button_down_on() || r.drag_started() {
-                    r.request_focus();
-                }
-                // Retain all built-in slider behaviors and accessibility; repaint its visible rail and thumb.
-                let rail = r.rect;
-                let paint = ui.painter_at(rail.expand(1.));
-                let radius = rail.height() / 2.5;
-                let left = rail.left() + radius;
-                let right = rail.right() - radius;
-                let cy = rail.center().y + 1.;
-                let x = egui::lerp(left..=right, ((display - lo) / (hi - lo)).clamp(0., 1.));
-                let zero = egui::lerp(left..=right, ((0. - lo) / (hi - lo)).clamp(0., 1.));
-                let active = r.dragged() || r.has_focus();
-                let hovered = r.hovered() && ui.is_enabled();
-                let fill = if ui.is_enabled() {
-                    Color32::from_gray(207)
-                } else {
-                    Color32::from_gray(100)
-                };
-                paint.rect_filled(rail.expand(1.), 0., FIELD);
-                paint.line_segment(
-                    [egui::pos2(left, cy), egui::pos2(right, cy)],
-                    egui::Stroke::new(2.8_f32, Color32::from_gray(92)),
-                );
-                paint.line_segment(
-                    [egui::pos2(zero, cy), egui::pos2(x, cy)],
-                    egui::Stroke::new(2.8_f32, Color32::from_gray(125)),
-                );
-                let divisions = if key == "EV" {
-                    10
-                } else if key == "锐化" {
-                    12
-                } else if key == "中等锐化" || key == "清晰度" {
-                    10
-                } else if key == "快速锐化" {
-                    4
-                } else {
-                    2
-                };
-                for j in 0..=divisions {
-                    let tx = egui::lerp(left..=right, j as f32 / divisions as f32);
-                    paint.circle_filled(egui::pos2(tx, cy - 5.), 1.15, Color32::from_gray(75));
-                }
-                paint.add(egui::Shape::convex_polygon(
-                    vec![
-                        egui::pos2(zero - 3., cy - 9.),
-                        egui::pos2(zero + 3., cy - 9.),
-                        egui::pos2(zero, cy - 6.),
-                    ],
-                    Color32::from_gray(89),
-                    egui::Stroke::NONE,
-                ));
-                if hovered || active {
-                    paint.circle_filled(egui::pos2(x, cy), 7., Color32::from_white_alpha(32));
-                }
-                paint.circle_filled(
-                    egui::pos2(x, cy),
-                    5.4,
-                    if hovered { Color32::WHITE } else { fill },
-                );
-                if active {
-                    paint.circle_stroke(egui::pos2(x, cy), 6.3, egui::Stroke::new(1_f32, ACCENT));
-                }
-                let reset = r.double_clicked();
-                if reset {
-                    display = 0_f32.clamp(lo, hi);
-                }
-                ui.visuals_mut().widgets.inactive.bg_fill = Color32::from_gray(77);
-                ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::from_gray(77);
-                let value = ui.add_sized(
-                    if reference { [54., 20.] } else { [51., 18.] },
-                    egui::DragValue::new(&mut display)
-                        .range(lo..=hi)
-                        .speed(f64::from(step))
-                        .fixed_decimals(if step < 1. { 2 } else { 0 }),
-                );
-                let mut stepped = false;
-                ui.spacing_mut().item_spacing.x = 2.;
-                ui.vertical(|ui| {
-                    ui.spacing_mut().interact_size.y = 8.;
-                    ui.spacing_mut().button_padding = vec2(2., 0.);
-                    ui.spacing_mut().item_spacing.y = 0.;
-                    let nudge =
-                        ui.add_sized([14., 9.], egui::Button::new(RichText::new("▲").size(7.)));
-                    nudge.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::WidgetType::Button,
-                            ui.is_enabled(),
-                            format!("{key} 增加"),
-                        )
-                    });
-                    if nudge.clicked() {
-                        display = (display + step).min(hi);
-                        stepped = true;
-                    }
-                    let nudge =
-                        ui.add_sized([14., 9.], egui::Button::new(RichText::new("▼").size(7.)));
-                    nudge.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::WidgetType::Button,
-                            ui.is_enabled(),
-                            format!("{key} 减少"),
-                        )
-                    });
-                    if nudge.clicked() {
-                        display = (display - step).max(lo);
-                        stepped = true;
-                    }
-                });
-                r.changed() || value.changed() || stepped || reset || label_reset
-            })
-            .inner
-        })
-        .inner;
-    // The f32 step passed to the slider can produce 0.99999988 for 1.00 EV.
-    if key == "EV" && changed {
-        display = (display * 100.).round() / 100.;
-    }
-    let next = (display / factor).clamp(lo / factor, hi / factor);
-    if changed && (next - original).abs() > 0.000001 {
-        *v = next;
-    }
+    components::studio_slider(ui, label, key, v, lo, hi, factor, step);
 }
 #[derive(Clone, Copy)]
 enum EditIcon {
@@ -2495,8 +2319,7 @@ impl Workspace {
             tool_habits: tool_habits::ToolHabits::default(),
             advanced_tools: false,
             sorting_tools: false,
-            lr_basic_open: true,
-            lr_curve_open: true,
+            curve_open: true,
             nav_path_open: false,
             choose_folder: false,
             fixed_zoom_percent: None,
@@ -6312,9 +6135,7 @@ impl Workspace {
 
     fn histogram_ui(&self, ui: &mut Ui) {
         let desk = components::studio(ui.ctx());
-        let normal_h = if desk && self.adjustment_layout == AdjustmentLayout::Lightroom {
-            76.
-        } else if desk {
+        let normal_h = if desk {
             (ui.ctx().content_rect().height() * 0.14).clamp(58., 112.)
         } else {
             115.
@@ -6425,215 +6246,177 @@ impl Workspace {
     }
 
     fn inspector_ui(&mut self, ui: &mut Ui) {
-        let pinned = self.adjustment_layout == AdjustmentLayout::Lightroom
-            && self.inspector == Inspector::Adjust;
-        if pinned {
-            ui.spacing_mut().item_spacing = vec2(3., 1.);
-            ui.spacing_mut().interact_size.y = 19.;
-            ui.spacing_mut().button_padding = vec2(3., 1.);
-        }
         if components::reference(ui.ctx()) {
             ui.add_space(5.);
         }
         let desk = components::studio(ui.ctx());
-        if pinned {
-            ui.horizontal(|ui| {
-                self.layout_switch(ui);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(if self.histogram_open {
-                                "直方图  ▼"
-                            } else {
-                                "直方图  ◀"
-                            })
-                            .frame(false),
-                        )
-                        .clicked()
-                    {
-                        self.histogram_open = !self.histogram_open;
-                    }
+        ui.horizontal(|ui| {
+            if desk {
+                studio::flat_controls(ui);
+            }
+            if ui
+                .selectable_label(
+                    !desk && self.histogram_open,
+                    if self.histogram_open {
+                        "▼  直方图"
+                    } else {
+                        "▶  直方图"
+                    },
+                )
+                .clicked()
+            {
+                self.histogram_open = !self.histogram_open;
+            }
+            if self.inspector == Inspector::Adjust && ui.available_width() > 115. {
+                let r = ui.add_sized(
+                    [24., 21.],
+                    egui::Button::new("")
+                        .frame(false)
+                        .selected(self.tool_search_open),
+                );
+                let center = r.rect.center() - vec2(1.5, 1.5);
+                let color = if self.tool_search_open || r.has_focus() {
+                    ACCENT
+                } else {
+                    Color32::from_gray(if r.hovered() { 245 } else { 202 })
+                };
+                ui.painter().circle_stroke(center, 4.6, (1.6, color));
+                ui.painter().line_segment(
+                    [center + vec2(3.2, 3.2), center + vec2(7., 7.)],
+                    (1.8, color),
+                );
+                r.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "搜索工具")
                 });
-            });
-        } else {
-            ui.horizontal(|ui| {
-                if desk {
-                    studio::flat_controls(ui);
-                }
-                if ui
-                    .selectable_label(
-                        !desk && self.histogram_open,
-                        if self.histogram_open {
-                            "▼  直方图"
-                        } else {
-                            "▶  直方图"
-                        },
-                    )
+                if r.on_hover_text(platform::shortcut("搜索调整工具 Ctrl+F").as_ref())
                     .clicked()
                 {
-                    self.histogram_open = !self.histogram_open;
-                }
-                if components::modern(ui.ctx())
-                    && self.inspector == Inspector::Adjust
-                    && ui.available_width() > 136.
-                {
-                    let r = ui.add_sized(
-                        [24., 21.],
-                        egui::Button::new("")
-                            .frame(false)
-                            .selected(self.tool_search_open),
-                    );
-                    let center = r.rect.center() - vec2(1.5, 1.5);
-                    let color = if self.tool_search_open || r.has_focus() {
-                        ACCENT
+                    self.tool_search_open = !self.tool_search_open;
+                    if !self.tool_search_open {
+                        self.tool_search.clear();
+                        components::set_filter(ui.ctx(), "");
                     } else {
-                        Color32::from_gray(if r.hovered() { 245 } else { 202 })
-                    };
-                    ui.painter().circle_stroke(center, 4.6, (1.6, color));
-                    ui.painter().line_segment(
-                        [center + vec2(3.2, 3.2), center + vec2(7., 7.)],
-                        (1.8, color),
-                    );
-                    r.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "搜索工具")
-                    });
-                    if r.on_hover_text(platform::shortcut("搜索调整工具 Ctrl+F").as_ref())
-                        .clicked()
-                    {
-                        self.tool_search_open = !self.tool_search_open;
-                        if !self.tool_search_open {
-                            self.tool_search.clear();
-                            components::set_filter(ui.ctx(), "");
-                        } else {
-                            ui.ctx()
-                                .memory_mut(|m| m.request_focus(egui::Id::new("tool_search")));
-                        }
+                        ui.ctx()
+                            .memory_mut(|m| m.request_focus(egui::Id::new("tool_search")));
                     }
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    egui::ComboBox::from_id_salt("hist_channel")
-                        .width(if components::reference(ui.ctx()) {
-                            107.
-                        } else {
-                            94.
-                        })
-                        .selected_text(
-                            ["RGB", "红色", "绿色", "蓝色"][usize::from(self.hist_channel)],
-                        )
-                        .show_ui(ui, |ui| {
-                            for (i, n) in ["RGB", "红色", "绿色", "蓝色"].into_iter().enumerate()
-                            {
-                                ui.selectable_value(&mut self.hist_channel, i as u8, n);
-                            }
-                        });
-                });
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                egui::ComboBox::from_id_salt("hist_channel")
+                    .width(if components::reference(ui.ctx()) {
+                        107.
+                    } else {
+                        94.
+                    })
+                    .selected_text(["RGB", "红色", "绿色", "蓝色"][usize::from(self.hist_channel)])
+                    .show_ui(ui, |ui| {
+                        for (i, n) in ["RGB", "红色", "绿色", "蓝色"].into_iter().enumerate()
+                        {
+                            ui.selectable_value(&mut self.hist_channel, i as u8, n);
+                        }
+                    });
             });
-        }
+        });
         lightroom::animated_body(
             ui,
             ui.make_persistent_id("inspector-histogram-body"),
             self.histogram_open,
             |ui| self.histogram_ui(ui),
         );
-        if pinned {
+        let reference = components::reference(ui.ctx());
+        if reference {
+            let area = ui.available_rect_before_wrap();
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(area.min - vec2(5., 1.), vec2(area.width() + 10., 35.)),
+                0.,
+                Color32::from_gray(12),
+            );
+            ui.add_space(4.);
+        } else {
+            ui.separator();
+        }
+        ui.columns(3, |cols| {
+            for (col, (value, name)) in cols.iter_mut().zip([
+                (Inspector::Adjust, "调整"),
+                (Inspector::Info, "信息"),
+                (Inspector::Metadata, "XMP/IPTC"),
+            ]) {
+                let active = self.inspector == value;
+                let response = if reference {
+                    let r = chrome::hit(col, name, vec2(col.available_width(), 30.), active);
+                    let selected = motion::progress(
+                        col.ctx(),
+                        r.id.with("selected"),
+                        active,
+                        motion::Token::Selection,
+                    );
+                    let hover = motion::progress(
+                        col.ctx(),
+                        r.id.with("hover"),
+                        r.hovered(),
+                        motion::Token::Hover,
+                    );
+                    let fill = motion::color(
+                        motion::color(Color32::from_gray(36), Color32::from_gray(48), hover),
+                        PANEL,
+                        selected,
+                    );
+                    col.painter().rect_filled(r.rect, 1., fill);
+                    col.painter().text(
+                        r.rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        name,
+                        egui::FontId::proportional(12.),
+                        if active || r.hovered() {
+                            Color32::WHITE
+                        } else {
+                            Color32::from_gray(191)
+                        },
+                    );
+                    if r.has_focus() {
+                        col.painter().line_segment(
+                            [r.rect.left_bottom(), r.rect.right_bottom()],
+                            (1., ACCENT),
+                        );
+                    }
+                    r
+                } else if components::mode(col.ctx()) == Appearance::Studio {
+                    components::tab(col, &value, name, active)
+                } else {
+                    col.add_sized(
+                        [col.available_width(), 30.],
+                        egui::Button::new(name)
+                            .stroke(egui::Stroke::NONE)
+                            .fill(if active {
+                                PANEL
+                            } else {
+                                Color32::from_gray(36)
+                            }),
+                    )
+                };
+                if response.clicked() {
+                    self.inspector = value;
+                }
+            }
+        });
+        if reference {
+            ui.add_space(6.);
+        } else {
+            ui.separator();
+        }
+        if self.inspector == Inspector::Adjust {
+            ui.horizontal(|ui| self.layout_switch(ui));
             if let Some(path) = self.selected.clone() {
                 let mut edit = self.edits.get(&path).copied().unwrap_or_default();
                 let before = edit;
-                self.edit_tools(ui, &mut edit, decode::is_raw(&path), true);
+                self.edit_tools(ui, &mut edit, decode::is_raw(&path));
                 if edit != before {
                     self.change_edit(ui.ctx(), edit);
                 }
             }
-        } else {
-            let reference = components::reference(ui.ctx());
-            if reference {
-                let area = ui.available_rect_before_wrap();
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_size(
-                        area.min - vec2(5., 1.),
-                        vec2(area.width() + 10., 35.),
-                    ),
-                    0.,
-                    Color32::from_gray(12),
-                );
-                ui.add_space(4.);
-            } else {
-                ui.separator();
-            }
-            ui.columns(3, |cols| {
-                for (col, (value, name)) in cols.iter_mut().zip([
-                    (Inspector::Adjust, "调整"),
-                    (Inspector::Info, "信息"),
-                    (Inspector::Metadata, "XMP/IPTC"),
-                ]) {
-                    let active = self.inspector == value;
-                    let response = if reference {
-                        let r = chrome::hit(col, name, vec2(col.available_width(), 30.), active);
-                        let selected = motion::progress(
-                            col.ctx(),
-                            r.id.with("selected"),
-                            active,
-                            motion::Token::Selection,
-                        );
-                        let hover = motion::progress(
-                            col.ctx(),
-                            r.id.with("hover"),
-                            r.hovered(),
-                            motion::Token::Hover,
-                        );
-                        let fill = motion::color(
-                            motion::color(Color32::from_gray(36), Color32::from_gray(48), hover),
-                            PANEL,
-                            selected,
-                        );
-                        col.painter().rect_filled(r.rect, 1., fill);
-                        col.painter().text(
-                            r.rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            name,
-                            egui::FontId::proportional(12.),
-                            if active || r.hovered() {
-                                Color32::WHITE
-                            } else {
-                                Color32::from_gray(191)
-                            },
-                        );
-                        if r.has_focus() {
-                            col.painter().line_segment(
-                                [r.rect.left_bottom(), r.rect.right_bottom()],
-                                (1., ACCENT),
-                            );
-                        }
-                        r
-                    } else if components::mode(col.ctx()) == Appearance::Studio {
-                        components::tab(col, &value, name, active)
-                    } else {
-                        col.add_sized(
-                            [col.available_width(), 30.],
-                            egui::Button::new(name)
-                                .stroke(egui::Stroke::NONE)
-                                .fill(if active {
-                                    PANEL
-                                } else {
-                                    Color32::from_gray(36)
-                                }),
-                        )
-                    };
-                    if response.clicked() {
-                        self.inspector = value;
-                    }
-                }
-            });
-            if reference {
-                ui.add_space(6.);
-            } else {
-                ui.separator();
-            }
+            ui.separator();
         }
-        if self.inspector == Inspector::Adjust
-            && components::modern(ui.ctx())
-            && self.tool_search_open
-        {
+        if self.inspector == Inspector::Adjust && self.tool_search_open {
             ui.horizontal(|ui| {
                 let id = egui::Id::new("tool_search");
                 let search = ui.add(
@@ -6726,7 +6509,6 @@ impl Workspace {
         let mut scroll = egui::ScrollArea::vertical().id_salt((
             "inspector_scroll",
             &self.inspector,
-            self.adjustment_layout,
             self.selected.is_none(),
             searching,
         ));
@@ -6734,7 +6516,9 @@ impl Workspace {
             scroll = scroll.vertical_scroll_offset(0.);
         }
         self.last_tool_query.clone_from(&self.tool_search);
-        let footer = pinned && self.selected.is_some() && ui.available_height() > 88.;
+        let footer = self.inspector == Inspector::Adjust
+            && self.selected.is_some()
+            && ui.available_height() > 88.;
         if footer {
             scroll = scroll
                 .max_height(ui.available_height() - 29.)
@@ -6863,9 +6647,6 @@ impl Workspace {
                 ui.add_enabled_ui(false, |ui| self.adjustment_controls(ui, None));
             });
         } else {
-            if self.adjustment_layout != AdjustmentLayout::Lightroom {
-                ui.horizontal(|ui| self.layout_switch(ui));
-            }
             ui.weak("请选择照片");
         }
     }
@@ -6877,9 +6658,6 @@ impl Workspace {
             } else {
                 ui.visuals_mut().widgets.inactive.bg_fill = Color32::from_gray(66);
                 ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::from_gray(66);
-            }
-            if !empty && self.adjustment_layout != AdjustmentLayout::Lightroom {
-                self.layout_switch(ui);
             }
             egui::ComboBox::from_id_salt("adjust_manager")
                 .width((ui.available_width() - 31.).max(80.))
@@ -6918,21 +6696,13 @@ impl Workspace {
             }
         });
     }
-    fn edit_tools(&mut self, ui: &mut Ui, edit: &mut Edits, raw: bool, pinned: bool) {
+    fn edit_tools(&mut self, ui: &mut Ui, edit: &mut Edits, raw: bool) {
         ui.horizontal(|ui| {
             if components::studio(ui.ctx()) {
                 studio::flat_controls(ui);
             }
-            if pinned {
-                ui.spacing_mut().item_spacing.x = 1.;
-                if ui
-                    .selectable_label(self.canvas_tool == CanvasTool::None, "调整")
-                    .on_hover_text("返回基本调整")
-                    .clicked()
-                {
-                    self.finish_canvas_tool();
-                }
-            } else if edit_icon(
+            ui.spacing_mut().item_spacing.x = 1.;
+            if edit_icon(
                 ui,
                 EditIcon::Gray,
                 "灰点",
@@ -6988,30 +6758,9 @@ impl Workspace {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.menu_button("⚙", |ui| {
                     motion::popup_entry(ui);
-                    if pinned {
-                        ui.set_min_width(200.);
-                        self.edit_manager(ui, edit, false);
-                        ui.separator();
-                        for (label, pane) in
-                            [("信息", Inspector::Info), ("XMP/IPTC", Inspector::Metadata)]
-                        {
-                            if ui.button(label).clicked() {
-                                self.inspector = pane;
-                                ui.close();
-                            }
-                        }
-                        if ui.button("搜索调整工具").clicked() {
-                            self.locate_tool(ui.ctx(), "");
-                            ui.close();
-                        }
-                        ui.horizontal(|ui| {
-                            for (i, n) in ["RGB", "红色", "绿色", "蓝色"].into_iter().enumerate()
-                            {
-                                ui.selectable_value(&mut self.hist_channel, i as u8, n);
-                            }
-                        });
-                        ui.separator();
-                    }
+                    ui.set_min_width(200.);
+                    self.edit_manager(ui, edit, false);
+                    ui.separator();
                     if components::studio(ui.ctx()) {
                         ui.add_enabled(false, egui::Checkbox::new(&mut false, "使用 HDR 进行调整"))
                             .on_disabled_hover_text("当前版本尚不支持 HDR 调整");
@@ -7219,14 +6968,6 @@ impl Workspace {
             .map(|p| *self.edits.entry(p.clone()).or_default())
             .unwrap_or_default();
         let before = edit;
-        if self.advanced_tools && self.adjustment_layout != AdjustmentLayout::Lightroom {
-            egui::CollapsingHeader::new("编辑管理与专用工具")
-                .default_open(false)
-                .show(ui, |ui| {
-                    self.edit_manager(ui, &mut edit, empty);
-                    self.edit_tools(ui, &mut edit, raw, false);
-                });
-        }
         if self.canvas_tool != CanvasTool::None {
             ui.horizontal_wrapped(|ui| {
                 let hint = match self.canvas_tool {
@@ -7279,8 +7020,11 @@ impl Workspace {
             return;
         }
         let searching = components::filtering(ui.ctx());
-        let compact = !searching
-            && (!self.advanced_tools || self.adjustment_layout == AdjustmentLayout::Lightroom);
+        let compact = !searching && self.adjustment_layout == AdjustmentLayout::Lightroom;
+        // Common controls follow the same photographic vocabulary in both
+        // organizations. Only all-tools presentation keeps the extended
+        // workshop groups; compact all-tools retains its grouped Basic card.
+        let inline_basic = !searching && (!self.advanced_tools || compact);
         if !searching {
             ui.horizontal(|ui| {
                 let width = (ui.available_width() - 46.).max(80.) * 0.49;
@@ -7445,7 +7189,7 @@ impl Workspace {
                             }
                         });
                     }
-                    self.tool_sorter(ui, compact);
+                    self.tool_sorter(ui, inline_basic);
                     if let Err(e) = self.tool_habits.controls(
                         ui,
                         &self.tool_order,
@@ -7463,21 +7207,21 @@ impl Workspace {
             ui.weak("匹配的调整工具");
         }
         ui.scope(|ui| {
-            let transition = motion::reveal(ui.ctx(),ui.make_persistent_id("edit-tool-page"),egui::Id::new((self.advanced_tools, searching, compact)),motion::Token::Page); ui.multiply_opacity(0.72 + 0.28 * transition);
+            let transition = motion::reveal(ui.ctx(),ui.make_persistent_id("edit-tool-page"),egui::Id::new((self.advanced_tools, searching, self.adjustment_layout)),motion::Token::Page); ui.multiply_opacity(0.86 + 0.14 * transition);
             let old = self.mode;
             ui.add_enabled_ui((!raw || !self.embedded) && !self.ai_initial_busy(), |ui| {
-for block in if self.sorting_tools{self.tool_order.clone()}else{self.tool_habits.order(&self.tool_order,compact)}{
-if !self.advanced_tools && !searching && !matches!(block,tool_order::Block::Basic|tool_order::Block::Detail|tool_order::Block::Crop|tool_order::Block::Lens) && !( !compact && matches!(block,tool_order::Block::Picture|tool_order::Block::Color)) && !self.tool_habits.is_recommended(block) && !(block == tool_order::Block::Local && matches!(self.canvas_tool,CanvasTool::Local|CanvasTool::Retouch)){continue;}
+for block in if self.sorting_tools{self.tool_order.clone()}else{self.tool_habits.order(&self.tool_order,inline_basic)}{
+if !self.advanced_tools && !searching && !matches!(block,tool_order::Block::Basic|tool_order::Block::Detail|tool_order::Block::Crop|tool_order::Block::Lens) && !( !inline_basic && matches!(block,tool_order::Block::Picture|tool_order::Block::Color)) && !self.tool_habits.is_recommended(block) && !(block == tool_order::Block::Local && matches!(self.canvas_tool,CanvasTool::Local|CanvasTool::Retouch)){continue;}
 let before_block=edit;
 ui.push_id(block,|ui| match block {
 tool_order::Block::Basic=>{
                 if compact {
-                    lightroom::header(ui,"基本",&mut self.lr_basic_open);
+                    lightroom::header(ui,"基本",&mut self.basic_open);
                 } else if !searching {
                     chrome::heading(ui,"基本编辑板块",&mut self.basic_open,21.);
                 }
-                if compact {lightroom::animated_body(ui,ui.make_persistent_id("basic-body"),self.lr_basic_open,|ui|self.basic_sliders(ui,&mut edit,native_quick));}
-                if !compact { lightroom::animated_body(ui,ui.make_persistent_id("workshop-basic-body"),self.basic_open||searching,|ui|{
+                if inline_basic {lightroom::animated_body(ui,ui.make_persistent_id("basic-body"),self.basic_open,|ui|self.basic_sliders(ui,&mut edit,native_quick));}
+                if !inline_basic { lightroom::animated_body(ui,ui.make_persistent_id("basic-body"),self.basic_open||searching,|ui|{
                 if native_present && !native_quick {
                     section(ui,Module::WhiteBalance,|ui|native_controls::wb(ui,&mut edit,&native_view));
                 }
@@ -7586,7 +7330,7 @@ tool_order::Block::Picture=>{
                 }
                 if !(native_present&&native_controls::flex_specific(ui.ctx()).is_some()) { section(ui, Module::Picture, |ui| {
                     let mut clicked = false;
-                    let mut state=egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(),ui.make_persistent_id(("nx_optimization",compact)),!compact&&!native_present);
+                    let mut state=egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(),ui.make_persistent_id("nx_optimization"),!native_present);
                     if components::filtering(ui.ctx()){state.set_open(true);}
                     let mut header=state.show_header(ui, |ui| {
                             clicked = ui
@@ -7798,7 +7542,7 @@ tool_order::Block::Picture=>{
 tool_order::Block::Dynamic=>{
                 if native_present {section(ui,Module::Dynamic,|ui|native_controls::dynamic(ui,&mut edit,&native_view));}
                 lightroom::group(ui,compact,Module::Dynamic,if compact {"亮度与动态范围"} else {"动态 D-Lighting"},|ui| {
-                        if compact {nx_slider(ui,"亮度","亮度",&mut edit.brightness,-100.,100.,100.,1.);}
+                        if inline_basic {nx_slider(ui,"亮度","亮度",&mut edit.brightness,-100.,100.,100.,1.);}
                         egui::ComboBox::from_id_salt("independent_dynamic_level")
                             .width(ui.available_width())
                             .selected_text(nefkon_core::looks::dynamic_level_name(edit.dynamic_tone))
@@ -7821,7 +7565,7 @@ tool_order::Block::Dynamic=>{
                 });
 },
 tool_order::Block::Color=>{
-                if !compact {
+                if !inline_basic {
                 lightroom::group(ui,compact,Module::Color,"亮度与色彩",|ui| {
                         nx_slider(
                             ui,
@@ -7890,20 +7634,20 @@ tool_order::Block::Color=>{
 },
 tool_order::Block::Curve=>{
                 if compact {
-                    lightroom::header(ui,"色调曲线",&mut self.lr_curve_open);
-                    lightroom::animated_body(ui,ui.make_persistent_id("curve-body"),self.lr_curve_open,|ui|{
-                        lightroom::panel().inner_margin(8).show(ui,|ui|{
+                    lightroom::header(ui,"色调曲线",&mut self.curve_open);
+                    lightroom::animated_body(ui,ui.make_persistent_id("curve-body"),self.curve_open,|ui|{
+                        lightroom::panel(ui.ctx()).inner_margin(8).show(ui,|ui|{
                             ui.set_min_width(ui.available_width());
                             studio::flat_controls(ui);
                             self.curve_editor(ui,&mut edit);
                         });
                     });
                 }
-                if !compact {
-                if !compact { components::heading(ui,"色阶和色调曲线",&[Module::Curve]); }
-                lightroom::group(ui,compact,Module::Curve,"RGB / 分通道曲线",|ui| {
-                        self.curve_editor(ui, &mut edit);
-                });
+                if !compact && components::visible(ui, Module::Curve) {
+                    if !searching { lightroom::header(ui,"色调曲线",&mut self.curve_open); }
+                    lightroom::animated_body(ui,ui.make_persistent_id("curve-body"),self.curve_open||searching,|ui| {
+                        section(ui,Module::Curve,|ui| self.curve_editor(ui,&mut edit));
+                    });
                 }
 },
 tool_order::Block::Lch=>{
@@ -8915,32 +8659,9 @@ impl eframe::App for Workspace {
                 && self.show_navigation
                 && !self.monitors.open(monitors::Role::Browser)
                 && (!single_side || !inspector);
-            let lr = desk && self.adjustment_layout == AdjustmentLayout::Lightroom;
             let compact_layout = desk && ui_scale::compact_editor(ctx);
-            let wide_height = self.film_height(ctx);
-            let wide_film = lr
-                && !self.grid
-                && self.show_strip
-                && !self.strip_vertical
-                && !self.monitors.open(monitors::Role::Browser)
-                && ctx.available_rect().height() >= 320.;
-            motion::slide_bottom(
-                ctx,
-                egui::Id::new("develop-film-motion"),
-                wide_film,
-                egui::TopBottomPanel::bottom("develop-film").exact_height(wide_height),
-                egui::Frame::new().fill(studio::STRIP).inner_margin(4),
-                wide_height,
-                |ui| self.gallery(ui, GalleryLayout::Horizontal),
-            );
             {
-                let side = egui::SidePanel::right(if lr {
-                    if compact_layout {
-                        "develop-adjust-compact"
-                    } else {
-                        "develop-adjust"
-                    }
-                } else if desk {
+                let side = egui::SidePanel::right(if desk {
                     if compact_layout {
                         "studio-adjust-compact"
                     } else {
@@ -8979,8 +8700,6 @@ impl eframe::App for Workspace {
                     side.min_width(244.)
                         .max_width((width * 0.32).clamp(252., 310.))
                         .default_width(252.)
-                } else if lr {
-                    side.min_width(252.).default_width(264.)
                 } else if reference && resized {
                     side.exact_width(
                         (width * self.panel_ratios[1]).clamp(246., (width * 0.33).max(246.)),
@@ -8995,7 +8714,7 @@ impl eframe::App for Workspace {
                     .inner_margin(if desk { 8 } else { 5 });
                 let panel = motion::slide_side(
                     ctx,
-                    egui::Id::new(("inspector-motion", lr, desk, reference)),
+                    egui::Id::new(("inspector-motion", desk, reference)),
                     true,
                     inspector,
                     side,
@@ -9358,7 +9077,6 @@ impl eframe::App for Workspace {
             };
             let strip_open = !self.grid
                 && self.show_strip
-                && !wide_film
                 && strip_fits
                 && !self.monitors.open(monitors::Role::Browser);
             let film_width = (((width * film_ratio).clamp(115., if studio { 290. } else { 260. })
@@ -10702,7 +10420,7 @@ mod tests {
             .shapes
             .into_iter()
             .find_map(|s| match s.shape {
-                egui::Shape::Circle(c) if (c.radius - 5.4).abs() < 0.001 => Some(c.center),
+                egui::Shape::Circle(c) if (c.radius - 5.).abs() < 0.001 => Some(c.center),
                 _ => None,
             })
             .expect("painted thumb");

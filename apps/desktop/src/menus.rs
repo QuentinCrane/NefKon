@@ -301,11 +301,11 @@ impl Workspace {
             });
         }
         ui.separator();
-        ui.menu_button("调整面板样式", |ui| {
+        ui.menu_button("调整工具组织", |ui| {
             motion::popup_entry(ui);
             for (style, label) in [
-                (crate::AdjustmentLayout::Workshop, "尼康工坊"),
-                (crate::AdjustmentLayout::Lightroom, "Lightroom"),
+                (crate::AdjustmentLayout::Workshop, "工坊式"),
+                (crate::AdjustmentLayout::Lightroom, "Lightroom 式"),
             ] {
                 if ui
                     .selectable_label(self.adjustment_layout == style, label)
@@ -318,11 +318,11 @@ impl Workspace {
                 }
             }
         });
-        ui.weak("组件外观");
+        ui.weak("界面外观");
         for (style, label) in [
-            (Appearance::Reference, "工坊布局"),
-            (Appearance::Studio, "NefKon 现代工作区"),
-            (Appearance::Classic, "工坊参照工作区"),
+            (Appearance::Reference, "工坊外观"),
+            (Appearance::Studio, "NefKon"),
+            (Appearance::Classic, "经典外观"),
         ] {
             if ui
                 .selectable_label(components::mode(ctx) == style, label)

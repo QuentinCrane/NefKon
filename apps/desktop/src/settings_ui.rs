@@ -45,15 +45,176 @@ impl Page {
     }
 }
 
+// One search index points to the existing controls, never a second copy of the
+// settings state. Aliases cover common product names, abbreviations and terms.
+#[derive(Clone, Copy)]
+struct SettingTopic {
+    page: Page,
+    title: &'static str,
+    keywords: &'static str,
+}
+const TOPICS: &[SettingTopic] = &[
+    SettingTopic {
+        page: Page::Appearance,
+        title: "界面外观",
+        keywords: "NefKon 尼康 工坊 经典 主题 样式 外观 界面 theme",
+    },
+    SettingTopic {
+        page: Page::Appearance,
+        title: "调整工具组织",
+        keywords: "尼康 NX Lightroom LR 工坊式 分组 面板 样式 布局 调整工具",
+    },
+    SettingTopic {
+        page: Page::Appearance,
+        title: "界面显示",
+        keywords: "比例 缩放 文字 字体 大小 DPI Retina 高分屏 UI scale",
+    },
+    SettingTopic {
+        page: Page::Appearance,
+        title: "辅助功能",
+        keywords: "减少 界面 动画 动效 动态 无障碍 accessibility motion",
+    },
+    SettingTopic {
+        page: Page::Appearance,
+        title: "快捷键参考",
+        keywords: "键盘 快捷键 复制 粘贴 撤销 旋转 shortcuts keyboard",
+    },
+    SettingTopic {
+        page: Page::Workspace,
+        title: "面板",
+        keywords: "工作区 文件导航 调整面板 胶片栏 方向 直方图 侧栏 strip panel",
+    },
+    SettingTopic {
+        page: Page::Workspace,
+        title: "导航内容",
+        keywords: "导航窗口 收藏夹 相册 目录 文件夹 albums favorites navigator",
+    },
+    SettingTopic {
+        page: Page::Workspace,
+        title: "工具栏",
+        keywords: "工具栏 图标 自定义 快捷操作 导入 导出 打印 幻灯片 视频 外部编辑 toolbar",
+    },
+    SettingTopic {
+        page: Page::Viewer,
+        title: "照片辅助信息",
+        keywords: "焦点 信息叠加 辅助网格 照片查看 focus overlay grid",
+    },
+    SettingTopic {
+        page: Page::Viewer,
+        title: "浏览器",
+        keywords: "缩略图 尺寸 大小 浏览器 图库 thumbnail size",
+    },
+    SettingTopic {
+        page: Page::Workflow,
+        title: "显影引擎",
+        keywords: "RAW Rust Nikon 原厂 自动 机内 色调 引擎 显影 engine",
+    },
+    SettingTopic {
+        page: Page::Workflow,
+        title: "可选 SDK 与适配器",
+        keywords: "SDK Nikon EXE ZIP 适配器 接入 安装 原厂 renderer adapter",
+    },
+    SettingTopic {
+        page: Page::Workflow,
+        title: "工具管理",
+        keywords: "常用 工具 推荐 排序 习惯 使用记录 复位 recommender",
+    },
+    SettingTopic {
+        page: Page::Workflow,
+        title: "元数据与保存",
+        keywords: "元数据 保存 记录 预设 XMP IPTC 旁文件 metadata",
+    },
+];
+const SEARCH_OPEN: &str = "nefkon.settings.search.open";
+const SEARCH_QUERY: &str = "nefkon.settings.search.query";
+const SEARCH_TARGET: &str = "nefkon.settings.search.target";
+const PENDING: &str = "nefkon.settings.pending";
+
+fn matching_topics(query: &str) -> impl Iterator<Item = &'static SettingTopic> + '_ {
+    let query = query.trim().to_lowercase();
+    TOPICS.iter().filter(move |topic| {
+        !query.is_empty()
+            && query.split_whitespace().all(|term| {
+                topic.title.to_lowercase().contains(term)
+                    || topic.keywords.to_lowercase().contains(term)
+                    || topic.page.label().contains(term)
+            })
+    })
+}
+fn search_open(ctx: &Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::new(SEARCH_OPEN)))
+        .unwrap_or(false)
+}
+fn close_search(ctx: &Context) -> bool {
+    if !search_open(ctx) {
+        return false;
+    }
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new(SEARCH_OPEN), false);
+        d.remove::<String>(egui::Id::new(SEARCH_QUERY));
+    });
+    true
+}
+fn jump_to_topic(ctx: &Context, page: &mut Page, topic: SettingTopic) {
+    *page = topic.page;
+    close_search(ctx);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(SEARCH_TARGET), topic.title.to_owned()));
+    ctx.request_repaint();
+}
+fn mark_pending(ctx: &Context) {
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new(PENDING), true);
+        d.remove::<(String, bool)>(egui::Id::new("nefkon.settings.feedback"));
+    });
+}
+fn pending(ctx: &Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::new(PENDING)))
+        .unwrap_or(false)
+}
+fn save_hint(ctx: &Context) -> String {
+    if pending(ctx) {
+        "有待保存的设置"
+    } else {
+        "外观与布局即时保存 · 面板等需保存"
+    }
+    .into()
+}
+fn small_hint(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).small().weak());
+}
+fn deferred_toggle(ui: &mut Ui, title: &str, value: &mut bool) {
+    if toggle(ui, title, value) {
+        mark_pending(ui.ctx());
+    }
+}
+
 // Shared visual grouping; native Mac toolbar and Windows navigation use
 // the same icon vocabulary and setting labels.
 fn group(ui: &mut Ui, icon: Icon, title: &str, body: impl FnOnce(&mut Ui)) {
     ui.add_space(5.);
-    ui.horizontal(|ui| {
+    let target = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(egui::Id::new(SEARCH_TARGET)));
+    let located = target.as_deref() == Some(title);
+    let heading = ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(20., 20.), egui::Sense::hover());
-        icon.paint(ui.painter(), rect.center(), ui.visuals().weak_text_color());
-        ui.strong(title);
+        let color = if located {
+            ACCENT
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        icon.paint(ui.painter(), rect.center(), color);
+        ui.label(RichText::new(title).strong().color(if located {
+            ACCENT
+        } else {
+            ui.visuals().text_color()
+        }));
     });
+    if located {
+        ui.scroll_to_rect(heading.response.rect, Some(egui::Align::Min));
+        ui.ctx()
+            .data_mut(|d| d.remove::<String>(egui::Id::new(SEARCH_TARGET)));
+    }
     let margin = if ui.available_width() < 330. { 8 } else { 12 };
     egui::Frame::new()
         .fill(studio::BAR)
@@ -134,6 +295,7 @@ fn compact_pages(ui: &mut Ui, page: &mut Page) {
             for &p in row {
                 if page_button(ui, p, *page == p, width) {
                     *page = p;
+                    close_search(ui.ctx());
                 }
             }
         });
@@ -223,6 +385,226 @@ fn toggle(ui: &mut Ui, title: &str, value: &mut bool) -> bool {
         ));
     }
     response.changed()
+}
+
+fn settings_search(ui: &mut Ui, page: &mut Page) {
+    let id = egui::Id::new(SEARCH_QUERY);
+    let mut query = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(id))
+        .unwrap_or_default();
+    let response = ui.add(
+        egui::TextEdit::singleline(&mut query)
+            .id(id)
+            .hint_text("搜索比例、工具栏、SDK…")
+            .desired_width(ui.available_width())
+            .char_limit(80),
+    );
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_label("查找设置"));
+    ui.ctx().data_mut(|d| d.insert_temp(id, query.clone()));
+    if query.trim().is_empty() {
+        small_hint(ui, "输入设置名称或关键词，直接定位到对应选项。");
+        return;
+    }
+    let mut results = matching_topics(&query).peekable();
+    if results.peek().is_none() {
+        small_hint(ui, "没有匹配的设置，试试其他关键词。");
+        return;
+    }
+    let enter = response.has_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+    for (index, topic) in results.enumerate() {
+        let btn = ui.add_sized(
+            [ui.available_width(), 28.],
+            egui::Button::new(format!("{}  /  {}", topic.page.label(), topic.title)),
+        );
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(("settings.search.result", topic.title)),
+                btn.rect,
+            )
+        });
+        if btn.clicked() || (enter && index == 0) {
+            jump_to_topic(ui.ctx(), page, *topic);
+            break;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ChoicePreview {
+    Appearance(Appearance),
+    Layout(AdjustmentLayout),
+}
+fn visual_choice(
+    ui: &mut Ui,
+    width: f32,
+    title: &str,
+    help: &str,
+    selected: bool,
+    preview: ChoicePreview,
+) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 90.), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, title)
+    });
+    let glow = motion::progress(
+        ui.ctx(),
+        response.id.with("choice"),
+        selected,
+        motion::Token::Selection,
+    );
+    let border = if response.has_focus() || selected {
+        ACCENT
+    } else if response.hovered() {
+        Color32::from_gray(92)
+    } else {
+        Color32::from_gray(59)
+    };
+    let p = ui.painter();
+    p.rect(
+        rect,
+        8.,
+        motion::color(Color32::from_gray(38), studio::SELECTED, glow),
+        (1., border),
+        egui::StrokeKind::Inside,
+    );
+    let image = egui::Rect::from_min_size(
+        rect.min + vec2(8., 8.),
+        vec2((rect.width() - 16.).max(10.), 46.),
+    );
+    let p = p.with_clip_rect(image);
+    let at = |x: f32, y: f32, w: f32, h: f32| {
+        egui::Rect::from_min_size(
+            image.min + image.size() * vec2(x, y),
+            image.size() * vec2(w, h),
+        )
+    };
+    let block = |x, y, w, h, r: f32, c: Color32| p.rect_filled(at(x, y, w, h), r, c);
+    let bg = Color32::from_gray(26);
+    let panel = Color32::from_gray(54);
+    let line = Color32::from_gray(110);
+    p.rect_filled(image, 4., bg);
+    match preview {
+        ChoicePreview::Appearance(appearance) => {
+            let (surface, rounding, gap) = match appearance {
+                Appearance::Studio => (Color32::from_rgb(53, 55, 60), 3., 0.02),
+                Appearance::Reference => (Color32::from_gray(74), 1.5, 0.01),
+                Appearance::Classic => (Color32::from_gray(92), 0., 0.),
+            };
+            block(0.02, 0.04, 0.96, 0.13, rounding, surface);
+            block(0.02, 0.20, 0.17, 0.73, rounding, surface);
+            block(0.74, 0.20, 0.24, 0.73, rounding, surface);
+            block(
+                0.19 + gap,
+                0.27,
+                0.55 - gap * 2.,
+                0.54,
+                rounding,
+                Color32::from_rgb(74, 112, 151),
+            );
+            block(
+                0.19 + gap,
+                0.55,
+                0.55 - gap * 2.,
+                0.26,
+                rounding,
+                Color32::from_rgb(101, 128, 92),
+            );
+            for y in [0.28, 0.42, 0.56, 0.70] {
+                block(0.78, y, 0.15, 0.035, 0., line);
+            }
+        }
+        ChoicePreview::Layout(layout) => {
+            block(0.06, 0.06, 0.88, 0.14, 2., panel);
+            // Both styles have the same controls; the divisions illustrate grouping.
+            match layout {
+                AdjustmentLayout::Workshop => {
+                    for y in [0.25, 0.45, 0.65] {
+                        block(0.06, y, 0.88, 0.15, 2., panel);
+                        block(0.12, y + 0.055, 0.19, 0.035, 1., line);
+                        block(0.40, y + 0.055, 0.44, 0.035, 1., line);
+                    }
+                }
+                AdjustmentLayout::Lightroom => {
+                    for y in [0.26, 0.62] {
+                        block(0.06, y, 0.88, 0.30, 2., panel);
+                    }
+                    for y in [0.32, 0.42, 0.68, 0.78] {
+                        block(0.12, y, 0.15, 0.035, 1., line);
+                        block(0.34, y, 0.49, 0.035, 1., line);
+                        block(0.58, y - 0.018, 0.045, 0.07, 1., ACCENT);
+                    }
+                }
+            }
+        }
+    }
+    let p = ui.painter();
+    if selected {
+        // A visible check accompanies the color cue, including high contrast.
+        let center = rect.right_top() + vec2(-10., 10.);
+        p.circle_filled(center, 6., ACCENT);
+        p.add(egui::Shape::line(
+            vec![
+                center + vec2(-3., 0.),
+                center + vec2(-1., 2.),
+                center + vec2(3., -2.),
+            ],
+            (1.5, Color32::from_gray(24)),
+        ));
+    }
+    let color = if selected {
+        ACCENT
+    } else {
+        ui.visuals().text_color()
+    };
+    // Use layout rather than a fixed label width; a compact viewport keeps
+    // the full title and accessibility name even when space shrinks.
+    let label = p.layout(
+        title.to_owned(),
+        egui::TextStyle::Button.resolve(ui.style()),
+        color,
+        (width - 8.).max(10.),
+    );
+    p.with_clip_rect(rect.shrink(3.)).galley(
+        egui::pos2(
+            rect.center().x - label.size().x / 2.,
+            rect.bottom() - 6. - label.size().y,
+        ),
+        label,
+        color,
+    );
+    #[cfg(test)]
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new(("settings.choice.bounds", title)), rect));
+    response.on_hover_text(help).clicked()
+}
+fn grid_choices<T: Copy>(
+    ui: &mut Ui,
+    choices: &[(T, &'static str, &'static str, ChoicePreview)],
+    active: impl Fn(T) -> bool,
+) -> Option<T> {
+    let columns = if ui.available_width() >= 320. || choices.len() <= 2 {
+        choices.len()
+    } else {
+        2
+    };
+    let width = ((ui.available_width()
+        - (columns.saturating_sub(1)) as f32 * ui.spacing().item_spacing.x)
+        / columns as f32)
+        .max(24.);
+    let mut picked = None;
+    for row in choices.chunks(columns) {
+        ui.horizontal(|ui| {
+            for &(choice, title, help, preview) in row {
+                if visual_choice(ui, width, title, help, active(choice), preview) {
+                    picked = Some(choice);
+                }
+            }
+        });
+    }
+    picked
 }
 
 fn vertical_divider(ui: &mut Ui, height: f32) {
@@ -335,7 +717,11 @@ impl Workspace {
 
     pub(super) fn open_settings(&mut self, ctx: &Context) {
         if !self.preference_dialog {
-            ctx.data_mut(|d| d.remove::<(String, bool)>(egui::Id::new("nefkon.settings.feedback")));
+            close_search(ctx);
+            ctx.data_mut(|d| {
+                d.remove::<(String, bool)>(egui::Id::new("nefkon.settings.feedback"));
+                d.remove::<String>(egui::Id::new(SEARCH_TARGET));
+            });
         }
         #[cfg(target_os = "macos")]
         if !self.preference_dialog {
@@ -353,6 +739,7 @@ impl Workspace {
     }
 
     pub(super) fn open_engine_settings(&mut self, ctx: &Context) {
+        close_search(ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("nefkon.settings.page"), Page::Workflow));
         self.open_settings(ctx);
     }
@@ -373,9 +760,9 @@ impl Workspace {
             if class == egui::ViewportClass::Embedded {
                 return false;
             }
-            if child.input(|i| i.viewport().close_requested())
-                || (!egui::Popup::is_any_open(child)
-                    && child.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)))
+            let escaped = !egui::Popup::is_any_open(child)
+                && child.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+            if child.input(|i| i.viewport().close_requested()) || (escaped && !close_search(child))
             {
                 self.preference_dialog = false;
                 child.request_repaint_of(egui::ViewportId::ROOT);
@@ -403,6 +790,9 @@ impl Workspace {
                 });
             }
             if let Some(tab) = native {
+                if tab != page {
+                    close_search(child);
+                }
                 page = tab;
             }
             self.scale_shortcuts(child);
@@ -456,8 +846,7 @@ impl Workspace {
                         let feedback = ctx.data(|d| {
                             d.get_temp::<(String, bool)>(egui::Id::new("nefkon.settings.feedback"))
                         });
-                        let (message, error) = feedback
-                            .unwrap_or_else(|| ("更改立即预览，保存后下次沿用".into(), false));
+                        let (message, error) = feedback.unwrap_or_else(|| (save_hint(ctx), false));
                         let label = if error {
                             RichText::new(&message).color(ui.visuals().error_fg_color)
                         } else {
@@ -479,7 +868,7 @@ impl Workspace {
                     compact_pages(ui, &mut page);
                     ui.separator();
                 }
-                self.settings_body(ui, page, ui.available_height());
+                self.settings_body(ui, &mut page, ui.available_height());
             });
         self.finish_settings(ctx, page, save, reset);
     }
@@ -493,6 +882,7 @@ impl Workspace {
         if self.preference_dialog
             && !egui::Popup::is_any_open(ctx)
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+            && !close_search(ctx)
         {
             self.preference_dialog = false;
         }
@@ -567,9 +957,7 @@ impl Workspace {
                                     });
                                     let (message, error) = ctx
                                         .data(|d| d.get_temp::<(String, bool)>(feedback_id))
-                                        .unwrap_or_else(|| {
-                                            ("更改即预览，保存后沿用".to_owned(), false)
-                                        });
+                                        .unwrap_or_else(|| (save_hint(ctx), false));
                                     let label = if error {
                                         RichText::new(&message).color(ui.visuals().error_fg_color)
                                     } else {
@@ -593,6 +981,7 @@ impl Workspace {
                                 for p in Page::ALL {
                                     if page_button(ui, p, page == p, 160.) {
                                         page = p;
+                                        close_search(ui.ctx());
                                     }
                                 }
                             },
@@ -603,14 +992,14 @@ impl Workspace {
                             vec2(right, body_height),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
-                                self.settings_body(ui, page, body_height);
+                                self.settings_body(ui, &mut page, body_height);
                             },
                         );
                     });
                 } else {
                     compact_pages(ui, &mut page);
                     ui.separator();
-                    self.settings_body(ui, page, ui.available_height().max(18.));
+                    self.settings_body(ui, &mut page, ui.available_height().max(18.));
                 }
             });
         self.preference_dialog = open;
@@ -631,7 +1020,10 @@ impl Workspace {
         };
         if let Some(result) = result {
             let feedback = match result {
-                Ok(message) => (message.to_owned(), false),
+                Ok(message) => {
+                    ctx.data_mut(|d| d.remove::<bool>(egui::Id::new(PENDING)));
+                    (message.to_owned(), false)
+                }
                 Err(error) => (format!("设置保存失败：{error}"), true),
             };
             self.status = feedback.0.clone();
@@ -640,31 +1032,65 @@ impl Workspace {
         }
     }
 
-    fn settings_body(&mut self, ui: &mut Ui, page: Page, height: f32) {
+    fn settings_body(&mut self, ui: &mut Ui, page: &mut Page, height: f32) {
         ui.scope(|ui| {
             let transition = motion::reveal(
                 ui.ctx(),
                 egui::Id::new("nefkon.settings.page.transition"),
-                egui::Id::new(page),
+                egui::Id::new(*page),
                 motion::Token::Page,
             );
             motion::probe(ui.ctx(), "settings-page", transition);
             ui.multiply_opacity(0.64 + 0.36 * transition);
             let start = ui.cursor().min.y;
             let title_size = if cfg!(target_os = "macos") { 15. } else { 17. };
-            ui.label(RichText::new(page.label()).size(title_size).strong());
-            if height >= 90. {
+            // Preference typography remains stable while the live workspace theme changes.
+            let body_size = if cfg!(target_os = "macos") { 12.5 } else { 13. };
+            for style in [egui::TextStyle::Body, egui::TextStyle::Button] {
+                ui.style_mut()
+                    .text_styles
+                    .insert(style, egui::FontId::proportional(body_size));
+            }
+            let mut searching = search_open(ui.ctx());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(page.label()).size(title_size).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let clicked = ui
+                        .small_button(if searching {
+                            "关闭查找"
+                        } else {
+                            "查找设置"
+                        })
+                        .clicked();
+                    if clicked {
+                        if searching {
+                            close_search(ui.ctx());
+                        } else {
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(egui::Id::new(SEARCH_OPEN), true));
+                            ui.ctx()
+                                .memory_mut(|m| m.request_focus(egui::Id::new(SEARCH_QUERY)));
+                        }
+                        searching = !searching;
+                    }
+                });
+            });
+            if height >= 90. && !searching {
                 ui.weak(page.subtitle());
             }
             ui.add_space(5.);
             let remaining = (height - (ui.cursor().min.y - start) - 5.).max(8.);
             let _output = egui::ScrollArea::vertical()
-                .id_salt(("settings-scroll", page))
+                .id_salt(("settings-scroll", *page, searching))
                 .auto_shrink([false, false])
                 .max_height(remaining)
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 7.;
-                    match page {
+                    if searching {
+                        settings_search(ui, page);
+                        return;
+                    }
+                    match *page {
                         Page::Appearance => self.settings_appearance(ui),
                         Page::Workspace => self.settings_workspace(ui),
                         Page::Viewer => self.settings_viewer(ui),
@@ -686,22 +1112,55 @@ impl Workspace {
     }
 
     fn settings_appearance(&mut self, ui: &mut Ui) {
-        group(ui, Icon::Display, "工作区外观", |ui| {
-            ui.weak("选择常用工作区样式。");
-            ui.horizontal_wrapped(|ui| {
-                for (appearance, label) in [
-                    (Appearance::Studio, "现代 NefKon"),
-                    (Appearance::Reference, "尼康工坊布局"),
-                    (Appearance::Classic, "经典工坊布局"),
-                ] {
-                    if ui
-                        .selectable_label(components::mode(ui.ctx()) == appearance, label)
-                        .clicked()
-                    {
-                        self.set_workspace_appearance(ui.ctx(), appearance);
-                    }
-                }
-            });
+        group(ui, Icon::Display, "界面外观", |ui| {
+            small_hint(ui, "影响界面配色、控件与视觉密度 · 立即保存");
+            let options = [
+                (
+                    Appearance::Studio,
+                    "NefKon",
+                    "统一的现代外观 · 推荐默认",
+                    ChoicePreview::Appearance(Appearance::Studio),
+                ),
+                (
+                    Appearance::Reference,
+                    "工坊外观",
+                    "紧凑的工坊风格",
+                    ChoicePreview::Appearance(Appearance::Reference),
+                ),
+                (
+                    Appearance::Classic,
+                    "经典外观",
+                    "经典桌面组件的视觉风格",
+                    ChoicePreview::Appearance(Appearance::Classic),
+                ),
+            ];
+            let current = components::mode(ui.ctx());
+            if let Some(choice) = grid_choices(ui, &options, |v| v == current) {
+                self.set_workspace_appearance(ui.ctx(), choice);
+            }
+        });
+        group(ui, Icon::Options, "调整工具组织", |ui| {
+            small_hint(
+                ui,
+                "同一套调整参数、历史记录与显影引擎，仅改变工具分组 · 立即保存",
+            );
+            let options = [
+                (
+                    AdjustmentLayout::Workshop,
+                    "工坊式",
+                    "按显影工具分类组织调整",
+                    ChoicePreview::Layout(AdjustmentLayout::Workshop),
+                ),
+                (
+                    AdjustmentLayout::Lightroom,
+                    "Lightroom 式",
+                    "按工作流组织常用调整",
+                    ChoicePreview::Layout(AdjustmentLayout::Lightroom),
+                ),
+            ];
+            if let Some(choice) = grid_choices(ui, &options, |v| v == self.adjustment_layout) {
+                self.set_adjustment_layout(choice);
+            }
         });
         group(ui, Icon::Display, "界面显示", |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -714,21 +1173,13 @@ impl Workspace {
                     self.set_ui_scale(ui.ctx(), preferences::DEFAULT_UI_SCALE);
                 }
             });
-            ui.weak(platform::shortcut("Ctrl + / − 缩放界面，Ctrl + Shift + 0 恢复 100%").as_ref());
-            ui.horizontal_wrapped(|ui| {
-                ui.label("调整面板");
-                for (layout, label) in [
-                    (AdjustmentLayout::Workshop, "尼康工坊"),
-                    (AdjustmentLayout::Lightroom, "Lightroom"),
-                ] {
-                    if ui
-                        .selectable_label(self.adjustment_layout == layout, label)
-                        .clicked()
-                    {
-                        self.set_adjustment_layout(layout);
-                    }
-                }
-            });
+            small_hint(
+                ui,
+                platform::shortcut(
+                    "Ctrl + / − 缩放界面，Ctrl + Shift + 0 恢复 100% · 不改变照片倍率",
+                )
+                .as_ref(),
+            );
         });
         group(ui, Icon::Accessibility, "辅助功能", |ui| {
             let mut reduced = motion::user_reduced_motion(ui.ctx());
@@ -741,7 +1192,9 @@ impl Workspace {
                 }
             }
             if motion::system_reduced_motion(ui.ctx()) {
-                ui.weak("已遵循系统减少动态效果的设置。");
+                small_hint(ui, "系统已开启减少动态效果；此项与系统设置共同生效。");
+            } else {
+                small_hint(ui, "跟随系统辅助功能，或在这里单独减少过渡动效 · 立即保存");
             }
         });
         group(ui, Icon::Keyboard, "快捷键参考", |ui| {
@@ -784,26 +1237,49 @@ impl Workspace {
 
     fn settings_workspace(&mut self, ui: &mut Ui) {
         group(ui, Icon::Panel, "面板", |ui| {
-            toggle(ui, "文件导航", &mut self.show_navigation);
-            toggle(ui, "调整面板", &mut self.show_inspector);
-            toggle(ui, "胶片栏", &mut self.show_strip);
-            toggle(ui, "直方图", &mut self.histogram_open);
-            ui.horizontal(|ui| {
-                ui.label("胶片栏方向");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.selectable_value(&mut self.strip_vertical, true, "垂直");
-                    ui.selectable_value(&mut self.strip_vertical, false, "水平");
+            let count = [
+                self.show_navigation,
+                self.show_inspector,
+                self.show_strip,
+                self.histogram_open && self.show_inspector,
+            ]
+            .into_iter()
+            .filter(|v| *v)
+            .count();
+            small_hint(ui, &format!("显示 {count}/4 项 · 随工作区即时预览"));
+            deferred_toggle(ui, "文件导航", &mut self.show_navigation);
+            deferred_toggle(ui, "调整面板", &mut self.show_inspector);
+            deferred_toggle(ui, "胶片栏", &mut self.show_strip);
+            ui.add_enabled_ui(self.show_inspector, |ui| {
+                deferred_toggle(ui, "直方图", &mut self.histogram_open)
+            });
+            ui.add_enabled_ui(self.show_strip, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("胶片栏方向");
+                    if ui
+                        .selectable_value(&mut self.strip_vertical, false, "水平")
+                        .changed()
+                        | ui.selectable_value(&mut self.strip_vertical, true, "垂直")
+                            .changed()
+                    {
+                        mark_pending(ui.ctx());
+                    }
                 });
             });
         });
         group(ui, Icon::Folder, "导航内容", |ui| {
-            toggle(ui, "导航窗口", &mut self.show_navigator);
-            toggle(ui, "收藏夹", &mut self.show_favorites);
-            toggle(ui, "相册", &mut self.show_albums);
-            ui.weak(format!("已收藏 {} 个文件夹", self.favorites.len()));
+            small_hint(ui, &format!("{} 个文件夹已收藏", self.favorites.len()));
+            ui.add_enabled_ui(self.show_navigation, |ui| {
+                deferred_toggle(ui, "导航窗口", &mut self.show_navigator);
+                deferred_toggle(ui, "收藏夹", &mut self.show_favorites);
+                deferred_toggle(ui, "相册", &mut self.show_albums);
+            });
+            if !self.show_navigation {
+                small_hint(ui, "重新显示文件导航，即可使用保留的内容设置。");
+            }
         });
         group(ui, Icon::Options, "工具栏", |ui| {
-            toggle(ui, "显示工具栏", &mut self.show_toolbar);
+            deferred_toggle(ui, "显示工具栏", &mut self.show_toolbar);
             #[cfg(target_os = "macos")]
             if components::studio(ui.ctx()) && ui.ctx().viewport_id() != egui::ViewportId::ROOT {
                 if ui
@@ -812,58 +1288,100 @@ impl Workspace {
                 {
                     self.mac_chrome.native.customize();
                 }
-                ui.weak("拖动图标即可增删或重排快捷操作。");
+                small_hint(ui, "拖动图标即可增删或重排快捷操作。");
                 return;
             }
-            toggle(ui, "仅显示图标", &mut self.icons_only);
-            egui::CollapsingHeader::new("显示的快捷操作")
-                .id_salt("settings-command-icons")
-                .show(ui, |ui| {
-                    for (kind, label) in [
-                        (CommandIcon::Import, "导入"),
-                        (CommandIcon::Export, "导出"),
-                        (CommandIcon::Print, "打印"),
-                        (CommandIcon::Slides, "幻灯片"),
-                        (CommandIcon::External, "外部编辑"),
-                        (CommandIcon::Video, "视频"),
-                    ] {
-                        let mut shown = !self.hidden_commands.contains(&kind);
-                        if toggle(ui, label, &mut shown) {
-                            if shown {
-                                self.hidden_commands.retain(|v| *v != kind);
-                            } else {
-                                self.hidden_commands.push(kind);
+            ui.add_enabled_ui(self.show_toolbar, |ui| {
+                deferred_toggle(ui, "仅显示图标", &mut self.icons_only);
+                const COMMANDS: [(CommandIcon, &str); 6] = [
+                    (CommandIcon::Import, "导入"),
+                    (CommandIcon::Export, "导出"),
+                    (CommandIcon::Print, "打印"),
+                    (CommandIcon::Slides, "幻灯片"),
+                    (CommandIcon::External, "外部编辑"),
+                    (CommandIcon::Video, "视频"),
+                ];
+                let count = COMMANDS
+                    .iter()
+                    .filter(|(kind, _)| !self.hidden_commands.contains(kind))
+                    .count();
+                egui::CollapsingHeader::new(format!("快捷操作 · {count}/{}", COMMANDS.len()))
+                    .id_salt("settings-command-icons")
+                    .show(ui, |ui| {
+                        for (kind, label) in COMMANDS {
+                            let mut shown = !self.hidden_commands.contains(&kind);
+                            if toggle(ui, label, &mut shown) {
+                                if shown {
+                                    self.hidden_commands.retain(|v| *v != kind);
+                                } else {
+                                    self.hidden_commands.push(kind);
+                                }
+                                mark_pending(ui.ctx());
                             }
                         }
-                    }
-                    if ui.small_button("恢复默认快捷操作").clicked() {
-                        self.hidden_commands.clear();
-                    }
-                });
+                        if ui
+                            .add_enabled(
+                                !self.hidden_commands.is_empty(),
+                                egui::Button::new("恢复默认快捷操作"),
+                            )
+                            .clicked()
+                        {
+                            self.hidden_commands.clear();
+                            mark_pending(ui.ctx());
+                        }
+                    });
+            });
         });
     }
 
     fn settings_viewer(&mut self, ui: &mut Ui) {
         group(ui, Icon::Info, "照片辅助信息", |ui| {
-            toggle(ui, "焦点显示", &mut self.show_focus);
-            toggle(ui, "信息叠加", &mut self.show_overlay);
-            toggle(ui, "辅助网格", &mut self.show_grid);
+            small_hint(ui, "辅助元素只影响查看，不写入照片或导出结果。");
+            deferred_toggle(ui, "焦点显示", &mut self.show_focus);
+            deferred_toggle(ui, "信息叠加", &mut self.show_overlay);
+            deferred_toggle(ui, "辅助网格", &mut self.show_grid);
         });
         group(ui, Icon::Mode(ViewMode::Grid), "浏览器", |ui| {
-            #[cfg(target_os = "macos")]
-            if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
-                ui.horizontal(|ui| {
-                    ui.label("默认缩略图大小");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().slider_width =
-                            (ui.available_width() - 80.).clamp(80., 230.);
-                        ui.add(egui::Slider::new(&mut self.thumb_size, 90.0..=250.).suffix(" px"));
-                    });
-                });
-                return;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("默认缩略图大小");
+                if ui.small_button("默认 168 px").clicked() {
+                    self.thumb_size = Preferences::default().thumb_size;
+                    mark_pending(ui.ctx());
+                }
+            });
+            // The miniature grid indicates density, not a sample or altered photograph.
+            let (rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 45.), egui::Sense::hover());
+            let p = ui.painter().with_clip_rect(rect);
+            p.rect_filled(rect, 6., Color32::from_gray(28));
+            let card = egui::lerp(18. ..=39., ((self.thumb_size - 90.) / 160.).clamp(0., 1.));
+            let n = ((rect.width() - 8.) / (card + 5.)).floor().max(1.) as usize;
+            for i in 0..n {
+                let x = rect.left() + 4. + i as f32 * (card + 5.);
+                let cell = egui::Rect::from_min_size(
+                    egui::pos2(x, rect.center().y - card / 2.),
+                    vec2(card, card),
+                );
+                p.rect_filled(cell, 3., Color32::from_rgb(70, 85, 100));
+                let bottom = egui::Rect::from_min_max(
+                    egui::pos2(cell.left(), cell.center().y),
+                    cell.right_bottom(),
+                );
+                p.rect_filled(bottom, 2., Color32::from_rgb(80, 102, 79));
             }
-            ui.label("默认缩略图大小");
-            ui.add(egui::Slider::new(&mut self.thumb_size, 90.0..=250.).suffix(" px"));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().slider_width = (ui.available_width() - 56.).clamp(65., 260.);
+                if ui
+                    .add(egui::Slider::new(&mut self.thumb_size, 90.0..=250.).suffix(" px"))
+                    .changed()
+                {
+                    mark_pending(ui.ctx());
+                }
+            });
+            small_hint(
+                ui,
+                "较小缩略图便于一次查看更多照片，较大缩略图便于快速检视。",
+            );
         });
     }
 
@@ -877,12 +1395,17 @@ impl Workspace {
                 ui.radio_value(&mut self.mode, Mode::Independent, "独立色调 · Rust");
                 ui.radio_value(&mut self.mode, Mode::Auto, "自动选择可用引擎");
                 if self.mode != before {
+                    mark_pending(ui.ctx());
                     #[cfg(any(windows, target_os = "macos"))]
                     self.local_provider_ui.mode_changed();
                     self.request();
                 }
             }
-            ui.weak("机内色调来自 RAW 预览估算，不改变原片。");
+            small_hint(
+                ui,
+                "显影引擎决定 RAW 处理方式；与界面外观和调整工具组织无关。",
+            );
+            small_hint(ui, "机内色调来自 RAW 预览估算，不改变原片。");
         });
         #[cfg(any(windows, target_os = "macos"))]
         group(ui, Icon::Link, "可选 SDK 与适配器", |ui| {
@@ -904,7 +1427,10 @@ impl Workspace {
             }
         });
         group(ui, Icon::Metadata, "元数据与保存", |ui| {
-            ui.label(self.sync.label());
+            ui.horizontal_wrapped(|ui| {
+                ui.weak("当前记录方式");
+                ui.strong(self.sync.label());
+            });
             if ui.button("更改记录保存方式").clicked() {
                 self.choose_sync_mode();
                 #[cfg(target_os = "macos")]
@@ -924,6 +1450,183 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn setting_search_aliases_are_unique_and_resolve_existing_groups() {
+        let hits = |q| {
+            matching_topics(q)
+                .map(|topic| topic.title)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(hits("lightroom"), ["调整工具组织"]);
+        assert_eq!(hits("Retina"), ["界面显示"]);
+        assert_eq!(hits("SDK 接入"), ["可选 SDK 与适配器"]);
+        assert_eq!(hits("XMP"), ["元数据与保存"]);
+        assert_eq!(hits(""), Vec::<&str>::new());
+        assert!(hits("不存在的选项").is_empty());
+        let mut titles = std::collections::HashSet::new();
+        for topic in TOPICS {
+            assert!(titles.insert(topic.title));
+        }
+    }
+
+    fn render_test_settings(
+        ctx: &Context,
+        ws: &mut Workspace,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(980., 700.),
+                )),
+                events,
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| ws.preferences_ui(ctx),
+        );
+    }
+    fn click_test_setting(ctx: &Context, ws: &mut Workspace, rect: egui::Rect, time: f64) {
+        assert!(
+            ctx.content_rect().contains_rect(rect),
+            "setting off screen: {rect:?}"
+        );
+        let pos = rect.center();
+        render_test_settings(
+            ctx,
+            ws,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            time,
+        );
+        render_test_settings(
+            ctx,
+            ws,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            time + 0.04,
+        );
+    }
+
+    #[test]
+    fn search_result_navigates_to_existing_group_without_saving() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(&ctx, dir.path().to_owned(), Mode::Independent, None);
+        let path = dir.path().join("preferences.toml");
+        ws.preference_path = Some(path.clone());
+        ws.preference_dialog = true;
+        motion::set_reduced_motion(&ctx, true);
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new(SEARCH_OPEN), true);
+            d.insert_temp(egui::Id::new(SEARCH_QUERY), "SDK".to_owned());
+        });
+        render_test_settings(&ctx, &mut ws, vec![], 0.);
+        render_test_settings(&ctx, &mut ws, vec![], 0.2);
+        let result = ctx
+            .data(|d| {
+                d.get_temp::<egui::Rect>(egui::Id::new((
+                    "settings.search.result",
+                    "可选 SDK 与适配器",
+                )))
+            })
+            .unwrap();
+        click_test_setting(&ctx, &mut ws, result, 0.4);
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<Page>(egui::Id::new("nefkon.settings.page"))),
+            Some(Page::Workflow)
+        );
+        assert!(!search_open(&ctx));
+        render_test_settings(&ctx, &mut ws, vec![], 0.8);
+        assert!(
+            ctx.data(|d| d.get_temp::<String>(egui::Id::new(SEARCH_TARGET)))
+                .is_none()
+        );
+        assert!(ws.preference_dialog && !path.exists() && !pending(&ctx));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(SEARCH_OPEN), true));
+        render_test_settings(
+            &ctx,
+            &mut ws,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            1.0,
+        );
+        assert!(ws.preference_dialog && !search_open(&ctx));
+    }
+
+    #[test]
+    fn preview_cards_select_independent_persisted_appearance_and_layout() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(&ctx, dir.path().to_owned(), Mode::Independent, None);
+        let path = dir.path().join("preferences.toml");
+        ws.preference_path = Some(path.clone());
+        ws.preference_dialog = true;
+        motion::set_reduced_motion(&ctx, true);
+        components::set_mode(&ctx, Appearance::Studio);
+        render_test_settings(&ctx, &mut ws, vec![], 0.);
+        render_test_settings(&ctx, &mut ws, vec![], 0.2);
+        let rect = ctx
+            .data(|d| {
+                d.get_temp::<egui::Rect>(egui::Id::new(("settings.choice.bounds", "工坊外观")))
+            })
+            .unwrap();
+        click_test_setting(&ctx, &mut ws, rect, 0.4);
+        assert_eq!(components::mode(&ctx), Appearance::Reference);
+        assert_eq!(ws.adjustment_layout, AdjustmentLayout::Workshop);
+        assert_eq!(
+            preferences::load(&path).unwrap().workspace_appearance,
+            WorkspaceAppearance::Reference
+        );
+        render_test_settings(&ctx, &mut ws, vec![], 0.8);
+        let rect = ctx
+            .data(|d| {
+                d.get_temp::<egui::Rect>(egui::Id::new(("settings.choice.bounds", "Lightroom 式")))
+            })
+            .unwrap();
+        click_test_setting(&ctx, &mut ws, rect, 1.2);
+        let loaded = preferences::load(&path).unwrap();
+        assert_eq!(loaded.adjustment_layout, AdjustmentLayout::Lightroom);
+        assert_eq!(loaded.workspace_appearance, WorkspaceAppearance::Reference);
+        assert_eq!(ws.mode, Mode::Independent);
+        assert!(!pending(&ctx));
+    }
+
+    #[test]
+    fn deferred_status_clears_only_after_successful_save() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(&ctx, dir.path().to_owned(), Mode::Independent, None);
+        ws.preference_path = None;
+        mark_pending(&ctx);
+        ws.finish_settings(&ctx, Page::Viewer, true, false);
+        assert!(pending(&ctx));
+        let path = dir.path().join("preferences.toml");
+        ws.preference_path = Some(path.clone());
+        ws.show_focus = true;
+        ws.finish_settings(&ctx, Page::Viewer, true, false);
+        assert!(!pending(&ctx));
+        assert!(preferences::load(&path).unwrap().show_focus);
+    }
+
     #[test]
     fn settings_roundtrip_and_reset_preserve_collection() {
         let ctx = Context::default();

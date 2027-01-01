@@ -407,65 +407,106 @@ pub fn studio_slider(
 ) {
     let original = *v;
     let mut display = (*v * factor).clamp(lo, hi);
-    let reset_value = 0_f32.clamp(lo, hi);
+    let default = 0_f32.clamp(lo, hi);
     let mut changed = false;
     let mut reset_requested = false;
     let mut step_delta = 0.;
-    ui.push_id(("studio-slider", key), |ui| {
-        crate::studio::flat_controls(ui);
-        ui.spacing_mut().item_spacing = vec2(3., 1.);
-        ui.spacing_mut().interact_size.y = 19.;
+    ui.push_id(("adjustment-slider", key), |ui| {
+        // A consistent two-row photographic control. Keep the built-in
+        // accessible slider and numeric editor, but paint a simpler rail.
+        let enabled = ui.is_enabled();
+        let surface = field(ui.ctx());
+        let modified = (display - default).abs() > 0.00001;
+        let accent = crate::ACCENT;
+        let label = if label.is_empty() { key } else { label };
+        let pretty_label = if key == "EV" && label != "EV" && !label.contains("EV") {
+            format!("{label}  EV")
+        } else {
+            label.into()
+        };
+        let muted = if enabled {
+            TEXT
+        } else {
+            Color32::from_gray(117)
+        };
+        ui.spacing_mut().item_spacing = vec2(3., 2.);
+        ui.spacing_mut().interact_size.y = 22.;
+        ui.spacing_mut().button_padding = vec2(2., 1.);
+        ui.visuals_mut().widgets.inactive.weak_bg_fill = surface;
+        ui.visuals_mut().widgets.inactive.bg_fill = surface;
+        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
+        let compact = ui.available_width() < 205.;
+        let numeric_width = if step < 1. { 55. } else { 48. };
+        let step_width = if compact { 17. } else { 20. };
+        let reset_width = 20.;
+        let step_buttons = key == "EV";
         ui.horizontal(|ui| {
-            let modified = (display - reset_value).abs() > 0.00001;
-            ui.label(RichText::new("•").size(10.).color(if modified {
-                ACCENT
-            } else {
-                Color32::TRANSPARENT
-            }));
-            let label_r = ui.add(
-                egui::Label::new(RichText::new(label).size(12.5).color(if modified {
-                    TEXT
-                } else {
-                    MUTED
-                }))
-                .sense(egui::Sense::click()),
-            );
+            let label_width = (ui.available_width()
+                - numeric_width
+                - if step_buttons { 2. * step_width } else { 0. }
+                - reset_width
+                - (if step_buttons { 4. } else { 2. }) * ui.spacing().item_spacing.x)
+                .max(38.);
+            let label_r = ui
+                .allocate_ui_with_layout(
+                    vec2(label_width, 21.),
+                    egui::Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(&pretty_label).size(12.).color(muted))
+                                .truncate()
+                                .sense(egui::Sense::click()),
+                        )
+                    },
+                )
+                .inner;
             if label_r.double_clicked() {
                 reset_requested = true;
             }
-            animated_tip(label_r, "双击名称恢复独立默认值");
+            animated_tip(label_r, format!("{pretty_label} · 双击复位"));
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 let reset = ui.add_enabled(
                     modified,
-                    egui::Button::new(RichText::new("↺").size(13.)).frame(false),
+                    egui::Button::new(RichText::new("↺").size(13.).color(if modified {
+                        accent
+                    } else {
+                        MUTED
+                    }))
+                    .frame(false)
+                    .min_size(vec2(reset_width, 22.)),
                 );
                 reset.widget_info(|| {
                     egui::WidgetInfo::labeled(
                         egui::WidgetType::Button,
-                        ui.is_enabled() && modified,
+                        enabled && modified,
                         format!("复位 {key}"),
                     )
                 });
-                if animated_tip(reset, "恢复默认").clicked() {
-                    reset_requested = true;
-                }
-                let inc = ui.add_sized([19., 20.], egui::Button::new(RichText::new("+").size(12.)));
-                inc.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::WidgetType::Button,
-                        ui.is_enabled(),
-                        format!("增加 {key}"),
-                    )
-                });
-                if inc.clicked() {
-                    step_delta += step;
+                reset_requested |= animated_tip(reset, "恢复默认值").clicked();
+                if step_buttons {
+                    let inc = ui.add_sized(
+                        [step_width, 22.],
+                        egui::Button::new(RichText::new("+").size(12.).color(MUTED)).frame(false),
+                    );
+                    inc.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            enabled,
+                            format!("增加 {key}"),
+                        )
+                    });
+                    if inc.clicked() {
+                        step_delta += step;
+                    }
                 }
                 let value = ui
                     .scope(|ui| {
                         ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
-                        ui.visuals_mut().widgets.inactive.weak_bg_fill = crate::studio::STRIP;
+                        ui.visuals_mut().widgets.inactive.weak_bg_fill = surface;
+                        ui.visuals_mut().widgets.inactive.bg_fill = surface;
+                        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
                         ui.add_sized(
-                            [57., 20.],
+                            [numeric_width, 22.],
                             egui::DragValue::new(&mut display)
                                 .range(lo..=hi)
                                 .speed(f64::from(step))
@@ -474,28 +515,29 @@ pub fn studio_slider(
                     })
                     .inner;
                 value.widget_info(|| {
-                    egui::WidgetInfo::slider(
-                        ui.is_enabled(),
-                        f64::from(display),
-                        format!("数值 {key}"),
-                    )
+                    egui::WidgetInfo::slider(enabled, f64::from(display), format!("数值 {key}"))
                 });
-                changed |= animated_tip(value, "单击键入准确数值，拖动细调；Enter 确认").changed();
-                let dec = ui.add_sized([19., 20.], egui::Button::new(RichText::new("−").size(12.)));
-                dec.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::WidgetType::Button,
-                        ui.is_enabled(),
-                        format!("减少 {key}"),
-                    )
-                });
-                if dec.clicked() {
-                    step_delta -= step;
+                changed |= animated_tip(value, "单击输入准确数值；拖动微调，Enter 确认").changed();
+                if step_buttons {
+                    let dec = ui.add_sized(
+                        [step_width, 22.],
+                        egui::Button::new(RichText::new("−").size(12.).color(MUTED)).frame(false),
+                    );
+                    dec.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            enabled,
+                            format!("减少 {key}"),
+                        )
+                    });
+                    if dec.clicked() {
+                        step_delta -= step;
+                    }
                 }
             });
         });
-        ui.spacing_mut().slider_width = ui.available_width().max(35.);
-        ui.spacing_mut().interact_size.y = 17.;
+        ui.spacing_mut().slider_width = ui.available_width().max(30.);
+        ui.spacing_mut().interact_size.y = 19.;
         let r = ui.add(
             egui::Slider::new(&mut display, lo..=hi)
                 .step_by(f64::from(step))
@@ -503,31 +545,30 @@ pub fn studio_slider(
                 .clamping(egui::SliderClamping::Edits)
                 .handle_shape(egui::style::HandleShape::Circle),
         );
-        r.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(display), key));
+        r.widget_info(|| egui::WidgetInfo::slider(enabled, f64::from(display), key));
         if r.is_pointer_button_down_on() || r.drag_started() {
             r.request_focus();
         }
         changed |= r.changed();
-        if r.double_clicked()
+        reset_requested |= r.double_clicked()
             || (r.hovered()
                 && ui.input(|i| {
                     i.pointer
                         .button_double_clicked(egui::PointerButton::Primary)
-                }))
-        {
-            reset_requested = true;
-        }
-        if reset_requested {
-            display = reset_value;
+                }));
+        if enabled && reset_requested {
+            display = default;
             changed = true;
-        } else if step_delta != 0. && first_action(ui.ctx(), r.id) {
+        } else if enabled && step_delta != 0. && first_action(ui.ctx(), r.id) {
             display = (display + step_delta).clamp(lo, hi);
             changed = true;
         }
         let rect = r.rect;
-        let p = ui.painter_at(rect.expand(1.));
-        let left = rect.left() + 7.;
-        let right = rect.right() - 7.;
+        let paint = ui.painter_at(rect.expand(1.));
+        // Match egui's actual pointer position range, including at the ends.
+        let hit_radius = rect.height() / 2.5;
+        let left = rect.left() + hit_radius;
+        let right = rect.right() - hit_radius;
         let cy = rect.center().y;
         let pos = |x: f32| {
             egui::lerp(
@@ -535,43 +576,75 @@ pub fn studio_slider(
                 ((x - lo) / (hi - lo).max(0.001)).clamp(0., 1.),
             )
         };
-        let zero = pos(reset_value);
+        let zero = pos(default);
         let x = pos(display);
-        let touched = (display - reset_value).abs() > 0.00001;
+        let touched = (display - default).abs() > 0.00001;
         let state = control_motion(ui, &r, touched);
-        p.rect_filled(rect.expand(1.), 0., CARD);
-        p.line_segment(
-            [egui::pos2(left, cy), egui::pos2(right, cy)],
-            (3., Color32::from_gray(74)),
-        );
-        p.line_segment(
-            [egui::pos2(zero, cy - 5.), egui::pos2(zero, cy + 5.)],
-            (1., Color32::from_gray(132)),
-        );
-        if touched {
-            p.line_segment(
-                [egui::pos2(zero, cy), egui::pos2(x, cy)],
-                (
-                    3.,
-                    if ui.is_enabled() {
-                        crate::motion::color(Color32::from_gray(132), ACCENT, state.selected)
-                    } else {
-                        Color32::GRAY
-                    },
-                ),
+        paint.rect_filled(rect.expand(1.), 0., surface);
+        // Semantic relative color-temperature/tint rails, not false absolute hues.
+        let semantic =
+            if key.contains("冷 / 暖") || label.contains("冷 / 暖") || (key == "色温" && lo < 0.)
+            {
+                Some([
+                    Color32::from_rgb(81, 139, 206),
+                    Color32::from_rgb(224, 167, 91),
+                ])
+            } else if key.contains("绿 / 品红") || label.contains("绿 / 品红") || key == "色调"
+            {
+                Some([
+                    Color32::from_rgb(76, 157, 114),
+                    Color32::from_rgb(194, 101, 163),
+                ])
+            } else {
+                None
+            };
+        let color = |c: Color32| if enabled { c } else { c.gamma_multiply(0.40) };
+        if let Some([a, b]) = semantic {
+            let mut rail = egui::Mesh::default();
+            for (at, c) in [(left, a), (zero, Color32::from_gray(117)), (right, b)] {
+                rail.colored_vertex(egui::pos2(at, cy - 1.6), color(c));
+                rail.colored_vertex(egui::pos2(at, cy + 1.6), color(c));
+            }
+            for i in [0, 2] {
+                rail.add_triangle(i, i + 1, i + 2);
+                rail.add_triangle(i + 2, i + 1, i + 3);
+            }
+            paint.add(egui::Shape::mesh(rail));
+        } else {
+            paint.line_segment(
+                [egui::pos2(left, cy), egui::pos2(right, cy)],
+                (3., color(Color32::from_gray(83))),
+            );
+            if touched {
+                paint.line_segment(
+                    [egui::pos2(zero, cy), egui::pos2(x, cy)],
+                    (
+                        3.,
+                        color(crate::motion::color(
+                            Color32::from_gray(147),
+                            accent,
+                            state.selected,
+                        )),
+                    ),
+                );
+            }
+        }
+        // One clear center marker for bipolar controls; unipolar controls
+        // instead read as progress starting at the left endpoint.
+        if lo < 0. && hi > 0. {
+            paint.line_segment(
+                [egui::pos2(zero, cy - 4.5), egui::pos2(zero, cy + 4.5)],
+                (1., color(Color32::from_gray(151))),
             );
         }
-        p.circle_filled(
-            egui::pos2(x, cy),
+        let thumb = egui::pos2(x, cy);
+        paint.circle_filled(
+            thumb,
             5.,
-            if ui.is_enabled() {
-                crate::motion::color(
-                    crate::motion::color(TEXT, Color32::WHITE, state.hover),
-                    ACCENT,
-                    state.selected.max(state.press),
-                )
+            if enabled {
+                crate::motion::color(Color32::from_gray(217), Color32::WHITE, state.hover)
             } else {
-                MUTED
+                Color32::from_gray(110)
             },
         );
         let ring = state
@@ -579,12 +652,15 @@ pub fn studio_slider(
             .max(state.press)
             .max(if r.dragged() { 1. } else { 0. });
         if ring > 0.001 {
-            p.circle_stroke(egui::pos2(x, cy), 7., (1., ACCENT.gamma_multiply(ring)));
+            paint.circle_stroke(thumb, 7., (1.25, accent.gamma_multiply(ring)));
+        } else if touched && enabled {
+            paint.circle_stroke(thumb, 6., (1., accent.gamma_multiply(0.85)));
         }
         animated_tip(
             r,
-            format!("范围 {lo} – {hi}，步长 {step} · 方向键微调，双击复位"),
+            format!("范围 {lo} – {hi} · 步长 {step} · 方向键微调，双击复位"),
         );
+        ui.add_space(1.);
     });
     if key == "EV" && changed {
         display = (display * 100.).round() / 100.;
@@ -594,6 +670,7 @@ pub fn studio_slider(
         *v = next;
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
