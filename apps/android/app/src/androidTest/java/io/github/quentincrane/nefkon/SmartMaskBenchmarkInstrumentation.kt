@@ -36,6 +36,12 @@ class SmartMaskBenchmarkInstrumentation : Instrumentation() {
     override fun onStart() {
         val bundle = Bundle()
         try {
+            if(args.getString("mode")=="export_dialog") {
+                val result=ExportDialogDeviceProbe.run(this)
+                bundle.putString("report",result.toString())
+                finish(Activity.RESULT_OK,bundle)
+                return
+            }
             if(args.getString("mode")=="neutral_raster_preview") {
                 val result=NeutralRasterPreviewDeviceProbe.run(targetContext)
                 bundle.putString("report",result.toString())
