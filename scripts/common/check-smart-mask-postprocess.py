@@ -9,6 +9,8 @@ from pathlib import Path
 import importlib.util
 import math
 import sys
+import json
+import os
 
 # Importing this test must not write caches into the checked-out source tree.
 sys.dont_write_bytecode = True
@@ -220,6 +222,35 @@ def main():
         expected = check_both(logits, masks, np.array([0, 1], np.int64), w, h, "overlap-boundary")
         assert any(d["query"] == 0 and d["won"] / d["support"] == 0.8 for d in expected[1])
         cases += 1
+    for w, h in ((768, 512), (17, 19)):
+        # Lone-query path: saturated negative probabilities, no support,
+        # soft-alpha rounding and merged stuff category without competitors.
+        logits, masks, ids = fixture(1, w, h, seed=117)
+        for value in (-88, -0.001, 0.001, 0.005, 88):
+            masks.fill(np.float32(value))
+            check_both(logits, masks, ids, w, h, f"single-boundary/{value}")
+            cases += 1
+        logits[0, ids[1], 1], logits[0, ids[1], 187] = -10, 12
+        check_both(logits, masks, ids, w, h, "single-stuff")
+        cases += 1
+    root = os.environ.get("NEFKON_MASK_TENSOR_ROOT")
+    if root:
+        # Optional local regression using earlier actual CPU/CUDA tensors.
+        # Nothing is downloaded, and no ONNX session or source photo is opened.
+        for group in ("cpu512-b", "cuda512-2g"):
+            base = Path(root) / group
+            metadata = json.loads((base / "benchmark.json").read_text(encoding="utf-8"))
+            for item in metadata["results"]:
+                name = Path(item["name"]).stem
+                h, w = item["input_shape"][-2:]
+                with np.load(base / name / "outputs.npz", allow_pickle=False) as arrays:
+                    logits, masks = arrays["logits"], arrays["pred_masks"]
+                    probabilities = WORKER.softmax(logits[0])
+                    labels, scores = probabilities.argmax(-1), probabilities.max(-1)
+                    for threshold in (.5, .95):
+                        ids = np.unique(np.r_[0, np.where((scores > threshold) & (labels != 250))[0]]).astype(np.int64)
+                        check_both(logits, masks, ids, w, h, f"actual/{group}/{name}/{threshold}", threshold)
+                        cases += 1
     w, h = 768, 512
     logits, masks, ids = fixture(3, w, h)
     invalid = (

@@ -67,28 +67,50 @@ def select_masks(logits,masks,w,h,threshold,check,query_ids=None):
   required=(scores>threshold)&(labels!=250)
   if np.any(row_for[required]<0):raise RuntimeError('incomplete DETR mask selection')
  if not candidates:return [],[]
+ if len(candidates)==1:
+  # A lone candidate has no competitive overlap. Softmax scores are positive,
+  # so genuine probability > .5 necessarily has positive weighted support.
+  i=candidates[0];check();c=int(labels[i]);prob=resize_probability(masks[0,row_for[i]],w,h);weighted=prob*scores[i]
+  support=int(np.count_nonzero(weighted>=.5));win=int(np.count_nonzero(weighted>0))
+  region=prob>.5
+  if not win or not support or win/support<=.8 or not region.any():
+   return [],[{'query':i,'category_id':c,'support':support,'won':win}]
+  alpha=np.zeros((h,w),np.uint8)
+  alpha[region]=np.rint(np.clip((prob[region]-.5)*2.,0.,1.)*255.).astype(np.uint8)
+  if not alpha.any():return [],[]
+  item={'category_id':c,'name':CATEGORIES[c],'isthing':c<=90,'instance_index':i if c<=90 else None,'confidence':float(scores[i]),'queries':[i]}
+  return [(item,alpha)],[]
  # Stream score-weighted competition with only one extra float32 canvas.
  # The winning probability is retained at each pixel, not all candidate rasters.
  best=np.zeros((h,w),np.float32); winner=np.full((h,w),-1,np.int16)
  winning_prob=np.zeros((h,w),np.float32);support_counts={}
  for i in candidates:
   check(); prob=resize_probability(masks[0,row_for[i]],w,h);weighted=prob*scores[i]
-  support_counts[i]=int((weighted>=.5).sum())
+  support_counts[i]=int(np.count_nonzero(weighted>=.5))
   # Competing regions and weighted support ratio follow DETR panoptic; unsupported pixels are removed below.
   better=weighted>best;np.copyto(best,weighted,where=better);np.copyto(winner,np.int16(i),where=better);np.copyto(winning_prob,prob,where=better)
- del best
+ # Every accepted region uses the same ramp from its winning probability.
+ # Compute it once, in the original float32 operation order, instead of
+ # gathering/scattering float samples once per output candidate.
+ del best,prob,weighted,better
+ positive=winning_prob>.5
+ np.subtract(winning_prob,.5,out=winning_prob)
+ np.multiply(winning_prob,2.,out=winning_prob)
+ np.clip(winning_prob,0.,1.,out=winning_prob)
+ np.multiply(winning_prob,255.,out=winning_prob)
+ np.rint(winning_prob,out=winning_prob)
+ ramp=winning_prob.astype(np.uint8);del winning_prob
  stuff={};objects=[];discarded=[]
  for i in candidates:
   check(); c=int(labels[i])
-  raw_region=winner==i;support=support_counts[i];win=int(raw_region.sum())
-  region=raw_region&(winning_prob>.5)
+  raw_region=winner==i;support=support_counts[i];win=int(np.count_nonzero(raw_region))
+  region=raw_region&positive
   # HF reference overlap uses score-weighted probability support before clipping.
   # For photography, additionally clip the winning region by genuine mask probability.
   if not win or not support or win/support<=.8 or not region.any():
    discarded.append({'query':i,'category_id':c,'support':support,'won':win});continue
   # Soft confidence ramp, zero outside supported winner. Does not invent edge detail.
-  alpha=np.zeros((h,w),np.uint8)
-  alpha[region]=np.rint(np.clip((winning_prob[region]-.5)*2.,0.,1.)*255.).astype(np.uint8)
+  alpha=np.multiply(ramp,raw_region,dtype=np.uint8)
   if not alpha.any():continue
   item={'category_id':c,'name':CATEGORIES[c],'isthing':c<=90,'instance_index':i if c<=90 else None,'confidence':float(scores[i]),'queries':[i]}
   if c<=90:objects.append((item,alpha))
