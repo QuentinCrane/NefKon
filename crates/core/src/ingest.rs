@@ -90,6 +90,11 @@ fn inventory_report(
                     continue;
                 }
             };
+            // The selected source root itself may be dot-hidden; only its
+            // automatically discovered descendants are excluded.
+            if crate::catalog::is_dot_hidden_name(&entry.file_name()) {
+                continue;
+            }
             let p = entry.path();
             let ty = match entry.file_type() {
                 Ok(ty) => ty,

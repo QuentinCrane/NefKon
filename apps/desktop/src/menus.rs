@@ -420,7 +420,8 @@ impl Workspace {
         if let Some(album) = self.active_album.clone() {
             self.open_album(&album);
         } else {
-            self.open(self.current_dir.clone());
+            let preserved = self.opened_dot_photos();
+            self.list_directory_preserving(self.current_dir.clone(), None, preserved);
         }
         self.filter = filter;
         if self.browser.opening() {

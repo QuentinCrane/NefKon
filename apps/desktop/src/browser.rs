@@ -16,6 +16,31 @@ pub(super) struct Browser {
 
 pub(super) type FolderContents = (PathBuf, Vec<PathBuf>, Option<PathBuf>);
 
+// Filtering automatic discovery must never discard an explicitly open photo.
+// Check it on the background listing thread and do not traverse hidden folders
+// or follow links just because they happen to be listed in the previous view.
+pub(super) fn include_explicit_dot_photos(
+    root: &Path,
+    files: &mut Vec<PathBuf>,
+    explicit: impl IntoIterator<Item = PathBuf>,
+) {
+    let mut added = false;
+    for path in explicit {
+        if path.parent() == Some(root)
+            && path.file_name().is_some_and(catalog::is_dot_hidden_name)
+            && catalog::is_photo(&path)
+            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+            && !files.contains(&path)
+        {
+            files.push(path);
+            added = true;
+        }
+    }
+    if added {
+        files.sort();
+    }
+}
+
 struct Listing {
     dir: PathBuf,
     receiver: mpsc::Receiver<std::result::Result<FolderContents, (String, bool)>>,
@@ -386,6 +411,17 @@ impl Workspace {
         self.fixed_zoom_percent = zoom;
     }
 
+    pub(super) fn opened_dot_photos(&self) -> Vec<PathBuf> {
+        self.files
+            .iter()
+            .filter(|path| {
+                path.parent() == Some(self.current_dir.as_path())
+                    && path.file_name().is_some_and(catalog::is_dot_hidden_name)
+            })
+            .cloned()
+            .collect()
+    }
+
     pub(super) fn start_subfolders(&mut self, ctx: &Context, reload: bool) {
         if self.browser.opening()
             || self.active_album.is_some()
@@ -394,6 +430,11 @@ impl Workspace {
             return;
         }
         let root = self.current_dir.clone();
+        let preserved = if reload {
+            self.opened_dot_photos()
+        } else {
+            Vec::new()
+        };
         let ticket = Arc::new(());
         let weak = Arc::downgrade(&ticket);
         let (sender, receiver) = mpsc::channel();
@@ -414,11 +455,12 @@ impl Workspace {
                     (error.to_string(), missing)
                 })
                 .and_then(|paths| {
-                    let files = paths
+                    let mut files = paths
                         .into_iter()
                         .filter(|p| reload || p.components().count() > 1)
                         .map(|p| root.join(p))
                         .collect();
+                    include_explicit_dot_photos(&root, &mut files, preserved);
                     Photos::load(files, cancelled, None).ok_or_else(|| ("已取消".into(), false))
                 });
             if sender.send(result).is_ok() {
@@ -735,6 +777,15 @@ fn large_folder_open_is_cancellable_and_preserves_focus_filter_and_selection() {
 // Keep even the first stat and directory listing off the GUI thread.
 impl Workspace {
     pub(super) fn list_directory(&mut self, dir: PathBuf, history: Option<bool>) {
+        self.list_directory_preserving(dir, history, Vec::new());
+    }
+
+    pub(super) fn list_directory_preserving(
+        &mut self,
+        dir: PathBuf,
+        history: Option<bool>,
+        preserved: Vec<PathBuf>,
+    ) {
         let (tx, receiver) = mpsc::channel();
         self.browser.opening = None;
         self.browser.scan = None;
@@ -747,7 +798,11 @@ impl Workspace {
         });
         let repaint = self.browser.repaint.clone();
         std::thread::spawn(move || {
-            if tx.send(Self::scan_folder_checked(dir)).is_ok() {
+            let result = Self::scan_folder_checked(dir).map(|(root, mut files, focus)| {
+                include_explicit_dot_photos(&root, &mut files, preserved);
+                (root, files, focus)
+            });
+            if tx.send(result).is_ok() {
                 repaint.request_repaint();
             }
         });
@@ -1233,5 +1288,75 @@ fn benchmark_catalog_inventory_file_io() {
             }
         }
         println!("catalog {name} serial_ms={serial:?} optimized_ms={optimized:?}");
+    }
+}
+
+#[test]
+fn dot_hidden_explicit_photo_survives_gallery_and_recursive_reload() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".explicit-root");
+    std::fs::create_dir_all(root.join("child")).unwrap();
+    std::fs::create_dir_all(root.join(".hidden-directory")).unwrap();
+    let normal = root.join("可见.png");
+    let explicit = root.join(".chosen.png");
+    let hidden = root.join(".other.png");
+    let child = root.join("child/visible.png");
+    let hidden_child = root.join(".hidden-directory/ghost.png");
+    let image = image::RgbImage::from_pixel(16, 12, image::Rgb([90, 120, 180]));
+    for p in [&normal, &explicit, &hidden, &child, &hidden_child] {
+        image.save(p).unwrap();
+    }
+    let (_, files, focus) = Workspace::scan_folder(root.clone()).unwrap();
+    assert_eq!(files, [normal.clone()]);
+    assert!(focus.is_none());
+    let (_, files, focus) = Workspace::scan_folder(explicit.clone()).unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(files.contains(&explicit));
+    assert_eq!(focus, Some(explicit.clone()));
+    let saved = Edits {
+        rating: 4,
+        ..Default::default()
+    };
+    recipe::save(&explicit, &Default::default(), saved).unwrap();
+    let ctx = Context::default();
+    let mut ws = Workspace::new(&ctx, explicit.clone(), Mode::Independent, None);
+    let wait_open = |ws: &mut Workspace| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while ws.browser.opening() {
+            ws.poll_open(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    };
+    let wait_scan = |ws: &mut Workspace| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while ws.browser.scanning() {
+            ws.poll_subfolders();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    };
+    wait_open(&mut ws);
+    assert_eq!(ws.selected.as_ref(), Some(&explicit));
+    assert_eq!(ws.edits[&explicit], saved);
+    ws.select(Some(normal.clone()));
+    ws.reload_gallery(&ctx);
+    wait_open(&mut ws);
+    assert_eq!(ws.selected.as_ref(), Some(&normal));
+    assert!(ws.files.contains(&explicit));
+    assert_eq!(ws.edits[&explicit], saved);
+    ws.start_subfolders(&ctx, false);
+    wait_scan(&mut ws);
+    assert!(ws.files.contains(&child));
+    assert!(!ws.files.contains(&hidden_child));
+    ws.reload_gallery(&ctx);
+    wait_scan(&mut ws);
+    assert!(ws.files.contains(&explicit));
+    assert_eq!(ws.edits[&explicit], saved);
+    assert!(!ws.files.contains(&hidden));
+    assert!(!ws.files.contains(&hidden_child));
+    assert!(recipe::load(&explicit).unwrap().0.verify(&explicit).is_ok());
+    for p in [&normal, &explicit, &hidden, &child, &hidden_child] {
+        assert_eq!(image::open(p).unwrap().into_rgb8(), image);
     }
 }

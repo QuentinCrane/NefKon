@@ -649,11 +649,17 @@ pub struct Item {
     pub jpeg: Option<PathBuf>,
 }
 
+/// Dot-prefixed basenames are hidden during automatic discovery on every OS.
+/// Explicit roots and explicitly chosen photos are not subject to this rule.
+pub fn is_dot_hidden_name(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b".")
+}
+
 pub fn scan(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
-        if !entry.file_type()?.is_file() {
+        if is_dot_hidden_name(&entry.file_name()) || !entry.file_type()?.is_file() {
             continue;
         }
         let path = entry.path();
@@ -1801,4 +1807,82 @@ fn apple_double_files_are_not_photos_or_import_candidates() {
         crate::ingest::inventory(dir.path(), true).unwrap(),
         [PathBuf::from("IMG.NEF")]
     );
+}
+
+#[test]
+fn dot_hidden_discovery_ignores_files_and_descendants_not_explicit_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join(".chosen-root");
+    for child in ["visible", ".hidden", "visible/.nested", ".hidden/visible"] {
+        std::fs::create_dir_all(root.join(child)).unwrap();
+    }
+    for name in [
+        "visible.JPG",
+        "照片.PNG",
+        ".thumb.NEF",
+        ".隐藏.JPG",
+        "._sidecar.NEF",
+        ".DS_Store",
+        "visible/real.NEF",
+        "visible/.secret.PNG",
+        "visible/.nested/ghost.JPG",
+        ".hidden/inside.JPG",
+        ".hidden/visible/explicit.PNG",
+    ] {
+        std::fs::write(root.join(name), name.as_bytes()).unwrap();
+    }
+    let mut expected = vec![root.join("visible.JPG"), root.join("照片.PNG")];
+    expected.sort();
+    assert_eq!(scan(&root).unwrap(), expected);
+    let mut recursive = vec![
+        PathBuf::from("visible.JPG"),
+        PathBuf::from("照片.PNG"),
+        PathBuf::from("visible/real.NEF"),
+    ];
+    recursive.sort();
+    assert_eq!(crate::ingest::inventory(&root, true).unwrap(), recursive);
+    assert_eq!(
+        crate::ingest::inventory(&root, false).unwrap(),
+        expected
+            .iter()
+            .map(|p| p.strip_prefix(&root).unwrap().to_owned())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        scan(&root.join(".hidden")).unwrap(),
+        [root.join(".hidden/inside.JPG")]
+    );
+    let mut explicit = vec![
+        PathBuf::from("inside.JPG"),
+        PathBuf::from("visible/explicit.PNG"),
+    ];
+    explicit.sort();
+    assert_eq!(
+        crate::ingest::inventory(&root.join(".hidden"), true).unwrap(),
+        explicit
+    );
+    assert!(is_photo(&root.join(".thumb.NEF"))); // Explicitly selected genuine image.
+    assert!(!is_photo(&root.join("._sidecar.NEF"))); // AppleDouble remains unsupported.
+    let out = tempfile::tempdir().unwrap();
+    let copied = crate::ingest::copy_directory(&root, out.path(), true, |_, _, _| {}).unwrap();
+    assert_eq!(copied.copied, recursive.len());
+    assert!(copied.errors.is_empty());
+    for rel in recursive {
+        assert_eq!(
+            std::fs::read(root.join(&rel)).unwrap(),
+            std::fs::read(out.path().join(&rel)).unwrap()
+        );
+    }
+    for name in [
+        ".thumb.NEF",
+        ".隐藏.JPG",
+        "._sidecar.NEF",
+        ".DS_Store",
+        "visible/.secret.PNG",
+        "visible/.nested/ghost.JPG",
+        ".hidden/inside.JPG",
+    ] {
+        assert_eq!(std::fs::read(root.join(name)).unwrap(), name.as_bytes());
+        assert!(!out.path().join(name).exists());
+    }
 }

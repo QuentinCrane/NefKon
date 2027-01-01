@@ -2585,8 +2585,9 @@ impl Workspace {
         } else {
             std::env::current_dir().unwrap_or_default().join(dir)
         };
-        let files = catalog::scan(&expanded)?;
+        let mut files = catalog::scan(&expanded)?;
         let focus = file.map(|n| expanded.join(n));
+        browser::include_explicit_dot_photos(&expanded, &mut files, focus.iter().cloned());
         Ok((expanded, files, focus))
     }
 
