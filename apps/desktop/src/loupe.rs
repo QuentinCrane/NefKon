@@ -331,6 +331,17 @@ impl Workspace {
                     ui.selectable_value(&mut self.loupe.detail.mode, mode, label);
                 }
             });
+        } else if lr {
+            // Reserve the title/switch row from the moment the Detail pane opens.
+            // When the AI result becomes available its three tabs replace the
+            // title in the same location, instead of pushing the square image down.
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), ui.spacing().interact_size.y),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.weak("当前预览");
+                },
+            );
         }
         let mode = self.loupe.detail.mode;
         if mode != DetailMode::Current {

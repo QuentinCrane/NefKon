@@ -689,7 +689,7 @@ pub fn lightroom_slider(
     factor: f32,
     step: f32,
 ) {
-    if ui.available_width() < 230. {
+    if ui.available_width() < 210. {
         studio_slider(ui, label, key, v, lo, hi, factor, step);
         return;
     }
@@ -714,10 +714,18 @@ pub fn lightroom_slider(
             label.to_owned()
         };
         let width = ui.available_width();
-        let numeric_width = if step < 1. { 50. } else { 40. };
+        let numeric_width = if step < 1. {
+            if width < 250. { 44. } else { 50. }
+        } else {
+            40.
+        };
         let ev = key == "EV";
-        let button_width = 18.;
-        let label_width = (width * 0.25).clamp(54., 88.);
+        let button_width = if width < 250. { 16. } else { 18. };
+        let label_width = if width < 250. {
+            (width * 0.23).clamp(45., 56.)
+        } else {
+            (width * 0.25).clamp(54., 88.)
+        };
         ui.spacing_mut().interact_size.y = 22.;
         ui.spacing_mut().item_spacing = vec2(4., 1.);
         ui.spacing_mut().button_padding = vec2(2., 1.);
@@ -1188,7 +1196,7 @@ mod tests {
 
     #[test]
     fn lightroom_fixed_column_alignment_at_realistic_panel_widths_and_chinese_labels() {
-        for width in [246., 266., 280., 340., 520.] {
+        for width in [226., 236., 246., 266., 280., 340., 520.] {
             let ctx = Context::default();
             let mut vals = [0.; 2];
             let _ = ctx.run(

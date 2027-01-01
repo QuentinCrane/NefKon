@@ -7115,7 +7115,9 @@ impl Workspace {
                 #[cfg(test)]
                 ui.ctx()
                     .data_mut(|d| d.insert_temp(egui::Id::new("ai-amount-visible"), true));
-                self.ai_loupe_button(ui);
+                if self.adjustment_layout == AdjustmentLayout::Workshop {
+                    self.ai_loupe_button(ui);
+                }
                 let transition = motion::reveal(
                     ui.ctx(),
                     ui.id().with("ai-ready-controls"),
