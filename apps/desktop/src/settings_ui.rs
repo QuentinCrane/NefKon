@@ -417,6 +417,18 @@ fn settings_search(ui: &mut Ui, page: &mut Page) {
         .ctx()
         .data(|d| d.get_temp::<String>(id))
         .unwrap_or_default();
+    // TextEdit exposes a value through AccessKit but does not handle SetValue itself.
+    use egui::accesskit::{Action, ActionData};
+    if let Some(value) = ui.input(|input| {
+        input.accesskit_action_requests(id, Action::SetValue)
+            .filter_map(|request| match &request.data {
+                Some(ActionData::Value(value)) => Some(value.to_string()),
+                _ => None,
+            })
+            .last()
+    }) {
+        query = value.chars().filter(|c| *c != '\0').take(80).collect();
+    }
     let response = ui.add(
         egui::TextEdit::singleline(&mut query)
             .id(id)
@@ -424,8 +436,10 @@ fn settings_search(ui: &mut Ui, page: &mut Page) {
             .desired_width(ui.available_width())
             .char_limit(80),
     );
-    ui.ctx()
-        .accesskit_node_builder(response.id, |node| node.set_label("查找设置"));
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_label("查找设置");
+        node.add_action(Action::SetValue);
+    });
     ui.ctx().data_mut(|d| d.insert_temp(id, query.clone()));
     if query.trim().is_empty() {
         small_hint(ui, "输入设置名称或关键词，直接定位到对应选项。");
@@ -2130,6 +2144,27 @@ mod tests {
                 assert_eq!(compact_page_captions(ui, 220.), Page::ALL.map(|p| Some(p.label())));
             });
         });
+    }
+    #[test]
+    fn accessible_settings_search_updates_visible_query_and_results() {
+        let ctx = Context::default();
+        let id = egui::Id::new(SEARCH_QUERY);
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(&ctx, dir.path().to_owned(), Mode::Independent, None);
+        ws.preference_dialog = true;
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(SEARCH_OPEN), true));
+        #[cfg(windows)]
+        let (query, title) = ("Vulkan", "图形渲染");
+        #[cfg(not(windows))]
+        let (query, title) = ("Retina", "界面显示");
+        let request = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::SetValue,
+            target: id.value().into(),
+            data: Some(egui::accesskit::ActionData::Value(query.into())),
+        };
+        render_test_settings(&ctx, &mut ws, vec![egui::Event::AccessKitActionRequest(request)], 0.);
+        assert_eq!(ctx.data(|d| d.get_temp::<String>(id)).as_deref(), Some(query));
+        assert!(ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("settings.search.result", title)))).is_some());
     }
     #[test]
     fn every_settings_page_renders_in_compact_and_wide_dialogs() {

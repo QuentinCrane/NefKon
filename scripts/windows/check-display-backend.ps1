@@ -27,7 +27,7 @@ function Start-App([string]$Run,[switch]$Settings,[switch]$Fallback) {
     if($Settings){$arguments+=@('--settings')}
     $arguments+=@($photo);foreach($a in $arguments){[void]$start.ArgumentList.Add($a)}
     $script:proc=[Diagnostics.Process]::Start($start)
-    Wait-ForControl '照片浏览，点击切换原尺寸'
+    if($Settings){Wait-ForControl '查找设置'}else{Wait-ForControl '照片画布，点击切换原尺寸'}
 }
 function Assert-Backend([string]$Expected){
     $lines=@(Get-Content -LiteralPath $script:trace)
@@ -39,8 +39,13 @@ function Open-Renderer {
     Wait-ForControl '查找设置';Invoke-Control '查找设置'
     $box=@(Get-Controls|Where-Object {$_.Current.Name-eq'查找设置'-and$_.Current.ControlType.ProgrammaticName-eq'ControlType.Edit'})|Select-Object -First 1
     if(!$box){throw 'Settings search edit not found'}
-    $box.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('Vulkan')
-    Wait-ForControl '*图形渲染';Invoke-Control '*图形渲染';Wait-ForControl 'Vulkan'
+    $box.SetFocus();$box.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('Vulkan')
+    Start-Sleep -Milliseconds 500
+    @(Get-Controls|ForEach-Object { "{0} | {1}" -f $_.Current.Name,$_.Current.ControlType.ProgrammaticName })|Set-Content -LiteralPath (Join-Path $case 'search-tree.txt') -Encoding utf8
+    $current=@(Get-Controls|Where-Object {$_.Current.Name-eq'查找设置'-and$_.Current.ControlType.ProgrammaticName-eq'ControlType.Edit'})|Select-Object -First 1
+    if($current){Write-Result ('search value: '+$current.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value)}
+    Wait-ForControl '*图形渲染*'
+    Invoke-Control '*图形渲染*';Wait-ForControl 'Vulkan'
 }
 function Assert-Choice([string]$Expected){
     $until=(Get-Date).AddSeconds(10)
