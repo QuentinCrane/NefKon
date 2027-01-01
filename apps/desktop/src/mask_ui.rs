@@ -654,13 +654,12 @@ impl State {
                     egui::Button::new("新建蒙版"),
                 )
                 .clicked()
+                && let Some(i) = edit.masks.add_layer()
             {
-                if let Some(i) = edit.masks.add_layer() {
-                    self.selected = i;
-                    self.component = None;
-                    self.operation = MaskOp::Add;
-                    Self::activate(edit);
-                }
+                self.selected = i;
+                self.component = None;
+                self.operation = MaskOp::Add;
+                Self::activate(edit);
             }
             ui.checkbox(&mut self.overlay, "显示选区");
         });
@@ -669,8 +668,8 @@ impl State {
             edit.masks.layers.iter().filter(|l| l.active).count(),
             edit.masks.count
         ));
-        for i in 0..edit.masks.layers.len() {
-            if edit.masks.layers[i].active
+        for (i, layer) in edit.masks.layers.iter().enumerate() {
+            if layer.active
                 && ui
                     .selectable_label(self.selected == i, format!("蒙版 {}", i + 1))
                     .clicked()
@@ -811,8 +810,14 @@ impl State {
         });
         ui.separator();
         ui.label("当前组件");
-        for i in 0..edit.masks.count as usize {
-            let c = edit.masks.components[i];
+        for (i, c) in edit
+            .masks
+            .components
+            .iter()
+            .copied()
+            .take(edit.masks.count as usize)
+            .enumerate()
+        {
             if c.layer as usize != self.selected {
                 continue;
             }
@@ -1052,11 +1057,11 @@ impl State {
         ui: &Ui,
         rect: Rect,
         response: &egui::Response,
-        edit: Edits,
-        shown: Edits,
+        edits: (Edits, Edits),
         ready: bool,
         status: &mut String,
     ) -> Option<Edits> {
+        let (edit, shown) = edits;
         self.select_valid(&edit.masks);
         if !ready || !edit.masks.layers[self.selected].active {
             self.draft = None;
@@ -1130,54 +1135,53 @@ impl State {
         }
         let mut result = None;
         let mut paint = None;
-        if let Some(mut draft) = self.draft.take() {
-            if draft.before == edit
-                && draft.shown == shown
-                && draft.rect == rect
-                && draft.layer == self.selected
-                && draft.tool == self.tool
-                && draft.op == self.operation
-                && ui.input(|i| i.focused)
-            {
-                let point = response
-                    .interact_pointer_pos()
-                    .or_else(|| ui.input(|i| i.pointer.latest_pos()))
-                    .and_then(|p| local_tools::to_source(p, &shown, rect, clip));
-                if let Some(point) = point {
-                    if draft.tool == Tool::Brush && draft.op != MaskOp::Intersect {
-                        // Keep meaningful motion points, without arbitrary truncation of a stroke.
-                        let last = *draft.points.last().unwrap();
-                        let delta = (point[0] - last[0]).hypot(point[1] - last[1]);
-                        if delta >= 0.007 || response.drag_stopped_by(primary) {
-                            if delta > 0.00001 && draft.points.len() < 34 {
-                                draft.points.push(point);
-                            }
-                        }
-                    } else if draft.points.len() == 1 {
+        if let Some(mut draft) = self.draft.take()
+            && draft.before == edit
+            && draft.shown == shown
+            && draft.rect == rect
+            && draft.layer == self.selected
+            && draft.tool == self.tool
+            && draft.op == self.operation
+            && ui.input(|i| i.focused)
+        {
+            let point = response
+                .interact_pointer_pos()
+                .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                .and_then(|p| local_tools::to_source(p, &shown, rect, clip));
+            if let Some(point) = point {
+                if draft.tool == Tool::Brush && draft.op != MaskOp::Intersect {
+                    // Keep meaningful motion points, without arbitrary truncation of a stroke.
+                    let last = *draft.points.last().unwrap();
+                    let delta = (point[0] - last[0]).hypot(point[1] - last[1]);
+                    if (delta >= 0.007 || response.drag_stopped_by(primary))
+                        && delta > 0.00001
+                        && draft.points.len() < 34
+                    {
                         draft.points.push(point);
-                    } else {
-                        draft.points[1] = point;
                     }
+                } else if draft.points.len() == 1 {
+                    draft.points.push(point);
+                } else {
+                    draft.points[1] = point;
                 }
-                let complete =
-                    response.drag_stopped_by(primary) && ui.input(|i| i.pointer.primary_released());
-                if let Some((stack, index)) =
-                    draft_stack(&draft, self.radius, self.feather, self.flow)
-                {
-                    paint = Some(stack);
-                    if complete && point.is_some() {
-                        let mut after = edit;
-                        after.masks = stack;
-                        Self::activate(&mut after);
-                        self.component = Some(index);
-                        result = Some(after);
-                    }
-                } else if complete && point.is_some() {
-                    *status = "画笔路径过长、形状过小或组件已满；本次未写入".into();
+            }
+            let complete =
+                response.drag_stopped_by(primary) && ui.input(|i| i.pointer.primary_released());
+            if let Some((stack, index)) = draft_stack(&draft, self.radius, self.feather, self.flow)
+            {
+                paint = Some(stack);
+                if complete && point.is_some() {
+                    let mut after = edit;
+                    after.masks = stack;
+                    Self::activate(&mut after);
+                    self.component = Some(index);
+                    result = Some(after);
                 }
-                if !complete && ui.input(|i| i.pointer.primary_down()) {
-                    self.draft = Some(draft);
-                }
+            } else if complete && point.is_some() {
+                *status = "画笔路径过长、形状过小或组件已满；本次未写入".into();
+            }
+            if !complete && ui.input(|i| i.pointer.primary_down()) {
+                self.draft = Some(draft);
             }
         }
         if self.overlay {
@@ -1289,7 +1293,7 @@ fn paint_overlay(ui: &Ui, rect: Rect, shown: &Edits, stack: &MaskStack, layer: u
     }
     let [l, t, r, b] = shown.independent_effective().crop;
     let post = rect.width() / rect.height() * (1. - t - b) / (1. - l - r);
-    let aspect = if shown.independent_effective().turns % 2 == 0 {
+    let aspect = if shown.independent_effective().turns.is_multiple_of(2) {
         post
     } else {
         1. / post
