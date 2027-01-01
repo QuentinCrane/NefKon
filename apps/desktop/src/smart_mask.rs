@@ -76,6 +76,8 @@ pub struct Inference {
     pub host_elapsed_ms: f64,
     pub source_prepare_ms: f64,
     pub worker_start_ms: f64,
+    pub compiled_cache: Option<String>,
+    pub compiled_cache_ms: Option<f64>,
     pub peak_rss_bytes_observed: Option<u64>,
 }
 
@@ -227,6 +229,7 @@ fn source_frame(
     }
 }
 const PERSISTENT_WORKER: &str = include_str!("smart_mask_persistent.py");
+const COREML_CACHE: &str = include_str!("smart_mask_coreml_cache.py");
 const SESSION_IDLE: Duration = Duration::from_secs(15);
 const IPC_LIMIT: usize = 65536;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
@@ -362,6 +365,10 @@ fn checked_cmd(key: &SessionKey, root: &Path, script: &Path) -> Result<Command> 
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(test)]
+    if let Some(path) = env_path("NEFKON_BENCH_CACHE_ROOT") {
+        cmd.arg("--cache-root").arg(path);
+    }
     cmd.env("PYTHONNOUSERSITE", "1")
         .env("PYTHONDONTWRITEBYTECODE", "1");
     if let Some(p) = key.config.dependencies.as_ref() {
@@ -393,6 +400,10 @@ impl PersistentChild {
         let script = root_path.join("persistent.py");
         fs::write(&script, PERSISTENT_WORKER.as_bytes())?;
         fs::write(root_path.join("baseline.py"), WORKER.as_bytes())?;
+        fs::write(
+            root_path.join("smart_mask_coreml_cache.py"),
+            COREML_CACHE.as_bytes(),
+        )?;
         let mut cmd = checked_cmd(&key, &root_path, &script)?;
         #[cfg(windows)]
         let (job, mut child) = nefkon_windows_worker_job::Job::spawn(&mut cmd)?;
@@ -699,6 +710,10 @@ struct Manifest {
     write_ms: Option<f64>,
     #[serde(default)]
     provider_evidence: Option<String>,
+    #[serde(default)]
+    compiled_cache: Option<String>,
+    #[serde(default)]
+    compiled_cache_ms: Option<f64>,
     width: u32,
     height: u32,
     source_width: u32,
@@ -781,7 +796,15 @@ fn validate_persistent_envelope(m: &Manifest, reply: &serde_json::Value, id: &st
         || [m.model_hash_ms, m.preprocess_ms, m.profiling_ms, m.write_ms]
             .into_iter()
             .any(|v| v.is_none_or(|x| !x.is_finite() || !(0.0..=180000.).contains(&x)))
-        || (!cold && (m.load_ms != 0. || m.model_hash_ms != Some(0.)))
+        || m.compiled_cache
+            .as_deref()
+            .is_some_and(|v| !matches!(v, "off" | "hit" | "miss" | "bypass" | "warm"))
+        || m.compiled_cache_ms
+            .is_some_and(|v| !v.is_finite() || !(0.0..=180000.).contains(&v))
+        || (!cold
+            && (m.load_ms != 0.
+                || m.model_hash_ms != Some(0.)
+                || m.compiled_cache_ms.is_some_and(|v| v != 0.)))
     {
         return Err("stale or invalid persistent smart mask worker result".into());
     }
@@ -921,6 +944,8 @@ fn validate_manifest_data(
         host_elapsed_ms: m.elapsed_ms,
         source_prepare_ms: 0.,
         worker_start_ms: 0.,
+        compiled_cache: m.compiled_cache,
+        compiled_cache_ms: m.compiled_cache_ms,
         peak_rss_bytes_observed: m.peak_rss_bytes_observed,
     })
 }

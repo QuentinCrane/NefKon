@@ -1,5 +1,6 @@
 """Persistent local smart mask worker. One verified ORT session per backend."""
 import baseline as b
+import smart_mask_coreml_cache as cache
 import argparse, collections, hashlib, json, os, pathlib, stat, sys, threading, time
 from dataclasses import dataclass
 import numpy as np
@@ -17,10 +18,15 @@ SELECTED_SIZE = 172283417
 
 
 class Session:
- def __init__(self,model,backend,gpu_limit):
+ def __init__(self,model,backend,gpu_limit,cache_root=None):
   self.selected=False;self.selected_signature=None
   self.model=model;self.backend=backend;self.gpu_limit=gpu_limit
   self.session=None;self.model_signature=None;self.nodes=None;self.requested=MODES[backend];self.profile_path=None
+  self.cache_root=cache_root or cache.default_root();self.cache_lease=None;self.cache_state='off';self.cache_ms=0.
+ def close(self):
+  # Release ORT before allowing another process to replace compiled files.
+  self.session=None
+  if self.cache_lease is not None:self.cache_lease.close();self.cache_lease=None
  def check_identity(self):
   if self.model_signature is not None and signature(self.model)!=self.model_signature:raise RuntimeError('model changed; restart required')
   if self.selected and signature(self.model.with_name('detr-selected.onnx'))!=self.selected_signature:raise RuntimeError('selected query model changed; restart required')
@@ -48,8 +54,30 @@ class Session:
    so.add_session_config_entry("session.inter_op.allow_spinning","0")
   providers=[self.requested]
   if self.backend=='cuda':providers=[(self.requested,{'gpu_mem_limit':str(self.gpu_limit*1024**2),'arena_extend_strategy':'kSameAsRequested','cudnn_conv_algo_search':'HEURISTIC','use_tf32':'0'}),'CPUExecutionProvider']
-  elif self.backend=='coreml':providers=[(self.requested,{'ModelFormat':'NeuralNetwork' if sys.platform=='darwin' else 'MLProgram','MLComputeUnits':'ALL'}),'CPUExecutionProvider']
-  t=time.perf_counter();self.session=ort.InferenceSession(data,sess_options=so,providers=providers);del data;self.session.disable_fallback();load_ms=(time.perf_counter()-t)*1000;check()
+  elif self.backend=='coreml':
+   options={'ModelFormat':'NeuralNetwork' if sys.platform=='darwin' else 'MLProgram','MLComputeUnits':'ALL'}
+   if sys.platform=='darwin':
+    started=time.perf_counter()
+    # Bind compiled artifacts to both verified weight identities, runtime and
+    # compiler settings; source code hash invalidates material worker changes.
+    version=hashlib.sha256(pathlib.Path(__file__).read_bytes()+pathlib.Path(b.__file__).read_bytes()).hexdigest()
+    key=cache.make_key(b.SHA,SELECTED_SHA if self.selected else None,ort.__version__,options,version)
+    self.cache_lease=cache.CacheLease.acquire(self.cache_root,key,check)
+    self.cache_state=self.cache_lease.state if self.cache_lease is not None else 'bypass'
+    self.cache_ms=(time.perf_counter()-started)*1000
+    if self.cache_lease is not None:options={**options,'ModelCacheDirectory':str(self.cache_lease.path)}
+   providers=[(self.requested,options),'CPUExecutionProvider']
+  t=time.perf_counter()
+  try:self.session=ort.InferenceSession(data,sess_options=so,providers=providers)
+  except Exception:
+   # A failed optional compiled cache never changes the provider. Retry this
+   # exact verified model and same CoreML options without the cached files.
+   if self.cache_lease is None:raise
+   self.cache_lease.close();self.cache_lease=None;cache.clear(self.cache_root);self.cache_state='bypass'
+   check()
+   options=dict(options);options.pop('ModelCacheDirectory',None)
+   self.session=ort.InferenceSession(data,sess_options=so,providers=[(self.requested,options),'CPUExecutionProvider'])
+  del data;self.session.disable_fallback();load_ms=(time.perf_counter()-t)*1000;check()
   if self.session.get_providers()[0]!=self.requested:raise RuntimeError('requested provider could not be initialized')
   spec={v.name:v for v in self.session.get_inputs()}
   if set(spec)!={'pixel_values','pixel_mask'} or spec['pixel_values'].type!='tensor(float)' or spec['pixel_mask'].type!='tensor(int64)' or spec['pixel_mask'].shape[1:]!=[64,64]:raise RuntimeError('unexpected model input contract')
@@ -101,7 +129,13 @@ class Session:
     item.update(file=name,coverage=float(np.count_nonzero(alpha)/alpha.size),sha256=hashlib.sha256(data).hexdigest(),bytes=len(data));items.append(item)
    check();self.check_identity()
    if b.digest(a.source_rgb,check)!=source_sha:raise RuntimeError('source changed during inference')
-   manifest={'version':1,'request_id':a.request_id,'width':w,'height':h,'source_width':source_size[0],'source_height':source_size[1],'backend':self.backend,'provider_nodes':self.nodes,'provider_evidence':'first successful session run; same fixed session thereafter','model_sha256':b.SHA,'source_sha256':source_sha,'score_threshold':a.score_threshold,'mask_threshold':.5,'overlap_area_threshold':.8,'load_ms':load_ms,'inference_ms':infer_ms,'post_ms':post_ms,'elapsed_ms':(time.perf_counter()-start)*1000,'peak_rss_bytes_observed':peak[0] if proc else None,'discarded':discarded,'items':items,'cold':cold,'model_hash_ms':hash_ms,'preprocess_ms':preprocess_ms,'profiling_ms':profiling_ms,'write_ms':(time.perf_counter()-t)*1000}
+   write_ms=(time.perf_counter()-t)*1000
+   cache_ms=self.cache_ms if cold else 0.
+   if cold and self.cache_lease is not None:
+    tcache=time.perf_counter()
+    if not self.cache_lease.seal(check):self.cache_state='bypass'
+    cache_ms+=(time.perf_counter()-tcache)*1000
+   manifest={'version':1,'request_id':a.request_id,'width':w,'height':h,'source_width':source_size[0],'source_height':source_size[1],'backend':self.backend,'provider_nodes':self.nodes,'provider_evidence':'first successful session run; same fixed session thereafter','model_sha256':b.SHA,'source_sha256':source_sha,'score_threshold':a.score_threshold,'mask_threshold':.5,'overlap_area_threshold':.8,'load_ms':load_ms,'inference_ms':infer_ms,'post_ms':post_ms,'elapsed_ms':(time.perf_counter()-start)*1000,'peak_rss_bytes_observed':peak[0] if proc else None,'discarded':discarded,'items':items,'cold':cold,'model_hash_ms':hash_ms,'preprocess_ms':preprocess_ms,'profiling_ms':profiling_ms,'write_ms':write_ms,'compiled_cache':self.cache_state if cold or self.backend!='coreml' else 'warm','compiled_cache_ms':cache_ms}
    temp=a.out_dir/'manifest.json.part';temp.write_text(json.dumps(manifest,ensure_ascii=True,indent=2),encoding='utf-8');check();os.replace(temp,a.out_dir/'manifest.json')
    return manifest
   finally:stop.set();monitor.join(timeout=.25)
@@ -136,28 +170,30 @@ def parse(data,root):
  return req
 
 def main():
- p=argparse.ArgumentParser();p.add_argument('--model',required=True,type=pathlib.Path);p.add_argument('--backend',choices=MODES,required=True);p.add_argument('--gpu-limit-mib',type=int,default=2048);p.add_argument('--session-root',required=True,type=pathlib.Path);a=p.parse_args()
+ p=argparse.ArgumentParser();p.add_argument('--model',required=True,type=pathlib.Path);p.add_argument('--backend',choices=MODES,required=True);p.add_argument('--gpu-limit-mib',type=int,default=2048);p.add_argument('--session-root',required=True,type=pathlib.Path);p.add_argument('--cache-root',type=pathlib.Path);a=p.parse_args()
  if not 512<=a.gpu_limit_mib<=4096:raise ValueError('invalid memory budget')
  if not a.session_root.is_absolute():raise ValueError('session root must be absolute')
  ordinary(a.session_root,'dir');root=a.session_root.resolve(strict=True)
- session=Session(a.model,a.backend,a.gpu_limit_mib);emit(version=1,ready=True,backend=a.backend)
+ session=Session(a.model,a.backend,a.gpu_limit_mib,a.cache_root);emit(version=1,ready=True,backend=a.backend)
  # Bounded sequential stdin protocol; host owns one process/one in-flight job, cancellation via per-job flag.
- while True:
-  line=sys.stdin.buffer.readline(65537)
-  if not line:return
-  if len(line)>65536 or not line.endswith(b'\n'):emit(ok=False,error='oversized/truncated command',fatal=True);return
-  rid=None
-  try:
-   data=json.loads(line)
-   if data=={'version':1,'shutdown':True}:emit(ok=True,shutdown=True);return
-   rid=data.get('request_id') if isinstance(data,dict) else None
-   req=parse(data,root)
-  except Exception as e:emit(ok=False,request_id=rid,error=str(e),fatal=False);continue
-  try:
-   manifest=session.request(req);emit(ok=True,request_id=req.request_id,items=len(manifest['items']),cold=manifest['cold'],inference_ms=manifest['inference_ms'])
-  except b.Cancelled as e:
-   # Restart process on any cancellation to avoid uncertain ORT/driver state and stale provider profiling.
-   emit(ok=False,request_id=req.request_id,error=str(e),cancelled=True,fatal=True);return
-  except Exception as e:
-   emit(ok=False,request_id=req.request_id,error=str(e),fatal=True);return
+ try:
+  while True:
+   line=sys.stdin.buffer.readline(65537)
+   if not line:return
+   if len(line)>65536 or not line.endswith(b'\n'):emit(ok=False,error='oversized/truncated command',fatal=True);return
+   rid=None
+   try:
+    data=json.loads(line)
+    if data=={'version':1,'shutdown':True}:emit(ok=True,shutdown=True);return
+    rid=data.get('request_id') if isinstance(data,dict) else None
+    req=parse(data,root)
+   except Exception as e:emit(ok=False,request_id=rid,error=str(e),fatal=False);continue
+   try:
+    manifest=session.request(req);emit(ok=True,request_id=req.request_id,items=len(manifest['items']),cold=manifest['cold'],inference_ms=manifest['inference_ms'])
+   except b.Cancelled as e:
+    # Restart process on any cancellation to avoid uncertain ORT/driver state and stale provider profiling.
+    emit(ok=False,request_id=req.request_id,error=str(e),cancelled=True,fatal=True);return
+   except Exception as e:
+    emit(ok=False,request_id=req.request_id,error=str(e),fatal=True);return
+ finally:session.close()
 if __name__=='__main__':main()

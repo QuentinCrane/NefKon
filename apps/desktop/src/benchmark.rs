@@ -692,7 +692,7 @@ fn smart_mask_stage_cost() -> nefkon_core::Result<()> {
             }
             assert_eq!(v.cold_session, n == 0 || (idle && round == 2 && n == 2));
             println!(
-                "MASK_STAGE backend={:?} round={} request={} cold={} host_ms={:.3} source_ms={:.3} worker_start_ms={:.3} load_ms={:.3} inference_ms={:.3} post_ms={:.3} worker_ms={:.3} rss={} count={} fingerprint={:02x?}",
+                "MASK_STAGE backend={:?} round={} request={} cold={} host_ms={:.3} source_ms={:.3} worker_start_ms={:.3} load_ms={:.3} inference_ms={:.3} post_ms={:.3} worker_ms={:.3} rss={} count={} cache={:?} cache_ms={:.3} fingerprint={:02x?}",
                 backend,
                 round,
                 n,
@@ -706,6 +706,8 @@ fn smart_mask_stage_cost() -> nefkon_core::Result<()> {
                 v.elapsed_ms,
                 v.peak_rss_bytes_observed.unwrap_or_default(),
                 v.candidates.len(),
+                v.compiled_cache,
+                v.compiled_cache_ms.unwrap_or_default(),
                 current
             );
         }

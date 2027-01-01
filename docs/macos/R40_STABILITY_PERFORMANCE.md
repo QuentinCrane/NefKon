@@ -31,3 +31,11 @@ CoreML 真实测试的三候选联合指纹一致，CPU 的同后端前后指纹
 回归：`scripts/common/check-smart-mask-postprocess.py` 使用本地 Python 环境，34 个确定性场景与10个非法输入验证，不运行模型；`smart_mask_stage_cost` 为可选真实模型 benchmark，使用授权复制RAW及本地配置，通过 NEFKON_BENCH_BACKEND、NEFKON_BENCH_IDLE、NEFKON_BENCH_ANALYSIS_CACHE 控制。
 
 SDK/AI 模型仍独立接入，不分发原厂运行库或权重。macOS 新本机安装包独立目录 `artifacts/macos/local/r40-optimized`，旧包不覆盖。
+
+### CoreML 编译缓存（Apple Silicon）
+
+仅用户选择 CoreML 智能蒙版时，按模型原始/选择图 SHA-256、运行时版本、OS/架构、编译选项和 worker 版本建立机器本机可重建缓存。它不存照片、生成的蒙版或配方，不分发权重，不影响 CPU/CUDA。只保留一份，最多 256 MiB，256 个文件及 256 个目录；失效、普通文件损坏或缓存并发时安全重建或跳过；可疑路径、符号链接、权限异常不跟随或强删。首次真实推理通过、实际 provider 确认后才发布清单；启动验证全部文件 SHA；空闲回收 15 秒不变，缓存文件本身不需要后台模型进程。命中不重写清单。关闭智能蒙版任务/应用后，可运行 `python3 scripts/macos/clear-smart-mask-cache.py` 清理，仅涉及 `~/Library/Caches/NefKon/SmartMask`；该路径不应手动替换或共享。
+
+M4 同一复制 NEF、真实 9 次不使用蒙版结果缓存的请求：首次编译 1686.539 ms（缓存 193,605,714 B）；之后两次冷会话 1091.627/1091.744 ms，16 秒空闲后的独立冷会话 1113.841 ms，三候选指纹始终一致。模型加载首次 827.148 ms，后续 220.264/222.007/243.209 ms；完整磁盘 SHA 验证 76–77 ms。首次编译同旧 r39 的1974.456 ms 冷请求中位数比较，后续三次冷命中中位约1092 ms，约快44.7%；热会话（不命中结果缓存）仍约213–223 ms。缓存命中时实际冷 worker RSS 观察约0.82–0.94 GB；此非 GPU/统一内存细分计量。缓存只用于 CoreML，未修改用户后台偏好。
+
+15 项独立缓存回归涵盖 SHA 损坏、换模型/设置、单进程及跨进程锁、取消、部分写/崩溃重开、目录重定向和符号链接、权限/所有权、大小/数量上限、删除仅限专用缓存；全部通过。最终 Mac Rust 工作区 458 通过、0 失败，63 ignored；严格 Clippy 通过。真实 CoreML 测试需系统编译临时目录权限（沙盒拒绝时并不代表产品故障）。

@@ -739,10 +739,11 @@ impl State {
             result.inference_ms
         ))
         .on_hover_text(format!(
-            "请求总 {:.0} ms（原片准备 {:.0} ms、进程启动 {:.0} ms）；worker {:.0} ms：加载 {:.0} ms，推理 {:.0} ms，后处理 {:.0} ms；会话首次实际节点 {:?}；观测进程内存 {} MiB",
+            "请求总 {:.0} ms（原片准备 {:.0} ms、进程启动 {:.0} ms）；worker {:.0} ms：加载 {:.0} ms，推理 {:.0} ms，后处理 {:.0} ms；编译缓存 {}（校验/记录 {:.0} ms）；会话首次实际节点 {:?}；观测进程内存 {} MiB",
             result.host_elapsed_ms, result.source_prepare_ms, result.worker_start_ms,
             result.elapsed_ms, result.load_ms, result.inference_ms, result.post_ms,
-            result.provider_nodes,
+            match result.compiled_cache.as_deref() { Some("hit")=>"复用",Some("miss")=>"首次建立",Some("warm")=>"会话内",Some("bypass")=>"未使用",_=>"关闭" },
+            result.compiled_cache_ms.unwrap_or_default(), result.provider_nodes,
             result.peak_rss_bytes_observed.unwrap_or(0) / 1_048_576
         ));
         if result.candidates.is_empty() {
@@ -1700,6 +1701,8 @@ mod smart_selection_tests {
             host_elapsed_ms: 2.,
             source_prepare_ms: 1.,
             worker_start_ms: 0.,
+            compiled_cache: None,
+            compiled_cache_ms: None,
         })
     }
     #[test]
