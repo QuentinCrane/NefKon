@@ -262,9 +262,85 @@ impl Workspace {
         }
     }
 
+    fn short_context_bar(&mut self, ctx: &Context, ui: &mut Ui) {
+        let width = ui.available_width();
+        let inline_zoom = width >= 330.;
+        let mode = self.current_view();
+        let caption = if self.reference.is_some() { "参考" } else { match mode {
+            ViewMode::Grid => "网格", ViewMode::List => "列表", ViewMode::Single => "单图",
+            ViewMode::Two => "双图", ViewMode::Four => "四图", ViewMode::BeforeAfter => "前后",
+        }};
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.;
+            let picker = Icon::Mode(mode).named_button(ui, caption, "切换查看模式", true, true)
+                .on_hover_text("切换查看模式");
+            egui::Popup::menu(&picker).show(|ui| {
+                motion::popup_entry(ui);
+                for (mode, name) in [
+                    (ViewMode::Grid, "缩略图网格"), (ViewMode::List, "缩略图列表"),
+                    (ViewMode::Single, "单图"), (ViewMode::Two, "双图选片"),
+                    (ViewMode::Four, "四图选片"), (ViewMode::BeforeAfter, "同图前后"),
+                ] {
+                    if ui.selectable_label(self.current_view() == mode && self.reference.is_none(), name).clicked() {
+                        self.set_view(mode);
+                        ui.close();
+                    }
+                }
+            });
+            let more = Icon::More.named_button(
+                ui, "更多", "查看选项与筛选", self.filter_open || self.filter.active(), width >= 380.
+            ).on_hover_text("查看选项与筛选");
+            egui::Popup::menu(&more).show(|ui| {
+                motion::popup_entry(ui);
+                ui.set_min_width(220_f32.min(width));
+                if !self.grid {
+                    let enabled = (self.canvas.is_some() && self.preview_state == PreviewState::Ready)
+                        || self.reference.is_some();
+                    if ui.add_enabled(enabled, egui::Button::new(if self.reference.is_some() {
+                        "退出锁定参考"
+                    } else { "锁定参考图" })).clicked() {
+                        self.pin_reference();
+                        ui.close();
+                    }
+                }
+                if ui.button(if self.full_frame { "退出全屏" } else { "全屏" }).clicked() {
+                    self.toggle_full_frame(ctx);
+                    ui.close();
+                }
+                if let Some(compare) = self.compare_view.as_mut() {
+                    if compare.kind == ViewMode::BeforeAfter {
+                        let current = self.selected.as_ref().and_then(|path| self.edits.get(path))
+                            .copied().unwrap_or_default().appearance();
+                        compare.baseline_controls(ui, current);
+                    }
+                    ui.checkbox(&mut compare.linked, "联动缩放");
+                }
+                ui.separator();
+                self.filter_row(ui, false);
+                if !inline_zoom {
+                    ui.separator();
+                    ui.horizontal(|ui| self.zoom_row(ui, false));
+                }
+            });
+            if inline_zoom {
+                self.zoom_row(ui, false);
+            } else if !self.grid && ui.available_width() >= 30.
+                && Icon::Fit.button(ui, "适合窗口", false, false).clicked()
+            {
+                self.fit_view();
+            }
+        });
+    }
+
     pub(super) fn context_bar(&mut self, ctx: &Context, ui: &mut Ui) {
         flat_controls(ui);
         let width = ui.available_width();
+        // A high-DPI half-height window should spend one row, not two, on
+        // navigation and zoom. Larger windows keep the direct tool buttons.
+        if width < 580. && ctx.content_rect().height() < 360. {
+            self.short_context_bar(ctx, ui);
+            return;
+        }
         let comparison = self.compare_view.is_some();
         // AppKit's true fullscreen hides the native toolbar behind the screen edge.
         // Keep all primary workspace navigation accessible in the content.
@@ -479,6 +555,28 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_context_toolbar_uses_one_row() {
+        let ctx = Context::default();
+        let folder = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(&ctx, folder.path().into(), Mode::Independent, None);
+        components::set_mode(&ctx, Appearance::Studio);
+        for view in [ViewMode::Single, ViewMode::Grid] {
+            ws.set_view(view);
+            for width in [320., 440., 512.] {
+                let _ = ctx.run(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 250.))),
+                    ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let response = ui.scope(|ui| ws.context_bar(ctx, ui)).response;
+                        assert!(response.rect.height() <= 45., "toolbar wraps at {width}: {:?}", response.rect);
+                    });
+                });
+            }
+        }
+    }
+
     #[test]
     fn page_preserves_subviews_and_pins() {
         assert!(page(ViewMode::List, false) == ViewMode::Grid);

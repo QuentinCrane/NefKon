@@ -1,5 +1,5 @@
 //! Alternative control layout for the same edit record, history and preview pipeline.
-use super::{ACCENT, AdjustmentLayout, Edits, Workspace, studio};
+use super::{ACCENT, AdjustmentClipboard, AdjustmentLayout, Edits, Workspace, studio};
 use eframe::egui::{self, Color32, RichText, Ui, vec2};
 
 impl Workspace {
@@ -125,7 +125,6 @@ impl Workspace {
         let Some(path) = self.selected.as_ref() else {
             return;
         };
-        let current = self.edits.get(path).copied().unwrap_or_default();
         // Revalidate the cached position after sorting, filtering or changing folders.
         let key = ui.make_persistent_id("develop-position");
         let index = ui
@@ -136,11 +135,10 @@ impl Workspace {
         if let Some(i) = index {
             ui.ctx().data_mut(|d| d.insert_temp(key, i));
         }
-        let previous = index
-            .and_then(|i| i.checked_sub(1))
-            .map(|i| &self.visible[i].path)
-            .filter(|p| self.snapshots.contains_key(*p))
-            .map(|p| self.edits.get(p).copied().unwrap_or_default());
+        // Cache/validate only the index while painting; do not clone a full
+        // edit record and allocate a source path on every idle UI frame.
+        let previous = index.and_then(|i| i.checked_sub(1))
+            .filter(|&i| self.visible.get(i).is_some_and(|item| self.snapshots.contains_key(&item.path)));
         let can_edit = self.snapshots.contains_key(path)
             && !(self.embedded && nefkon_core::decode::is_raw(path));
         ui.add_space(3.);
@@ -148,20 +146,33 @@ impl Workspace {
             cols[0].add_enabled_ui(can_edit && previous.is_some(), |ui| {
                 if ui
                     .add_sized([ui.available_width(), 23.], egui::Button::new("上一张设置"))
-                    .on_hover_text("套用当前排序中上一张照片的调整，可撤销")
+                    .on_hover_text("套用上一张照片的可用调整，可撤销；智能蒙版不跨照片")
                     .clicked()
-                    && let Some(edit) = previous
+                    && let Some(i) = previous
+                    && let Some(path) = self.selected.clone()
+                    && let Some(item) = self.visible.get(i)
                 {
-                    self.change_edit(
-                        ui.ctx(),
-                        Edits {
-                            rating: current.rating,
-                            label: current.label,
-                            protected: current.protected,
-                            camera_fit: current.camera_fit,
-                            ..edit
-                        },
-                    );
+                    let clip = AdjustmentClipboard {
+                        source: item.path.clone(),
+                        edits: self.edits.get(&item.path).copied().unwrap_or_default().appearance(),
+                    };
+                    let current = self.edits.get(&path).copied().unwrap_or_default();
+                    let (after, raw_preserved, local_preserved) = clip.transfer_previous(&path, current);
+                    if after.masks.contains_raster()
+                        && nefkon_core::mask_assets::MaskAssets::load(&path, &after).is_err()
+                    {
+                        self.status = "目标智能蒙版资源已变化，请重新识别".into();
+                    } else {
+                        self.change_edit(ui.ctx(), after);
+                        if raw_preserved || local_preserved {
+                            self.status = match (raw_preserved, local_preserved) {
+                                (true, true) => "已保留目标 RAW 参数与局部调整",
+                                (true, false) => "已保留目标照片的 RAW 专属参数",
+                                (false, true) => "已保留目标局部调整；智能蒙版与源图绑定",
+                                _ => unreachable!(),
+                            }.into();
+                        }
+                    }
                 }
             });
             cols[1].add_enabled_ui(can_edit, |ui| {
@@ -169,7 +180,9 @@ impl Workspace {
                     .add_sized([ui.available_width(), 23.], egui::Button::new("复位"))
                     .on_hover_text("复位当前照片的调整，保留评级和标签，可撤销")
                     .clicked()
+                    && let Some(path) = self.selected.as_ref()
                 {
+                    let current = self.edits.get(path).copied().unwrap_or_default();
                     self.change_edit(
                         ui.ctx(),
                         Edits {
