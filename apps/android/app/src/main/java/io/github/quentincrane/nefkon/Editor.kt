@@ -10,6 +10,10 @@ import androidx.compose.ui.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.input.pointer.*
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.unit.*
 import kotlinx.coroutines.*
@@ -26,33 +30,45 @@ internal fun BoxScope.DetailCanvas(
     var current by remember(p.key) { mutableStateOf<DetailFrame<Bitmap>?>(null) }
     var before by remember(p.key) { mutableStateOf<DetailFrame<Bitmap>?>(null) }
     var compare by remember(p.key) { mutableStateOf(false) }
-    var error by remember(p.key) { mutableStateOf(false) }
+    var currentError by remember(p.key) { mutableStateOf(false) }
+    var beforeError by remember(p.key) { mutableStateOf(false) }
     var retry by remember(p.key) { mutableIntStateOf(0) }
     val mode by lib.developMode.collectAsState()
     val baseline=remember(edit) { detailBaselineRecipe(edit) }
     val point=focus
+    val pan=remember(p.key,point){mutableStateOf(DetailPan())}
     val currentKey=point?.let { DetailFrameKey(p.key,it,edit,mode,colorSpaceWire) }
     val beforeKey=point?.let { DetailFrameKey(p.key,it,baseline,mode,colorSpaceWire) }
-    // Serial JNI operations avoid superseding each other; before is computed only
-    // upon request. Retain matching current crop while switching compare modes.
-    LaunchedEffect(p.key, currentKey, beforeKey, compare, retry) {
-        error=false
-        if(currentKey==null) { current=null;before=null;return@LaunchedEffect }
-        current=matchingDetailFrame(current,currentKey)
-        before=matchingDetailFrame(before,beforeKey)
+    // Foreground key deliberately excludes compare: toggling panes while a
+    // current full RAW crop is pending does not cancel/restart that render.
+    LaunchedEffect(p.key,currentKey,retry) {
+        currentError=false
+        if(currentKey==null){current=null;return@LaunchedEffect}
+        current=currentDetailCandidate(current,before,currentKey)
+        if(current!=null)return@LaunchedEffect
+        val unpublished=UnpublishedResource<Bitmap>{if(!it.isRecycled)it.recycle()}
         try {
-            if(current==null) {
-                val bmp=lib.studio.preview(p, edit, currentKey.point, mode, colorSpaceWire=colorSpaceWire)
-                ensureActive()
-                current=DetailFrame(currentKey,bmp)
-            }
-            if(compare && before==null && beforeKey!=null) {
-                val bmp=lib.studio.preview(p, baseline, beforeKey.point, mode, colorSpaceWire=colorSpaceWire)
-                ensureActive()
-                before=DetailFrame(beforeKey,bmp)
-            }
-        } catch(e: CancellationException) { throw e }
-        catch(_: Exception) { error=true }
+            val bmp=lib.studio.preview(p,edit,currentKey.point,mode,colorSpaceWire=colorSpaceWire)
+            unpublished.hold(bmp);ensureActive();current=DetailFrame(currentKey,bmp);unpublished.published()
+        }catch(e:CancellationException){ensureActive();currentError=true}
+        catch(_:Exception){currentError=true}
+        finally{unpublished.close()}
+    }
+    // Start the independent baseline only when the exact foreground key is
+    // ready. Both still use the serial Studio/native generation contract.
+    LaunchedEffect(p.key,currentKey,beforeKey,compare,current?.key,retry){
+        beforeError=false
+        before=matchingDetailFrame(before,beforeKey)
+        if(currentKey==beforeKey){before=null;return@LaunchedEffect}
+        if(!needsDetailBaseline(compare,current,currentKey,before,beforeKey))return@LaunchedEffect
+        val key=checkNotNull(beforeKey)
+        val unpublished=UnpublishedResource<Bitmap>{if(!it.isRecycled)it.recycle()}
+        try{
+            val bmp=lib.studio.preview(p,baseline,key.point,mode,colorSpaceWire=colorSpaceWire)
+            unpublished.hold(bmp);ensureActive();before=DetailFrame(key,bmp);unpublished.published()
+        }catch(e:CancellationException){ensureActive();beforeError=true}
+        catch(_:Exception){beforeError=true}
+        finally{unpublished.close()}
     }
     if(point==null) {
         Image(image.asImageBitmap(),"选择检焦位置",Modifier.fillMaxSize().pointerInput(image) {
@@ -71,19 +87,19 @@ internal fun BoxScope.DetailCanvas(
                 Spacer(Modifier.weight(1f))
                 DeskButton("重新选点") { focus=null }
             }
-            if(error) DeskButton("局部读取失败 · 重试") { retry++ }
+            if(currentError || compare && beforeError) DeskButton("局部读取失败 · 重试") { retry++ }
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                 val afterBmp=current?.takeIf { it.key==currentKey }?.bitmap
-                val beforeBmp=before?.takeIf { it.key==beforeKey }?.bitmap
-                if(!compare) DetailCropPane(afterBmp,"当前 · 1:1",Modifier.fillMaxSize())
+                val beforeBmp=if(beforeKey==currentKey)afterBmp else before?.takeIf { it.key==beforeKey }?.bitmap
+                if(!compare) DetailCropPane(afterBmp,"当前 · 1:1",Modifier.fillMaxSize(),pan)
                 else if(maxWidth>=maxHeight) Row(Modifier.fillMaxSize()) {
-                    DetailCropPane(beforeBmp,"调整前 · 1:1",Modifier.weight(1f).fillMaxHeight())
+                    DetailCropPane(beforeBmp,"调整前 · 1:1",Modifier.weight(1f).fillMaxHeight(),pan)
                     VerticalDivider(color=rule)
-                    DetailCropPane(afterBmp,"当前 · 1:1",Modifier.weight(1f).fillMaxHeight())
+                    DetailCropPane(afterBmp,"当前 · 1:1",Modifier.weight(1f).fillMaxHeight(),pan)
                 } else Column(Modifier.fillMaxSize()) {
-                    DetailCropPane(beforeBmp,"调整前 · 1:1",Modifier.weight(1f).fillMaxWidth())
+                    DetailCropPane(beforeBmp,"调整前 · 1:1",Modifier.weight(1f).fillMaxWidth(),pan)
                     HorizontalDivider(color=rule)
-                    DetailCropPane(afterBmp,"当前 · 1:1",Modifier.weight(1f).fillMaxWidth())
+                    DetailCropPane(afterBmp,"当前 · 1:1",Modifier.weight(1f).fillMaxWidth(),pan)
                 }
             }
         }
@@ -93,10 +109,29 @@ internal fun BoxScope.DetailCanvas(
 }
 
 @Composable
-private fun DetailCropPane(bitmap: Bitmap?, label: String, modifier: Modifier) {
+internal fun DetailCropPane(bitmap:Bitmap?,label:String,modifier:Modifier,pan:MutableState<DetailPan>) {
     Box(modifier.background(ink).clipToBounds(),contentAlignment=Alignment.Center) {
-        if(bitmap==null) CircularProgressIndicator()
-        else Image(bitmap.asImageBitmap(),label,Modifier.fillMaxSize(),contentScale=ContentScale.None,filterQuality=FilterQuality.None)
+        if(bitmap==null)CircularProgressIndicator()
+        else {
+            val image=remember(bitmap){bitmap.asImageBitmap()}
+            var viewport by remember(bitmap){mutableStateOf(IntSize.Zero)}
+            Canvas(Modifier.fillMaxSize().onSizeChanged{viewport=it}
+                .semantics{
+                    contentDescription=label
+                    onClick(label="居中查看"){pan.value=DetailPan();true}
+                }.pointerInput(bitmap,viewport){
+                    detectDragGestures{change,delta->
+                        val next=DetailPanPolicy.drag(pan.value,delta.x,delta.y,bitmap.width,bitmap.height,viewport.width,viewport.height)
+                        if(next!=pan.value){pan.value=next;change.consume()}
+                    }
+                }.pointerInput(bitmap){detectTapGestures(onDoubleTap={pan.value=DetailPan()})}){
+                val (x,y)=DetailPanPolicy.offset(pan.value,bitmap.width,bitmap.height,size.width.toInt(),size.height.toInt())
+                // Explicit equal-sized source/destination pixel rectangles (no DPI-dependent fit).
+                drawImage(image,srcOffset=IntOffset.Zero,srcSize=IntSize(bitmap.width,bitmap.height),
+                    dstOffset=IntOffset(x,y),dstSize=IntSize(bitmap.width,bitmap.height),filterQuality=FilterQuality.None)
+            }
+        }
         Text(label,Modifier.align(Alignment.TopStart).background(ink.copy(alpha=.8f)).padding(horizontal=8.dp,vertical=5.dp),fontSize=12.sp)
+        if(bitmap!=null)Text("拖动查看 · 双击居中",Modifier.align(Alignment.BottomCenter).background(ink.copy(alpha=.65f)).padding(horizontal=8.dp,vertical=4.dp),fontSize=10.sp,color=muted)
     }
 }

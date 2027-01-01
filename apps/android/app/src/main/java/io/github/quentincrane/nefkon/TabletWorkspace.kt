@@ -465,16 +465,16 @@ internal fun StudioWorkspace(
         val token=lib.studio.cancelMaskOverlay()
         if(token==0L){maskOverlayError=true;return@LaunchedEffect}
         overlayTaskToken=token;maskOverlayError=false
-        var unpublished:Bitmap?=null
+        val unpublished=UnpublishedResource<Bitmap>{if(!it.isRecycled)it.recycle()}
         try {
             val result=lib.studio.maskLayerOverlay(photo,wantedMaskOverlay,token,renderBudget.nativeLruSlots)
-            unpublished=result
+            unpublished.hold(result)
             ensureActive()
-            maskOverlay=wantedMaskOverlay to result;unpublished=null
+            maskOverlay=wantedMaskOverlay to result;unpublished.published()
         } catch(e:CancellationException){throw e}
         catch(_:Exception){maskOverlayError=true}
         catch(_:OutOfMemoryError){maskOverlayError=true}
-        finally {unpublished?.recycle();if(overlayTaskToken==token)overlayTaskToken=0L}
+        finally {unpublished.close();if(overlayTaskToken==token)overlayTaskToken=0L}
     }
     val shownMaskOverlay=remember(maskOverlay,wantedMaskOverlay,image,rendered,renderedSourceHash,renderedMode,renderedColor) {
         maskOverlay?.takeIf { (key,_) ->
@@ -546,17 +546,21 @@ internal fun StudioWorkspace(
             pace.started(android.os.SystemClock.elapsedRealtime())
             var attempts=0
             while(true) {
+                val unpublished=UnpublishedResource<Bitmap>{if(!it.isRecycled)it.recycle()}
                 try {
+                    val direct=requested!=null && p!=null && latestDirty
                     val frame=when {
                         requested==null || p==null -> null
-                        latestDirty -> lib.studio.previewFrame(selected,requested,mode=developMode,
+                        direct -> lib.studio.previewFrame(selected,requested,mode=developMode,
                             maxEdge=requestedBudget.previewEdge,colorSpaceWire=previewColorSpace,
                             lruSlots=requestedBudget.nativeLruSlots)
                         else -> lib.proofFrame(selected,requested,developMode,previewColorSpace)
                     }
+                    if(direct)frame?.bitmap?.let(unpublished::hold)
                     val result=frame?.bitmap ?: lib.load(selected,if(p==null) 0 else 1)
                     ensureActive()
                     image=checkNotNull(result) { "缺少预览，请检查原片" }
+                    unpublished.published()
                     rendered=requested
                     renderedMode=developMode
                     renderedStatus=frame?.status
@@ -590,7 +594,7 @@ internal fun StudioWorkspace(
                         failure=e.message ?: "读取失败"
                     }
                     break
-                }
+                }finally{unpublished.close()}
             }
         }
     }

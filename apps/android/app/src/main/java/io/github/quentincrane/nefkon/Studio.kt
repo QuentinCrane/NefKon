@@ -317,66 +317,74 @@ class Studio(private val app: Application, private val db: Archive) {
         maxEdge: Int = 1280,
         colorSpaceWire: Int = 0,
         lruSlots: Int = if (lowRam) 1 else 2
-    ): DevelopedFrame = withContext(Dispatchers.IO) {
-        // Supersede any older queued native render immediately.
-        val token = cancelActiveRender()
-        gate.withLock {
-            ensureActive()
-            val (file, hash) = stage(p)
-            val recipeBytes = edit.toToml().toByteArray(Charsets.UTF_8)
-            val clampedEdge = maxEdge.coerceIn(512, 1280)
-            val targetSpace = if (colorSpaceWire == 1) {
-                ColorSpace.get(ColorSpace.Named.DISPLAY_P3)
-            } else {
-                ColorSpace.get(ColorSpace.Named.SRGB)
-            }
-            val layout = PreviewLayout.of(hash, mode, edit, clampedEdge, colorSpaceWire)
-            val prior = lastLayout?.takeIf { point == null && it.first == layout }?.second
-            val initW = prior?.first ?: clampedEdge
-            val initH = prior?.second ?: clampedEdge
-            var buffer = Bitmap.createBitmap(initW, initH, Bitmap.Config.ARGB_8888, false, targetSpace)
-            try {
-                val hashBytes = sourceDigest(hash)
-                val report = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                    nativePreviewPrepared = nativePreviewPrepared || point == null
-                    suspend fun renderOnce(): PreviewReport {
-                        val packed=scopedNativeRun(token,{Native.cancelDevelopIf(it)}){Native.developTomlMasks(
-                            pfd.fd,
-                            hashBytes,
-                            buffer,
-                            recipeBytes,
-                            if (point == null) -1 else -2,
-                            point ?: lruSlots.coerceIn(1, 2),
-                            mode.wire,
-                            clampedEdge,
-                            colorSpaceWire,
-                            token,
-                            db.maskDirectory(hash).absolutePath.toByteArray(Charsets.UTF_8)
-                        )}
-                        if (packed == PreviewReport.CANCELLED) throw CancellationException("preview superseded")
-                        return PreviewReport.fromPacked(packed)
-                            ?: error("无法显影此照片，请检查格式或原片完整性")
+    ): DevelopedFrame {
+        val unpublished=UnpublishedResource<Bitmap>{if(!it.isRecycled)it.recycle()}
+        try {
+            val result=withContext(Dispatchers.IO) {
+                // Supersede any older queued native render immediately.
+                val token = cancelActiveRender()
+                gate.withLock {
+                    ensureActive()
+                    val (file, hash) = stage(p)
+                    val recipeBytes = edit.toToml().toByteArray(Charsets.UTF_8)
+                    val clampedEdge = maxEdge.coerceIn(512, 1280)
+                    val targetSpace = if (colorSpaceWire == 1) {
+                        ColorSpace.get(ColorSpace.Named.DISPLAY_P3)
+                    } else {
+                        ColorSpace.get(ColorSpace.Named.SRGB)
                     }
-                    var result = renderOnce()
-                    if (result.needsResize) {
+                    val layout = PreviewLayout.of(hash, mode, edit, clampedEdge, colorSpaceWire)
+                    val prior = lastLayout?.takeIf { point == null && it.first == layout }?.second
+                    val initW = prior?.first ?: clampedEdge
+                    val initH = prior?.second ?: clampedEdge
+                    var buffer = Bitmap.createBitmap(initW, initH, Bitmap.Config.ARGB_8888, false, targetSpace)
+                    try {
+                        val hashBytes = sourceDigest(hash)
+                        val report = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                            nativePreviewPrepared = nativePreviewPrepared || point == null
+                            suspend fun renderOnce(): PreviewReport {
+                                val packed=scopedNativeRun(token,{Native.cancelDevelopIf(it)}){Native.developTomlMasks(
+                                    pfd.fd,
+                                    hashBytes,
+                                    buffer,
+                                    recipeBytes,
+                                    if (point == null) -1 else -2,
+                                    point ?: lruSlots.coerceIn(1, 2),
+                                    mode.wire,
+                                    clampedEdge,
+                                    colorSpaceWire,
+                                    token,
+                                    db.maskDirectory(hash).absolutePath.toByteArray(Charsets.UTF_8)
+                                )}
+                                if (packed == PreviewReport.CANCELLED) throw CancellationException("preview superseded")
+                                return PreviewReport.fromPacked(packed)
+                                    ?: error("无法显影此照片，请检查格式或原片完整性")
+                            }
+                            var result = renderOnce()
+                            if (result.needsResize) {
+                                ensureActive()
+                                buffer.recycle()
+                                buffer = Bitmap.createBitmap(result.width, result.height, Bitmap.Config.ARGB_8888, false, targetSpace)
+                                result = renderOnce()
+                                check(!result.needsResize) { "显影尺寸发生变化" }
+                            }
+                            result
+                        }
                         ensureActive()
-                        buffer.recycle()
-                        buffer = Bitmap.createBitmap(result.width, result.height, Bitmap.Config.ARGB_8888, false, targetSpace)
-                        result = renderOnce()
-                        check(!result.needsResize) { "显影尺寸发生变化" }
+                        val frame = Bitmap.createBitmap(buffer, 0, 0, report.width, report.height)
+                            .also { if (it !== buffer) buffer.recycle() }
+                        unpublished.hold(frame)
+                        if (point == null) lastLayout = layout to (report.width to report.height)
+                        DevelopedFrame(frame, DevelopStatus.fromWire(report.status), hash)
+                    } catch (t: Throwable) {
+                        if (!buffer.isRecycled) buffer.recycle()
+                        throw t
                     }
-                    result
                 }
-                ensureActive()
-                val frame = Bitmap.createBitmap(buffer, 0, 0, report.width, report.height)
-                    .also { if (it !== buffer) buffer.recycle() }
-                if (point == null) lastLayout = layout to (report.width to report.height)
-                DevelopedFrame(frame, DevelopStatus.fromWire(report.status), hash)
-            } catch (t: Throwable) {
-                if (!buffer.isRecycled) buffer.recycle()
-                throw t
             }
-        }
+            unpublished.published()
+            return result
+        }finally{unpublished.close()}
     }
 
     /** Read-only native coverage. Independent overlay cancellation never interrupts the main viewer. */

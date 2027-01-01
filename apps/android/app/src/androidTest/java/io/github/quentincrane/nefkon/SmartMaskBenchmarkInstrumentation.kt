@@ -36,6 +36,12 @@ class SmartMaskBenchmarkInstrumentation : Instrumentation() {
     override fun onStart() {
         val bundle = Bundle()
         try {
+            if(args.getString("mode")=="detail_pan") {
+                val result=DetailPanDeviceProbe.run(this)
+                bundle.putString("report",result.toString())
+                finish(Activity.RESULT_OK,bundle)
+                return
+            }
             if(args.getString("mode")=="draft_persistence") {
                 val result=DraftPersistenceDeviceProbe.run(targetContext)
                 bundle.putString("report",result.toString())

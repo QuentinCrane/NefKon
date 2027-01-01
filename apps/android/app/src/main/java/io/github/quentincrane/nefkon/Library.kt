@@ -843,11 +843,13 @@ class Library(app: Application) : AndroidViewModel(app) {
         val (sourceHash, recipeDigest) = withContext(storage) { db.hash(p) to proofRecipeDigest(recipe) }
         val suffix = ":e${budget.previewEdge}:c$colorSpaceWire"
         val key = proofKeyFromDigest(p.key, recipeDigest, mode, generation, sourceHash) + suffix
+        if(state.value.generation!=generation)throw CancellationException("album changed")
         val bitmap = cache[key]
         val status = proofStatus[key]
         if (sourceHash.isNotEmpty() && bitmap != null && status != null) return DevelopedFrame(bitmap, status, sourceHash)
         return proofGate.withLock {
             val currentHash = withContext(storage) { db.hash(p) }
+            if(state.value.generation!=generation)throw CancellationException("album changed")
             val currentKey = proofKeyFromDigest(p.key, recipeDigest, mode, generation, currentHash) + suffix
             val ready = cache[currentKey]; val available = proofStatus[currentKey]
             if (currentHash.isNotEmpty() && ready != null && available != null) {
@@ -859,8 +861,12 @@ class Library(app: Application) : AndroidViewModel(app) {
                 colorSpaceWire = colorSpaceWire,
                 lruSlots = budget.nativeLruSlots
             ).also {
-                val resolvedKey = proofKeyFromDigest(p.key, recipeDigest, mode, generation, it.sourceHash) + suffix
-                if (state.value.generation == generation) putVisual(resolvedKey, it.bitmap, it.status)
+                if(state.value.generation!=generation){
+                    if(!it.bitmap.isRecycled)it.bitmap.recycle()
+                    throw CancellationException("album changed")
+                }
+                val resolvedKey=proofKeyFromDigest(p.key,recipeDigest,mode,generation,it.sourceHash)+suffix
+                putVisual(resolvedKey,it.bitmap,it.status)
             }
         }
     }

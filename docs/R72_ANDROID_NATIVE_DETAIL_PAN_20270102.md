@@ -1,0 +1,9 @@
+# R72 Android native detail pan and preview ownership — 2027-01-02
+
+Version 1.4.23 (34), inherited R71 exact shared rendering core. The detail view pans both current and before panes at one rendered pixel per canvas pixel, within the bounded native detail crop. Dragging or centering only changes local viewport state; reselecting the region is the way to obtain a different source crop. Compare toggles do not cancel foreground work or invoke duplicate native rendering for identical keys. A separate before render is requested only after the exact current result is ready; the matching baseline is retained when temporarily hidden. Superseded native responses cannot publish stale results.
+
+Added single-owner unpublished-resource guards to foreground/detail/overlay preview paths, disposing only newly created unpublished bitmaps if cancellation wins across dispatch. Shared/published bitmaps remain GC-owned. Library proof frame rejects stale album generation before publication. No rendering-model/recipe changes.
+
+QA: 143 JVM tests passed, zero failures/errors/skips. 0 Lint errors, 42 warnings; Gradle debug and instrumentation APK assemblies succeeded. The five added host tests cover integer pan bounds and linked mapping, comparison reuse and deferred baseline, release ownership and cancellation. Instrumentation includes a synthetic actual Compose pointer probe; no attached Android device was available, so it was compiled, not run. Physical drag/gesture behavior and handset performance remain unverified.
+
+APK 101296521 bytes SHA256 E20FC3D7A6F06E0507F0C916F5995F4503F97ABD97E9E7B3A2A0FAAFA116C6DC. Instrumentation SHA256 69C3A6FB096906D52FEC890082A2D16C1D00BB6E562C6C57C540ACEB5F41B9C8. 132 ZIP members, eight 16KiB-aligned ELF members, no SDK/model/private fixtures. Native ARM64/x86_64 hashes identical to R71; shared core pixel/recipe acceptance inherited without changing native code. Debug upgrade signing unchanged. No main modification.
