@@ -368,7 +368,10 @@ mod tests {
                             d.get_temp::<Rect>(egui::Id::new(("studio.icon", frame_number, label)))
                         })
                     };
-                    if view.count() > 0 {
+                    if width < 580. {
+                        assert!(rect("切换查看模式").is_some());
+                        assert!(rect("查看选项与筛选").is_some());
+                    } else if view.count() > 0 {
                         for label in ["双图选片", "四图选片", "同图前后"] {
                             assert!(rect(label).is_some(), "{label} missing");
                         }
@@ -377,6 +380,8 @@ mod tests {
                     for name in [
                         "筛选与排序",
                         "更多",
+                        "切换查看模式",
+                        "查看选项与筛选",
                         "联动缩放",
                         "比较选项",
                         "锁定参考图",

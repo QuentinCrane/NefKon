@@ -21,6 +21,15 @@ pub(super) fn compact_editor(ctx: &Context) -> bool {
     size.x < 1120. || size.y < 650.
 }
 
+fn floating_panel_size(available: Vec2, preferred_width: f32) -> Vec2 {
+    // Reserve frame, window title and a small margin in current logical space;
+    // unlike the former minimum 155pt, this shrinks with a short high-DPI window.
+    vec2(
+        preferred_width.min((available.x - 20.).max(48.)),
+        (available.y - 52.).max(24.),
+    )
+}
+
 const STEPS: [u16; 12] = [80, 90, 100, 110, 115, 120, 125, 130, 140, 150, 160, 175];
 
 pub(super) fn step(current: u16, larger: bool) -> u16 {
@@ -39,6 +48,67 @@ pub(super) fn step(current: u16, larger: bool) -> u16 {
 }
 
 impl Workspace {
+    pub(super) fn floating_panel_window(&mut self, ctx: &Context, panel: FloatingPanel, studio: bool) {
+        let left = panel == FloatingPanel::Navigation;
+        let full = ctx.content_rect();
+        // Keep the title/primary toolbar reachable. On a very short window,
+        // still reserve a minimal useful overlay rather than hiding the tool.
+        let top = ctx.available_rect().top().clamp(
+            full.top(), (full.bottom() - 100.).max(full.top()),
+        );
+        let area = egui::Rect::from_min_max(egui::pos2(full.left(), top), full.max);
+        let size = floating_panel_size(area.size(), if studio && !left { 300. } else { 265. });
+        let footer = !left && self.inspector == Inspector::Adjust && self.selected.is_some();
+        let pinned_footer = footer && size.y >= 105.;
+        let mut open = true;
+        let title = if left { "浏览器板块" } else { "调整 / 信息" };
+        let id = egui::Id::new(("floating-side-panel", left));
+        let pos = egui::pos2(
+            if left { area.left() + 6. } else { area.right() - size.x - 16. },
+            area.top() + 5.,
+        );
+        if let Some(response) = egui::Window::new(title)
+            .id(id)
+            .open(&mut open)
+            .default_pos(pos)
+            .fixed_size(size)
+            .constrain_to(area)
+            .show(ctx, |ui| {
+                ui.spacing_mut().scroll.floating = false;
+                ui.spacing_mut().scroll.bar_width = 6.;
+                let mut scroll = egui::ScrollArea::vertical()
+                    .id_salt(("floating-whole-panel", left, &self.inspector))
+                    .max_height((size.y - if pinned_footer { 34. } else { 0. }).max(24.))
+                    .auto_shrink([false, false]);
+                if !left && self.last_tool_query != self.tool_search {
+                    scroll = scroll.vertical_scroll_offset(0.);
+                    self.last_tool_query.clone_from(&self.tool_search);
+                }
+                scroll.show(ui, |ui| {
+                    motion::popup_entry(ui);
+                    if left {
+                        self.navigation(ui);
+                    } else {
+                        self.inspector_ui_layout(ui, true);
+                        if footer && !pinned_footer {
+                            self.develop_footer(ui);
+                        }
+                    }
+                });
+                if pinned_footer {
+                    self.develop_footer(ui);
+                }
+            })
+        {
+            let _bounds = response.response.rect;
+            #[cfg(test)]
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("floating-side-bounds"), _bounds));
+        }
+        if !open {
+            self.floating_panel = None;
+        }
+    }
+
     pub(super) fn reveal_inspector(&mut self, ctx: &Context) {
         self.show_inspector = true;
         if floating_panels(ctx) && !self.monitors.open(monitors::Role::Inspector) {
@@ -126,6 +196,37 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn actual_floating_panel_fits_short_and_resized_logical_windows() {
+        let ctx = Context::default();
+        let folder = tempfile::tempdir().unwrap();
+        let photo = folder.path().join("test.jpg");
+        image::RgbImage::from_pixel(32, 24, image::Rgb([90, 80, 70])).save(&photo).unwrap();
+        components::set_mode(&ctx, Appearance::Studio);
+        let mut ws = Workspace::new(&ctx, folder.path().into(), Mode::Independent, None);
+        ws.selected = Some(photo);
+        ws.adjustment_layout = AdjustmentLayout::Lightroom;
+        for panel in [FloatingPanel::Inspector, FloatingPanel::Navigation] {
+            for size in [vec2(650., 360.), vec2(440., 250.), vec2(512., 288.)] {
+                ws.floating_panel = Some(panel);
+                for _ in 0..3 {
+                    let _ = ctx.run(egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        ..Default::default()
+                    }, |ctx| {
+                        egui::TopBottomPanel::top("floating-test-toolbar")
+                            .exact_height(56.).show(ctx, |ui| { ui.label("toolbar"); });
+                        ws.floating_panel_window(ctx, panel, true);
+                    });
+                }
+                let bounds = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("floating-side-bounds"))).unwrap();
+                assert!(bounds.min.x >= -1. && bounds.min.y >= 54.
+                    && bounds.max.x <= size.x + 1. && bounds.max.y <= size.y + 1.,
+                    "floating panel {bounds:?} exceeds {size:?}");
+            }
+        }
+    }
+
     #[test]
     fn shortcuts_change_the_ui_only() {
         let ctx = Context::default();

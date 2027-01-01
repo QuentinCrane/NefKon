@@ -203,11 +203,13 @@ pub fn save(photo: &Path, old: &Snapshot, e: Edits) -> Result<Snapshot> {
     let mut f = tempfile::NamedTempFile::new_in(dir)?;
     f.write_all(&b)?;
     f.as_file().sync_all()?;
-    if old.0.is_some() {
-        f.persist(&target).map_err(|e| e.error)?;
-    } else {
-        f.persist_noclobber(&target).map_err(|e| e.error)?;
-    }
+    crate::atomic_save::publish(f, &target, old.0.is_some(), || {
+        old.verify(photo)?;
+        if e.masks.contains_raster() {
+            crate::mask_assets::MaskAssets::load(photo, &e)?;
+        }
+        Ok(())
+    })?;
     Ok(Snapshot(Some(b)))
 }
 fn versions_folder(photo: &Path) -> Result<PathBuf> {

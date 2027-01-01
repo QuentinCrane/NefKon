@@ -1214,6 +1214,20 @@ impl AdjustmentClipboard {
         );
         (after, preserved)
     }
+
+    /// The one-click previous-photo action has no module picker. Preserve the
+    /// local adjustment group when the previous photo owns a semantic raster.
+    fn transfer_previous(&self, target: &Path, before: Edits) -> (Edits, bool, bool) {
+        let (mut after, raw_preserved) = self.transfer(target, before, None);
+        let local_preserved = !self.allows_local_paste(target, None);
+        if local_preserved {
+            after.local = before.local;
+            after.patches = before.patches;
+            after.masks = before.masks;
+            after.disabled_groups = (after.disabled_groups & !32) | (before.disabled_groups & 32);
+        }
+        (after, raw_preserved, local_preserved)
+    }
 }
 
 
@@ -1244,6 +1258,20 @@ fn clipboard_binds_mask_to_source_and_keeps_target_raw_authoring() {
     assert_eq!(after.native_kelvin, before.native_kelvin);
     assert_eq!(after.rating, before.rating);
     assert_eq!(after.masks, before.masks);
+    let mut before = before;
+    let layer = before.masks.add_layer().unwrap();
+    before.masks.layers[layer].adjustments.ev = 0.2;
+    before.masks.push_component(layer, MaskOp::Add, MaskShape::Linear {
+        start: [0.2, 0.5], end: [0.8, 0.5]
+    }).unwrap();
+    before.disabled_groups |= 32;
+    let (after, raw, local) = clipboard.transfer_previous(target, before);
+    assert!(raw && local);
+    assert_eq!(after.ev, source.ev);
+    assert_eq!(after.masks, before.masks);
+    assert_eq!(after.disabled_groups & 32, before.disabled_groups & 32);
+    assert_eq!(after.native_kelvin, before.native_kelvin);
+    assert_eq!(after.rating, before.rating);
 }
 
 struct Workspace {
@@ -6744,6 +6772,12 @@ impl Workspace {
     }
 
     fn inspector_ui(&mut self, ui: &mut Ui) {
+        self.inspector_ui_layout(ui, false);
+    }
+
+    // On a floating panel the whole inspector is the scrollable body, including
+    // its tall histogram and command header; no nested body scroll is needed.
+    fn inspector_ui_layout(&mut self, ui: &mut Ui, whole_panel_scroll: bool) {
         if self.inspector != Inspector::Adjust || self.selected.is_none() {
             self.detail_hidden();
         }
@@ -7019,8 +7053,11 @@ impl Workspace {
         if searching && self.last_tool_query != self.tool_search {
             scroll = scroll.vertical_scroll_offset(0.);
         }
-        self.last_tool_query.clone_from(&self.tool_search);
-        let footer = self.inspector == Inspector::Adjust
+        if !whole_panel_scroll {
+            self.last_tool_query.clone_from(&self.tool_search);
+        }
+        let footer = !whole_panel_scroll
+            && self.inspector == Inspector::Adjust
             && self.selected.is_some()
             && ui.available_height() > 88.;
         if footer {
@@ -7028,7 +7065,7 @@ impl Workspace {
                 .max_height(ui.available_height() - 29.)
                 .auto_shrink([false, false]);
         }
-        scroll.show(ui, |ui| {
+        let mut body = |ui: &mut Ui| {
             let page = motion::reveal(
                 ui.ctx(),
                 ui.make_persistent_id("inspector-page-motion"),
@@ -7060,7 +7097,12 @@ impl Workspace {
                     ui.weak("尼康嵌入 XMP/IPTC、全部扩展字段及双向互通仍未实现。");
                 }
             }
-        });
+        };
+        if whole_panel_scroll {
+            body(ui);
+        } else {
+            scroll.show(ui, body);
+        }
         if footer {
             self.develop_footer(ui);
         }
@@ -9548,28 +9590,7 @@ impl eframe::App for Workspace {
                 }
             }
             if let Some(panel) = self.floating_panel {
-                let left = panel == FloatingPanel::Navigation;
-                let mut open = true;
-                let height = (ctx.available_rect().height() - 44.).max(155.);
-                egui::Window::new(if left {
-                    "浏览器板块"
-                } else {
-                    "调整 / 信息"
-                })
-                .open(&mut open)
-                .default_size(vec2(if desk && !left { 300. } else { 265. }, height))
-                .max_height(height)
-                .show(ctx, |ui| {
-                    motion::popup_entry(ui);
-                    if left {
-                        self.navigation(ui);
-                    } else {
-                        self.inspector_ui(ui);
-                    }
-                });
-                if !open {
-                    self.floating_panel = None;
-                }
+                self.floating_panel_window(ctx, panel, desk);
             }
             egui::TopBottomPanel::top("viewer_tools")
                 .frame(
