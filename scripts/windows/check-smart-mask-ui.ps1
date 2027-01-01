@@ -51,7 +51,7 @@ function Start-App([switch]$InvalidModel){
  if($InvalidModel){$start.Environment['NEFKON_SMART_MASK_MODEL']=$invalid}
  elseif($ModelPath){$start.Environment['NEFKON_SMART_MASK_MODEL']=$ModelPath}
  $script:proc=[Diagnostics.Process]::Start($start)
- Await {Find-Control 'RAW 显影*'} 'Workspace not available'
+ Await {Find-Control '单图工作区'} 'Workspace not available'
  Await {Find-Control '照片画布，点击切换原尺寸'} 'Canvas not available'
 }
 function State{

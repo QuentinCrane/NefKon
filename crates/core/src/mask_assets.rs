@@ -129,7 +129,7 @@ fn verified_dir(photo: &Path, create: bool) -> Result<PathBuf> {
             Ok(m) if m.is_dir() && ordinary(&m) => {}
             Ok(_) => return Err("mask asset directory must not be a link".into()),
             Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&dir)?,
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(format!("AI mask asset directory unavailable: {e}").into()),
         }
         let resolved = dir.canonicalize()?;
         if resolved.parent() != dir.parent() {
@@ -239,7 +239,8 @@ impl MaskAsset {
 }
 fn read_asset(dir: &Path, id: MaskAssetId, source_hash: MaskAssetId) -> Result<MaskAsset> {
     let path = dir.join(format!("{}.nkmask", hex(id)));
-    let m = fs::symlink_metadata(&path)?;
+    let m = fs::symlink_metadata(&path)
+        .map_err(|e| format!("Missing or unreadable AI mask asset {}: {e}", hex(id)))?;
     if !m.is_file()
         || !ordinary(&m)
         || path.canonicalize()? != path
@@ -248,9 +249,11 @@ fn read_asset(dir: &Path, id: MaskAssetId, source_hash: MaskAssetId) -> Result<M
         return Err("invalid or redirected mask asset".into());
     }
     let mut bytes = Vec::new();
-    File::open(&path)?
+    File::open(&path)
+        .map_err(|e| format!("Cannot open AI mask asset {}: {e}", hex(id)))?
         .take((MAX_MASK_BYTES + MAX_HEADER + 1) as u64)
-        .read_to_end(&mut bytes)?;
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Cannot read AI mask asset {}: {e}", hex(id)))?;
     if bytes.len() > MAX_MASK_BYTES + MAX_HEADER || <[u8; 32]>::from(Sha256::digest(&bytes)) != id {
         return Err("mask asset content SHA-256 mismatch".into());
     }
@@ -405,7 +408,10 @@ mod tests {
         fs::write(&target, bytes)?;
         assert!(MaskAssets::load_ids(&photo, [id]).is_err());
         assert!(store(&photo, &meta, &[0, 255, 0, 255]).is_err());
-        assert!(MaskAssets::load_ids(&photo, [[6; 32]]).is_err());
+        let missing = MaskAssets::load_ids(&photo, [[6; 32]])
+            .err()
+            .expect("missing asset must fail");
+        assert!(missing.to_string().contains("AI mask asset"));
         Ok(())
     }
     #[test]

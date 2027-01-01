@@ -251,6 +251,7 @@ def main():
              for m in mask_ids]
     if len({tuple(m["source_dimensions"]) for m in metas}) != 1:
         fail("original dimensions disagree between selected assets")
+    Path(args.work_root).mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix="NefKon-smart-mask-assets-", dir=args.work_root))
     print("Evidence directory:",run,flush=True)
     log = run/"result.json"
