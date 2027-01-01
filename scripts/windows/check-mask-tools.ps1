@@ -55,9 +55,15 @@ function Start-App{
  Wait-ForControl '照片画布，点击切换原尺寸'
 }
 function Open-Masks{
- if(Find-Control '蒙版'){Invoke-Control '蒙版'}else{
-  if(!(Find-Control '调整工具搜索')){if(Find-Control '搜索调整工具'){Invoke-Control '搜索调整工具'}else{throw 'Mask entry unavailable'}}
-  $search=Find-Control '调整工具搜索';$search.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('蒙版');Wait-ForControl '蒙版工具';Invoke-Control '蒙版工具'
+ if(Find-Control '新建蒙版'){return}
+ if(Find-Control '蒙版工具'){Invoke-Control '蒙版工具'}
+ elseif(Find-Control '蒙版'){Invoke-Control '蒙版'}
+ else{
+  if(!(Find-Control '搜索工具') -and !(Find-Control '搜索调整工具')){Invoke-Control '折叠或展开调整栏'}
+  $search=@(Get-Controls|Where-Object {$_.Current.Name-eq'搜索调整工具'-and$_.Current.ControlType.ProgrammaticName-eq'ControlType.Edit'})[0]
+  if(!$search){Invoke-Control '搜索工具';Wait-ForControl '搜索调整工具';$search=Find-Control '搜索调整工具'}
+  $search.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('蒙版')
+  Wait-ForControl '蒙版工具';Invoke-Control '蒙版工具'
  }
  Wait-ForControl '新建蒙版'
 }

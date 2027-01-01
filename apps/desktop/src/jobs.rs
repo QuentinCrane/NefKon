@@ -733,13 +733,18 @@ impl Cache {
                     return None;
                 }
                 mask_preview::build(request, |layer| {
-                    if active.load(Ordering::Acquire) != r.id { return Ok(None); }
+                    if active.load(Ordering::Acquire) != r.id {
+                        return Ok(None);
+                    }
                     let raster = decoded.clone();
                     match layer {
                         Some(index) => render::adjust_rgb_mask_preview(raster, &r.edit, index),
                         None => render::adjust_rgb_mask_base_preview(raster, &r.edit),
-                    }.map(Some)
-                }).ok().flatten()
+                    }
+                    .map(Some)
+                })
+                .ok()
+                .flatten()
             });
             let fast = if !r.full_pixels {
                 mac_raster::preview(&decoded, &r.edit, limit.min(2048))
@@ -992,9 +997,13 @@ impl Cache {
                 }
                 mask_preview::build(request, |layer| {
                     let cancelled = || active.load(Ordering::Acquire) != r.id;
-                    if cancelled() { return Ok(None); }
+                    if cancelled() {
+                        return Ok(None);
+                    }
                     data.render_mask_preview(&r.edit, layer, &cancelled)
-                }).ok().flatten()
+                })
+                .ok()
+                .flatten()
             });
             rendered.stamp = fingerprint;
             self.verify_publish(&r.path, fingerprint)?;
@@ -1597,42 +1606,72 @@ fn in_place_rewrite_same_length_and_restored_mtime_changes_file_stamp() {
     assert_ne!(before, after);
 }
 
-
 #[test]
 fn mask_overlay_is_separate_from_raster_image_histogram_and_normal_cache() {
     use nefkon_core::masks::{MaskOp, MaskShape};
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("mask-preview.png");
-    image::RgbImage::from_fn(48, 32, |x, y| image::Rgb([(x * 5) as u8, (y * 7) as u8, 90]))
-        .save(&path).unwrap();
+    image::RgbImage::from_fn(48, 32, |x, y| {
+        image::Rgb([(x * 5) as u8, (y * 7) as u8, 90])
+    })
+    .save(&path)
+    .unwrap();
     let mut edit = Edits::default();
     let layer = edit.masks.add_layer().unwrap();
-    edit.masks.push_component(layer, MaskOp::Add,
-        MaskShape::Linear {start:[0.25,0.5], end:[0.75,0.5]}).unwrap();
+    edit.masks
+        .push_component(
+            layer,
+            MaskOp::Add,
+            MaskShape::Linear {
+                start: [0.25, 0.5],
+                end: [0.75, 0.5],
+            },
+        )
+        .unwrap();
     edit.masks.layers[layer].adjustments.ev = 1.;
     let ctx = Context::default();
     let active = AtomicU64::new(1);
-    let (tx,rx) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
     let engine = Registry::default();
     let mut cache = Cache::default();
-    let mut req = Request { id:1, path, edit, embedded:false,full_pixels:false,mode:Mode::Independent,mask_overlay:None };
-    cache.display(&req,&tx,&ctx,&active,&engine).unwrap();
-    let Event::Preview(_,_,before,_,PreviewState::Ready)=rx.try_recv().unwrap()else{panic!("normal image missing")};
-    req.id=2;active.store(2, Ordering::Release);
-    req.mask_overlay=Some(MaskOverlayRequest {layer,sample_base:true});
-    assert!(FrameKey::for_request(&req,&ctx,None,FileStamp::read(&req.path)).is_none());
-    cache.display(&req,&tx,&ctx,&active,&engine).unwrap();
-    let Event::Preview(_,_,after,_,PreviewState::Ready)=rx.try_recv().unwrap()else{panic!("mask image missing")};
-    assert_eq!(before.image,after.image);
-    assert_eq!(before.histogram,after.histogram);
-    let preview=after.mask_preview.expect("actual mask coverage");
-    assert_eq!(preview.layer,layer);
-    assert_eq!(preview.overlay.pixels.first().unwrap().a(),0);
-    assert_eq!(preview.overlay.pixels.last().unwrap().a(),128);
+    let mut req = Request {
+        id: 1,
+        path,
+        edit,
+        embedded: false,
+        full_pixels: false,
+        mode: Mode::Independent,
+        mask_overlay: None,
+    };
+    cache.display(&req, &tx, &ctx, &active, &engine).unwrap();
+    let Event::Preview(_, _, before, _, PreviewState::Ready) = rx.try_recv().unwrap() else {
+        panic!("normal image missing")
+    };
+    req.id = 2;
+    active.store(2, Ordering::Release);
+    req.mask_overlay = Some(MaskOverlayRequest {
+        layer,
+        sample_base: true,
+    });
+    assert!(FrameKey::for_request(&req, &ctx, None, FileStamp::read(&req.path)).is_none());
+    cache.display(&req, &tx, &ctx, &active, &engine).unwrap();
+    let Event::Preview(_, _, after, _, PreviewState::Ready) = rx.try_recv().unwrap() else {
+        panic!("mask image missing")
+    };
+    assert_eq!(before.image, after.image);
+    assert_eq!(before.histogram, after.histogram);
+    let preview = after.mask_preview.expect("actual mask coverage");
+    assert_eq!(preview.layer, layer);
+    assert_eq!(preview.overlay.pixels.first().unwrap().a(), 0);
+    assert_eq!(preview.overlay.pixels.last().unwrap().a(), 128);
     assert!(preview.sample_base.is_some());
-    req.id=3;active.store(3,Ordering::Release);req.mask_overlay=None;
-    cache.display(&req,&tx,&ctx,&active,&engine).unwrap();
-    let Event::Preview(_,_,normal,_,PreviewState::Ready)=rx.try_recv().unwrap()else{panic!("normal cache missing")};
+    req.id = 3;
+    active.store(3, Ordering::Release);
+    req.mask_overlay = None;
+    cache.display(&req, &tx, &ctx, &active, &engine).unwrap();
+    let Event::Preview(_, _, normal, _, PreviewState::Ready) = rx.try_recv().unwrap() else {
+        panic!("normal cache missing")
+    };
     assert!(normal.mask_preview.is_none());
-    assert_eq!(normal.image,before.image);
+    assert_eq!(normal.image, before.image);
 }

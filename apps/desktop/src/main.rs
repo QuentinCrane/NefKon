@@ -17,10 +17,10 @@ mod grade;
 mod jobs;
 mod lightroom;
 mod local_tools;
-mod mask_ui;
 mod loupe;
 #[cfg(all(test, target_os = "macos"))]
 mod mac_tests;
+mod mask_ui;
 mod menu_style;
 mod menus;
 mod monitors;
@@ -1570,8 +1570,11 @@ fn edit_icon(ui: &mut Ui, kind: EditIcon, label: &str, enabled: bool, active: bo
                 }
             }
             EditIcon::Mask => {
-                p.circle_stroke(r.center(),8.,s);
-                for n in 0..8 {let a=n as f32*std::f32::consts::TAU/8.;p.circle_filled(r.center()+vec2(a.cos(),a.sin())*5.,1.1,c);}
+                p.circle_stroke(r.center(), 8., s);
+                for n in 0..8 {
+                    let a = n as f32 * std::f32::consts::TAU / 8.;
+                    p.circle_filled(r.center() + vec2(a.cos(), a.sin()) * 5., 1.1, c);
+                }
             }
             EditIcon::Crop => {
                 p.line_segment([at(-5., -9.), at(-5., 5.)], s);
@@ -2781,7 +2784,11 @@ impl Workspace {
             if std::env::var_os("NEFKON_PREVIEW_TRACE").is_some() {
                 jobs::preview_trace("request", self.id, &path, &format!("ev={:+.2}", edit.ev));
             }
-            let mask_overlay = if self.canvas_tool == CanvasTool::Mask && !self.embedded { self.masks_ui.request(&edit) } else {None};
+            let mask_overlay = if self.canvas_tool == CanvasTool::Mask && !self.embedded {
+                self.masks_ui.request(&edit)
+            } else {
+                None
+            };
             self.masks_ui.invalidate_preview();
             let _ = self.jobs.preview.send(Request {
                 id: self.id,
@@ -2987,7 +2994,7 @@ impl Workspace {
                         mask_preview,
                     } = frame;
                     if state == PreviewState::Ready && self.canvas_tool == CanvasTool::Mask {
-                        self.masks_ui.accept_preview(ctx,mask_preview);
+                        self.masks_ui.accept_preview(ctx, mask_preview);
                     }
                     if state == PreviewState::Ready
                         && let (Some(path), Some(current)) = (self.selected.as_deref(), stamp)
@@ -3366,7 +3373,7 @@ impl Workspace {
                     embedded: self.embedded,
                     full_pixels: pane.view.native,
                     mode: self.mode,
-                    mask_overlay:None,
+                    mask_overlay: None,
                 },
                 Arc::downgrade(&pane.ticket),
             ));
@@ -3994,7 +4001,9 @@ impl Workspace {
         self.set_view(ViewMode::Single);
         self.finish_canvas_tool();
         self.canvas_tool = tool;
-        if tool == CanvasTool::Mask {self.request();}
+        if tool == CanvasTool::Mask {
+            self.request();
+        }
     }
     fn toggle_canvas_tool(&mut self, tool: CanvasTool) {
         if self.canvas_tool == tool {
@@ -4018,7 +4027,8 @@ impl Workspace {
             && (!clones || self.patch_source.is_none())
             && let Some(press) = ui.input(|i| i.pointer.press_origin())
         {
-            self.local_drag = local_tools::Drag::start(edit, self.shown_edits, rect, clip, press, clones);
+            self.local_drag =
+                local_tools::Drag::start(edit, self.shown_edits, rect, clip, press, clones);
             if let Some(drag) = self.local_drag.as_ref() {
                 if clones {
                     self.patch_index = drag.handle().index();
@@ -4028,14 +4038,19 @@ impl Workspace {
             }
         }
         let Some(mut drag) = self.local_drag.take() else {
-            return (response.dragged_by(primary) || response.drag_stopped_by(primary), None);
+            return (
+                response.dragged_by(primary) || response.drag_stopped_by(primary),
+                None,
+            );
         };
         if !drag.valid(&edit, &self.shown_edits, rect) {
             self.status = "照片预览或调整已变化，请重新拖动".into();
             return (true, None);
         }
         if response.dragged_by(primary) || response.drag_stopped_by(primary) {
-            let pointer = response.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()));
+            let pointer = response
+                .interact_pointer_pos()
+                .or_else(|| ui.input(|i| i.pointer.latest_pos()));
             drag.sample(pointer, clip);
         }
         let draft = drag.draft();
@@ -4078,8 +4093,19 @@ impl Workspace {
             return;
         }
         if self.canvas_tool == CanvasTool::Mask {
-            let edit=self.edits.get(&path).copied().unwrap_or_default();
-            if (!decode::is_raw(&path) || self.mode != Mode::AlternateRequired) && let Some(after)=self.masks_ui.canvas(ui,r,response,edit,self.shown_edits,self.preview_state==PreviewState::Ready,&mut self.status) {self.change_edit(ui.ctx(),after);}
+            let edit = self.edits.get(&path).copied().unwrap_or_default();
+            if (!decode::is_raw(&path) || self.mode != Mode::AlternateRequired)
+                && let Some(after) = self.masks_ui.canvas(
+                    ui,
+                    r,
+                    response,
+                    (edit, self.shown_edits),
+                    self.preview_state == PreviewState::Ready,
+                    &mut self.status,
+                )
+            {
+                self.change_edit(ui.ctx(), after);
+            }
             return;
         }
         if self.canvas_tool == CanvasTool::Gray
@@ -4104,11 +4130,19 @@ impl Workspace {
             let [l, t, rr, b] = self.shown_edits.independent_effective().crop;
             let scale = (r.width() / (1. - l - rr)).min(r.height() / (1. - t - b));
             let to_screen = |point| local_tools::to_screen(point, &self.shown_edits, r);
-            let displayed = |handle, point| draft.filter(|(h, _)| *h == handle).map_or(point, |(_, p)| p);
+            let displayed = |handle, point| {
+                draft
+                    .filter(|(h, _)| *h == handle)
+                    .map_or(point, |(_, p)| p)
+            };
             for (i, p) in e.patches.iter().enumerate().filter(|(_, p)| p.active) {
                 let source = to_screen(displayed(local_tools::Handle::CloneSource(i), p.source));
                 let target = to_screen(displayed(local_tools::Handle::CloneTarget(i), p.target));
-                let color = if i == self.patch_index { ACCENT } else { Color32::LIGHT_GRAY };
+                let color = if i == self.patch_index {
+                    ACCENT
+                } else {
+                    Color32::LIGHT_GRAY
+                };
                 // A crop may hide only one endpoint. The remaining handle is
                 // still drawn and can be selected or moved independently.
                 for center in [source, target].into_iter().flatten() {
@@ -4122,10 +4156,12 @@ impl Workspace {
             if let Some(p) = self.patch_source.and_then(to_screen) {
                 painter.circle_filled(p, 4., ACCENT);
             }
-            if !dragged && response.clicked()
+            if !dragged
+                && response.clicked()
                 && self.preview_state == PreviewState::Ready
                 && let Some(pos) = response.interact_pointer_pos()
-                && let Some(point) = local_tools::to_source(pos, &self.shown_edits, r, ui.clip_rect())
+                && let Some(point) =
+                    local_tools::to_source(pos, &self.shown_edits, r, ui.clip_rect())
             {
                 if let Some(source) = self.patch_source.take() {
                     if let Some(i) = local_tools::add_clone(&mut e, source, point) {
@@ -4135,7 +4171,14 @@ impl Workspace {
                         self.status = "最多八个独立克隆补丁".into();
                     }
                 } else if !ui.input(|i| i.modifiers.shift)
-                    && let Some((handle, _)) = local_tools::closest_handle(&e, &self.shown_edits, r, ui.clip_rect(), pos, true)
+                    && let Some((handle, _)) = local_tools::closest_handle(
+                        &e,
+                        &self.shown_edits,
+                        r,
+                        ui.clip_rect(),
+                        pos,
+                        true,
+                    )
                 {
                     self.patch_index = handle.index();
                 } else if e.patches.iter().all(|p| p.active) {
@@ -4152,20 +4195,45 @@ impl Workspace {
             let radius_scale = (r.width() / (1. - l - rr)).min(r.height() / (1. - t - b));
             let painter = ui.painter().with_clip_rect(r);
             for (i, p) in e.local.iter().enumerate().filter(|(_, p)| p.active) {
-                let point = draft.filter(|(h, _)| *h == local_tools::Handle::Control(i)).map_or(p.position, |(_, p)| p);
+                let point = draft
+                    .filter(|(h, _)| *h == local_tools::Handle::Control(i))
+                    .map_or(p.position, |(_, p)| p);
                 if let Some(pt) = local_tools::to_screen(point, &self.shown_edits, r) {
-                    let color = if i == self.local_index { ACCENT } else { Color32::LIGHT_GRAY };
-                    painter.circle_stroke(pt, p.radius * radius_scale, egui::Stroke::new(1.2_f32, color));
+                    let color = if i == self.local_index {
+                        ACCENT
+                    } else {
+                        Color32::LIGHT_GRAY
+                    };
+                    painter.circle_stroke(
+                        pt,
+                        p.radius * radius_scale,
+                        egui::Stroke::new(1.2_f32, color),
+                    );
                     painter.circle_filled(pt, 4., color);
-                    painter.text(pt + vec2(7., -7.), egui::Align2::LEFT_BOTTOM, format!("{}", i + 1), egui::FontId::proportional(11.), color);
+                    painter.text(
+                        pt + vec2(7., -7.),
+                        egui::Align2::LEFT_BOTTOM,
+                        format!("{}", i + 1),
+                        egui::FontId::proportional(11.),
+                        color,
+                    );
                 }
             }
-            if !dragged && response.clicked()
+            if !dragged
+                && response.clicked()
                 && self.preview_state == PreviewState::Ready
                 && let Some(pos) = response.interact_pointer_pos()
-                && let Some(point) = local_tools::to_source(pos, &self.shown_edits, r, ui.clip_rect())
+                && let Some(point) =
+                    local_tools::to_source(pos, &self.shown_edits, r, ui.clip_rect())
             {
-                if let Some((handle, _)) = local_tools::closest_handle(&e, &self.shown_edits, r, ui.clip_rect(), pos, false) {
+                if let Some((handle, _)) = local_tools::closest_handle(
+                    &e,
+                    &self.shown_edits,
+                    r,
+                    ui.clip_rect(),
+                    pos,
+                    false,
+                ) {
                     self.local_index = handle.index();
                 } else if let Some(i) = local_tools::add_control(&mut e, point) {
                     self.local_index = i;
@@ -6808,7 +6876,15 @@ impl Workspace {
             ) {
                 self.toggle_canvas_tool(CanvasTool::Local);
             }
-            if edit_icon(ui, EditIcon::Mask,"蒙版", !raw || !self.embedded, self.canvas_tool == CanvasTool::Mask) { self.toggle_canvas_tool(CanvasTool::Mask); }
+            if edit_icon(
+                ui,
+                EditIcon::Mask,
+                "蒙版",
+                !raw || !self.embedded,
+                self.canvas_tool == CanvasTool::Mask,
+            ) {
+                self.toggle_canvas_tool(CanvasTool::Mask);
+            }
             if edit_icon(
                 ui,
                 EditIcon::Crop,
@@ -7087,8 +7163,11 @@ impl Workspace {
         }
         if self.canvas_tool == CanvasTool::Mask && !empty {
             let prior_preview = self.masks_ui.request(&edit);
-            let mask_allowed = (!raw || (!self.embedded && self.mode != Mode::AlternateRequired)) && !self.ai_initial_busy();
-            ui.add_enabled_ui(mask_allowed, |ui| self.masks_ui.panel(ui,&mut edit,&mut self.status));
+            let mask_allowed = (!raw || (!self.embedded && self.mode != Mode::AlternateRequired))
+                && !self.ai_initial_busy();
+            ui.add_enabled_ui(mask_allowed, |ui| {
+                self.masks_ui.panel(ui, &mut edit, &mut self.status)
+            });
             if raw && self.mode == Mode::AlternateRequired {
                 ui.weak("纯外部显影模式不执行独立蒙版；切换自动或独立显影后编辑。");
             }
@@ -7096,11 +7175,17 @@ impl Workspace {
             if edit != before {
                 mask_ui::State::activate(&mut edit);
                 if edit.validate().is_ok() {
-                    self.change_edit_gesture(ui.ctx(), edit, ui.input(|i|i.pointer.primary_down()));
+                    self.change_edit_gesture(
+                        ui.ctx(),
+                        edit,
+                        ui.input(|i| i.pointer.primary_down()),
+                    );
                 } else {
                     self.status = "蒙版参数无效，请保留不同的渐变端点".into();
                 }
-            } else if prior_preview != next_preview { self.request(); }
+            } else if prior_preview != next_preview {
+                self.request();
+            }
             return;
         }
         let searching = components::filtering(ui.ctx());
@@ -9826,7 +9911,7 @@ mod tests {
                 resolved_edits: None,
                 source: None,
                 stamp: None,
-                mask_preview:None,
+                mask_preview: None,
             }
         }
         for switch_photo in [false, true] {
@@ -10296,7 +10381,7 @@ mod tests {
                     resolved_edits: None,
                     source: None,
                     stamp: None,
-                    mask_preview:None,
+                    mask_preview: None,
                 },
                 Box::default(),
                 state,

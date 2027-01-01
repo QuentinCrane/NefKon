@@ -682,22 +682,36 @@ mod tests {
     }
 }
 
-
 #[test]
 fn actual_independent_masks_require_post_processing_but_dormant_masks_do_not() {
     use crate::masks::{MaskOp, MaskShape};
-    let mut e=Edits::default();
-    let layer=e.masks.add_layer().unwrap();
-    e.masks.push_component(layer,MaskOp::Add,MaskShape::Linear{start:[0.25,0.5],end:[0.75,0.5]}).unwrap();
-    assert!(supports_edits(&e),"zero-adjustment authored mask must not change strict output");
-    e.masks.layers[layer].adjustments.ev=1.;
-    assert!(!supports_edits(&e),"strict native cannot silently ignore an effective mask");
-    let (base,post)=split_edits(&e).unwrap();
+    let mut e = Edits::default();
+    let layer = e.masks.add_layer().unwrap();
+    e.masks
+        .push_component(
+            layer,
+            MaskOp::Add,
+            MaskShape::Linear {
+                start: [0.25, 0.5],
+                end: [0.75, 0.5],
+            },
+        )
+        .unwrap();
+    assert!(
+        supports_edits(&e),
+        "zero-adjustment authored mask must not change strict output"
+    );
+    e.masks.layers[layer].adjustments.ev = 1.;
+    assert!(
+        !supports_edits(&e),
+        "strict native cannot silently ignore an effective mask"
+    );
+    let (base, post) = split_edits(&e).unwrap();
     assert!(base.masks.is_empty());
-    assert_eq!(post.masks,e.masks);
-    e.masks.layers[layer].disabled=true;
+    assert_eq!(post.masks, e.masks);
+    e.masks.layers[layer].disabled = true;
     assert!(supports_edits(&e));
-    e.masks.layers[layer].disabled=false;
-    e.disabled_groups|=32;
+    e.masks.layers[layer].disabled = false;
+    e.disabled_groups |= 32;
     assert!(supports_edits(&e));
 }
