@@ -19,6 +19,17 @@ typedef struct {
 @end
 static NKWorkspace *workspace;
 
+// Status, document editing history, count labels and menu checkmarks are
+// independent of the native toolbar. Updating them must not invalidate the
+// NSView hierarchy or rewrite all toolbar item state during a slider gesture.
+bool nk_toolbar_requires_update(const NKWindowState *a, const NKWindowState *b) {
+    return a->studio != b->studio || a->toolbar != b->toolbar ||
+        a->focus != b->focus || a->enabled != b->enabled ||
+        a->selected != b->selected || a->page != b->page ||
+        a->browserDocked != b->browserDocked || a->inspectorDocked != b->inspectorDocked ||
+        a->hidden != b->hidden || (a->count == 0) != (b->count == 0);
+}
+
 // The monitor manager uses the stable creation title even when the visible
 // name changes. Never redirect operations on a detached panel to the main one.
 NSWindow *nk_workspace_for_title(NSString *title) {
@@ -275,6 +286,7 @@ uint8_t nk_settings_page(uint8_t current, bool *save) {
         }
         item.label = @"工作区";
         pages.selectedSegment = self.state.page;
+        pages.enabled = self.state.enabled && !self.state.focus;
         item.view = pages;
         item.visibilityPriority = NSToolbarItemVisibilityPriorityHigh;
     } else {
@@ -288,6 +300,7 @@ uint8_t nk_settings_page(uint8_t current, bool *save) {
         }
         item.target = self;
         item.action = @selector(toolAction:);
+        item.enabled = [self allowed:key];
         if ([key isEqual:@"menus"] || [key isEqual:@"export"])
             item.visibilityPriority = NSToolbarItemVisibilityPriorityHigh;
     }
@@ -321,10 +334,12 @@ uint8_t nk_settings_page(uint8_t current, bool *save) {
         for (NSToolbarItem *item in self.bar.items) {
             if ([item.itemIdentifier isEqual:@"pages"]) {
                 NSSegmentedControl *pages = (NSSegmentedControl *)item.view;
-                pages.selectedSegment = s.page;
-                pages.enabled = s.enabled && !s.focus;
+                if (pages.selectedSegment != s.page) pages.selectedSegment = s.page;
+                BOOL enabled = s.enabled && !s.focus;
+                if (pages.enabled != enabled) pages.enabled = enabled;
             } else if (self.tools[item.itemIdentifier]) {
-                item.enabled = [self allowed:item.itemIdentifier];
+                BOOL enabled = [self allowed:item.itemIdentifier];
+                if (item.enabled != enabled) item.enabled = enabled;
             }
         }
     }
@@ -383,11 +398,13 @@ bool nk_titlebar(const char *name, const NKWindowState *state, const char *path,
             if (@available(macOS 11.0,*)) {
                 if (status || previous.count != state->count || path) {
                     NSString *text = status ? [NSString stringWithUTF8String:status] : nil;
-                    window.subtitle = text.length ? text : [NSString stringWithFormat:@"NefKon · %zu 张照片",state->count];
+                    NSString *caption = text.length ? text : [NSString stringWithFormat:@"NefKon · %zu 张照片",state->count];
+                    if (![window.subtitle isEqualToString:caption]) window.subtitle = caption;
                 }
             }
-            window.documentEdited = state->edited;
-            [workspace updateToolbar:*state previous:previous];
+            if (window.documentEdited != state->edited) window.documentEdited = state->edited;
+            if ((!workspace.bar && state->studio) || nk_toolbar_requires_update(&previous, state))
+                [workspace updateToolbar:*state previous:previous];
         }
         if (workspace.pending.count) {
             [workspace.pending.firstObject getCString:action maxLength:capacity encoding:NSUTF8StringEncoding];

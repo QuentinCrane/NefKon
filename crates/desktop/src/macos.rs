@@ -382,3 +382,74 @@ fn mac_native_raw_capacity_cost() {
         assert!(base == actual, "RGB16 values differ for edge={edge}");
     }
 }
+
+#[test]
+fn native_toolbar_ignores_repeated_status_and_history_updates() {
+    unsafe extern "C" {
+        fn nk_toolbar_requires_update(a: *const WindowState, b: *const WindowState) -> bool;
+    }
+    let base = WindowState {
+        studio: true,
+        toolbar: true,
+        enabled: true,
+        selected: true,
+        browser_docked: true,
+        inspector_docked: true,
+        page: 1,
+        count: 3,
+        ..Default::default()
+    };
+    let changed = |next: WindowState| {
+        // SAFETY: layout matches the C definition and both values are alive.
+        unsafe { nk_toolbar_requires_update(&base, &next) }
+    };
+    assert!(!changed(base));
+    assert!(!changed(WindowState {
+        edited: true,
+        undo: true,
+        redo: true,
+        paste: true,
+        menus: true,
+        left: true,
+        right: true,
+        rotate: true,
+        file: true,
+        count: 4,
+        ..base
+    }));
+    for next in [
+        WindowState {
+            studio: false,
+            ..base
+        },
+        WindowState {
+            toolbar: false,
+            ..base
+        },
+        WindowState {
+            focus: true,
+            ..base
+        },
+        WindowState {
+            enabled: false,
+            ..base
+        },
+        WindowState {
+            selected: false,
+            ..base
+        },
+        WindowState { page: 2, ..base },
+        WindowState {
+            browser_docked: false,
+            ..base
+        },
+        WindowState {
+            inspector_docked: false,
+            ..base
+        },
+        WindowState { hidden: 1, ..base },
+        WindowState { count: 0, ..base },
+    ] {
+        assert!(changed(next));
+    }
+}
