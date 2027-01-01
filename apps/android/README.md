@@ -1,10 +1,28 @@
-# NefKon Android 1.3.0
+# NefKon Android 1.4.0
 
-本页介绍源码与发布版本 1.3.0（8），与当前 Windows 端核心显影和编辑工作流同步。独立安装包适用于 Android 11 及以上的 64 位 ARM 手机、平板和 x86_64 设备。包名为 `io.github.quentincrane.nefkon`，沿用原签名证书。覆盖安装自动将本地 SQLite 数据库由 v1 升级至 v2，并兼容迁移 1.0.x / 1.2.x 的旧评分、旧位置配方与待处理队列。无需电脑、网络或账号。
+本页介绍源码与发布候选 1.4.0（`versionCode = 11`），涵盖四大阶段 Android 端全部工程与摄影工作流能力。独立安装包适用于 Android 11（API 30）及以上的 64 位 ARM 手机、平板和 x86_64 设备。包名为 `io.github.quentincrane.nefkon`，沿用原签名证书。覆盖安装自动将本地 SQLite 数据库由 v1/v2 升级至 **v3**（新增收藏字段与用户预设表），并兼容迁移 1.0.x / 1.2.x / 1.3.x 的旧评分、配方、版本与任务队列。无需原厂 SDK、电脑、网络或账号。
 
 [移动端路线图](../../docs/android/ANDROID_TABLET.md) · [技术选型](../../docs/android/ANDROID_STACK.md) · [手势与性能验收](../../docs/android/ANDROID_TOUCH_PERFORMANCE.md) · [仓库导航](../../docs/README.md)
 
-## 与 Windows 端同步的核心能力（1.3.0）
+## 1.4.0 四阶段升级亮点
+
+- **第一阶段 · 稳定与三端无损交接**：
+  - **温控与内存自适应**（`ThermalBudget.kt`）：依据设备内存分档（轻量/标准/高性能）与系统 `PowerManager` 热状态动态调节预览分辨率（640–1280 px）、原生缓存槽位与邻图预读，高温时自动暂停批量队列冷却；**绝不降级最终导出的尺寸或画质**。
+  - **编辑流畅度与后台/进程重建恢复**（`EditHistory.kt`、`SessionRecovery.kt`）：实时草稿由全量 TOML 往返改为内存强类型状态 + 64 步可合并滑杆拖拽的撤销/重做栈；切后台自动落盘当前目录、选片位置与按 `photo.key` 强绑定的未保存草稿。
+  - **三端双向无损交接**（`Transfer.kt`、`Archive.kt`、`Library.kt`）：目录扫描同步载入桌面端 `NefKon Edits/`、`NefKon Versions/` 与 `NefKon Metadata/`；支持**双向 ZIP 配方包导入/导出**（含 SHA-256 原片核对、收藏、评级、色标、保护与冲突保护）及**直接写入桌面侧车目录**（SAF）。
+- **第二阶段 · 显影质量、降噪管理与色彩管理**：
+  - **独立 RAW 显影辅助**（`tone_assist.rs`）：新增一键**自动影调**（直方图分析与有界高光恢复/暗部提亮建议）、**高光/暗部溢出警示叠层**（红/蓝斑马与百分比统计）与 6 组场景起步预设（人像自然肤色、高 ISO 夜景、逆光高光恢复、柔和胶片、风光通透、高对比黑白）。
+  - **降噪分档、ISO 自动推荐与安全取消**（`DenoiseAdvisor.kt`、`cancel.rs`）：按 ISO 与设备档位自动推荐本机纯 Rust Bayer/双边降噪参数及桌面 ONNX AI 参数（RawNIND / Greycard v20 / Nonlocal）；支持原生渲染协作式立即中断（`Native.cancelDevelop`）与原子回滚，取消不残留错误配方。诚实区分本机可执行降噪与桌面 AI 元数据保留。
+  - **全链路色彩管理**（`ColorManagement.kt`、`color.rs`、`lib.rs`）：广色域屏幕支持开启 **Display P3 预览**（`COLOR_MODE_WIDE_COLOR_GAMUT`）；JPEG / 8&16 位 TIFF 导出支持 **sRGB（确定性 ICC）、Display P3、Adobe RGB (1998) 与自选矩阵/曲线 RGB ICC（≤ 4 MiB，实测校验）**并嵌入 ICC。
+- **第三阶段 · 专业摄影工作流与全局交互**：
+  - **三层参数架构、三向色彩分级与曲线增强**（`Inspector.kt`、`ColorGradingPanel.kt`、`CurveEditor.kt`）：默认「常用参数」精简视图一键切换「全部参数」，并独立呈现桌面**原厂同步参数层**卡片；新增阴影/中间调/高光**三向色轮分级**（无损映射至独立 RGB 通道曲线）；四通道曲线新增背景直方图、dp 触控热区、拖拽坐标浮层、双击删点与快速曲线预设。
+  - **局部编辑坐标精确化与直接拖拽**（`LocalGeometry.kt`、`Review.kt`）：与 Rust 核心 `render::local_position` 数学完全对齐，在旋转、拉直、透视、畸变、裁剪及 `CameraFit` 径向校正下精确双向映射；支持画布直接拖拽控制点与克隆源/目标手柄、单步撤销/重做及羽化蒙版叠层开关。
+  - **预设管理、版本增强与百张级批量队列**（`Presets.kt`、`QueueDialog.kt`）：支持自定义模块预设存储与单张/批量套用、具名版本重命名与并排对照、以及带失败隔离、逐项错误记录、一键续传/重试/移除/清空的**任务队列管理器**。
+  - **全局设置、统一可中断动效与平板键盘快捷键**（`SettingsDialog.kt`、`Motion.kt`、`TabletWorkspace.kt`）：新增五页分类设置弹窗、对齐桌面端令牌的 90–200 ms 可中断过渡动画（自动尊重系统关闭动画），以及平板外接键盘常用审片/修图快捷键。
+- **第四阶段 · 工程模块化与统一回归脚本**：
+  - 新增一键回归验收脚本 [`scripts/android/check-android.ps1`](../../scripts/android/check-android.ps1)（覆盖 Rust 双架构检查、桥接与核心测试、跨语言 v2 TOML 双向往返、Gradle 单测、lint 与可选双 ABI APK/16 KB 对齐检验）及真机 30 分钟长测脚本 [`scripts/android/soak-android.ps1`](../../scripts/android/soak-android.ps1)。
+
+## 与 Windows 端同步的核心能力（1.3.0 基线）
 
 - **协议与格式**：原生 JNI 桥接由位置参数升级为与桌面完全一致的 **v2 TOML 配方协议**（`crates/core/src/recipe.rs`），支持 **NEF、NRW、JPEG、TIFF、PNG**，普通图片自动将可识别的内嵌 RGB ICC 转入 sRGB 工作空间；扫描目录时可自动只读载入桌面端 `NefKon Edits/*.toml`。
 - **浏览、筛选与审片**：支持网格 / 列表双视图、同名 **RAW + JPEG 配对合并**、**组合筛选**（多选评级、Windows 十色标签、保护状态、格式与已调筛选）、12 种排序、多选批量打标与批量撤销、**保护标记**（禁止误标待删除并跳过批量调色）、**固定快照对比**与**连拍审片工作台**（按 EXIF 拍摄时间自动分组或手选组、跨批固定候选、相对/绝对整组微调及冲突保护撤销）。
@@ -76,4 +94,12 @@ API 36 的 x86_64 模拟器覆盖竖屏与横屏大窗口、目录授权、旧�
 - 新候选独立 Android 模拟器 ADB 无法连通时不能把构建成功等同于实机 UI 或 JNI 运行；ARM64、OTG、触控性能和真实安卓显影导出仍需设备验收。
 
 
-后续 1.3.1 同步候选又加入了同 URI、大小和修改时间但内容变化的独立 source-hash 版本：旧配方不覆盖，重新扫描识别为新照片，避免按旧文件名继承侧车。缓存同时包含源与配方完整摘要。实际第四轮和隔离全新构建均通过 18 个单元测试、lint 与双 ABI 构建；全新 APK 57,733,689 字节（增量产物 69,936,557 字节存在过期 ZIP 空隙），可通过 `NEFKON_ANDROID_BUILD_DIR` 使用独立新目录构建。局部模式只在设备可用后做系统验收：测试专用 Android 36 模拟器已启动但 ADB 传输无法连接，未声称真机 GUI/JNI 运行。
+## 1.4.0 本地自动化验收结果与实机边界
+
+- **自动化回归与构建（全部通过）**：
+  - Rust 双目标检查 `cargo check --locked -p nefkon-android --target aarch64-linux-android --target x86_64-linux-android`：**0 错误、0 警告**。
+  - Rust 单元测试：`nefkon-android` **6/6 通过**（协作取消、自动影调、LRU 缓存、像素量化）；`nefkon-core` `color::tests` **11/11 通过**；`nefkon-core` `android_delivery` **5/5 通过**（含 sRGB / Display P3 / Adobe RGB 16 位 TIFF 与 JPEG ICC 往返、局部几何参考向量、真实 Nikon Z 30 `DSC_4301.NEF` 显影+RAW 降噪+取消+P3 导出）+ 跨语言 v2 TOML 双向序列化测试 **1/1 通过**。
+  - Android JVM 单元测试：**46 项全部执行通过（44 项常规 + 2 项跨语言 TOML 互操作夹具，0 失败）**，其中新增 `Phase1To4SuiteTest` 12 项涵盖温控/内存分档、草稿恢复、滑杆合并撤销栈、与 Rust `render::local_position` 数值一致的局部坐标往返、色彩管理选项与旧队列兼容、ISO 降噪推荐与取消回滚、三向色轮、预设与模块掩码、百张批量套用与收藏筛选零错配。
+  - Kotlin 编译：**0 错误、0 警告**；`lintDebug`：**0 错误**；全量双 ABI 调试包 `app-debug.apk`（59,076,353 字节）通过 `zipalign -c -P 16 4`、`arm64-v8a` & `x86_64` 16 KB ELF 页对齐校验及 `assets/ThirdPartyNotices.txt`（148 Cargo 包 / 104 份许可声明）核验，无任何私有或样片文件泄露。
+- **仍需实体 ARM64 设备完成的实机验收**：
+  - 当前开发主机未连接物理 Android 手机/平板（`adb devices` 为空），因此**未声称已完成实体机 30 分钟连续编辑、读卡器热插拔、物理屏 Display P3 观感与真机温升/耗电实测**。接入设备后可直接运行 `pwsh -File scripts/android/soak-android.ps1 -DurationMinutes 30 -ExerciseBackgroundRestore` 完成连续负载与后台恢复采集。

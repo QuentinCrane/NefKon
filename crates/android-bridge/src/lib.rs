@@ -1,13 +1,17 @@
 //! Android's JVM owns the descriptors and bitmaps for the duration of each call.
 #![cfg(target_os = "android")]
+mod cancel;
 mod preview_lru;
 mod preview_pixels;
+mod tone_assist;
+use cancel::{CancelRegistry, PREVIEW_CANCELLED, PREVIEW_NEEDS_RESIZE, PREVIEW_WIDE_GAMUT};
 use preview_lru::PreviewLru;
 
 use image::{DynamicImage, ImageReader};
 use nefkon_core::{
     Result, Rgb16, calibration,
     catalog::Edits,
+    color::{self, BuiltinRgb, Target},
     decode,
     engine::{Mode, Prepared, Quality, Registry},
     output, photo, recipe, render, xmp,
@@ -20,7 +24,7 @@ use std::{
     os::fd::BorrowedFd,
     path::Path,
     ptr,
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
 };
 
 type Handle = *mut c_void;
@@ -271,17 +275,16 @@ enum Source {
 }
 
 impl Source {
-    fn open(path: &Path, edit: &Edits, preview: bool, mode: Mode) -> Result<Self> {
+    fn open(path: &Path, edit: &Edits, preview_edge: Option<u32>, mode: Mode) -> Result<Self> {
         if decode::is_raw(path) {
-            let quality = if preview {
-                Quality::Preview(1280)
-            } else {
-                Quality::Full
+            let quality = match preview_edge {
+                Some(edge) => Quality::Preview(edge.clamp(512, 1280)),
+                None => Quality::Full,
             };
             // Shared independent registry: reuse camera-baseline measurements
             // for the exact same source across sampled/full deliveries. There
             // is never an external SDK on this Android path.
-            static REGISTRY: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
+            static REGISTRY: OnceLock<Registry> = OnceLock::new();
             let registry = REGISTRY.get_or_init(Registry::default);
             let selection = registry.select(mode, path, edit)?;
             return Ok(Self::Sensor(selection.prepare(path, quality)?));
@@ -291,8 +294,11 @@ impl Source {
             return Err("oversized image".into());
         }
         let mut img = decode::raster(path, None)?.0;
-        if preview && img.width().max(img.height()) > 1280 {
-            img = img.thumbnail(1280, 1280);
+        if let Some(edge) = preview_edge {
+            let limit = edge.clamp(512, 1280);
+            if img.width().max(img.height()) > limit {
+                img = img.thumbnail(limit, limit);
+            }
         }
         Ok(Self::Raster(img))
     }
@@ -301,6 +307,22 @@ impl Source {
         match self {
             Self::Sensor(raw) => raw.render(edit),
             Self::Raster(img) => Ok(render::adjust_rgb(img.clone(), edit)?.into_rgb16()),
+        }
+    }
+
+    fn render_rgb16_controlled(&self, edit: &Edits, cancelled: &dyn Fn() -> bool) -> Result<Rgb16> {
+        if cancelled() {
+            return Err("render cancelled".into());
+        }
+        match self {
+            Self::Sensor(raw) => raw.render_controlled(edit, cancelled),
+            Self::Raster(img) => {
+                let out = render::adjust_rgb(img.clone(), edit)?.into_rgb16();
+                if cancelled() {
+                    return Err("render cancelled".into());
+                }
+                Ok(out)
+            }
         }
     }
 
@@ -355,15 +377,25 @@ fn sanitize_local_render(mut edit: Edits) -> Edits {
     edit
 }
 
-// Exact content digest plus processing mode and Bayer denoise. Truncated
-// fingerprints or an old mode must never reuse another prepared source.
+// Exact content digest plus processing mode, Bayer denoise, and preview edge.
+// Truncated fingerprints or an old mode/edge must never reuse another prepared source.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PreviewKey {
     digest: [u8; 32],
     mode: Mode,
     raw_dn: u8,
+    max_edge: u32,
 }
 static PREVIEW: Mutex<PreviewLru<PreviewKey, Source>> = Mutex::new(PreviewLru::new());
+static CANCEL: CancelRegistry = CancelRegistry::new();
+
+fn display_p3_preview_target() -> Option<&'static Target> {
+    static TARGET: OnceLock<Option<Target>> = OnceLock::new();
+    TARGET
+        .get_or_init(|| BuiltinRgb::DisplayP3.target().ok())
+        .as_ref()
+}
+
 fn local_mode(wire: i32) -> Result<Mode> {
     match wire {
         0 => Ok(Mode::Independent),
@@ -371,16 +403,22 @@ fn local_mode(wire: i32) -> Result<Mode> {
         _ => Err("invalid Android develop mode".into()),
     }
 }
-unsafe fn source_key(env: Handle, hash: Handle, mode: Mode, raw_dn: u8) -> Result<PreviewKey> {
+unsafe fn source_key(
+    env: Handle,
+    hash: Handle,
+    mode: Mode,
+    raw_dn: u8,
+    max_edge: u32,
+) -> Result<PreviewKey> {
     let bytes = unsafe { jni_read_bytes(env, hash, 32) }.ok_or("missing source digest")?;
     let digest = bytes.try_into().map_err(|_| "wrong source digest length")?;
     Ok(PreviewKey {
         digest,
         mode,
         raw_dn,
+        max_edge,
     })
 }
-const PREVIEW_NEEDS_RESIZE: u32 = 0x8000;
 fn preview_info(
     env: Handle,
     bitmap: Handle,
@@ -513,6 +551,148 @@ fn pack_preview(rect: i32, status: u32) -> i64 {
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_cancelDevelop(
+    _env: Handle,
+    _receiver: Handle,
+) -> i64 {
+    CANCEL.bump() as i64
+}
+
+unsafe fn develop_toml_impl(
+    env: Handle,
+    fd: i32,
+    hash: Handle,
+    bitmap: Handle,
+    recipe_bytes: Handle,
+    mode: i32,
+    arg: i32,
+    engine_mode: i32,
+    max_edge: i32,
+    color_space: i32,
+    cancel_token: i64,
+) -> i64 {
+    let token = cancel_token.max(0) as u64;
+    std::panic::catch_unwind(|| -> Result<i64> {
+        if CANCEL.is_cancelled(token) {
+            return Ok(PREVIEW_CANCELLED);
+        }
+        let mut slot = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
+        if fd < 0 || mode == -3 || mode == -4 {
+            slot.clear();
+            if mode == -4 {
+                render::release_recycled_preview_storage();
+            }
+            return Ok(0);
+        }
+        if CANCEL.is_cancelled(token) {
+            return Ok(PREVIEW_CANCELLED);
+        }
+        let raw_bytes = unsafe { jni_read_bytes(env, recipe_bytes, 1024 * 1024) }
+            .ok_or("missing recipe bytes")?;
+        let edit = sanitize_local_render(recipe::decode_toml(&raw_bytes)?);
+        let engine = local_mode(engine_mode)?;
+        let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
+        let edge = (max_edge as u32).clamp(512, 1280);
+        let wide_p3 = color_space == 1;
+        let check_cancel = || CANCEL.is_cancelled(token);
+
+        if mode == -2 {
+            if bitmap.is_null() {
+                return Ok(0);
+            }
+            slot.clear();
+            if check_cancel() {
+                return Ok(PREVIEW_CANCELLED);
+            }
+            let source = Source::open(&path, &edit, None, engine)?;
+            if check_cancel() {
+                return Ok(PREVIEW_CANCELLED);
+            }
+            let rgb16 = match source.render_rgb16_controlled(&edit, &check_cancel) {
+                Ok(img) => img,
+                Err(_) if check_cancel() => return Ok(PREVIEW_CANCELLED),
+                Err(e) => return Err(e),
+            };
+            let mut status = source.status(&edit, engine);
+            drop(source);
+            let (w, h) = rgb16.dimensions();
+            let x = ((arg as u32 >> 16) as f32 / 10000.0 * w as f32) as u32;
+            let y = ((arg as u32 & 65535) as f32 / 10000.0 * h as f32) as u32;
+            let mut region = image::imageops::crop_imm(
+                &rgb16,
+                x.saturating_sub(640).min(w.saturating_sub(1280)),
+                y.saturating_sub(640).min(h.saturating_sub(1280)),
+                w.min(1280),
+                h.min(1280),
+            )
+            .to_image();
+            drop(rgb16);
+            if wide_p3
+                && let Some(target) = display_p3_preview_target()
+                && target.convert(&mut region).is_ok()
+            {
+                status |= PREVIEW_WIDE_GAMUT;
+            }
+            if check_cancel() {
+                return Ok(PREVIEW_CANCELLED);
+            }
+            return Ok(pack_preview(
+                blit(env, bitmap, DynamicImage::ImageRgb16(region)),
+                status,
+            ));
+        }
+        if mode == -1 {
+            if bitmap.is_null() {
+                return Ok(0);
+            }
+            let key = unsafe { source_key(env, hash, engine, edit.effective().raw_denoise, edge) }?;
+            if check_cancel() {
+                return Ok(PREVIEW_CANCELLED);
+            }
+            // Kotlin supplies 1 on low-RAM phones, 2 on other devices.
+            let source = slot.get_or_load(key, if arg == 2 { 2 } else { 1 }, || {
+                Source::open(&path, &edit, Some(edge), engine)
+            })?;
+            if check_cancel() {
+                return Ok(PREVIEW_CANCELLED);
+            }
+            let mut status = source.status(&edit, engine);
+            // Same pixel quantization as RGB16 -> RGB8, avoiding full RGB16/RGBA
+            // intermediates on standard sRGB display previews.
+            if !wide_p3
+                && let Source::Sensor(prepared) = source
+                && let Some((w, h, rgb, _)) = prepared.render_display_rgb8(&edit, edge)
+            {
+                if check_cancel() {
+                    return Ok(PREVIEW_CANCELLED);
+                }
+                return Ok(blit_preview_rgb8(env, bitmap, w, h, &rgb, status));
+            }
+            let mut rgb16 = match source.render_rgb16_controlled(&edit, &check_cancel) {
+                Ok(img) => img,
+                Err(_) if check_cancel() => return Ok(PREVIEW_CANCELLED),
+                Err(e) => return Err(e),
+            };
+            if wide_p3
+                && let Some(target) = display_p3_preview_target()
+                && target.convert(&mut rgb16).is_ok()
+            {
+                status |= PREVIEW_WIDE_GAMUT;
+            }
+            if check_cancel() {
+                return Ok(PREVIEW_CANCELLED);
+            }
+            let rendered = DynamicImage::ImageRgb16(rgb16);
+            return Ok(blit_preview_image(env, bitmap, rendered, status));
+        }
+        Ok(0)
+    })
+    .ok()
+    .and_then(|r| r.ok())
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_developToml(
     env: Handle,
     _receiver: Handle,
@@ -524,71 +704,57 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_developToml(
     arg: i32,
     engine_mode: i32,
 ) -> i64 {
-    std::panic::catch_unwind(|| -> Result<i64> {
-        let mut slot = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
-        if fd < 0 || mode == -3 || mode == -4 {
-            slot.clear();
-            if mode == -4 {
-                render::release_recycled_preview_storage();
-            }
-            return Ok(0);
-        }
-        let raw_bytes = unsafe { jni_read_bytes(env, recipe_bytes, 1024 * 1024) }
-            .ok_or("missing recipe bytes")?;
-        let edit = sanitize_local_render(recipe::decode_toml(&raw_bytes)?);
-        let engine = local_mode(engine_mode)?;
-        let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
-        if mode == -2 {
-            if bitmap.is_null() {
-                return Ok(0);
-            }
-            slot.clear();
-            let source = Source::open(&path, &edit, false, engine)?;
-            let image = DynamicImage::ImageRgb16(source.render_rgb16(&edit)?);
-            let status = source.status(&edit, engine);
-            drop(source);
-            let (w, h) = (image.width(), image.height());
-            let x = ((arg as u32 >> 16) as f32 / 10000.0 * w as f32) as u32;
-            let y = ((arg as u32 & 65535) as f32 / 10000.0 * h as f32) as u32;
-            let region = image.crop_imm(
-                x.saturating_sub(640).min(w.saturating_sub(1280)),
-                y.saturating_sub(640).min(h.saturating_sub(1280)),
-                w.min(1280),
-                h.min(1280),
-            );
-            return Ok(pack_preview(blit(env, bitmap, region), status));
-        }
-        if mode == -1 {
-            if bitmap.is_null() {
-                return Ok(0);
-            }
-            let key = unsafe { source_key(env, hash, engine, edit.effective().raw_denoise) }?;
-            // Kotlin supplies 1 on low-RAM phones, 2 on other devices.
-            let source = slot.get_or_load(key, if arg == 2 { 2 } else { 1 }, || {
-                Source::open(&path, &edit, true, engine)
-            })?;
-            let status = source.status(&edit, engine);
-            // Same pixel quantization as RGB16 -> RGB8, but no full RGB16 or RGBA
-            // intermediate for compatible sensor preview controls.
-            if let Source::Sensor(prepared) = source
-                && let Some((w, h, rgb, _)) = prepared.render_display_rgb8(&edit, 1280)
-            {
-                return Ok(blit_preview_rgb8(env, bitmap, w, h, &rgb, status));
-            }
-            let rendered = DynamicImage::ImageRgb16(source.render_rgb16(&edit)?);
-            return Ok(blit_preview_image(env, bitmap, rendered, status));
-        }
-        Ok(0)
-    })
-    .ok()
-    .and_then(|r| r.ok())
-    .unwrap_or(0)
+    unsafe {
+        develop_toml_impl(
+            env,
+            fd,
+            hash,
+            bitmap,
+            recipe_bytes,
+            mode,
+            arg,
+            engine_mode,
+            1280,
+            0,
+            0,
+        )
+    }
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_exportToml(
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_developTomlEx(
     env: Handle,
     _receiver: Handle,
+    fd: i32,
+    hash: Handle,
+    bitmap: Handle,
+    recipe_bytes: Handle,
+    mode: i32,
+    arg: i32,
+    engine_mode: i32,
+    max_edge: i32,
+    color_space: i32,
+    cancel_token: i64,
+) -> i64 {
+    unsafe {
+        develop_toml_impl(
+            env,
+            fd,
+            hash,
+            bitmap,
+            recipe_bytes,
+            mode,
+            arg,
+            engine_mode,
+            max_edge,
+            color_space,
+            cancel_token,
+        )
+    }
+}
+
+unsafe fn export_toml_impl(
+    env: Handle,
     fd: i32,
     out_fd: i32,
     recipe_bytes: Handle,
@@ -599,11 +765,37 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_exportToml(
     short_edge: i32,
     keep_exif: i32,
     engine_mode: i32,
+    color_space: i32,
+    embed_icc: i32,
+    icc_bytes: Handle,
 ) -> i32 {
     std::panic::catch_unwind(|| -> Result<i32> {
         if fd < 0 || out_fd < 0 {
             return Ok(0);
         }
+        // Validate color profile target before allocating full-resolution sensor buffers.
+        let target: Option<Target> = match color_space {
+            1 => Some(BuiltinRgb::DisplayP3.target()?),
+            2 => Some(BuiltinRgb::AdobeRgb.target()?),
+            3 => {
+                let bytes = match unsafe { jni_read_bytes(env, icc_bytes, 4 * 1024 * 1024) } {
+                    Some(b) if !b.is_empty() => b,
+                    _ => return Ok(-2),
+                };
+                match Target::from_bytes(bytes) {
+                    Ok(t) => Some(t),
+                    Err(_) => return Ok(-2),
+                }
+            }
+            _ => None,
+        };
+        let profile_bytes: Option<Vec<u8>> = if let Some(t) = &target {
+            Some(t.icc().to_vec())
+        } else if embed_icc != 0 {
+            Some(color::srgb_icc()?)
+        } else {
+            None
+        };
         {
             let mut slot = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
             slot.clear();
@@ -612,14 +804,17 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_exportToml(
             .ok_or("missing recipe bytes")?;
         let edit = sanitize_local_render(recipe::decode_toml(&raw_bytes)?);
         let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
-        let source = Source::open(&path, &edit, false, local_mode(engine_mode)?)?;
-        let rgb = source.render_rgb16(&edit)?;
+        let source = Source::open(&path, &edit, None, local_mode(engine_mode)?)?;
+        let mut rgb = source.render_rgb16(&edit)?;
         drop(source);
-        let rgb = render::limit_delivery(
+        rgb = render::limit_delivery(
             rgb,
             (limit_edge > 0).then_some(limit_edge as u32),
             short_edge != 0,
         )?;
+        if let Some(t) = &target {
+            t.convert(&mut rgb)?;
+        }
         let meta = if keep_exif != 0 {
             photo::read(&path).ok()
         } else {
@@ -679,7 +874,7 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_exportToml(
             &mut out_file,
             ext,
             rgb,
-            None,
+            profile_bytes,
             opts,
             meta.as_ref(),
             xmp_values.as_deref(),
@@ -690,6 +885,79 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_exportToml(
     .ok()
     .and_then(|r| r.ok())
     .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_exportToml(
+    env: Handle,
+    _receiver: Handle,
+    fd: i32,
+    out_fd: i32,
+    recipe_bytes: Handle,
+    xmp_bytes: Handle,
+    format: i32,
+    quality: i32,
+    limit_edge: i32,
+    short_edge: i32,
+    keep_exif: i32,
+    engine_mode: i32,
+) -> i32 {
+    unsafe {
+        export_toml_impl(
+            env,
+            fd,
+            out_fd,
+            recipe_bytes,
+            xmp_bytes,
+            format,
+            quality,
+            limit_edge,
+            short_edge,
+            keep_exif,
+            engine_mode,
+            0,
+            1,
+            ptr::null_mut(),
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_exportTomlEx(
+    env: Handle,
+    _receiver: Handle,
+    fd: i32,
+    out_fd: i32,
+    recipe_bytes: Handle,
+    xmp_bytes: Handle,
+    format: i32,
+    quality: i32,
+    limit_edge: i32,
+    short_edge: i32,
+    keep_exif: i32,
+    engine_mode: i32,
+    color_space: i32,
+    embed_icc: i32,
+    icc_bytes: Handle,
+) -> i32 {
+    unsafe {
+        export_toml_impl(
+            env,
+            fd,
+            out_fd,
+            recipe_bytes,
+            xmp_bytes,
+            format,
+            quality,
+            limit_edge,
+            short_edge,
+            keep_exif,
+            engine_mode,
+            color_space,
+            embed_icc,
+            icc_bytes,
+        )
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -853,13 +1121,13 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_estimateAwb(
         let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
         let mut slot = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
         let engine = local_mode(engine_mode)?;
-        let key = unsafe { source_key(env, hash, engine, 0) }?;
+        let key = unsafe { source_key(env, hash, engine, 0, 1280) }?;
         let estimate = if let Some(src) = slot.get(&key) {
             src.estimate_awb()
         } else {
             // Free prepared buffers before a separate neutral decode, keeping low-RAM peak bounded.
             slot.clear();
-            Source::open(&path, &Edits::default(), true, engine)?.estimate_awb()
+            Source::open(&path, &Edits::default(), Some(1280), engine)?.estimate_awb()
         };
         let (k, w, t) = estimate.ok_or("没有足够中性样本供独立白平衡估计")?;
         Ok(format!("{{\"kelvin\":{k},\"warmth\":{w},\"tint\":{t}}}").into_bytes())
@@ -931,6 +1199,119 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_renderXmp(
             return Err("empty xmp".into());
         }
         Ok(xmp::Packet::empty().render(&values)?.into_bytes())
+    });
+    match result {
+        Ok(Ok(bytes)) => unsafe { jni_new_bytes(env, &bytes) },
+        _ => ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_parseXmp(
+    env: Handle,
+    _receiver: Handle,
+    xmp_bytes: Handle,
+) -> Handle {
+    let result = std::panic::catch_unwind(|| -> Result<Vec<u8>> {
+        let bytes = unsafe { jni_read_bytes(env, xmp_bytes, 4 * 1024 * 1024) }
+            .ok_or("missing xmp xml")?;
+        let text = String::from_utf8(bytes)?;
+        let packet = xmp::Packet::parse(text)?;
+        if packet.values.len() != xmp::FIELDS.len() || packet.values.iter().all(|v| v.is_empty()) {
+            return Err("empty xmp".into());
+        }
+        Ok(packet.values.join("\u{001f}").into_bytes())
+    });
+    match result {
+        Ok(Ok(bytes)) => unsafe { jni_new_bytes(env, &bytes) },
+        _ => ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_validateIcc(
+    env: Handle,
+    _receiver: Handle,
+    color_space: i32,
+    icc_bytes: Handle,
+) -> Handle {
+    let result = std::panic::catch_unwind(|| -> Result<Vec<u8>> {
+        let (sha256, len) = match color_space {
+            0 => {
+                let bytes = color::srgb_icc()?;
+                let target = Target::from_bytes(bytes)?;
+                (target.fingerprint(), target.icc().len())
+            }
+            1 => {
+                let target = BuiltinRgb::DisplayP3.target()?;
+                (target.fingerprint(), target.icc().len())
+            }
+            2 => {
+                let target = BuiltinRgb::AdobeRgb.target()?;
+                (target.fingerprint(), target.icc().len())
+            }
+            3 => {
+                let bytes = unsafe { jni_read_bytes(env, icc_bytes, 4 * 1024 * 1024) }
+                    .ok_or("请选择不超过 4 MiB 的 ICC 文件")?;
+                let target = Target::from_bytes(bytes)?;
+                (target.fingerprint(), target.icc().len())
+            }
+            _ => return Err("不支持的色彩空间".into()),
+        };
+        Ok(format!(
+            "{{\"ok\":true,\"sha256\":{},\"bytes\":{len}}}",
+            json_escape(&sha256)
+        )
+        .into_bytes())
+    });
+    let payload = match result {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => format!(
+            "{{\"ok\":false,\"error\":{}}}",
+            json_escape(&err.to_string())
+        )
+        .into_bytes(),
+        Err(_) => b"{\"ok\":false,\"error\":\"ICC validation failed\"}".to_vec(),
+    };
+    unsafe { jni_new_bytes(env, &payload) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_analyzeTone(
+    env: Handle,
+    _receiver: Handle,
+    fd: i32,
+    hash: Handle,
+    recipe_bytes: Handle,
+    engine_mode: i32,
+) -> Handle {
+    let result = std::panic::catch_unwind(|| -> Result<Vec<u8>> {
+        if fd < 0 {
+            return Err("invalid fd".into());
+        }
+        let raw_bytes = unsafe { jni_read_bytes(env, recipe_bytes, 1024 * 1024) }
+            .ok_or("missing recipe bytes")?;
+        let edit = sanitize_local_render(recipe::decode_toml(&raw_bytes)?);
+        let engine = local_mode(engine_mode)?;
+        let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
+        let mut slot = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
+        let key = unsafe { source_key(env, hash, engine, edit.effective().raw_denoise, 1280) }?;
+        let source = slot.get_or_load(key, 1, || Source::open(&path, &edit, Some(1280), engine))?;
+        let rgb = source.render_rgb16(&edit)?;
+        let analysis = tone_assist::analyze_rgb16(rgb.as_raw().as_chunks::<3>().0)
+            .ok_or("无法分析画面直方图")?;
+        Ok(format!(
+            "{{\"ok\":true,\"highlight_clip_pct\":{:.2},\"shadow_clip_pct\":{:.2},\"p02\":{:.4},\"p50\":{:.4},\"p98\":{:.4},\"suggested_ev\":{:.2},\"suggested_highlights\":{:.2},\"suggested_shadows\":{:.2}}}",
+            analysis.highlight_clip_pct,
+            analysis.shadow_clip_pct,
+            analysis.p02,
+            analysis.p50,
+            analysis.p98,
+            analysis.suggested_ev,
+            analysis.suggested_highlights,
+            analysis.suggested_shadows,
+        )
+        .into_bytes())
     });
     match result {
         Ok(Ok(bytes)) => unsafe { jni_new_bytes(env, &bytes) },

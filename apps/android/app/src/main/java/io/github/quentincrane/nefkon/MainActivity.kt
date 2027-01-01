@@ -1,5 +1,6 @@
 package io.github.quentincrane.nefkon
 
+import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
@@ -48,9 +49,15 @@ val colors = listOf(
 class MainActivity : ComponentActivity() {
     private val libraryDelegate = viewModels<Library>()
     private val library by libraryDelegate
+
     override fun onStart() {
         super.onStart()
         if (libraryDelegate.isInitialized()) library.resumeVisualCache()
+    }
+
+    override fun onStop() {
+        if (libraryDelegate.isInitialized()) library.flushSessionToDisk()
+        super.onStop()
     }
 
     @Suppress("DEPRECATION")
@@ -62,45 +69,77 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            MaterialTheme(
-                colorScheme = darkColorScheme(
-                    primary = accent,
-                    onPrimary = ink,
-                    background = ink,
-                    surface = panel,
-                    surfaceContainer = tile
-                )
-            ) {
-                BoxWithConstraints(Modifier.fillMaxSize().background(ink)) {
-                    val tablet = maxWidth >= 600.dp && maxHeight >= 530.dp
-                    Surface(Modifier.fillMaxSize(), color = ink) {
-                        val album by library.state.collectAsState()
-                        val progress by library.progress.collectAsState()
-                        val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) {
-                            it?.let(library::open)
-                        }
-                        Column(Modifier.safeDrawingPadding()) {
-                            if (progress.text.isNotEmpty()) Row(
-                                Modifier.fillMaxWidth().background(tile).padding(start = 16.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                if (progress.busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                                Text(
-                                    progress.text,
-                                    Modifier.weight(1f).padding(horizontal = 8.dp),
-                                    fontSize = 13.sp,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                if (progress.pending > 0) {
-                                    TextButton({ library.enqueue() }) { Text("继续") }
-                                    TextButton({ library.skip() }) { Text("跳过一项") }
-                                } else TextButton({ if (progress.busy) library.pause() else library.notice("") }) {
-                                    Text(if (progress.busy) "暂停" else "关闭")
-                                }
+            val reducedMotionPref by library.reducedMotion.collectAsState()
+            val wideColorPref by library.wideColorPreview.collectAsState()
+            val systemReduced = remember { MotionTokens.isSystemReducedMotion(this@MainActivity) }
+            val displayColor = remember(wideColorPref) {
+                DisplayColorInfo.detect(this@MainActivity, wideColorPref)
+            }
+            LaunchedEffect(displayColor.activePreviewColorSpaceWire) {
+                runCatching {
+                    window.colorMode = if (displayColor.activePreviewColorSpaceWire == 1) {
+                        ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT
+                    } else {
+                        ActivityInfo.COLOR_MODE_DEFAULT
+                    }
+                }
+            }
+            ProvideMotionPolicy(reducedMotionPref || systemReduced) {
+                MaterialTheme(
+                    colorScheme = darkColorScheme(
+                        primary = accent,
+                        onPrimary = ink,
+                        background = ink,
+                        surface = panel,
+                        surfaceContainer = tile
+                    )
+                ) {
+                    BoxWithConstraints(Modifier.fillMaxSize().background(ink)) {
+                        val tablet = maxWidth >= 600.dp && maxHeight >= 530.dp
+                        var queueOpen by remember { mutableStateOf(false) }
+                        var settingsOpen by remember { mutableStateOf(false) }
+                        Surface(Modifier.fillMaxSize(), color = ink) {
+                            val album by library.state.collectAsState()
+                            val progress by library.progress.collectAsState()
+                            val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) {
+                                it?.let(library::open)
                             }
-                            key(album.generation) {
-                                Workspace(album, library, tablet) { picker.launch(album.tree?.let(Uri::parse)) }
+                            if (queueOpen) QueueDialog(library) { queueOpen = false }
+                            if (settingsOpen) SettingsDialog(library, displayColor) { settingsOpen = false }
+                            Column(Modifier.safeDrawingPadding()) {
+                                if (progress.text.isNotEmpty()) Row(
+                                    Modifier.fillMaxWidth().background(tile)
+                                        .clickable { if (progress.pending > 0 || progress.busy) queueOpen = true }
+                                        .padding(start = 16.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (progress.busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                    Text(
+                                        progress.text,
+                                        Modifier.weight(1f).padding(horizontal = 8.dp),
+                                        fontSize = 13.sp,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (progress.pending > 0) {
+                                        TextButton({ queueOpen = true }) { Text("队列") }
+                                        TextButton({ library.enqueue() }) { Text("继续") }
+                                        TextButton({ library.skip() }) { Text("跳过") }
+                                    } else TextButton({ if (progress.busy) library.pause() else library.notice("") }) {
+                                        Text(if (progress.busy) "暂停" else "关闭")
+                                    }
+                                }
+                                key(album.generation) {
+                                    Workspace(
+                                        a = album,
+                                        lib = library,
+                                        tablet = tablet,
+                                        displayColor = displayColor,
+                                        onOpenSettings = { settingsOpen = true },
+                                        onOpenQueue = { queueOpen = true },
+                                        choose = { picker.launch(album.tree?.let(Uri::parse)) }
+                                    )
+                                }
                             }
                         }
                     }
@@ -111,7 +150,15 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun Workspace(a: Album, lib: Library, tablet: Boolean, choose: () -> Unit) {
+fun Workspace(
+    a: Album,
+    lib: Library,
+    tablet: Boolean,
+    displayColor: DisplayColorInfo,
+    onOpenSettings: () -> Unit,
+    onOpenQueue: () -> Unit,
+    choose: () -> Unit
+) {
     var compoundFilter by remember { mutableStateOf(CompoundFilter()) }
     var filterDialog by remember { mutableStateOf(false) }
     var burstDialog by remember { mutableStateOf(false) }
@@ -121,6 +168,7 @@ fun Workspace(a: Album, lib: Library, tablet: Boolean, choose: () -> Unit) {
     var selected by remember { mutableStateOf(setOf<String>()) }
     var batch by remember { mutableStateOf<List<Photo>?>(null) }
     var pendingFolderExport by remember { mutableStateOf<Pair<List<Photo>, ExportOptions>?>(null) }
+    var pendingSidecarExport by remember { mutableStateOf<List<Photo>?>(null) }
     val recent by lib.recent.collectAsState()
     val pairRawJpeg by lib.pairRawJpeg.collectAsState()
     val listView by lib.listView.collectAsState()
@@ -131,6 +179,20 @@ fun Workspace(a: Album, lib: Library, tablet: Boolean, choose: () -> Unit) {
 
     val transfer = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         if (uri != null) batch?.let { lib.transfer(it, uri); batch = null; selected = emptySet() }
+    }
+    val importZip = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            lib.importBundleZip(uri)
+            batch = null
+        }
+    }
+    val sidecarTree = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) pendingSidecarExport?.let { list ->
+            lib.exportSidecars(list, uri)
+            pendingSidecarExport = null
+            batch = null
+            selected = emptySet()
+        }
     }
     val destination = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) pendingFolderExport?.let { (list, opts) ->
@@ -173,8 +235,10 @@ fun Workspace(a: Album, lib: Library, tablet: Boolean, choose: () -> Unit) {
     val items = remember(galleryItems) { galleryItems.map { it.photo } }
 
     val photo = a.selected
-    val sequence = if (photo != null) remember { if (photo in items) items else a.photos } else items
-    val draft = rememberSaveable(photo?.key) { mutableStateOf<String?>(null) }
+    // Keep sequence fresh as scanning finishes without dropping the currently open photo.
+    val sequence = remember(photo?.key, items, a.photos) {
+        if (photo != null && photo !in items) a.photos else items
+    }
 
     if (filterDialog) {
         CompoundFilterDialog(
@@ -219,10 +283,21 @@ fun Workspace(a: Album, lib: Library, tablet: Boolean, choose: () -> Unit) {
     BackHandler(photo == null && selected.isEmpty() && searching) { query = ""; searching = false }
 
     StudioWorkspace(
-        tablet, a, lib, sequence, draft, choose, { help = true },
-        if (recent.isEmpty()) null else { { recentDialog = true } },
-        folder, { folder = it; selected = emptySet(); lib.select(null) },
-        selected, { selected = emptySet() }, { batch = it },
+        tablet = tablet,
+        a = a,
+        lib = lib,
+        sequence = sequence,
+        displayColor = displayColor,
+        open = choose,
+        help = { help = true },
+        onOpenSettings = onOpenSettings,
+        onOpenQueue = onOpenQueue,
+        recent = if (recent.isEmpty()) null else { { recentDialog = true } },
+        folder = folder,
+        filterFolder = { folder = it; selected = emptySet(); lib.select(null) },
+        selected = selected,
+        clear = { selected = emptySet() },
+        export = { batch = it },
         onOpenBurst = { burstDialog = true }
     ) { focus ->
         Column(Modifier.fillMaxSize()) {
@@ -263,6 +338,10 @@ fun Workspace(a: Album, lib: Library, tablet: Boolean, choose: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("已选 ${chosen.size} 张", Modifier.padding(horizontal = 6.dp), fontSize = 12.sp, color = deskOrange)
+                    val allFav = chosen.all { a.mark(it).favorite }
+                    DeskButton(if (allFav) "取消收藏" else "收藏", icon = StudioIcon.Favorite, showLabel = true, active = allFav) {
+                        lib.changeBatch(chosen) { it.copy(favorite = !allFav) }
+                    }
                     for (n in 1..5) {
                         DeskButton("${n}★") { lib.changeBatch(chosen) { it.copy(stars = n) } }
                     }
@@ -328,6 +407,7 @@ fun Workspace(a: Album, lib: Library, tablet: Boolean, choose: () -> Unit) {
     batch?.let { list ->
         val busy by lib.progress.collectAsState()
         AdvancedExportDialog(
+            lib = lib,
             list = list,
             busy = busy,
             onExportGallery = { opts ->
@@ -347,6 +427,13 @@ fun Workspace(a: Album, lib: Library, tablet: Boolean, choose: () -> Unit) {
             onExportBundle = {
                 transfer.launch("NefKon-${System.currentTimeMillis()}.zip")
             },
+            onExportSidecars = {
+                pendingSidecarExport = list
+                sidecarTree.launch(a.tree?.let(Uri::parse))
+            },
+            onImportBundle = {
+                importZip.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+            },
             onDismiss = { batch = null }
         )
     }
@@ -356,6 +443,11 @@ fun Workspace(a: Album, lib: Library, tablet: Boolean, choose: () -> Unit) {
 fun Help(close: () -> Unit) {
     var licenses by remember { mutableStateOf(false) }
     val context = androidx.compose.ui.platform.LocalContext.current
+    val versionName = remember {
+        runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull().orEmpty().ifBlank { "1.4.0" }
+    }
     var notices by remember { mutableStateOf(listOf<String>()) }
     LaunchedEffect(licenses) {
         if (licenses) notices = withContext(Dispatchers.IO) {
@@ -365,19 +457,19 @@ fun Help(close: () -> Unit) {
     AlertDialog(
         shape = menuShape,
         onDismissRequest = close,
-        title = { Text("NefKon  1.3.0") },
+        title = { Text("NefKon  $versionName") },
         text = {
             if (licenses) LazyColumn(Modifier.heightIn(max = 420.dp)) {
                 items(notices) { Text(it, fontSize = 12.sp, lineHeight = 17.sp) }
             } else Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("打开目录与格式", color = accent)
-                Text("接入读卡器或硬盘，选择 DCIM 下的照片目录。支持 NEF、NRW、JPEG、TIFF 与 PNG，可合并同名 RAW + JPEG 对，并自动只读载入同目录桌面端 NefKon Edits 中的 v2 配方。")
-                Text("工作区与审片", color = accent)
-                Text("支持图库（网格/列表）、单图与双图/四图对比，可显示拍摄信息卡、Nikon AFInfo2 对焦框、参考网格与图上直方图。支持保护标记、十色标签、组合筛选、批量打标、固定快照对比和连拍审片工作台。")
-                Text("无损显影与桌面同步", color = accent)
-                Text("支持尼康工坊与 Lightroom 两套调整面板布局、工具搜索与自定义排序。完整同步曝光、白平衡预设/色温 K/灰点吸管、四通道自由/平滑曲线、色阶、LCh、肤色、传统 RAW 降噪、局部控制点与克隆补丁、比例裁切/拉直/透视、机内观感估算、负片、具名版本与 XMP/IPTC。")
-                Text("批量调色与交付", color = accent)
-                Text("支持选择性粘贴与一键可撤销批量调色。可导出可调质量 JPEG、8/16 位 TIFF（含 LZW 与白名单 EXIF / 嵌入 XMP）、带走离线原片，或导出含版本与 XMP 的桌面配方包 ZIP。")
+                Text("三端无损交接与格式", color = accent)
+                Text("接入读卡器或硬盘，选择照片目录。支持 NEF、NRW、JPEG、TIFF 与 PNG，可合并同名 RAW + JPEG 对。支持双向导入/导出含 SHA-256 核对的配方包 ZIP 与桌面侧车目录（NefKon Edits / Versions / Metadata），完整保留配方、评级、收藏、色标、保护与 XMP。")
+                Text("独立 RAW 显影与色彩管理", color = accent)
+                Text("无需原厂 SDK 即可获得高光恢复、人像肤色、高 ISO 夜景和自动影调辅助。广色域屏幕可开启 Display P3 预览；导出支持 sRGB、Display P3、Adobe RGB (1998) 及自选 RGB ICC，自动嵌入 ICC 配置文件。")
+                Text("专业修图与局部交互", color = accent)
+                Text("常用/全部参数分层与原厂同步参数层；支持三路色轮颜色分级、带实时直方图与坐标提示的四通道曲线、画布直接拖拽控制点与克隆补丁（精准适配旋转与裁切）、蒙版预览、编辑会话实时撤销/重做、内置与自定义预设以及版本对照。")
+                Text("降噪、批量队列与快捷键", color = accent)
+                Text("按 ISO 自动推荐本机纯 Rust RAW 降噪与桌面 AI 降噪参数，渲染可随时中断并安全回滚。百张级任务队列支持失败隔离、续传与温控保护；平板支持外接键盘快捷键，设置面板可自定义界面、动态效果与色彩。")
                 Text("所有处理均在本机完成。使用 AndroidX、Kotlin 和 Rust，含 rawler。", fontSize = 12.sp, color = muted)
             }
         },
@@ -460,6 +552,7 @@ fun GalleryGrid(
                     val tag = listOfNotNull(
                         if (picked) "✓" else null,
                         if (item.pairedJpeg != null) "RAW+JPG" else null,
+                        if (mark.favorite) "♥" else null,
                         if (mark.protected) "🔒" else null,
                         if (mark.offline) "离线" else null,
                         if (mark.edited) "已调" else null
@@ -538,6 +631,7 @@ fun GalleryList(
                     val meta = listOfNotNull(
                         if (item.pairedJpeg != null) "RAW+JPG" else p.ext.uppercase(),
                         "%.1f MB".format(p.bytes / 1048576f),
+                        if (mark.favorite) "已收藏" else null,
                         if (mark.protected) "已保护" else null,
                         if (mark.edited) "已调" else null,
                         if (mark.offline) "离线" else null

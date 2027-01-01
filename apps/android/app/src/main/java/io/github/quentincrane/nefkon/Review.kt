@@ -20,6 +20,50 @@ import kotlin.math.abs
 
 internal data class Viewport(val zoom: Float = 1f, val x: Float = 0f, val y: Float = 0f)
 
+private data class ClippingOverlayData(
+    val bitmap: Bitmap,
+    val highlightPct: Float,
+    val shadowPct: Float
+)
+
+/** Builds a lightweight highlight (>252 -> red) & shadow (<3 -> blue) clipping mask off the UI thread. */
+private fun buildClippingOverlay(source: Bitmap): ClippingOverlayData? {
+    val sw = source.width
+    val sh = source.height
+    if (sw <= 0 || sh <= 0) return null
+    val scale = (maxOf(sw, sh) / 360).coerceAtLeast(1)
+    val ow = (sw / scale).coerceAtLeast(1)
+    val oh = (sh / scale).coerceAtLeast(1)
+    val row = IntArray(sw)
+    val out = IntArray(ow * oh)
+    var hi = 0
+    var lo = 0
+    var total = 0
+    for (oy in 0 until oh) {
+        val sy = (oy * scale).coerceAtMost(sh - 1)
+        source.getPixels(row, 0, sw, 0, sy, sw, 1)
+        val base = oy * ow
+        for (ox in 0 until ow) {
+            val px = row[(ox * scale).coerceAtMost(sw - 1)]
+            val r = (px ushr 16) and 0xff
+            val g = (px ushr 8) and 0xff
+            val b = px and 0xff
+            total++
+            out[base + ox] = when {
+                r >= 252 || g >= 252 || b >= 252 -> { hi++; 0xb8ff3b30.toInt() }
+                r <= 3 && g <= 3 && b <= 3 -> { lo++; 0xb83080ff.toInt() }
+                else -> 0
+            }
+        }
+    }
+    val bmp = Bitmap.createBitmap(out, ow, oh, Bitmap.Config.ARGB_8888)
+    return ClippingOverlayData(
+        bitmap = bmp,
+        highlightPct = if (total > 0) hi * 100f / total else 0f,
+        shadowPct = if (total > 0) lo * 100f / total else 0f
+    )
+}
+
 @Composable
 internal fun CanvasPhoto(
     modifier: Modifier,
@@ -37,9 +81,17 @@ internal fun CanvasPhoto(
     showFocusBox: Boolean = false,
     showGrid: Boolean = false,
     showHistogram: Boolean = false,
+    showClipping: Boolean = false,
+    colorSpaceWire: Int = 0,
     canvasTool: CanvasTool = CanvasTool.None,
     activeEdit: Recipe? = null,
+    activeLocal: Int = 0,
+    activePatch: Int = 0,
+    showLocalMask: Boolean = false,
     pendingCloneSource: Pair<Float, Float>? = null,
+    onSelectLocal: ((Int) -> Unit)? = null,
+    onSelectPatch: ((Int) -> Unit)? = null,
+    onDragCommit: ((Recipe) -> Unit)? = null,
     onToolTap: ((nx: Float, ny: Float, sampledRgb: Triple<Int, Int, Int>?) -> Unit)? = null
 ) {
     val current by rememberUpdatedState(view)
@@ -48,21 +100,27 @@ internal fun CanvasPhoto(
     val toggle by rememberUpdatedState(tap)
     val currentTool by rememberUpdatedState(canvasTool)
     val currentToolTap by rememberUpdatedState(onToolTap)
+    val currentEdit by rememberUpdatedState(activeEdit)
+    val currentSelectLocal by rememberUpdatedState(onSelectLocal)
+    val currentSelectPatch by rememberUpdatedState(onSelectPatch)
+    val currentDragCommit by rememberUpdatedState(onDragCommit)
+
     var inspect by remember(p.key) { mutableStateOf<Viewport?>(null) }
+    var dragPreview by remember(p.key, canvasTool) { mutableStateOf<Pair<LocalHandle, Pair<Float, Float>>?>(null) }
     val visible = inspect ?: view
 
     val developMode by lib.developMode.collectAsState()
-    var loadedProof by remember(p.key,recipe,developMode) { mutableStateOf<Bitmap?>(null) }
-    var loadedStatus by remember(p.key,recipe,developMode) { mutableStateOf<DevelopStatus?>(null) }
-    var proofError by remember(p.key, recipe,developMode) { mutableStateOf(false) }
+    var loadedProof by remember(p.key, recipe, developMode, colorSpaceWire) { mutableStateOf<Bitmap?>(null) }
+    var loadedStatus by remember(p.key, recipe, developMode, colorSpaceWire) { mutableStateOf<DevelopStatus?>(null) }
+    var proofError by remember(p.key, recipe, developMode, colorSpaceWire) { mutableStateOf(false) }
     if (bitmap == null && recipe != null) {
-        LaunchedEffect(p.key, recipe,developMode) {
+        LaunchedEffect(p.key, recipe, developMode, colorSpaceWire) {
             proofError = false
             try {
-                val frame=lib.proofFrame(p,recipe,developMode)
+                val frame = lib.proofFrame(p, recipe, developMode, colorSpaceWire)
                 ensureActive()
-                loadedProof=frame.bitmap
-                loadedStatus=frame.status
+                loadedProof = frame.bitmap
+                loadedStatus = frame.status
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -73,8 +131,83 @@ internal fun CanvasPhoto(
     val activeBitmap = bitmap ?: loadedProof
     val currentBitmap by rememberUpdatedState(activeBitmap)
 
+    var clipOverlay by remember(activeBitmap, showClipping) { mutableStateOf<ClippingOverlayData?>(null) }
+    LaunchedEffect(activeBitmap, showClipping) {
+        val prev = clipOverlay
+        if (!showClipping || activeBitmap == null) {
+            clipOverlay = null
+            prev?.bitmap?.recycle()
+            return@LaunchedEffect
+        }
+        val built = withContext(Dispatchers.Default) { buildClippingOverlay(activeBitmap) }
+        ensureActive()
+        clipOverlay = built
+        prev?.bitmap?.recycle()
+    }
+    DisposableEffect(Unit) {
+        onDispose { clipOverlay?.bitmap?.recycle() }
+    }
+
+    val isLocalDragTool = canvasTool == CanvasTool.LocalPoint || canvasTool == CanvasTool.ClonePatch
+
     Box(
         modifier.fillMaxHeight().background(ink).clipToBounds()
+            .pointerInput(p.key, isLocalDragTool) {
+                if (!isLocalDragTool) return@pointerInput
+                val hitPx = 28.dp.toPx()
+                awaitEachGesture {
+                    val down = awaitFirstDown(false)
+                    val bmp = currentBitmap ?: return@awaitEachGesture
+                    val edit = currentEdit ?: return@awaitEachGesture
+                    if (bmp.width <= 0 || bmp.height <= 0) return@awaitEachGesture
+                    val fit = minOf(size.width.toFloat() / bmp.width, size.height.toFloat() / bmp.height)
+                    val dispW = bmp.width * fit * current.zoom
+                    val dispH = bmp.height * fit * current.zoom
+                    val left = size.width / 2f + current.x * size.width - dispW / 2f
+                    val top = size.height / 2f + current.y * size.height - dispH / 2f
+                    val handle = LocalGeometry.closestHandle(
+                        recipe = edit,
+                        imgLeft = left,
+                        imgTop = top,
+                        imgWidth = dispW,
+                        imgHeight = dispH,
+                        touchX = down.position.x,
+                        touchY = down.position.y,
+                        hitRadiusPx = hitPx,
+                        clones = currentTool == CanvasTool.ClonePatch
+                    ) ?: return@awaitEachGesture
+
+                    when (handle) {
+                        is LocalHandle.Control -> currentSelectLocal?.invoke(handle.index)
+                        is LocalHandle.CloneSource, is LocalHandle.CloneTarget -> currentSelectPatch?.invoke(handle.index)
+                    }
+                    down.consume()
+                    val aspect = dispW / dispH.coerceAtLeast(1f)
+                    var moved = false
+                    var latestSrc = handle.position(edit)
+                    do {
+                        val event = awaitPointerEvent()
+                        val ptr = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (ptr.positionChanged()) {
+                            val nx = ((ptr.position.x - left) / dispW).coerceIn(0f, 1f)
+                            val ny = ((ptr.position.y - top) / dispH).coerceIn(0f, 1f)
+                            val src = LocalGeometry.toSource(nx to ny, edit, aspect)
+                            if (src != null) {
+                                latestSrc = src
+                                dragPreview = handle to src
+                                moved = true
+                            }
+                            ptr.consume()
+                        }
+                    } while (event.changes.any { it.pressed })
+                    val finalSrc = latestSrc
+                    dragPreview = null
+                    if (moved && finalSrc != null) {
+                        val updated = handle.move(edit, finalSrc.first, finalSrc.second)
+                        if (updated != edit) currentDragCommit?.invoke(updated)
+                    }
+                }
+            }
             .pointerInput(p.key, currentTool != CanvasTool.None) {
                 fun focus(t: Offset, z: Float) =
                     Viewport(z, (0.5f - t.x / size.width) * (z - 1), (0.5f - t.y / size.height) * (z - 1))
@@ -121,7 +254,7 @@ internal fun CanvasPhoto(
                     }
                 )
             }
-            .pointerInput(p.key) {
+            .pointerInput(p.key, isLocalDragTool) {
                 awaitEachGesture {
                     awaitFirstDown(false)
                     var v = current
@@ -129,6 +262,7 @@ internal fun CanvasPhoto(
                     var delta = Offset.Zero
                     do {
                         val event = awaitPointerEvent()
+                        if (event.changes.any { it.isConsumed }) return@awaitEachGesture
                         if (event.changes.size > 1 || inspect != null) lock = true
                         val motion = event.calculatePan()
                         delta += motion
@@ -171,18 +305,40 @@ internal fun CanvasPhoto(
                 ?: CircularProgressIndicator()
         }
 
-        if (bitmap==null && recipe!=null && loadedStatus!=null) {
-            Text(loadedStatus!!.title,Modifier.align(Alignment.BottomStart).padding(8.dp).background(ink.copy(alpha=.7f)).padding(horizontal=6.dp,vertical=3.dp),fontSize=10.sp,color=Color.White)
+        // Highlight / Shadow clipping zebra overlay
+        if (showClipping) {
+            clipOverlay?.let { ov ->
+                if (!ov.bitmap.isRecycled) {
+                    Image(ov.bitmap.asImageBitmap(), "溢出警示", transform.fillMaxSize())
+                }
+            }
         }
-        // Photo-aligned overlays: rule-of-thirds grid, Nikon AFInfo2 focus box, local/clone pins.
+
+        if (bitmap == null && recipe != null && loadedStatus != null) {
+            Text(
+                loadedStatus!!.title,
+                Modifier.align(Alignment.BottomStart).padding(8.dp).background(ink.copy(alpha = .7f)).padding(horizontal = 6.dp, vertical = 3.dp),
+                fontSize = 10.sp,
+                color = Color.White
+            )
+        }
+
+        // Photo-aligned overlays: rule-of-thirds grid, Nikon AFInfo2 focus box, geometry-mapped local/clone pins & mask.
         val bmpForOverlay = activeBitmap
-        if (bmpForOverlay != null && (showGrid || showFocusBox || canvasTool == CanvasTool.LocalPoint || canvasTool == CanvasTool.ClonePatch)) {
+        val showLocalVisuals = canvasTool == CanvasTool.LocalPoint || canvasTool == CanvasTool.ClonePatch || showLocalMask
+        if (bmpForOverlay != null && (showGrid || showFocusBox || showLocalVisuals)) {
+            val previewEdit = remember(activeEdit, dragPreview) {
+                val baseEdit = activeEdit ?: return@remember null
+                val dp = dragPreview ?: return@remember baseEdit
+                dp.first.move(baseEdit, dp.second.first, dp.second.second)
+            }
             Canvas(transform.fillMaxSize()) {
                 val fit = minOf(size.width / bmpForOverlay.width.coerceAtLeast(1), size.height / bmpForOverlay.height.coerceAtLeast(1))
                 val imgW = bmpForOverlay.width * fit
                 val imgH = bmpForOverlay.height * fit
                 val ox = (size.width - imgW) / 2f
                 val oy = (size.height - imgH) / 2f
+                val aspect = imgW / imgH.coerceAtLeast(1f)
                 val invScale = 1f / visible.zoom.coerceAtLeast(1f)
 
                 if (showGrid) {
@@ -220,30 +376,62 @@ internal fun CanvasPhoto(
                     }
                 }
 
-                val e = activeEdit
-                if (e != null && canvasTool == CanvasTool.LocalPoint) {
+                val e = previewEdit
+                if (e != null && (canvasTool == CanvasTool.LocalPoint || showLocalMask)) {
                     val minSide = minOf(imgW, imgH)
-                    e.local.forEach { pt ->
-                        if (!pt.active) return@forEach
-                        val center = Offset(ox + pt.x * imgW, oy + pt.y * imgH)
-                        val r = pt.radius * minSide
-                        drawCircle(deskOrange.copy(alpha = 0.7f), r, center, style = Stroke(1.5.dp.toPx() * invScale))
-                        drawCircle(deskOrange, 4.dp.toPx() * invScale, center)
+                    e.local.forEachIndexed { idx, pt ->
+                        if (!pt.active) return@forEachIndexed
+                        val mapped = LocalGeometry.toDisplay(pt.x to pt.y, e, aspect) ?: return@forEachIndexed
+                        val center = Offset(ox + mapped.first * imgW, oy + mapped.second * imgH)
+                        val r = (pt.radius * minSide).coerceAtLeast(6f * invScale)
+                        val isSelected = idx == activeLocal
+                        if (showLocalMask && isSelected) {
+                            drawCircle(
+                                brush = Brush.radialGradient(
+                                    listOf(deskOrange.copy(alpha = 0.42f), deskOrange.copy(alpha = 0.18f), Color.Transparent),
+                                    center = center,
+                                    radius = r
+                                ),
+                                radius = r,
+                                center = center
+                            )
+                        }
+                        if (canvasTool == CanvasTool.LocalPoint || isSelected) {
+                            val ringColor = if (isSelected) deskOrange else Color.White.copy(alpha = 0.65f)
+                            drawCircle(ringColor.copy(alpha = 0.8f), r, center, style = Stroke((if (isSelected) 2f else 1.2f).dp.toPx() * invScale))
+                            drawCircle(Color.Black.copy(alpha = 0.7f), (if (isSelected) 7f else 5f).dp.toPx() * invScale, center)
+                            drawCircle(ringColor, (if (isSelected) 5.5f else 3.8f).dp.toPx() * invScale, center)
+                        }
                     }
                 }
                 if (e != null && canvasTool == CanvasTool.ClonePatch) {
                     val minSide = minOf(imgW, imgH)
-                    e.patches.forEach { patch ->
-                        if (!patch.active) return@forEach
-                        val src = Offset(ox + patch.sourceX * imgW, oy + patch.sourceY * imgH)
-                        val dst = Offset(ox + patch.targetX * imgW, oy + patch.targetY * imgH)
-                        val r = patch.radius * minSide
-                        drawLine(Color.White.copy(alpha = 0.75f), src, dst, 1.2.dp.toPx() * invScale)
-                        drawCircle(Color(0xff70d5ac), r, src, style = Stroke(1.5.dp.toPx() * invScale))
-                        drawCircle(deskOrange, r, dst, style = Stroke(1.5.dp.toPx() * invScale))
+                    e.patches.forEachIndexed { idx, patch ->
+                        if (!patch.active) return@forEachIndexed
+                        val mSrc = LocalGeometry.toDisplay(patch.sourceX to patch.sourceY, e, aspect)
+                        val mDst = LocalGeometry.toDisplay(patch.targetX to patch.targetY, e, aspect)
+                        val isSelected = idx == activePatch
+                        val r = (patch.radius * minSide).coerceAtLeast(6f * invScale)
+                        val strokeW = (if (isSelected) 2f else 1.2f).dp.toPx() * invScale
+                        if (mSrc != null && mDst != null) {
+                            val src = Offset(ox + mSrc.first * imgW, oy + mSrc.second * imgH)
+                            val dst = Offset(ox + mDst.first * imgW, oy + mDst.second * imgH)
+                            drawLine(Color.White.copy(alpha = if (isSelected) 0.9f else 0.55f), src, dst, 1.3.dp.toPx() * invScale)
+                        }
+                        mSrc?.let { (sx, sy) ->
+                            val src = Offset(ox + sx * imgW, oy + sy * imgH)
+                            drawCircle(Color(0xff70d5ac), r, src, style = Stroke(strokeW))
+                            drawCircle(Color(0xff70d5ac), 4.5.dp.toPx() * invScale, src)
+                        }
+                        mDst?.let { (tx, ty) ->
+                            val dst = Offset(ox + tx * imgW, oy + ty * imgH)
+                            drawCircle(if (isSelected) deskOrange else Color.White.copy(alpha = 0.7f), r, dst, style = Stroke(strokeW))
+                            drawCircle(if (isSelected) deskOrange else Color.White, 4.5.dp.toPx() * invScale, dst)
+                        }
                     }
-                    pendingCloneSource?.let { (sx, sy) ->
-                        val src = Offset(ox + sx * imgW, oy + sy * imgH)
+                    pendingCloneSource?.let { rawSrc ->
+                        val mapped = LocalGeometry.toDisplay(rawSrc, e, aspect) ?: rawSrc
+                        val src = Offset(ox + mapped.first * imgW, oy + mapped.second * imgH)
                         drawCircle(Color(0xff70d5ac), 6.dp.toPx() * invScale, src)
                     }
                 }
@@ -273,6 +461,17 @@ internal fun CanvasPhoto(
                 Modifier.align(Alignment.TopStart).background(ink.copy(alpha = .82f)).padding(8.dp),
                 color = accent,
                 fontSize = 12.sp
+            )
+        }
+
+        if (showClipping && clipOverlay != null) {
+            val ov = clipOverlay!!
+            Text(
+                "高光溢出 %.1f%% · 暗部 %.1f%%".format(ov.highlightPct, ov.shadowPct),
+                Modifier.align(Alignment.BottomEnd).padding(8.dp)
+                    .clip(controlShape).background(Color(0xd8141517)).padding(horizontal = 8.dp, vertical = 3.dp),
+                fontSize = 11.sp,
+                color = if (ov.highlightPct > 2f) Color(0xffff6e6e) else Color.White
             )
         }
 

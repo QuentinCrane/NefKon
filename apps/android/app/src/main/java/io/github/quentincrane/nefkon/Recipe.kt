@@ -140,7 +140,7 @@ data class CameraFitState(
     val hasRadial: Boolean = false,
     val colorRefinement: Boolean? = null,
     val vividFromPortrait: Boolean? = null,
-    val chroma: Boolean? = null
+    val chroma: Boolean? = null, val radial: List<Float> = listOf(0f, 0f, 0f), val horizontal: Float = 0.5f
 ) {
     fun renderSection(): String {
         val out = StringBuilder()
@@ -474,6 +474,57 @@ data class Recipe(
         return copy(curves = nextCurves, freeCurves = nextFree, smoothCurves = smooth)
     }
 
+    fun hasNativeControls(): Boolean =
+        nativeWb > 0 || nativeKelvin > 0 || nativePicture > 0 || nativeAdl > 0 || nativeProcess > 0 ||
+            listOf(
+                nativeTint, nativePcContrast, nativePcSaturation, nativePcBrightness,
+                nativePcHue, nativePcSharpness, nativePcClarity, nativePcMidSharp
+            ).any { it != null } ||
+            nativeFlexTone != null || nativeFlexMixer != null || nativeFlexGrading != null ||
+            nativeFlexShared != null || nativeNr > 0 || nativeDehaze != null ||
+            nativePortrait != null || nativeGrain != null
+
+    fun clearNativeControls(): Recipe = copy(
+        nativeWb = 0, nativeKelvin = 0, nativePicture = 0, nativeAdl = 0, nativeProcess = 0,
+        nativeTint = null, nativePcContrast = null, nativePcSaturation = null,
+        nativePcBrightness = null, nativePcHue = null, nativePcSharpness = null,
+        nativePcClarity = null, nativePcMidSharp = null, nativeFlexTone = null,
+        nativeFlexMixer = null, nativeFlexGrading = null, nativeFlexShared = null,
+        nativeNr = 0, nativeDehaze = null, nativePortrait = null, nativeGrain = null
+    )
+
+    fun nativeSummaryLines(): List<String> = buildList {
+        val wbNames = listOf("拍摄时", "自动/色温", "白炽灯", "晴天", "阴天", "背阴", "闪光灯", "荧光灯")
+        val pcNames = listOf("拍摄时", "标准", "自然", "鲜艳", "单色", "人像", "风景", "平坦", "自动", "丰富色调人像", "平坦单色", "深色调单色", "灵活颜色")
+        val adlNames = listOf("拍摄时", "关闭", "低", "标准", "高", "极高", "极高 2")
+        if (nativeWb > 0) {
+            val k = if (nativeKelvin > 0) " · ${nativeKelvin}K" else ""
+            val t = nativeTint?.let { " · 色调 ${formatSignedDecimal(it, 1)}" } ?: ""
+            add("原厂白平衡：${wbNames.getOrElse(nativeWb) { "#$nativeWb" }}$k$t")
+        }
+        if (nativePicture > 0) add("原厂优化校准：${pcNames.getOrElse(nativePicture) { "#$nativePicture" }}")
+        if (nativeAdl > 0) add("动态 D-Lighting：${adlNames.getOrElse(nativeAdl) { "#$nativeAdl" }}")
+        if (nativeProcess > 0) add("处理版本：${if (nativeProcess == 1) "最新" else "机内"}")
+        val pcDetails = listOfNotNull(
+            nativePcContrast?.let { "对比 ${formatSignedDecimal(it, 2)}" },
+            nativePcSaturation?.let { "饱和 ${formatSignedDecimal(it, 2)}" },
+            nativePcBrightness?.let { "亮度 ${formatSignedDecimal(it, 2)}" },
+            nativePcHue?.let { "色相 ${formatSignedDecimal(it, 2)}" },
+            nativePcSharpness?.let { "锐化 ${formatSignedDecimal(it, 2)}" },
+            nativePcClarity?.let { "清晰 ${formatSignedDecimal(it, 2)}" },
+            nativePcMidSharp?.let { "中锐 ${formatSignedDecimal(it, 2)}" }
+        )
+        if (pcDetails.isNotEmpty()) add("优化微调：${pcDetails.joinToString(" · ")}")
+        if (nativeFlexTone != null) add("灵活色调：已同步 6 项（独立近似显示）")
+        if (nativeFlexMixer != null) add("灵活八色混合器：已无损保留 24 项（回传桌面生效）")
+        if (nativeFlexGrading != null) add("灵活三向分级：已无损保留 9 项（回传桌面生效）")
+        if (nativeFlexShared != null) add("灵活混合/平衡：${nativeFlexShared[0]} / ${nativeFlexShared[1]}")
+        if (nativeNr > 0) add("原厂降噪档位：$nativeNr")
+        if (nativeDehaze != null) add("原厂去朦胧：$nativeDehaze")
+        if (nativePortrait != null) add("原厂人像印象平衡：已保留")
+        if (nativeGrain != null) add("原厂胶片颗粒：已保留")
+    }
+
     fun setLocalPoint(index: Int, point: LocalPointState): Recipe {
         if (index !in 0..7) return this
         val next = local.toMutableList()
@@ -767,7 +818,7 @@ data class Recipe(
             val patchList = mutableListOf<ClonePatchState>()
             val freeList = mutableListOf<FreeCurveState>()
             val fitLines = mutableListOf<String>()
-            var fitTone = true; var fitGeom = false; var fitCorner = 0f; var fitRadial = false
+            var fitTone = true; var fitGeom = false; var fitCorner = 0f; var fitRadial = false; var fitRadialCoeffs = listOf(0f, 0f, 0f); var fitHorizontal = 0.5f
             var fitColorRef: Boolean? = null; var fitVivid: Boolean? = null; var fitChroma: Boolean? = null
 
             // Collapse multiline bracket arrays so both pretty-printed and single-line TOML parse cleanly.
@@ -842,8 +893,9 @@ data class Recipe(
                             section == "[edits.camera_fit]" && k == "corner_ev" -> fitCorner = v.toFloatOrNull() ?: 0f
                             section == "[edits.camera_fit]" && k == "radial" -> {
                                 val r = parseFloatList(v)
-                                fitRadial = r.any { abs(it) > 1e-7f }
+                                fitRadial = r.any { abs(it) > 1e-7f }; if (r.size == 3) fitRadialCoeffs = r
                             }
+                            section == "[edits.camera_fit]" && k == "horizontal" -> fitHorizontal = v.toFloatOrNull() ?: 0.5f
                             section == "[edits.camera_fit]" && k == "vivid_from_portrait" -> fitVivid = v == "true"
                             section == "[edits.camera_fit.color_refinement]" && k == "enabled" -> fitColorRef = v == "true"
                             section == "[edits.camera_fit.chroma]" && k == "enabled" -> fitChroma = v == "true"
@@ -969,7 +1021,7 @@ data class Recipe(
                     hasRadial = fitRadial,
                     colorRefinement = fitColorRef,
                     vividFromPortrait = fitVivid,
-                    chroma = fitChroma
+                    chroma = fitChroma, radial = fitRadialCoeffs, horizontal = fitHorizontal
                 )
             }
             val recipe = Recipe(

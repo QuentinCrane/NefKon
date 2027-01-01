@@ -1,5 +1,6 @@
 package io.github.quentincrane.nefkon
 
+import android.graphics.Bitmap
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -15,18 +16,50 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 private val curveChannelNames = listOf("RGB", "红色", "绿色", "蓝色")
 private val curveChannelColors = listOf(Color(0xffd6d6d6), Color(0xffff8585), Color(0xff9be49a), Color(0xff9dbbff))
+
+private fun curveHistogramBins(image: Bitmap, channel: Int): FloatArray {
+    val bins = FloatArray(64)
+    val row = IntArray(image.width)
+    val step = (maxOf(image.width, image.height) / 160).coerceAtLeast(1)
+    for (y in 0 until image.height step step) {
+        image.getPixels(row, 0, image.width, 0, y, image.width, 1)
+        for (x in row.indices step step) {
+            val px = row[x]
+            val r = (px ushr 16) and 0xff
+            val g = (px ushr 8) and 0xff
+            val b = px and 0xff
+            val v = when (channel) {
+                1 -> r
+                2 -> g
+                3 -> b
+                else -> (0.2126f * r + 0.7152f * g + 0.0722f * b).toInt()
+            }
+            bins[(v ushr 2).coerceIn(0, 63)]++
+        }
+    }
+    val peak = bins.max().coerceAtLeast(1f)
+    for (i in bins.indices) bins[i] = sqrt(bins[i] / peak)
+    return bins
+}
 
 @Composable
 internal fun CurveEditorPanel(
     edit: Recipe,
     compact: Boolean,
-    change: (Recipe) -> Unit
+    change: (Recipe) -> Unit,
+    image: Bitmap? = null
 ) {
     var channel by rememberSaveable { mutableIntStateOf(0) }
     var selectedNode by rememberSaveable { mutableIntStateOf(0) }
@@ -34,10 +67,36 @@ internal fun CurveEditorPanel(
     val currentChange by rememberUpdatedState(change)
     val free = edit.freeCurves[channel]
     val strokeColor = curveChannelColors[channel]
+    var bgHist by remember { mutableStateOf<FloatArray?>(null) }
+    LaunchedEffect(image, channel) {
+        bgHist = image?.let { withContext(Dispatchers.Default) { curveHistogramBins(it, channel) } }
+    }
 
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
         DeskMenu(curveChannelNames[channel], curveChannelNames, channel) { channel = it; selectedNode = 0 }
         DeskButton("重设当前曲线") { change(edit.resetChannelCurve(channel)) }
+    }
+    // Quick tonal curve presets for RGB master channel.
+    if (channel == 0) {
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            DeskButton("线性") { change(edit.resetChannelCurve(0)) }
+            DeskButton("轻 S") {
+                val fc = FreeCurveState(true, listOf(0.25f to 0.21f, 0.75f to 0.79f))
+                change(edit.setFreeCurve(0, fc).copy(smoothCurves = true))
+            }
+            DeskButton("强 S") {
+                val fc = FreeCurveState(true, listOf(0.22f to 0.14f, 0.78f to 0.86f))
+                change(edit.setFreeCurve(0, fc).copy(smoothCurves = true))
+            }
+            DeskButton("胶片褪色") {
+                val fc = FreeCurveState(true, listOf(0.08f to 0.14f, 0.50f to 0.50f, 0.88f to 0.86f))
+                change(edit.setFreeCurve(0, fc).copy(smoothCurves = true))
+            }
+            DeskButton("柔和高光") {
+                val fc = FreeCurveState(true, listOf(0.55f to 0.55f, 0.82f to 0.77f))
+                change(edit.setFreeCurve(0, fc).copy(smoothCurves = true))
+            }
+        }
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable {
@@ -56,141 +115,200 @@ internal fun CurveEditorPanel(
         }
     }
 
-    val canvasSize = if (compact) 168.dp else 212.dp
+    val canvasSize = if (compact) 176.dp else 220.dp
     var dragIndex by remember { mutableStateOf<Int?>(null) }
+    var dragHud by remember { mutableStateOf<String?>(null) }
 
     Box(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
-        Canvas(
-            Modifier.size(canvasSize)
-                .clip(frameShape)
-                .background(Color(0xff101010))
-                .border(1.dp, rule, frameShape)
-                .pointerInput(channel, free.active) {
-                    detectTapGestures { tap ->
-                        val nx = (tap.x / size.width).coerceIn(0.005f, 0.995f)
-                        val ny = (1f - tap.y / size.height).coerceIn(0f, 1f)
-                        val latest = currentEdit
-                        val fc = latest.freeCurves[channel]
-                        if (fc.active) {
-                            val nearest = fc.nodes.indexOfFirst { (x, y) ->
-                                hypot(x * size.width - tap.x, (1f - y) * size.height - tap.y) < 28f
-                            }
-                            if (nearest >= 0) {
-                                selectedNode = nearest
-                            } else {
-                                val (nextFc, idx) = fc.insert(nx, ny)
-                                if (idx != null) {
-                                    selectedNode = idx
-                                    currentChange(latest.setFreeCurve(channel, nextFc))
-                                }
-                            }
-                        } else {
-                            val slot = (nx * 4f).roundToInt().coerceIn(1, 3) - 1
-                            val delta = (ny - (slot + 1) / 4f).coerceIn(-0.25f, 0.25f)
-                            currentChange(latest.setCurvePoint(channel, slot, delta))
-                        }
-                    }
-                }
-                .pointerInput(channel, free.active) {
-                    detectDragGestures(
-                        onDragStart = { start ->
-                            val latest = currentEdit
-                            val fc = latest.freeCurves[channel]
-                            if (fc.active) {
-                                val nx = (start.x / size.width).coerceIn(0.005f, 0.995f)
-                                val ny = (1f - start.y / size.height).coerceIn(0f, 1f)
-                                val nearest = fc.nodes.indexOfFirst { (x, y) ->
-                                    hypot(x * size.width - start.x, (1f - y) * size.height - start.y) < 32f
-                                }
-                                if (nearest >= 0) {
-                                    dragIndex = nearest
-                                    selectedNode = nearest
-                                } else {
-                                    val (nextFc, idx) = fc.insert(nx, ny)
-                                    if (idx != null) {
-                                        dragIndex = idx
-                                        selectedNode = idx
-                                        currentChange(latest.setFreeCurve(channel, nextFc))
+        Box(Modifier.size(canvasSize)) {
+            Canvas(
+                Modifier.fillMaxSize()
+                    .clip(frameShape)
+                    .background(Color(0xff101010))
+                    .border(1.dp, rule, frameShape)
+                    .pointerInput(channel, free.active) {
+                        val hitPx = 28.dp.toPx()
+                        detectTapGestures(
+                            onDoubleTap = { tap ->
+                                val latest = currentEdit
+                                val fc = latest.freeCurves[channel]
+                                if (fc.active) {
+                                    val nearest = fc.nodes.indexOfFirst { (x, y) ->
+                                        hypot(x * size.width - tap.x, (1f - y) * size.height - tap.y) < hitPx
+                                    }
+                                    if (nearest >= 0) {
+                                        val next = fc.remove(nearest)
+                                        selectedNode = nearest.coerceAtMost((next.nodes.size - 1).coerceAtLeast(0))
+                                        currentChange(latest.setFreeCurve(channel, next))
                                     }
                                 }
-                            } else {
-                                val slot = ((start.x / size.width) * 4f).roundToInt().coerceIn(1, 3) - 1
-                                dragIndex = slot
+                            },
+                            onTap = { tap ->
+                                val nx = (tap.x / size.width).coerceIn(0.005f, 0.995f)
+                                val ny = (1f - tap.y / size.height).coerceIn(0f, 1f)
+                                val latest = currentEdit
+                                val fc = latest.freeCurves[channel]
+                                if (fc.active) {
+                                    val nearest = fc.nodes.indexOfFirst { (x, y) ->
+                                        hypot(x * size.width - tap.x, (1f - y) * size.height - tap.y) < hitPx
+                                    }
+                                    if (nearest >= 0) {
+                                        selectedNode = nearest
+                                    } else {
+                                        val (nextFc, idx) = fc.insert(nx, ny)
+                                        if (idx != null) {
+                                            selectedNode = idx
+                                            currentChange(latest.setFreeCurve(channel, nextFc))
+                                        }
+                                    }
+                                } else {
+                                    val slot = (nx * 4f).roundToInt().coerceIn(1, 3) - 1
+                                    val delta = (ny - (slot + 1) / 4f).coerceIn(-0.25f, 0.25f)
+                                    currentChange(latest.setCurvePoint(channel, slot, delta))
+                                }
                             }
-                        },
-                        onDragEnd = { dragIndex = null },
-                        onDragCancel = { dragIndex = null },
-                        onDrag = { ptr, _ ->
-                            val idx = dragIndex ?: return@detectDragGestures
-                            val nx = (ptr.position.x / size.width).coerceIn(0.005f, 0.995f)
-                            val ny = (1f - ptr.position.y / size.height).coerceIn(0f, 1f)
-                            val latest = currentEdit
-                            if (latest.freeCurves[channel].active) {
-                                currentChange(latest.setFreeCurve(channel, latest.freeCurves[channel].moveNode(idx, nx, ny)))
-                            } else {
-                                val delta = (ny - (idx + 1) / 4f).coerceIn(-0.25f, 0.25f)
-                                currentChange(latest.setCurvePoint(channel, idx, delta))
+                        )
+                    }
+                    .pointerInput(channel, free.active) {
+                        val hitPx = 30.dp.toPx()
+                        detectDragGestures(
+                            onDragStart = { start ->
+                                val latest = currentEdit
+                                val fc = latest.freeCurves[channel]
+                                if (fc.active) {
+                                    val nx = (start.x / size.width).coerceIn(0.005f, 0.995f)
+                                    val ny = (1f - start.y / size.height).coerceIn(0f, 1f)
+                                    val nearest = fc.nodes.indexOfFirst { (x, y) ->
+                                        hypot(x * size.width - start.x, (1f - y) * size.height - start.y) < hitPx
+                                    }
+                                    if (nearest >= 0) {
+                                        dragIndex = nearest
+                                        selectedNode = nearest
+                                    } else {
+                                        val (nextFc, idx) = fc.insert(nx, ny)
+                                        if (idx != null) {
+                                            dragIndex = idx
+                                            selectedNode = idx
+                                            currentChange(latest.setFreeCurve(channel, nextFc))
+                                        }
+                                    }
+                                } else {
+                                    val slot = ((start.x / size.width) * 4f).roundToInt().coerceIn(1, 3) - 1
+                                    dragIndex = slot
+                                }
+                            },
+                            onDragEnd = { dragIndex = null; dragHud = null },
+                            onDragCancel = { dragIndex = null; dragHud = null },
+                            onDrag = { ptr, _ ->
+                                val idx = dragIndex ?: return@detectDragGestures
+                                val nx = (ptr.position.x / size.width).coerceIn(0.005f, 0.995f)
+                                val ny = (1f - ptr.position.y / size.height).coerceIn(0f, 1f)
+                                val latest = currentEdit
+                                if (latest.freeCurves[channel].active) {
+                                    val moved = latest.freeCurves[channel].moveNode(idx, nx, ny)
+                                    currentChange(latest.setFreeCurve(channel, moved))
+                                    moved.nodes.getOrNull(idx)?.let { (ix, iy) ->
+                                        dragHud = "入 ${(ix * 255).roundToInt()} → 出 ${(iy * 255).roundToInt()}"
+                                    }
+                                } else {
+                                    val base = (idx + 1) / 4f
+                                    val delta = (ny - base).coerceIn(-0.25f, 0.25f)
+                                    currentChange(latest.setCurvePoint(channel, idx, delta))
+                                    dragHud = "${(base * 100).toInt()}% → ${((base + delta) * 100).roundToInt()}%"
+                                }
                             }
-                        }
-                    )
+                        )
+                    }
+            ) {
+                // Background channel histogram for accurate shadow/midtone/highlight targeting.
+                bgHist?.let { bins ->
+                    val histPath = Path()
+                    bins.forEachIndexed { i, v ->
+                        val x = i * size.width / bins.lastIndex
+                        val y = (1f - v * 0.85f) * size.height
+                        if (i == 0) histPath.moveTo(x, y) else histPath.lineTo(x, y)
+                    }
+                    histPath.lineTo(size.width, size.height)
+                    histPath.lineTo(0f, size.height)
+                    histPath.close()
+                    drawPath(histPath, strokeColor.copy(alpha = 0.14f))
                 }
-        ) {
-            for (i in 1..3) {
-                val x = size.width * i / 4f
-                val y = size.height * i / 4f
-                drawLine(Color(0xff383838), Offset(x, 0f), Offset(x, size.height))
-                drawLine(Color(0xff383838), Offset(0f, y), Offset(size.width, y))
-            }
-            drawLine(Color(0xff2a2a2a), Offset(0f, size.height), Offset(size.width, 0f))
+                for (i in 1..3) {
+                    val x = size.width * i / 4f
+                    val y = size.height * i / 4f
+                    drawLine(Color(0xff34363a), Offset(x, 0f), Offset(x, size.height))
+                    drawLine(Color(0xff34363a), Offset(0f, y), Offset(size.width, y))
+                }
+                // Visualize black & white input level insets.
+                if (edit.levels[0] > 0.005f) {
+                    val lx = edit.levels[0] * size.width
+                    drawLine(deskOrange.copy(alpha = 0.55f), Offset(lx, 0f), Offset(lx, size.height), 1.dp.toPx())
+                }
+                if (edit.levels[1] > 0.005f) {
+                    val rx = (1f - edit.levels[1]) * size.width
+                    drawLine(deskOrange.copy(alpha = 0.55f), Offset(rx, 0f), Offset(rx, size.height), 1.dp.toPx())
+                }
+                drawLine(Color(0xff2a2a2a), Offset(0f, size.height), Offset(size.width, 0f))
 
-            fun pt(x: Float, y: Float) = Offset(x * size.width, (1f - y) * size.height)
+                fun pt(x: Float, y: Float) = Offset(x * size.width, (1f - y) * size.height)
 
-            val path = Path()
-            if (free.active) {
-                val steps = if (edit.smoothCurves) 64 else 0
-                if (steps > 0) {
-                    for (s in 0..steps) {
-                        val x = s / steps.toFloat()
-                        val p = pt(x, free.evaluateNatural(x))
-                        if (s == 0) path.moveTo(p.x, p.y) else path.lineTo(p.x, p.y)
+                val path = Path()
+                if (free.active) {
+                    val steps = if (edit.smoothCurves) 64 else 0
+                    if (steps > 0) {
+                        for (s in 0..steps) {
+                            val x = s / steps.toFloat()
+                            val p = pt(x, free.evaluateNatural(x))
+                            if (s == 0) path.moveTo(p.x, p.y) else path.lineTo(p.x, p.y)
+                        }
+                    } else {
+                        val pts = listOf(0f to 0f) + free.nodes + listOf(1f to 1f)
+                        pts.forEachIndexed { idx, (x, y) ->
+                            val p = pt(x, y)
+                            if (idx == 0) path.moveTo(p.x, p.y) else path.lineTo(p.x, p.y)
+                        }
+                    }
+                    drawPath(path, strokeColor, style = Stroke(2.dp.toPx()))
+                    free.nodes.forEachIndexed { i, (x, y) ->
+                        val sel = i == selectedNode
+                        drawCircle(
+                            color = if (sel) deskOrange else strokeColor,
+                            radius = (if (sel) 6f else 4.5f).dp.toPx(),
+                            center = pt(x, y)
+                        )
                     }
                 } else {
-                    val pts = listOf(0f to 0f) + free.nodes + listOf(1f to 1f)
-                    pts.forEachIndexed { idx, (x, y) ->
-                        val p = pt(x, y)
+                    val c = edit.curves[channel]
+                    val pts = listOf(
+                        pt(0f, 0f),
+                        pt(0.25f, (0.25f + c[0]).coerceIn(0f, 1f)),
+                        pt(0.50f, (0.50f + c[1]).coerceIn(0f, 1f)),
+                        pt(0.75f, (0.75f + c[2]).coerceIn(0f, 1f)),
+                        pt(1f, 1f)
+                    )
+                    pts.forEachIndexed { idx, p ->
                         if (idx == 0) path.moveTo(p.x, p.y) else path.lineTo(p.x, p.y)
                     }
+                    drawPath(path, strokeColor, style = Stroke(2.dp.toPx()))
+                    for (i in 1..3) {
+                        drawCircle(strokeColor, 4.5.dp.toPx(), pts[i])
+                    }
                 }
-                drawPath(path, strokeColor, style = Stroke(2.dp.toPx()))
-                free.nodes.forEachIndexed { i, (x, y) ->
-                    val sel = i == selectedNode
-                    drawCircle(
-                        color = if (sel) deskOrange else strokeColor,
-                        radius = (if (sel) 5.5f else 4f).dp.toPx(),
-                        center = pt(x, y)
-                    )
-                }
-            } else {
-                val c = edit.curves[channel]
-                val pts = listOf(
-                    pt(0f, 0f),
-                    pt(0.25f, (0.25f + c[0]).coerceIn(0f, 1f)),
-                    pt(0.50f, (0.50f + c[1]).coerceIn(0f, 1f)),
-                    pt(0.75f, (0.75f + c[2]).coerceIn(0f, 1f)),
-                    pt(1f, 1f)
+            }
+            dragHud?.let { hud ->
+                Text(
+                    hud,
+                    Modifier.align(Alignment.TopStart).padding(6.dp)
+                        .clip(controlShape).background(Color(0xdc141517)).padding(horizontal = 6.dp, vertical = 2.dp),
+                    fontSize = 11.sp,
+                    color = deskOrange
                 )
-                pts.forEachIndexed { idx, p ->
-                    if (idx == 0) path.moveTo(p.x, p.y) else path.lineTo(p.x, p.y)
-                }
-                drawPath(path, strokeColor, style = Stroke(2.dp.toPx()))
-                for (i in 1..3) {
-                    drawCircle(strokeColor, 4.5.dp.toPx(), pts[i])
-                }
             }
         }
     }
 
     if (free.active) {
+        Text("轻点曲线添加节点，拖动微调，双击节点删除（最多 8 个）。", fontSize = 11.sp, color = muted)
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             DeskButton("添加节点", enabled = free.nodes.size < 8) {
                 for (x in listOf(0.5f, 0.25f, 0.75f, 0.125f, 0.375f, 0.625f, 0.875f, 0.95f)) {
@@ -237,6 +355,95 @@ internal fun CurveEditorPanel(
     }
     FloatParam("输入白电平内缩", edit.levels[1] * 100f, 0f..49f, 1f, 0, "%", null) {
         change(edit.copy(levels = listOf(edit.levels[0], it / 100f)))
+    }
+}
+
+@Composable
+internal fun DenoiseControlPanel(
+    p: Photo,
+    info: ShootingInfo?,
+    lib: Library,
+    edit: Recipe,
+    enabled: Boolean,
+    compactHeight: Dp? = null,
+    denoiseBusy: Boolean = false,
+    onCancelDenoise: (() -> Unit)? = null,
+    change: (Recipe) -> Unit
+) {
+    val budget by lib.renderBudget.collectAsState()
+    val rec = remember(info?.iso, p.raw, budget.deviceTier, budget.thermalTier) {
+        DenoiseAdvisor.recommend(info?.iso, p.raw, budget.deviceTier, budget.thermalTier)
+    }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        // Tier, memory & ISO auto-recommendation card
+        Column(Modifier.fillMaxWidth().clip(controlShape).background(deskDark).padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(rec.headline, fontSize = 12.sp, color = Color.White)
+            Text(rec.memoryNote, fontSize = 11.sp, color = muted)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                DeskButton("一键推荐本机降噪", active = true, enabled = enabled) {
+                    change(edit.copy(
+                        rawDenoise = if (p.raw) rec.rawDenoise else 0,
+                        aiDenoise = if (p.raw && rec.rawDenoise > 0) 0 else edit.aiDenoise,
+                        denoise = rec.chromaDenoise
+                    ))
+                }
+                if (denoiseBusy && onCancelDenoise != null) {
+                    DeskButton("取消降噪并还原", active = true, click = onCancelDenoise)
+                }
+            }
+        }
+        if (p.raw) {
+            FloatParam("Bayer RAW 降噪", edit.rawDenoise.toFloat(), 0f..100f, 1f, 0, "", compactHeight, enabled = enabled) {
+                val v = it.toInt().coerceIn(0, 100)
+                change(edit.copy(rawDenoise = v, aiDenoise = if (v > 0) 0 else edit.aiDenoise))
+            }
+        }
+        FloatParam("双边与彩噪抑制", edit.denoise.coerceAtLeast(0f) * 100f, 0f..100f, 1f, 0, "%", compactHeight, enabled = enabled) {
+            change(edit.copy(denoise = it / 100f))
+        }
+        // Desktop AI Denoise (RawNIND / Greycard / Nonlocal) recipe staging card
+        if (p.raw) {
+            var showAiConfig by rememberSaveable { mutableStateOf(edit.aiDenoise > 0) }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(
+                    if (edit.aiDenoise > 0) "桌面 AI 配方：${AiDenoiseModel.fromWire(edit.aiModel).title} · ${edit.aiDenoise}"
+                    else "桌面 AI 降噪配方（跨端同步）",
+                    fontSize = 12.sp,
+                    color = if (edit.aiDenoise > 0) deskOrange else muted
+                )
+                DeskButton(if (showAiConfig) "收起" else "配置") { showAiConfig = !showAiConfig }
+            }
+            NefKonDisclosure(visible = showAiConfig) {
+                Column(Modifier.fillMaxWidth().clip(controlShape).background(deskDark).padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("RawNIND / Greycard / Nonlocal 由桌面端 ONNX 运行时执行；Android 端可预设并无损回传桌面，不会虚假宣称本机已推理。", fontSize = 11.sp, color = muted)
+                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        AiDenoiseModel.entries.forEach { m ->
+                            DeskButton(m.title, active = edit.aiModel == m.wire, enabled = enabled) {
+                                val nextAmt = if (edit.aiDenoise > 0) edit.aiDenoise else rec.desktopAmount.coerceAtLeast(50)
+                                change(edit.copy(aiModel = m.wire, aiDenoise = nextAmt, aiLastAmount = nextAmt, rawDenoise = 0))
+                            }
+                        }
+                    }
+                    Text(
+                        "${AiDenoiseModel.fromWire(edit.aiModel).subtitle} · 推荐 ${AiDenoiseModel.fromWire(edit.aiModel).idealIso}",
+                        fontSize = 11.sp,
+                        color = muted
+                    )
+                    FloatParam("桌面 AI 强度", edit.aiDenoise.toFloat(), 0f..100f, 1f, 0, "", compactHeight, enabled = enabled) {
+                        val v = it.toInt().coerceIn(0, 100)
+                        change(edit.copy(aiDenoise = v, aiLastAmount = if (v > 0) v else edit.aiLastAmount, rawDenoise = if (v > 0) 0 else edit.rawDenoise))
+                    }
+                    if (edit.aiDenoise > 0) {
+                        FloatParam("桌面 AI 细节保留", edit.aiDetail.toFloat(), 0f..100f, 1f, 0, "", compactHeight, enabled = enabled) {
+                            change(edit.copy(aiDetail = it.toInt().coerceIn(0, 100)))
+                        }
+                        DeskButton("清除桌面 AI 标记", enabled = enabled) {
+                            change(edit.copy(aiDenoise = 0, aiDetail = 0))
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -321,30 +528,39 @@ internal fun LocalRetouchPanel(
     onSelectLocal: (Int) -> Unit,
     activePatch: Int,
     onSelectPatch: (Int) -> Unit,
+    showMaskOverlay: Boolean = false,
+    onToggleMaskOverlay: ((Boolean) -> Unit)? = null,
     change: (Recipe) -> Unit
 ) {
-    CheckRow("启用独立局部调整", edit.isGroupEnabled(GROUP_LOCAL)) {
+    val activeLocals = edit.local.withIndex().filter { it.value.active }
+    val activePatches = edit.patches.withIndex().filter { it.value.active }
+
+    CheckRow("启用独立局部调整（${activeLocals.size} 控制点 · ${activePatches.size} 修复）", edit.isGroupEnabled(GROUP_LOCAL)) {
         change(edit.setGroupEnabled(GROUP_LOCAL, it))
+    }
+    if (onToggleMaskOverlay != null && activeLocals.isNotEmpty()) {
+        CheckRow("在画面显示选中控制点羽化蒙版", showMaskOverlay, onChange = onToggleMaskOverlay)
     }
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
         DeskButton(
-            if (canvasTool == CanvasTool.LocalPoint) "结束点选" else "图上点选控制点",
+            if (canvasTool == CanvasTool.LocalPoint) "结束控制点" else "图上点选/拖动点",
             active = canvasTool == CanvasTool.LocalPoint
         ) {
             onCanvasTool(if (canvasTool == CanvasTool.LocalPoint) CanvasTool.None else CanvasTool.LocalPoint)
         }
         DeskButton("添加中心点", enabled = edit.local.any { !it.active }) {
-            val idx = edit.local.indexOfFirst { !it.active }
-            if (idx >= 0) {
-                onSelectLocal(idx)
-                change(
-                    edit.setLocalPoint(idx, LocalPointState(true, 0.5f, 0.5f, 0.15f, 0f, 0f))
-                        .setGroupEnabled(GROUP_LOCAL, true)
-                )
+            val added = LocalGeometry.addControl(edit, 0.5f to 0.5f)
+            if (added != null) {
+                onSelectLocal(added.second)
+                change(added.first)
+            }
+        }
+        if (activeLocals.isNotEmpty() || activePatches.isNotEmpty()) {
+            DeskButton("清空局部") {
+                change(edit.copy(local = List(8) { LocalPointState() }, patches = List(8) { ClonePatchState() }))
             }
         }
     }
-    val activeLocals = edit.local.withIndex().filter { it.value.active }
     if (activeLocals.isNotEmpty()) {
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
             activeLocals.forEach { (i, _) ->
@@ -353,13 +569,7 @@ internal fun LocalRetouchPanel(
         }
         val idx = activeLocals.firstOrNull { it.index == activeLocal }?.index ?: activeLocals.first().index
         val pt = edit.local[idx]
-        FloatParam("位置 X", pt.x * 100f, 0f..100f, 1f, 0, "%", null, resetValue = 50f) {
-            change(edit.setLocalPoint(idx, pt.copy(x = it / 100f)))
-        }
-        FloatParam("位置 Y", pt.y * 100f, 0f..100f, 1f, 0, "%", null, resetValue = 50f) {
-            change(edit.setLocalPoint(idx, pt.copy(y = it / 100f)))
-        }
-        FloatParam("范围", pt.radius * 100f, 1f..50f, 1f, 0, "%", null, resetValue = 15f) {
+        FloatParam("范围半径", pt.radius * 100f, 1f..50f, 1f, 0, "%", null, resetValue = 15f) {
             change(edit.setLocalPoint(idx, pt.copy(radius = it / 100f)))
         }
         FloatParam("局部曝光", pt.ev, -3f..3f, 0.05f, 2, " EV", null) {
@@ -368,25 +578,39 @@ internal fun LocalRetouchPanel(
         FloatParam("局部饱和度", pt.saturation * 100f, -100f..100f, 1f, 0, "%", null) {
             change(edit.setLocalPoint(idx, pt.copy(saturation = it / 100f)))
         }
-        DeskButton("删除控制点 ${idx + 1}") { change(edit.setLocalPoint(idx, LocalPointState())) }
+        FloatParam("源坐标 X", pt.x * 100f, 0f..100f, 1f, 0, "%", null, resetValue = 50f) {
+            change(edit.setLocalPoint(idx, pt.copy(x = it / 100f)))
+        }
+        FloatParam("源坐标 Y", pt.y * 100f, 0f..100f, 1f, 0, "%", null, resetValue = 50f) {
+            change(edit.setLocalPoint(idx, pt.copy(y = it / 100f)))
+        }
+        Row(Modifier.horizontalScroll(rememberScrollState())) {
+            DeskButton("复制点 ${idx + 1}", enabled = edit.local.any { !it.active }) {
+                val freeIdx = edit.local.indexOfFirst { !it.active }
+                if (freeIdx >= 0) {
+                    onSelectLocal(freeIdx)
+                    change(edit.setLocalPoint(freeIdx, pt.copy(x = (pt.x + 0.06f).coerceAtMost(0.95f), y = (pt.y + 0.06f).coerceAtMost(0.95f))))
+                }
+            }
+            DeskButton("删除点 ${idx + 1}") { change(edit.setLocalPoint(idx, LocalPointState())) }
+        }
     }
     HorizontalDivider(color = rule, modifier = Modifier.padding(vertical = 4.dp))
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
         DeskButton(
-            if (canvasTool == CanvasTool.ClonePatch) "结束克隆" else "图上点选克隆补丁",
+            if (canvasTool == CanvasTool.ClonePatch) "结束修复" else "图上点选/拖动修复",
             active = canvasTool == CanvasTool.ClonePatch
         ) {
             onCanvasTool(if (canvasTool == CanvasTool.ClonePatch) CanvasTool.None else CanvasTool.ClonePatch)
         }
         DeskButton("添加补丁", enabled = edit.patches.any { !it.active }) {
-            val idx = edit.patches.indexOfFirst { !it.active }
-            if (idx >= 0) {
-                onSelectPatch(idx)
-                change(edit.setClonePatch(idx, ClonePatchState(true, 0.4f, 0.5f, 0.5f, 0.5f, 0.06f)))
+            val added = LocalGeometry.addClone(edit, 0.4f to 0.5f, 0.5f to 0.5f)
+            if (added != null) {
+                onSelectPatch(added.second)
+                change(added.first)
             }
         }
     }
-    val activePatches = edit.patches.withIndex().filter { it.value.active }
     if (activePatches.isNotEmpty()) {
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
             activePatches.forEach { (i, _) ->
@@ -395,6 +619,9 @@ internal fun LocalRetouchPanel(
         }
         val idx = activePatches.firstOrNull { it.index == activePatch }?.index ?: activePatches.first().index
         val patch = edit.patches[idx]
+        FloatParam("羽化半径", patch.radius * 100f, 1f..25f, 1f, 0, "%", null, resetValue = 6f) {
+            change(edit.setClonePatch(idx, patch.copy(radius = it / 100f)))
+        }
         FloatParam("来源 X", patch.sourceX * 100f, 0f..100f, 1f, 0, "%", null, resetValue = 40f) {
             change(edit.setClonePatch(idx, patch.copy(sourceX = it / 100f)))
         }
@@ -407,20 +634,38 @@ internal fun LocalRetouchPanel(
         FloatParam("目标 Y", patch.targetY * 100f, 0f..100f, 1f, 0, "%", null, resetValue = 50f) {
             change(edit.setClonePatch(idx, patch.copy(targetY = it / 100f)))
         }
-        FloatParam("羽化半径", patch.radius * 100f, 1f..25f, 1f, 0, "%", null, resetValue = 6f) {
-            change(edit.setClonePatch(idx, patch.copy(radius = it / 100f)))
-        }
         DeskButton("删除补丁 ${idx + 1}") { change(edit.setClonePatch(idx, ClonePatchState())) }
     }
-    Text("独立圆形羽化蒙版与克隆补丁；非原厂 U Point。", fontSize = 11.sp, color = muted)
+    Text("支持在画布上直接点选与拖动控制点及修复端；坐标自动跟随旋转、拉直与裁剪。", fontSize = 11.sp, color = muted)
 }
 
+private fun recipeBrief(r: Recipe): String = buildList {
+    if (r.ev != 0f) add("${formatSignedDecimal(r.ev)} EV")
+    if (r.style != 0) add(looks.getOrElse(r.style) { "" })
+    val localN = r.local.count { it.active }
+    val patchN = r.patches.count { it.active }
+    if (localN > 0) add("${localN}控制点")
+    if (patchN > 0) add("${patchN}修复")
+    if (r.rawDenoise > 0) add("降噪${r.rawDenoise}")
+    if (r.turns != 0 || r.crop.any { it > 0f }) add("构图")
+}.ifEmpty { listOf("默认参数") }.joinToString(" · ")
+
 @Composable
-internal fun VersionsPanel(p: Photo, lib: Library, edit: Recipe, change: (Recipe) -> Unit) {
+internal fun VersionsPanel(
+    p: Photo,
+    lib: Library,
+    edit: Recipe,
+    change: (Recipe) -> Unit,
+    onCompareRecipe: ((Recipe) -> Unit)? = null
+) {
     val scope = rememberCoroutineScope()
     var list by remember(p.key) { mutableStateOf<List<NamedVersion>>(emptyList()) }
     var name by remember(p.key) { mutableStateOf("") }
+    var renaming by remember(p.key) { mutableStateOf<String?>(null) }
+    var renameText by remember(p.key) { mutableStateOf("") }
     var status by remember(p.key) { mutableStateOf("") }
+    val fmt = remember { SimpleDateFormat("MM/dd HH:mm", Locale.US) }
+
     LaunchedEffect(p.key) { list = lib.versions(p) }
     Column(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         OutlinedTextField(
@@ -429,7 +674,7 @@ internal fun VersionsPanel(p: Photo, lib: Library, edit: Recipe, change: (Recipe
             modifier = Modifier.fillMaxWidth(),
             shape = controlShape,
             singleLine = true,
-            placeholder = { Text("输入版本名称") }
+            placeholder = { Text("输入版本名称（如 暖调方案）") }
         )
         DeskButton("保存当前为独立版本", active = name.isNotBlank(), enabled = name.isNotBlank()) {
             val targetName = name.trim()
@@ -444,21 +689,57 @@ internal fun VersionsPanel(p: Photo, lib: Library, edit: Recipe, change: (Recipe
                 }
             }
         }
-        if (status.isNotEmpty()) Text(status, fontSize = 11.sp, color = muted)
+        if (status.isNotEmpty()) Text(status, fontSize = 11.sp, color = deskOrange)
         if (list.isEmpty()) {
-            Text("暂无具名版本。保存后可随时回溯并随桌面配方包导出。", fontSize = 12.sp, color = muted)
+            Text("暂无具名版本。保存后可随时回溯、对照并随桌面配方包/侧车目录双向同步。", fontSize = 12.sp, color = muted)
         } else {
             list.forEach { ver ->
-                Row(
-                    Modifier.fillMaxWidth().clip(controlShape).background(deskDark).padding(horizontal = 8.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(ver.name, Modifier.weight(1f), fontSize = 13.sp, maxLines = 1)
-                    DeskButton("应用", active = true) { change(ver.recipe); status = "已载入「${ver.name}」" }
-                    DeskButton("删除") {
-                        scope.launch {
-                            lib.deleteVersion(p, ver.name)
-                            list = lib.versions(p)
+                Column(Modifier.fillMaxWidth().clip(controlShape).background(deskDark).padding(horizontal = 8.dp, vertical = 4.dp)) {
+                    if (renaming == ver.name) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedTextField(
+                                value = renameText,
+                                onValueChange = { renameText = it },
+                                modifier = Modifier.weight(1f),
+                                shape = controlShape,
+                                singleLine = true
+                            )
+                            DeskButton("确认", active = renameText.isNotBlank()) {
+                                val nextName = renameText.trim()
+                                scope.launch {
+                                    if (lib.renameVersion(p, ver.name, nextName).isSuccess) {
+                                        renaming = null
+                                        list = lib.versions(p)
+                                        status = "已重命名为「$nextName」"
+                                    } else status = "重命名失败"
+                                }
+                            }
+                            DeskButton("取消") { renaming = null }
+                        }
+                    } else {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(ver.name, fontSize = 13.sp, color = Color.White, maxLines = 1)
+                                Text(
+                                    "${recipeBrief(ver.recipe)} · ${fmt.format(Date(ver.created))}",
+                                    fontSize = 10.sp,
+                                    color = muted,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                        Row(Modifier.horizontalScroll(rememberScrollState())) {
+                            DeskButton("载入", active = true) { change(ver.recipe); status = "已载入「${ver.name}」" }
+                            if (onCompareRecipe != null) {
+                                DeskButton("对照") { onCompareRecipe(ver.recipe); status = "对照版本「${ver.name}」" }
+                            }
+                            DeskButton("改名") { renaming = ver.name; renameText = ver.name }
+                            DeskButton("删除") {
+                                scope.launch {
+                                    lib.deleteVersion(p, ver.name)
+                                    list = lib.versions(p)
+                                }
+                            }
                         }
                     }
                 }
@@ -526,7 +807,7 @@ internal fun SelectivePasteDialog(
         title = { Text("选择性粘贴调整") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("目标照片的评级、色标、保护、总开关与机内观感估算保持不变。", fontSize = 12.sp, color = muted)
+                Text("目标照片的评级、色标、保护、收藏、总开关与机内观感估算保持不变。", fontSize = 12.sp, color = muted)
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
                     DeskButton("常用调色") { fields = PasteFields.tone() }
                     DeskButton("全选") { fields = PasteFields.all() }

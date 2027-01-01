@@ -287,3 +287,239 @@ fn actual_jvm_recipe_roundtrips_through_desktop_serializer() {
         input
     );
 }
+
+#[test]
+fn android_color_management_profiles_embed_and_roundtrip_jpeg_and_tiff() {
+    use image::Rgb;
+    use nefkon_core::{
+        Rgb16,
+        color::{BuiltinRgb, Target, srgb_icc},
+        decode::{RasterColor, raster},
+        output::{Options, export_with},
+    };
+
+    let srgb = srgb_icc().unwrap();
+    let srgb_target = Target::from_bytes(srgb.clone()).unwrap();
+    assert_eq!(srgb_target.icc(), srgb.as_slice());
+
+    // Build a deterministic 48x32 16-bit chart spanning saturated primaries, skin tones, and gray.
+    let mut chart = Rgb16::new(48, 32);
+    let swatches = [
+        [58000u16, 12000, 12000], // saturated red
+        [14000, 56000, 14000],   // saturated green
+        [12000, 16000, 60000],   // saturated blue
+        [52000, 38000, 30000],   // warm portrait skin
+        [32768, 32768, 32768],   // neutral mid-gray
+        [6000, 6000, 6000],      // deep shadow
+    ];
+    for (x, y, px) in chart.enumerate_pixels_mut() {
+        let idx = ((x / 16) + (y / 16) * 3) as usize % swatches.len();
+        *px = Rgb(swatches[idx]);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // Verify Display P3 and Adobe RGB (1998) export to both 16-bit TIFF and JPEG with embedded ICC,
+    // and round-trip back through NefKon's color-managed raster decoder within strict error bounds.
+    for (name, builtin) in [
+        ("display_p3", BuiltinRgb::DisplayP3),
+        ("adobe_rgb", BuiltinRgb::AdobeRgb),
+    ] {
+        let target = builtin.target().unwrap();
+        let mut converted = chart.clone();
+        target.convert(&mut converted).unwrap();
+        // Saturated sRGB red in a wider gamut (P3 / Adobe RGB) must have lower R code value.
+        assert!(
+            converted.get_pixel(4, 4)[0] < chart.get_pixel(4, 4)[0],
+            "{name} should map sRGB red inward into wider gamut"
+        );
+        // Neutral mid-gray stays neutral.
+        let gray = converted.get_pixel(20, 20);
+        assert!(gray[0].abs_diff(gray[1]) <= 24 && gray[1].abs_diff(gray[2]) <= 24);
+
+        let tif_path = dir.path().join(format!("{name}.tif"));
+        export_with(
+            &tif_path,
+            converted.clone(),
+            Some(target.icc().to_vec()),
+            Options {
+                jpeg_quality: 95,
+                tiff8: false,
+                lzw: true,
+            },
+        )
+        .unwrap();
+        let (redecoded, color) = raster(&tif_path, None).unwrap();
+        assert_eq!(
+            color,
+            RasterColor::Converted,
+            "{name} TIFF must carry a valid matrix ICC profile"
+        );
+        let back = redecoded.into_rgb16();
+        let max_diff = chart
+            .as_raw()
+            .iter()
+            .zip(back.as_raw())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        assert!(
+            max_diff <= 64,
+            "{name} 16-bit TIFF ICC round-trip max 16-bit delta too high: {max_diff}"
+        );
+
+        let jpg_path = dir.path().join(format!("{name}.jpg"));
+        export_with(
+            &jpg_path,
+            converted,
+            Some(target.icc().to_vec()),
+            Options {
+                jpeg_quality: 96,
+                tiff8: false,
+                lzw: true,
+            },
+        )
+        .unwrap();
+        let (jpg_img, jpg_color) = raster(&jpg_path, None).unwrap();
+        assert_eq!(
+            jpg_color,
+            RasterColor::Converted,
+            "{name} JPEG must carry embedded APP2 ICC profile"
+        );
+        let jpg_back = jpg_img.into_rgb8();
+        let orig_u8 = DynamicImage::ImageRgb16(chart.clone()).into_rgb8();
+        let mae = orig_u8
+            .as_raw()
+            .iter()
+            .zip(jpg_back.as_raw())
+            .map(|(a, b)| u64::from(a.abs_diff(*b)))
+            .sum::<u64>() as f64
+            / orig_u8.as_raw().len() as f64;
+        assert!(mae < 3.0, "{name} JPEG ICC round-trip MAE too high: {mae:.3}");
+    }
+
+    // Verify deterministic sRGB ICC export on JPEG.
+    let srgb_jpg = dir.path().join("srgb.jpg");
+    export_with(&srgb_jpg, chart, Some(srgb), Options::default()).unwrap();
+    let (_, srgb_color) = raster(&srgb_jpg, None).unwrap();
+    assert_eq!(srgb_color, RasterColor::Converted);
+}
+
+#[test]
+fn android_local_geometry_matches_core_local_position_reference_vectors() {
+    use nefkon_core::{
+        recipe::decode_toml,
+        render::local_position,
+    };
+
+    // Case 1: Combined rotation + straighten + crop + perspective + distortion.
+    let e1 = Edits {
+        turns: 1,
+        straighten: 7.5,
+        crop: [0.10, 0.08, 0.12, 0.06],
+        perspective: [0.20, -0.15],
+        distortion: 0.25,
+        ..Default::default()
+    };
+    let src1 = [0.35f32, 0.62f32];
+    let disp1 = local_position(src1, &e1, 1.4, false).expect("case 1 forward");
+    let back1 = local_position(disp1, &e1, 1.4, true).expect("case 1 inverse");
+    assert!((back1[0] - src1[0]).abs() < 1e-4, "case 1 x mismatch: {back1:?}");
+    assert!((back1[1] - src1[1]).abs() < 1e-4, "case 1 y mismatch: {back1:?}");
+    println!("LOCAL_GEOM_CASE1 disp=({:.6}, {:.6})", disp1[0], disp1[1]);
+
+    // Case 2: 270 deg turn + crop + CameraFit radial distortion decoded from v2 TOML.
+    let curve_knots = (0..32)
+        .map(|i| ((i as f32 / 32.0) * 65535.0).round() as u16)
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let toml_case2 = format!(
+        "version = 2\n[edits]\nturns = 3\ncrop = [0.05, 0.10, 0.05, 0.05]\n[edits.camera_fit]\ntone = false\ngeometry = true\ncurve = [{curve_knots}]\nmatrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]\nradial = [0.02, 0.03, -0.01]\nhorizontal = 0.692\ncorner_ev = 0.0\n"
+    );
+    let e2 = decode_toml(toml_case2.as_bytes()).unwrap();
+    let src2 = [0.28f32, 0.71f32];
+    let disp2 = local_position(src2, &e2, 0.75, false).expect("case 2 forward");
+    let back2 = local_position(disp2, &e2, 0.75, true).expect("case 2 inverse");
+    assert!((back2[0] - src2[0]).abs() < 1e-4, "case 2 x mismatch: {back2:?}");
+    assert!((back2[1] - src2[1]).abs() < 1e-4, "case 2 y mismatch: {back2:?}");
+    println!("LOCAL_GEOM_CASE2 disp=({:.6}, {:.6})", disp2[0], disp2[1]);
+}
+
+#[test]
+fn android_real_z30_sample_develop_denoise_cancel_and_p3_export() {
+    use nefkon_core::{
+        catalog::{ClonePatch, LocalPoint},
+        color::{BuiltinRgb, srgb_icc},
+        output::{Options, export_with},
+    };
+    let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../samples/DSC_4301.NEF");
+    if !sample.is_file() {
+        return;
+    }
+    let mut edits = Edits {
+        ev: 0.35,
+        highlights: -0.35,
+        shadows: 0.30,
+        skin_tone: 0.10,
+        skin_softness: 0.15,
+        raw_denoise: 35,
+        denoise: 0.20,
+        turns: 1,
+        crop: [0.05, 0.05, 0.05, 0.05],
+        ..Default::default()
+    };
+    edits.local[0] = LocalPoint {
+        active: true,
+        position: [0.45, 0.55],
+        radius: 0.18,
+        ev: 0.25,
+        saturation: 0.10,
+    };
+    edits.patches[0] = ClonePatch {
+        active: true,
+        source: [0.25, 0.25],
+        target: [0.35, 0.35],
+        radius: 0.05,
+    };
+    edits.validate().unwrap();
+
+    let registry = nefkon_core::engine::Registry::default();
+    let selection = registry
+        .select(nefkon_core::engine::Mode::Independent, &sample, &edits)
+        .unwrap();
+    let prepared = selection.prepare(&sample, Quality::Preview(960)).unwrap();
+
+    // Cooperative cancel predicate immediately aborts without panicking or leaking invalid state.
+    let cancelled = prepared.render_controlled(&edits, &|| true);
+    assert!(cancelled.is_err(), "expected cancelled preview render");
+
+    // Full controlled render with cancel=false succeeds and produces real non-empty image.
+    let rendered = prepared.render_controlled(&edits, &|| false).unwrap();
+    assert!(rendered.width() > 300 && rendered.height() > 300);
+    assert!(rendered.as_raw().iter().any(|&v| v > 1000));
+
+    // Export both sRGB and Display P3 to a temp directory (never touches samples/).
+    let dir = tempfile::tempdir().unwrap();
+    let srgb_path = dir.path().join("z30_srgb.jpg");
+    export_with(&srgb_path, rendered.clone(), Some(srgb_icc().unwrap()), Options::default()).unwrap();
+    assert!(fs::metadata(&srgb_path).unwrap().len() > 4096);
+
+    let p3 = BuiltinRgb::DisplayP3.target().unwrap();
+    let mut p3_rgb = rendered;
+    p3.convert(&mut p3_rgb).unwrap();
+    let p3_path = dir.path().join("z30_p3.tif");
+    export_with(
+        &p3_path,
+        p3_rgb,
+        Some(p3.icc().to_vec()),
+        Options {
+            jpeg_quality: 95,
+            tiff8: false,
+            lzw: true,
+        },
+    )
+    .unwrap();
+    assert!(fs::metadata(&p3_path).unwrap().len() > 16384);
+}

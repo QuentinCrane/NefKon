@@ -1,5 +1,8 @@
 package io.github.quentincrane.nefkon
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
@@ -8,25 +11,28 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-// Compound multi-criteria filter matching crates/core/src/catalog.rs::Filter.
+// Compound multi-criteria filter matching crates/core/src/catalog.rs::Filter + favorite.
 data class CompoundFilter(
     val ratings: Set<Int> = emptySet(),       // -1 (reject), 0 (unrated), 1..5
     val labels: Set<Int> = emptySet(),        // 0..9
     val protected: Boolean? = null,           // null=all, true=only protected, false=unprotected
+    val favorite: Boolean? = null,            // null=all, true=only favorites, false=non-favorites
     val format: Int = 0,                      // 0=all, 1=RAW, 2=JPEG, 3=TIFF, 4=PNG
     val editedOnly: Boolean? = null           // null=all, true=edited, false=unedited
 ) {
-    fun active() = ratings.isNotEmpty() || labels.isNotEmpty() || protected != null || format != 0 || editedOnly != null
+    fun active() = ratings.isNotEmpty() || labels.isNotEmpty() || protected != null ||
+        favorite != null || format != 0 || editedOnly != null
 
     fun matches(p: Photo, mark: Mark): Boolean {
         if (ratings.isNotEmpty() && mark.stars !in ratings) return false
         if (labels.isNotEmpty() && mark.label !in labels) return false
         if (protected != null && mark.protected != protected) return false
+        if (favorite != null && mark.favorite != favorite) return false
         if (editedOnly != null && mark.edited != editedOnly) return false
         return when (format) {
             1 -> p.raw
@@ -40,6 +46,7 @@ data class CompoundFilter(
     fun summary(): String {
         if (!active()) return "筛选"
         val parts = mutableListOf<String>()
+        if (favorite == true) parts += "收藏"
         if (ratings.isNotEmpty()) parts += "评级(${ratings.size})"
         if (labels.isNotEmpty()) parts += "标签(${labels.size})"
         if (protected == true) parts += "已保护"
@@ -111,6 +118,12 @@ internal fun CompoundFilterDialog(
                                 }
                             }
                         }
+                    }
+                }
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                    Text("收藏：", fontSize = 12.sp, color = muted)
+                    listOf(null to "全部", true to "已收藏", false to "未收藏").forEach { (v, label) ->
+                        DeskButton(label, active = f.favorite == v) { f = f.copy(favorite = v) }
                     }
                 }
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
@@ -196,7 +209,7 @@ internal fun BatchGradeDialog(
                 CheckRow("风格、明暗、降噪与锐化", fields.style) { fields = fields.copy(style = it) }
                 CheckRow("旋转、裁剪与镜头校正", fields.geometry) { fields = fields.copy(geometry = it) }
                 CheckRow("控制点与克隆补丁", fields.local) { fields = fields.copy(local = it) }
-                Text("保留评级、标签、保护、机内观感估算与总开关。样片本身不参与套用。", fontSize = 11.sp, color = muted)
+                Text("保留评级、标签、保护、收藏、机内观感估算与总开关。样片本身不参与套用。", fontSize = 11.sp, color = muted)
             }
         },
         dismissButton = {
@@ -345,26 +358,48 @@ internal fun BurstDialog(
 
 @Composable
 internal fun AdvancedExportDialog(
+    lib: Library,
     list: List<Photo>,
     busy: Progress,
     onExportGallery: (ExportOptions) -> Unit,
     onExportFolder: (ExportOptions) -> Unit,
     onCopyOffline: () -> Unit,
     onExportBundle: () -> Unit,
+    onExportSidecars: () -> Unit,
+    onImportBundle: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val defaultSpace by lib.defaultExportColorSpace.collectAsState()
     var format by rememberSaveable { mutableIntStateOf(0) }
     var quality by rememberSaveable { mutableIntStateOf(95) }
-    var sizeChoice by rememberSaveable { mutableIntStateOf(0) } // 0=orig, 1=2048 long, 2=2000 long, 3=2000 short, 4=4096 long
+    var sizeChoice by rememberSaveable { mutableIntStateOf(0) }
+    var colorSpaceWire by rememberSaveable { mutableIntStateOf(defaultSpace.wire) }
+    var embedIcc by rememberSaveable { mutableStateOf(true) }
+    var customIccUri by rememberSaveable { mutableStateOf("") }
+    var customIccValidation by remember { mutableStateOf<IccValidation?>(null) }
     var keepExif by rememberSaveable { mutableStateOf(true) }
     var embedXmp by rememberSaveable { mutableStateOf(true) }
     var naming by rememberSaveable { mutableIntStateOf(0) }
     var prefix by rememberSaveable { mutableStateOf("") }
     var suffix by rememberSaveable { mutableStateOf("") }
 
+    val scope = rememberCoroutineScope()
+    val iccPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) {
+            customIccUri = uri.toString()
+            colorSpaceWire = OutputColorSpace.CustomIcc.wire
+            embedIcc = true
+            scope.launch {
+                customIccValidation = lib.studio.validateIcc(OutputColorSpace.CustomIcc, uri)
+            }
+        }
+    }
+
     val formats = listOf("JPEG", "TIFF 16 位 (LZW)", "TIFF 8 位 (LZW)", "TIFF 16 位 (无压缩)", "TIFF 8 位 (无压缩)")
     val sizes = listOf("原尺寸", "长边 2048 px", "长边 2000 px", "短边 2000 px", "长边 4096 px")
     val namingLabels = listOf("原名 + _export", "原名 + _NK_任务号", "原名")
+    val selectedSpace = OutputColorSpace.fromWire(colorSpaceWire)
+    val customIccReady = selectedSpace != OutputColorSpace.CustomIcc || (customIccValidation?.ok == true && customIccUri.isNotEmpty())
 
     fun buildOptions(): ExportOptions {
         val (edge, short) = when (sizeChoice) {
@@ -383,14 +418,18 @@ internal fun AdvancedExportDialog(
             embedXmp = embedXmp,
             naming = naming,
             prefix = prefix,
-            suffix = suffix
+            suffix = suffix,
+            colorSpace = selectedSpace.wire,
+            embedIcc = if (selectedSpace != OutputColorSpace.Srgb) true else embedIcc,
+            iccUri = if (selectedSpace == OutputColorSpace.CustomIcc) customIccUri else "",
+            iccSha256 = if (selectedSpace == OutputColorSpace.CustomIcc) customIccValidation?.sha256.orEmpty() else ""
         )
     }
 
     AlertDialog(
         shape = menuShape,
         onDismissRequest = onDismiss,
-        title = { Text("导出与处理 · ${list.size} 张照片") },
+        title = { Text("导出与三端交接 · ${list.size} 张照片") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("按已保存的调整生成成片，原片保持只读不变。", fontSize = 12.sp, color = muted)
@@ -399,6 +438,34 @@ internal fun AdvancedExportDialog(
                 if (format == 0) {
                     FloatParam("JPEG 质量", quality.toFloat(), 60f..100f, 1f, 0, "", resetValue = 95f) {
                         quality = it.toInt().coerceIn(60, 100)
+                    }
+                }
+                Text("输出色彩空间与 ICC 色彩管理", fontSize = 12.sp, color = deskOrange)
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                    OutputColorSpace.entries.forEach { sp ->
+                        DeskButton(sp.shortTitle, active = selectedSpace == sp) {
+                            colorSpaceWire = sp.wire
+                            if (sp != OutputColorSpace.Srgb) embedIcc = true
+                            if (sp == OutputColorSpace.CustomIcc && customIccUri.isEmpty()) {
+                                iccPicker.launch(arrayOf("*/*"))
+                            }
+                        }
+                    }
+                }
+                Text(selectedSpace.summary, fontSize = 11.sp, color = muted)
+                if (selectedSpace == OutputColorSpace.Srgb) {
+                    CheckRow("嵌入标准 sRGB ICC 配置", embedIcc) { embedIcc = it }
+                } else if (selectedSpace == OutputColorSpace.CustomIcc) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        DeskButton("选择 ICC/ICM 文件…", active = !customIccReady) { iccPicker.launch(arrayOf("*/*")) }
+                        val v = customIccValidation
+                        if (v != null) {
+                            Text(
+                                if (v.ok) "已校验 · ${v.sha256.take(10)}…" else v.error,
+                                fontSize = 11.sp,
+                                color = if (v.ok) deskOrange else Color(0xffff6e6e)
+                            )
+                        }
                     }
                 }
                 Text("尺寸（Lanczos3 高质量缩放）", fontSize = 12.sp, color = deskOrange)
@@ -416,15 +483,16 @@ internal fun AdvancedExportDialog(
                     onClick = { onExportGallery(buildOptions()) },
                     modifier = Modifier.fillMaxWidth(),
                     shape = controlShape,
-                    enabled = !busy.busy
-                ) { Text(if (format == 0) "导出 JPEG 到相册 (Pictures/NefKon)" else "导出 TIFF 到相册 (Pictures/NefKon)") }
+                    enabled = !busy.busy && customIccReady
+                ) { Text(if (format == 0) "导出 ${selectedSpace.shortTitle} JPEG 到相册" else "导出 ${selectedSpace.shortTitle} TIFF 到相册") }
                 OutlinedButton(
                     onClick = { onExportFolder(buildOptions()) },
                     modifier = Modifier.fillMaxWidth(),
                     shape = controlShape,
-                    enabled = !busy.busy
+                    enabled = !busy.busy && customIccReady
                 ) { Text("导出到自选目录…") }
                 HorizontalDivider(color = rule)
+                Text("离线与跨端无损交接", fontSize = 12.sp, color = deskOrange)
                 OutlinedButton(
                     onClick = onCopyOffline,
                     modifier = Modifier.fillMaxWidth(),
@@ -436,8 +504,20 @@ internal fun AdvancedExportDialog(
                     modifier = Modifier.fillMaxWidth(),
                     shape = controlShape,
                     enabled = !busy.busy && busy.pending == 0
-                ) { Text("导出桌面配方包（含版本与 XMP）") }
-                Text("配方包仅含 v2 TOML、具名版本、XMP 与原片 SHA-256 清单，不含原片。", fontSize = 11.sp, color = muted)
+                ) { Text("导出三端配方包 ZIP（含版本、收藏与 XMP）") }
+                OutlinedButton(
+                    onClick = onExportSidecars,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = controlShape,
+                    enabled = !busy.busy
+                ) { Text("直接写入桌面侧车目录（NefKon Edits/Versions/Metadata）…") }
+                OutlinedButton(
+                    onClick = onImportBundle,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = controlShape,
+                    enabled = !busy.busy
+                ) { Text("从配方包 ZIP 导入到当前目录…") }
+                Text("所有交接均经 SHA-256 原片核对，不修改原片像素，不覆盖本地已改照片。", fontSize = 11.sp, color = muted)
             }
         },
         confirmButton = { TextButton(onDismiss) { Text("关闭") } }

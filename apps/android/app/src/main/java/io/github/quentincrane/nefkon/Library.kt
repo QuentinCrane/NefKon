@@ -12,26 +12,25 @@ import android.util.LruCache
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlin.math.pow
 
 enum class ToolBlock(val title: String, val shortTitle: String, val terms: String) {
-    Basic("基本 / 白平衡与曝光", "基础", "白平衡 wb white balance 色温 冷暖 色调 绿 品红 灰点 kelvin 曝光 曝光度 曝光补偿 ev exposure"),
+    Basic("基本 / 白平衡与曝光", "基础", "白平衡 wb white balance 色温 冷暖 色调 绿 品红 灰点 kelvin 曝光 曝光度 曝光补偿 ev exposure 自动影调"),
     Picture("色彩风格", "色彩风格", "色彩风格 优化校准 profile raw 风格 快速锐化 中等锐化 纹理 清晰度 对比度 高光 阴影 白电平 黑电平 白色色阶 黑色色阶"),
     Dynamic("动态范围", "动态范围", "动态 d-lighting 动态范围 亮度 高光 阴影"),
     Color("亮度与色彩 / 去雾", "亮度与色彩", "亮度 色彩 高光 阴影 对比度 饱和度 去雾 去朦胧 dehaze color"),
     Curve("色调曲线", "曲线", "曲线 rgb 分通道 色阶 调色 tone curve 自由节点 平滑"),
-    Lch("颜色混合器", "颜色调整", "色相 色度 色明度 颜色增强 鲜艳度 lch 旋转"),
+    Lch("颜色混合与分级", "色彩分级", "色相 色度 色明度 颜色增强 鲜艳度 lch 旋转 颜色分级 分离色调 色轮 grading"),
     Portrait("人像增强", "人像", "皮肤 人像 柔化 肤色 色域"),
-    Detail("降噪 / 锐化", "细节与降噪", "降噪 raw 锐化 颗粒 清晰度 detail noise grain"),
+    Detail("降噪 / 锐化", "细节与降噪", "降噪 raw ai rawnind greycard nonlocal 锐化 颗粒 清晰度 detail noise grain"),
     Local("局部润饰", "局部调整", "润饰 克隆 局部 控制点 补丁 蒙版 mask clone"),
     Crop("裁剪与构图", "裁剪与构图", "裁剪 构图 比例 旋转 矫正 角度 透视 crop rotate perspective"),
     Lens("相机与镜头校正", "镜头校正", "镜头 相机 校正 畸变 暗角 机内观感 估算 负片 lens vignette negative"),
-    Version("版本历史", "历史", "版本 历史 保存 快照 version");
+    Version("预设与版本历史", "预设/版本", "预设 preset 版本 历史 保存 快照 version");
 
     fun matches(query: String): Boolean {
         val q = query.trim().lowercase()
@@ -92,18 +91,21 @@ class Library(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("album", 0)
     private val db = Archive(app)
     val studio = Studio(app, db)
+    private val thermalMonitor = ThermalMonitor(app)
+
     val state = MutableStateFlow(Album())
     val progress = MutableStateFlow(Progress())
-    val developMode=MutableStateFlow(DevelopMode.fromWire(prefs.getInt("develop_mode",0)))
-    fun setDevelopMode(mode:DevelopMode) {
-        developMode.value=mode
-        prefs.edit().putInt("develop_mode",mode.wire).apply()
+    val developMode = MutableStateFlow(DevelopMode.fromWire(prefs.getInt("develop_mode", 0)))
+    fun setDevelopMode(mode: DevelopMode) {
+        developMode.value = mode
+        prefs.edit().putInt("develop_mode", mode.wire).apply()
     }
+
     val history = MutableStateFlow(0)
     val redoCount = MutableStateFlow(0)
     val recent = MutableStateFlow(prefs.getStringSet("recent", emptySet()).orEmpty().toList())
 
-    // Persisted workspace preferences aligned with Windows.
+    // Persisted workspace, color, motion, and performance preferences aligned with Desktop.
     val adjustmentLayout = MutableStateFlow(
         if (prefs.getString("adj_layout", "workshop") == "lightroom") AdjustmentLayout.Lightroom else AdjustmentLayout.Workshop
     )
@@ -115,7 +117,33 @@ class Library(app: Application) : AndroidViewModel(app) {
     val showFocusBox = MutableStateFlow(prefs.getBoolean("show_focus", false))
     val showGridLines = MutableStateFlow(prefs.getBoolean("show_grid", false))
     val showCanvasHistogram = MutableStateFlow(prefs.getBoolean("canvas_hist", false))
+    val showClippingWarning = MutableStateFlow(prefs.getBoolean("show_clipping", false))
     val listView = MutableStateFlow(prefs.getBoolean("gallery_list", false))
+    val reducedMotion = MutableStateFlow(prefs.getBoolean("reduced_motion", false))
+    val wideColorPreview = MutableStateFlow(prefs.getBoolean("wide_color_preview", true))
+    val defaultExportColorSpace = MutableStateFlow(OutputColorSpace.fromWire(prefs.getInt("default_export_cs", 0)))
+    val thermalGuardEnabled = MutableStateFlow(prefs.getBoolean("thermal_guard", true))
+    val continueBatchOnError = MutableStateFlow(prefs.getBoolean("continue_batch_on_error", true))
+
+    val renderBudget: StateFlow<RenderBudget> = combine(
+        thermalMonitor.tier,
+        thermalGuardEnabled
+    ) { thermal, guard ->
+        RenderBudget.compute(studio.deviceTier, thermal, guard)
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.Eagerly,
+        RenderBudget.compute(studio.deviceTier, thermalMonitor.tier.value, thermalGuardEnabled.value)
+    )
+
+    // In-session typed draft & undo/redo stack (eliminates per-frame TOML churn during slider drags).
+    private val editHistory = EditHistory()
+    private var draftOwnerKey: String? = null
+    private var draftPersistJob: Job? = null
+    val liveDraftKey = MutableStateFlow<String?>(null)
+    val liveDraft = MutableStateFlow<Recipe?>(null)
+    val draftCanUndo = MutableStateFlow(false)
+    val draftCanRedo = MutableStateFlow(false)
 
     // Batch grading (apps/desktop/src/grade.rs)
     val pinnedGrade = MutableStateFlow<GradeSample?>(null)
@@ -133,9 +161,10 @@ class Library(app: Application) : AndroidViewModel(app) {
     private val habitLastSeen = HashMap<ToolBlock, Long>()
 
     private var scan: Job? = null
+    private var prefetchJob: Job? = null
     private val storage = Dispatchers.IO.limitedParallelism(1)
     private val previews = Semaphore(1)
-    private val proofGate=kotlinx.coroutines.sync.Mutex()
+    private val proofGate = kotlinx.coroutines.sync.Mutex()
     private val thumbnails = Semaphore(2)
     @Volatile private var paused = false
 
@@ -143,16 +172,110 @@ class Library(app: Application) : AndroidViewModel(app) {
         minOf(64, (Runtime.getRuntime().maxMemory() shr 22).toInt()) * 1024 * 1024
     ) { override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount }
 
-    private val proofStatus=LruCache<String,DevelopStatus>(64)
+    private val proofStatus = LruCache<String, DevelopStatus>(64)
     private val infoCache = object : LruCache<String, ShootingInfo>(256) {}
     private var visualCacheHidden = false
     private var nativeTrim: Job? = null
+    private var pendingRestoreSession: SessionSnapshot? = SessionRecovery.load(prefs)
+
+    override fun onCleared() {
+        thermalMonitor.close()
+        super.onCleared()
+    }
 
     fun resumeVisualCache() {
-        // Returning to the viewer makes a still-queued background trim obsolete.
         nativeTrim?.cancel()
         nativeTrim = null
         synchronized(cache) { visualCacheHidden = false }
+    }
+
+    fun flushSessionToDisk() {
+        val a = state.value
+        SessionRecovery.saveSelection(prefs, a.tree, a.selected?.key, a.base?.key)
+        SessionRecovery.saveDraft(prefs, liveDraftKey.value, liveDraft.value, synchronous = true)
+    }
+
+    private fun syncDraftFlows() {
+        draftCanUndo.value = editHistory.canUndo
+        draftCanRedo.value = editHistory.canRedo
+    }
+
+    fun bindDraftPhoto(p: Photo?, savedRecipe: Recipe) {
+        val key = p?.key
+        if (key == draftOwnerKey) return
+        draftOwnerKey = key
+        if (key == null) {
+            editHistory.reset(Recipe())
+            liveDraftKey.value = null
+            liveDraft.value = null
+            syncDraftFlows()
+            return
+        }
+        val restored = pendingRestoreSession?.draftRecipeFor(key)
+        if (restored != null && restored != savedRecipe) {
+            editHistory.reset(savedRecipe)
+            editHistory.record(restored)
+            liveDraftKey.value = key
+            liveDraft.value = restored
+            pendingRestoreSession = pendingRestoreSession?.copy(draftPhotoKey = "", draftToml = "")
+            notice("已恢复上次未保存的编辑草稿")
+        } else {
+            editHistory.reset(savedRecipe)
+            liveDraftKey.value = null
+            liveDraft.value = null
+        }
+        syncDraftFlows()
+    }
+
+    fun updateDraft(p: Photo, savedRecipe: Recipe, next: Recipe, coalesceKey: String? = null) {
+        if (draftOwnerKey != p.key) bindDraftPhoto(p, savedRecipe)
+        editHistory.record(next, coalesceKey)
+        val dirty = editHistory.current != savedRecipe
+        liveDraftKey.value = if (dirty) p.key else null
+        liveDraft.value = if (dirty) editHistory.current else null
+        syncDraftFlows()
+        scheduleDraftPersist()
+    }
+
+    fun undoDraft(p: Photo, savedRecipe: Recipe): Boolean {
+        if (draftOwnerKey != p.key || !editHistory.canUndo) return false
+        val next = editHistory.undo() ?: return false
+        val dirty = next != savedRecipe
+        liveDraftKey.value = if (dirty) p.key else null
+        liveDraft.value = if (dirty) next else null
+        syncDraftFlows()
+        scheduleDraftPersist()
+        return true
+    }
+
+    fun redoDraft(p: Photo, savedRecipe: Recipe): Boolean {
+        if (draftOwnerKey != p.key || !editHistory.canRedo) return false
+        val next = editHistory.redo() ?: return false
+        val dirty = next != savedRecipe
+        liveDraftKey.value = if (dirty) p.key else null
+        liveDraft.value = if (dirty) next else null
+        syncDraftFlows()
+        scheduleDraftPersist()
+        return true
+    }
+
+    fun clearDraft(savedRecipe: Recipe = Recipe()) {
+        editHistory.reset(savedRecipe)
+        liveDraftKey.value = null
+        liveDraft.value = null
+        syncDraftFlows()
+        draftPersistJob?.cancel()
+        SessionRecovery.clearDraft(prefs)
+    }
+
+    private fun scheduleDraftPersist() {
+        draftPersistJob?.cancel()
+        val key = liveDraftKey.value
+        val recipe = liveDraft.value
+        draftPersistJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(350)
+            SessionRecovery.saveDraft(prefs, key, recipe, synchronous = false)
+        }
     }
 
     private fun putVisual(key: String, bitmap: Bitmap, status: DevelopStatus? = null): Unit =
@@ -165,9 +288,6 @@ class Library(app: Application) : AndroidViewModel(app) {
 
     @Suppress("DEPRECATION")
     fun trimVisualCache(level: Int) {
-        // Only derived visual data is expendable. Active viewers own their
-        // bitmap references; never recycle them, touch recipes or clear staged
-        // originals from a memory callback.
         val budget = visualTrimBudget(level, cache.maxSize()) ?: return
         synchronized(cache) {
             if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
@@ -177,6 +297,7 @@ class Library(app: Application) : AndroidViewModel(app) {
             proofStatus.evictAll()
         }
         infoCache.trimToSize(32)
+        prefetchJob?.cancel()
         nativeTrim?.cancel()
         nativeTrim = viewModelScope.launch(Dispatchers.IO) { studio.trimPreparedPreview() }
     }
@@ -277,7 +398,34 @@ class Library(app: Application) : AndroidViewModel(app) {
     fun setShowFocusBox(v: Boolean) { showFocusBox.value = v; prefs.edit().putBoolean("show_focus", v).apply() }
     fun setShowGridLines(v: Boolean) { showGridLines.value = v; prefs.edit().putBoolean("show_grid", v).apply() }
     fun setShowCanvasHistogram(v: Boolean) { showCanvasHistogram.value = v; prefs.edit().putBoolean("canvas_hist", v).apply() }
+    fun setShowClippingWarning(v: Boolean) { showClippingWarning.value = v; prefs.edit().putBoolean("show_clipping", v).apply() }
     fun setListView(v: Boolean) { listView.value = v; prefs.edit().putBoolean("gallery_list", v).apply() }
+    fun setReducedMotion(v: Boolean) { reducedMotion.value = v; prefs.edit().putBoolean("reduced_motion", v).apply() }
+    fun setWideColorPreview(v: Boolean) { wideColorPreview.value = v; prefs.edit().putBoolean("wide_color_preview", v).apply() }
+    fun setDefaultExportColorSpace(sp: OutputColorSpace) {
+        defaultExportColorSpace.value = sp
+        prefs.edit().putInt("default_export_cs", sp.wire).apply()
+    }
+    fun setThermalGuardEnabled(v: Boolean) { thermalGuardEnabled.value = v; prefs.edit().putBoolean("thermal_guard", v).apply() }
+    fun setContinueBatchOnError(v: Boolean) { continueBatchOnError.value = v; prefs.edit().putBoolean("continue_batch_on_error", v).apply() }
+
+    fun resetPreferences() {
+        setAdjustmentLayout(AdjustmentLayout.Workshop)
+        setToolOrder(ToolBlock.DEFAULT_ORDER)
+        setReducedMotion(false)
+        setPairRawJpeg(false)
+        setListView(false)
+        setShowShootingCard(false)
+        setShowFocusBox(false)
+        setShowGridLines(false)
+        setShowCanvasHistogram(false)
+        setShowClippingWarning(false)
+        setWideColorPreview(true)
+        setDevelopMode(DevelopMode.Independent)
+        setDefaultExportColorSpace(OutputColorSpace.Srgb)
+        setThermalGuardEnabled(true)
+        setContinueBatchOnError(true)
+    }
 
     private fun recordStep(entries: List<Pair<Photo, Mark>>) {
         if (entries.isEmpty()) return
@@ -290,6 +438,7 @@ class Library(app: Application) : AndroidViewModel(app) {
 
     fun open(uri: Uri?) {
         scan?.cancel()
+        prefetchJob?.cancel()
         cache.evictAll()
         proofStatus.evictAll()
         infoCache.evictAll()
@@ -304,23 +453,39 @@ class Library(app: Application) : AndroidViewModel(app) {
         state.value = Album(message = "正在读取…", scanning = true, tree = tree, generation = generation)
         viewModelScope.launch(storage) { undo.clear(); redo.clear(); history.value = 0; redoCount.value = 0 }
         scan = viewModelScope.launch(Dispatchers.IO) {
-            fun publish(shelf: Shelf, message: String, scanning: Boolean) {
+            fun publish(shelf: Shelf, message: String, scanning: Boolean, restoreSession: Boolean = false) {
                 ensureActive()
                 state.update { old ->
-                    if (old.generation != generation) old else old.copy(
-                        photos = shelf.photos,
-                        marks = shelf.marks + old.marks.filterKeys { it in shelf.marks },
-                        message = message,
-                        scanning = scanning,
-                        selected = old.selected?.takeIf { it.key in shelf.marks }
-                    )
+                    if (old.generation != generation) old else {
+                        var nextSelected = old.selected?.takeIf { it.key in shelf.marks }
+                        var nextBase = old.base?.takeIf { it.key in shelf.marks }
+                        if (restoreSession && nextSelected == null) {
+                            val snap = pendingRestoreSession
+                            if (snap != null) {
+                                val (s, b) = SessionRecovery.resolveSelection(snap, tree, shelf.photos)
+                                if (s != null) {
+                                    nextSelected = s
+                                    nextBase = b
+                                }
+                                pendingRestoreSession = snap.copy(selectedKey = "", baseKey = "")
+                            }
+                        }
+                        old.copy(
+                            photos = shelf.photos,
+                            marks = shelf.marks + old.marks.filterKeys { it in shelf.marks },
+                            message = message,
+                            scanning = scanning,
+                            selected = nextSelected,
+                            base = nextBase
+                        )
+                    }
                 }
             }
             try {
                 studio.invalidateStage()
                 if (uri == null) {
                     prefs.edit().putString("tree", "").apply()
-                    publish(db.shelf(null, studio), "离线原片", false)
+                    publish(db.shelf(null, studio), "离线原片", false, restoreSession = true)
                     return@launch
                 }
                 checkNotNull(tree)
@@ -334,8 +499,9 @@ class Library(app: Application) : AndroidViewModel(app) {
                 folders.add(DocumentsContract.getTreeDocumentId(uri) to "")
                 val seen = hashSetOf<String>()
                 val photos = mutableListOf<Photo>()
-                // Track desktop NefKon Edits/*.toml files found in scanned directories for read-only sync.
                 val desktopRecipes = HashMap<String, Uri>()
+                val desktopVersions = HashMap<String, MutableList<Pair<String, Uri>>>()
+                val desktopXmp = HashMap<String, Uri>()
                 var indexed = 0
                 val columns = arrayOf(
                     Document.COLUMN_DOCUMENT_ID,
@@ -356,7 +522,6 @@ class Library(app: Application) : AndroidViewModel(app) {
                             val name = c.getString(1) ?: continue
                             if (c.getString(2) == Document.MIME_TYPE_DIR) {
                                 if (name.equals("NefKon Edits", true)) {
-                                    // Scan desktop sidecar recipes inside this folder without descending as photos.
                                     val editChildren = DocumentsContract.buildChildDocumentsUriUsingTree(uri, id)
                                     runCatching {
                                         resolver.query(editChildren, arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { ec ->
@@ -373,8 +538,49 @@ class Library(app: Application) : AndroidViewModel(app) {
                                     }
                                     continue
                                 }
-                                if (name.equals("NefKon Versions", true) || name.equals("NefKon Metadata", true) ||
-                                    name.equals("NKSC_PARAM", true) || name.equals("NefKon Exports", true)) {
+                                if (name.equals("NefKon Versions", true)) {
+                                    val verRoot = DocumentsContract.buildChildDocumentsUriUsingTree(uri, id)
+                                    runCatching {
+                                        resolver.query(verRoot, arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE), null, null, null)?.use { vc ->
+                                            while (vc.moveToNext()) {
+                                                val pid = vc.getString(0) ?: continue
+                                                val photoName = vc.getString(1) ?: continue
+                                                if (vc.getString(2) != Document.MIME_TYPE_DIR) continue
+                                                val sub = DocumentsContract.buildChildDocumentsUriUsingTree(uri, pid)
+                                                resolver.query(sub, arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { sc ->
+                                                    while (sc.moveToNext()) {
+                                                        val vid = sc.getString(0) ?: continue
+                                                        val vfile = sc.getString(1) ?: continue
+                                                        if (vfile.endsWith(".toml", true)) {
+                                                            val vName = vfile.dropLast(5)
+                                                            desktopVersions.getOrPut("$folder$photoName".lowercase()) { mutableListOf() } +=
+                                                                vName to DocumentsContract.buildDocumentUriUsingTree(uri, vid)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    continue
+                                }
+                                if (name.equals("NefKon Metadata", true)) {
+                                    val metaRoot = DocumentsContract.buildChildDocumentsUriUsingTree(uri, id)
+                                    runCatching {
+                                        resolver.query(metaRoot, arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { mc ->
+                                            while (mc.moveToNext()) {
+                                                val mid = mc.getString(0) ?: continue
+                                                val mname = mc.getString(1) ?: continue
+                                                if (mname.endsWith(".xmp", true)) {
+                                                    val photoName = mname.dropLast(4)
+                                                    desktopXmp["$folder$photoName".lowercase()] =
+                                                        DocumentsContract.buildDocumentUriUsingTree(uri, mid)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    continue
+                                }
+                                if (name.equals("NKSC_PARAM", true) || name.equals("NefKon Exports", true)) {
                                     continue
                                 }
                                 folders.add(id to "$folder$name/")
@@ -404,24 +610,41 @@ class Library(app: Application) : AndroidViewModel(app) {
                 }
                 ensureActive()
                 db.index(tree, photos.subList(indexed, photos.size))
-                // Import matching desktop v2 TOML recipes read-only for untouched photos.
+
+                // Read-only bidirectional import of desktop NefKon Edits, Versions, and Metadata.
                 var skippedDesktopRecipes = 0
-                if (desktopRecipes.isNotEmpty()) {
+                if (desktopRecipes.isNotEmpty() || desktopVersions.isNotEmpty() || desktopXmp.isNotEmpty()) {
                     for (p in photos) {
                         ensureActive()
-                        // A detected content replacement must not inherit an old sidecar merely by filename.
-                        if(SourceRevision.expected(p.revision)!=null) continue
-                        val rUri = desktopRecipes["${p.folder}${p.name}".lowercase()] ?: continue
-                        try {
-                            val doc = resolver.openInputStream(rUri)?.use { input ->
-                                DesktopRecipeImport.parse(input, Native::normalizeRecipe)
+                        if (SourceRevision.expected(p.revision) != null) continue
+                        val relKey = "${p.folder}${p.name}".lowercase()
+                        desktopRecipes[relKey]?.let { rUri ->
+                            try {
+                                val doc = resolver.openInputStream(rUri)?.use { input ->
+                                    DesktopRecipeImport.parse(input, Native::normalizeRecipe)
+                                }
+                                if (doc == null) skippedDesktopRecipes++
+                                else db.importDesktopRecipeIfUnchanged(p, doc)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                skippedDesktopRecipes++
                             }
-                            if (doc == null) skippedDesktopRecipes++
-                            else db.importDesktopRecipeIfUnchanged(p, doc)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            skippedDesktopRecipes++
+                        }
+                        desktopVersions[relKey]?.forEach { (vName, vUri) ->
+                            runCatching {
+                                resolver.openInputStream(vUri)?.use { input ->
+                                    DesktopRecipeImport.parse(input, Native::normalizeRecipe)
+                                }?.let { vDoc -> db.importDesktopVersionIfMissing(p, vName, vDoc.recipe) }
+                            }
+                        }
+                        desktopXmp[relKey]?.let { xUri ->
+                            runCatching {
+                                resolver.openInputStream(xUri)?.use { it.readBytes() }
+                                    ?.takeIf { it.size <= 4 * 1024 * 1024 }
+                                    ?.let(studio::parseXmpXml)
+                                    ?.let { fields -> db.importDesktopXmpIfEmpty(p, fields) }
+                            }
                         }
                     }
                 }
@@ -431,19 +654,50 @@ class Library(app: Application) : AndroidViewModel(app) {
                     db.shelf(tree, studio),
                     if (photos.isEmpty()) "没有找到 NEF、NRW、JPEG、TIFF 或 PNG"
                     else title.take(28) + (if (skippedDesktopRecipes > 0) " · 跳过 ${skippedDesktopRecipes} 个无效配方" else ""),
-                    false
+                    false,
+                    restoreSession = true
                 )
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 ensureActive()
-                publish(db.shelf(tree, studio), "设备不可用，保留上次记录，请重新连接", false)
+                publish(db.shelf(tree, studio), "设备不可用，保留上次记录，请重新连接", false, restoreSession = true)
             }
         }
     }
 
-    fun select(p: Photo?) = state.update { it.copy(selected = p, base = if (p == null) null else it.base) }
-    fun compare(base: Photo?, candidate: Photo) = state.update { it.copy(base = base, selected = candidate) }
+    fun select(p: Photo?) {
+        state.update { it.copy(selected = p, base = if (p == null) null else it.base) }
+        SessionRecovery.saveSelection(prefs, state.value.tree, p?.key, if (p == null) null else state.value.base?.key)
+    }
+
+    fun compare(base: Photo?, candidate: Photo) {
+        state.update { it.copy(base = base, selected = candidate) }
+        SessionRecovery.saveSelection(prefs, state.value.tree, candidate.key, base?.key)
+    }
+
+    /** Prefetch immediate neighbor previews when thermal/memory budget allows. */
+    fun prefetchAround(sequence: List<Photo>, current: Photo) {
+        prefetchJob?.cancel()
+        val count = renderBudget.value.prefetchNeighbors
+        if (count <= 0) return
+        val idx = sequence.indexOf(current)
+        if (idx < 0) return
+        val targets = buildList {
+            sequence.getOrNull(idx + 1)?.let(::add)
+            if (count >= 2) sequence.getOrNull(idx - 1)?.let(::add)
+        }
+        if (targets.isEmpty()) return
+        prefetchJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(220)
+            for (nextPhoto in targets) {
+                ensureActive()
+                if (renderBudget.value.prefetchNeighbors <= 0) break
+                val key = "${nextPhoto.key}:1"
+                if (cache[key] == null) load(nextPhoto, 1)
+            }
+        }
+    }
 
     fun change(p: Photo, modify: (Mark) -> Mark) = changeBatch(listOf(p), modify)
 
@@ -455,7 +709,6 @@ class Library(app: Application) : AndroidViewModel(app) {
             for (p in photos) {
                 val before = state.value.marks[p.key] ?: continue
                 var after = modify(before)
-                // Protected photos cannot be marked as reject (-1), matching Windows.
                 if (after.protected && after.stars < 0) {
                     after = after.copy(stars = before.stars.coerceAtLeast(0))
                     blockedProtected++
@@ -489,35 +742,58 @@ class Library(app: Application) : AndroidViewModel(app) {
         return studio.inspect(p, recipe)?.also { infoCache.put(key, it) }
     }
 
-    suspend fun proof(p: Photo,recipe:Recipe,mode:DevelopMode=developMode.value):Bitmap=proofFrame(p,recipe,mode).bitmap
-    suspend fun proofFrame(p:Photo,recipe:Recipe,mode:DevelopMode=developMode.value):DevelopedFrame {
-        val generation=state.value.generation
-        // The recipe is an immutable edit snapshot for this suspended request.
-        // Re-read source identity under the gate, not the same serialized recipe.
+    suspend fun proof(p: Photo, recipe: Recipe, mode: DevelopMode = developMode.value): Bitmap =
+        proofFrame(p, recipe, mode).bitmap
+
+    suspend fun proofFrame(
+        p: Photo,
+        recipe: Recipe,
+        mode: DevelopMode = developMode.value,
+        colorSpaceWire: Int = 0
+    ): DevelopedFrame {
+        val generation = state.value.generation
+        val budget = renderBudget.value
         val (sourceHash, recipeDigest) = withContext(storage) { db.hash(p) to proofRecipeDigest(recipe) }
-        val key=proofKeyFromDigest(p.key,recipeDigest,mode,generation,sourceHash)
-        val bitmap=cache[key]
-        val status=proofStatus[key]
-        if (sourceHash.isNotEmpty() && bitmap!=null && status!=null) return DevelopedFrame(bitmap,status,sourceHash)
+        val suffix = ":e${budget.previewEdge}:c$colorSpaceWire"
+        val key = proofKeyFromDigest(p.key, recipeDigest, mode, generation, sourceHash) + suffix
+        val bitmap = cache[key]
+        val status = proofStatus[key]
+        if (sourceHash.isNotEmpty() && bitmap != null && status != null) return DevelopedFrame(bitmap, status, sourceHash)
         return proofGate.withLock {
-            val currentHash=withContext(storage){db.hash(p)}
-            val currentKey=proofKeyFromDigest(p.key,recipeDigest,mode,generation,currentHash)
-            val ready=cache[currentKey];val available=proofStatus[currentKey]
-            if(currentHash.isNotEmpty()&&ready!=null&&available!=null)return@withLock DevelopedFrame(ready,available,currentHash)
-            studio.previewFrame(p,recipe,mode=mode).also {
-                val resolvedKey=proofKeyFromDigest(p.key,recipeDigest,mode,generation,it.sourceHash)
-                if (state.value.generation==generation) putVisual(resolvedKey,it.bitmap,it.status)
+            val currentHash = withContext(storage) { db.hash(p) }
+            val currentKey = proofKeyFromDigest(p.key, recipeDigest, mode, generation, currentHash) + suffix
+            val ready = cache[currentKey]; val available = proofStatus[currentKey]
+            if (currentHash.isNotEmpty() && ready != null && available != null) {
+                return@withLock DevelopedFrame(ready, available, currentHash)
+            }
+            studio.previewFrame(
+                p, recipe, mode = mode,
+                maxEdge = budget.previewEdge,
+                colorSpaceWire = colorSpaceWire,
+                lruSlots = budget.nativeLruSlots
+            ).also {
+                val resolvedKey = proofKeyFromDigest(p.key, recipeDigest, mode, generation, it.sourceHash) + suffix
+                if (state.value.generation == generation) putVisual(resolvedKey, it.bitmap, it.status)
             }
         }
     }
 
-    suspend fun commit(p: Photo, recipe: Recipe, bitmap: Bitmap?, mode:DevelopMode=developMode.value,status:DevelopStatus?=null): Boolean = withContext(storage) {
+    suspend fun commit(
+        p: Photo,
+        recipe: Recipe,
+        bitmap: Bitmap?,
+        mode: DevelopMode = developMode.value,
+        status: DevelopStatus? = null,
+        colorSpaceWire: Int = 0
+    ): Boolean = withContext(storage) {
         val before = state.value.mark(p)
         val ok = save(p, before.copy(recipe = recipe, edited = recipe != Recipe()))
         if (ok) {
-            if(bitmap!=null && status!=null) {
-                val key=proofKey(p.key,recipe,mode,state.value.generation,db.hash(p))
-                putVisual(key,bitmap,status)
+            if (bitmap != null && status != null) {
+                val budget = renderBudget.value
+                val key = proofKey(p.key, recipe, mode, state.value.generation, db.hash(p)) +
+                    ":e${budget.previewEdge}:c$colorSpaceWire"
+                putVisual(key, bitmap, status)
             }
             recordStep(listOf(p to before))
         }
@@ -555,6 +831,24 @@ class Library(app: Application) : AndroidViewModel(app) {
                 recordStep(historyItems)
             }
             notice("已套用调色 ${undoOriginals.size} 张，跳过 $skipped 张")
+        }
+    }
+
+    fun applyPresetBatch(preset: AdjustmentPreset, targets: List<Photo>) {
+        if (targets.isEmpty()) return
+        viewModelScope.launch(storage) {
+            val historyItems = mutableListOf<Pair<Photo, Mark>>()
+            var skipped = 0
+            for (p in targets) {
+                val before = state.value.marks[p.key] ?: continue
+                if (before.protected) { skipped++; continue }
+                val afterRecipe = preset.applyTo(before.recipe, p.raw)
+                if (afterRecipe == before.recipe) { skipped++; continue }
+                val afterMark = before.copy(recipe = afterRecipe, edited = afterRecipe != Recipe())
+                if (save(p, afterMark)) historyItems += p to before
+            }
+            if (historyItems.isNotEmpty()) recordStep(historyItems)
+            notice("预设「${preset.name}」已套用 ${historyItems.size} 张，跳过 $skipped 张")
         }
     }
 
@@ -624,7 +918,6 @@ class Library(app: Application) : AndroidViewModel(app) {
         val to = if (redoDirection) groupUndo else groupRedo
         val entry = from.lastOrNull() ?: return
         viewModelScope.launch(storage) {
-            // Check conflicts first: abort cleanly if any photo was individually modified on tweaked fields.
             val plan = mutableListOf<Triple<Photo, Mark, Recipe>>()
             for (p in entry.photos) {
                 val now = state.value.marks[p.key] ?: run { notice("整组未改动 · 照片已不在当前目录"); return@launch }
@@ -659,7 +952,16 @@ class Library(app: Application) : AndroidViewModel(app) {
     suspend fun saveVersion(p: Photo, name: String, recipe: Recipe): Result<Unit> = withContext(storage) {
         runCatching { db.saveVersion(p, name, recipe) }
     }
+    suspend fun renameVersion(p: Photo, oldName: String, newName: String): Result<Unit> = withContext(storage) {
+        runCatching { db.renameVersion(p, oldName, newName) }
+    }
     suspend fun deleteVersion(p: Photo, name: String) = withContext(storage) { db.deleteVersion(p, name) }
+
+    // User Presets
+    suspend fun loadPresets(): List<AdjustmentPreset> = withContext(storage) { db.presets() }
+    suspend fun savePreset(name: String, category: String, recipe: Recipe, fields: PasteFields): Result<Unit> =
+        withContext(storage) { runCatching { db.savePreset(name, category, recipe, fields) } }
+    suspend fun deletePreset(name: String) = withContext(storage) { db.deletePreset(name) }
 
     // XMP / IPTC
     suspend fun loadXmp(p: Photo): List<String> = withContext(storage) { db.xmp(p) }
@@ -699,6 +1001,7 @@ class Library(app: Application) : AndroidViewModel(app) {
         paused = true
     }
 
+    // Bidirectional Handoff: ZIP export, ZIP import, and direct sidecar folder export.
     fun transfer(list: List<Photo>, uri: Uri) {
         if (progress.value.busy) return
         val marks = state.value.marks
@@ -723,6 +1026,61 @@ class Library(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun importBundleZip(uri: Uri, overwriteLocal: Boolean = false) {
+        if (progress.value.busy) return
+        val currentPhotos = state.value.photos
+        if (currentPhotos.isEmpty()) {
+            notice("请先打开包含对应原片的目录后再导入配方包")
+            return
+        }
+        progress.value = Progress("正在校验并导入配方包…", true)
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val report = importBundle(resolver, db, studio, uri, currentPhotos, overwriteLocal) { i, total ->
+                    ensureActive()
+                    progress.value = Progress("导入配方 ${i + 1} / $total", true)
+                }
+                val tree = state.value.tree
+                val refreshed = db.shelf(tree, studio)
+                cache.evictAll()
+                proofStatus.evictAll()
+                state.update { old -> old.copy(photos = refreshed.photos, marks = refreshed.marks) }
+                progress.value = Progress(report.summary())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                progress.value = Progress("配方包导入失败：${e.message ?: "格式错误"}")
+            }
+        }
+    }
+
+    fun exportSidecars(list: List<Photo>, treeUri: Uri) {
+        if (progress.value.busy) return
+        val marks = state.value.marks
+        progress.value = Progress("正在写入桌面侧车目录…", true)
+        paused = false
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                runCatching {
+                    resolver.takePersistableUriPermission(
+                        treeUri,
+                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+                val count = exportSidecarFolder(resolver, db, studio, treeUri, list, marks) { i ->
+                    ensureActive()
+                    check(!paused) { "已取消侧车目录导出" }
+                    progress.value = Progress("写入侧车 ${i + 1} / ${list.size}", true)
+                }
+                progress.value = Progress("已写入 $count 份桌面侧车配方与清单")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                progress.value = Progress("侧车导出失败：${e.message ?: "请检查写入权限"}")
+            }
+        }
+    }
+
     fun folder(items: List<Photo>, uri: Uri, options: ExportOptions = ExportOptions()) {
         try {
             resolver.takePersistableUriPermission(
@@ -733,6 +1091,19 @@ class Library(app: Application) : AndroidViewModel(app) {
         } catch (_: Exception) {
             notice("无法保留目标目录读写权限，请换一个目录")
         }
+    }
+
+    suspend fun loadQueueSnapshot(): List<Work> = withContext(storage) { db.queue() }
+
+    suspend fun removeQueuedTask(id: String) = withContext(storage) {
+        db.deleteTask(id)
+        val remaining = db.queue().size
+        progress.value = if (remaining > 0) Progress("队列剩余 $remaining 项", pending = remaining) else Progress("")
+    }
+
+    suspend fun clearQueue() = withContext(storage) {
+        db.clearQueue()
+        progress.value = Progress("已清空任务队列")
     }
 
     fun skip() {
@@ -757,20 +1128,27 @@ class Library(app: Application) : AndroidViewModel(app) {
 
     fun enqueue(items: List<Photo> = emptyList(), kind: String = "", options: ExportOptions = ExportOptions()) {
         if (progress.value.busy) return
-        val snapped=options.copy(developMode=developMode.value)
+        val snapped = options.copy(developMode = developMode.value)
         progress.value = Progress("正在准备…", true)
         paused = false
         viewModelScope.launch {
             try {
                 val tasks = withContext(storage) {
                     if (items.isNotEmpty()) db.enqueue(items, kind, state.value.marks, snapped)
+                    else db.clearTaskErrors()
                     db.queue()
                 }
                 var done = 0
+                var failed = 0
                 var reason = ""
+                val keepGoing = continueBatchOnError.value
                 for (task in tasks) {
                     if (paused) break
-                    progress.value = Progress("${done + 1} / ${tasks.size}   ${task.photo.name}", true)
+                    if (renderBudget.value.pauseBatchForCooling) {
+                        reason = "设备温度过高已自动暂停，降温后点「继续」"
+                        break
+                    }
+                    progress.value = Progress("${done + failed + 1} / ${tasks.size}   ${task.photo.name}", true)
                     try {
                         withContext(Dispatchers.IO) { studio.execute(task); db.complete(task) }
                         done++
@@ -781,15 +1159,18 @@ class Library(app: Application) : AndroidViewModel(app) {
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        reason = task.photo.name + " · " + when (e) {
+                        failed++
+                        val errMsg = when (e) {
                             is java.io.FileNotFoundException, is SecurityException -> "请重连设备并重新授权"
                             is java.io.IOException -> "读写失败，请检查设备和剩余空间"
                             else -> e.message?.take(70) ?: "请检查设备与剩余空间"
                         }
-                        break
+                        withContext(storage) { db.recordTaskError(task.id, errMsg) }
+                        reason = "${task.photo.name} · $errMsg"
+                        if (!keepGoing) break
                     }
                 }
-                val pending = tasks.size - done
+                val pending = withContext(storage) { db.queue().size }
                 val target = when {
                     tasks.all { it.kind == "copy" } -> "离线原片"
                     tasks.all { it.kind.startsWith("folder:") } -> "所选目录"
@@ -797,8 +1178,11 @@ class Library(app: Application) : AndroidViewModel(app) {
                     else -> "全部任务"
                 }
                 progress.value = Progress(
-                    if (pending == 0) "已完成 $done 张 · $target"
-                    else "剩余 $pending 张 · ${reason.ifBlank { "已暂停" }}",
+                    when {
+                        pending == 0 -> "已完成 $done 张 · $target"
+                        failed > 0 -> "已完成 $done 张 · 失败 $failed 张 · 剩余 $pending 项（$reason）"
+                        else -> "已完成 $done 张 · 剩余 $pending 项 · ${reason.ifBlank { "已暂停" }}"
+                    },
                     pending = pending
                 )
             } catch (e: CancellationException) {
@@ -811,12 +1195,13 @@ class Library(app: Application) : AndroidViewModel(app) {
 
     suspend fun load(p: Photo, mode: Int): Bitmap? = withContext(Dispatchers.IO) {
         val key = "${p.key}:$mode"
-        cache[key]?.let{return@withContext it}
+        cache[key]?.let { return@withContext it }
         (if (mode == 0) thumbnails else previews).withPermit {
             cache[key]?.let { return@withPermit it }
             try {
                 val uri = studio.source(p)
-                val limit = intArrayOf(240, 1620, 3072, 512)[mode]
+                val zoomLimit = renderBudget.value.detailZoomLimit
+                val limit = intArrayOf(240, 1620, zoomLimit, 512)[mode]
                 val image = if (p.raw || p.tiff) {
                     val buffer = Bitmap.createBitmap(limit, limit, Bitmap.Config.ARGB_8888)
                     fun read(level: Int) = resolver.openFileDescriptor(uri, "r")?.use {
@@ -839,7 +1224,6 @@ class Library(app: Application) : AndroidViewModel(app) {
                             decoder.setTargetSize(maxOf(1, (factor * size.width).toInt()), maxOf(1, (factor * size.height).toInt()))
                         }
                     }.getOrElse {
-                        // Fallback to Rust raster decoder if platform ImageDecoder cannot decode this image.
                         val buffer = Bitmap.createBitmap(limit, limit, Bitmap.Config.ARGB_8888)
                         val rect = resolver.openFileDescriptor(uri, "r")?.use { Native.decode(it.fd, buffer, 3) } ?: 0
                         if (rect == 0) {

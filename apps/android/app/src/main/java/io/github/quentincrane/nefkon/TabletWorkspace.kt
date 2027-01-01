@@ -13,6 +13,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.*
+import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
@@ -47,6 +48,8 @@ private fun Navigator(
     recent: (() -> Unit)?,
     offline: () -> Unit,
     refresh: () -> Unit,
+    openQueue: () -> Unit,
+    openSettings: () -> Unit,
     help: () -> Unit
 ) {
     val folders = remember(a.photos) {
@@ -55,8 +58,9 @@ private fun Navigator(
         }.distinct().sorted()
     }
     val counts = remember(a.marks) {
-        Triple(
+        listOf(
             a.marks.values.count { it.stars > 0 },
+            a.marks.values.count { it.favorite },
             a.marks.values.count { it.edited },
             a.marks.values.count { it.protected }
         )
@@ -105,7 +109,14 @@ private fun Navigator(
             if (recent != null) DeskButton("最近目录", icon = StudioIcon.Recent, showLabel = true, click = recent)
             if (a.tree != null) DeskButton("重新扫描", icon = StudioIcon.Refresh, showLabel = true, click = refresh)
             HorizontalDivider(color = rule)
-            Text("入选 ${counts.first}  ·  已调 ${counts.second}  ·  保护 ${counts.third}", Modifier.padding(12.dp), color = muted, fontSize = 12.sp)
+            Text(
+                "入选 ${counts[0]} · 收藏 ${counts[1]} · 已调 ${counts[2]} · 保护 ${counts[3]}",
+                Modifier.padding(12.dp),
+                color = muted,
+                fontSize = 12.sp
+            )
+            DeskButton("任务队列", icon = StudioIcon.Queue, showLabel = true, click = openQueue)
+            DeskButton("设置", icon = StudioIcon.Settings, showLabel = true, click = openSettings)
             DeskButton("使用说明", icon = StudioIcon.Info, showLabel = true, click = help)
         }
     }
@@ -148,6 +159,9 @@ private fun RatingBar(p: Photo, mark: Mark, lib: Library, index: Int, total: Int
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            DeskButton("收藏", icon = StudioIcon.Favorite, showLabel = !compact, active = mark.favorite) {
+                lib.change(p) { it.copy(favorite = !it.favorite) }
+            }
             DeskButton("保护", icon = StudioIcon.Lock, showLabel = !compact, active = mark.protected) {
                 lib.change(p) { it.copy(protected = !it.protected) }
             }
@@ -206,7 +220,9 @@ private fun CompareCanvas(
     phone: Boolean,
     showShootingCard: Boolean,
     showFocusBox: Boolean,
-    showGrid: Boolean
+    showGrid: Boolean,
+    showClipping: Boolean,
+    colorSpaceWire: Int
 ) {
     var peek by remember(base) { mutableStateOf(false) }
     val developMode by lib.developMode.collectAsState()
@@ -263,11 +279,13 @@ private fun CompareCanvas(
                             { if (item != base) move(it) },
                             { if (active || item == base) hide() else select(item) },
                             "",
-                            a.mark(item).takeIf { !original && (it.edited || (item.raw && developMode==DevelopMode.CameraMatched)) }?.recipe,
+                            a.mark(item).takeIf { !original && (it.edited || (item.raw && developMode == DevelopMode.CameraMatched)) }?.recipe,
                             info = tileInfo,
                             showShootingCard = showShootingCard,
                             showFocusBox = showFocusBox,
-                            showGrid = showGrid
+                            showGrid = showGrid,
+                            showClipping = showClipping,
+                            colorSpaceWire = colorSpaceWire
                         )
                     }
                 }
@@ -284,7 +302,8 @@ private fun CompareCanvas(
             {},
             {},
             "A  ·  ${base.name}",
-            a.mark(base).takeIf { !original && (it.edited || (base.raw && developMode==DevelopMode.CameraMatched)) }?.recipe
+            a.mark(base).takeIf { !original && (it.edited || (base.raw && developMode == DevelopMode.CameraMatched)) }?.recipe,
+            colorSpaceWire = colorSpaceWire
         )
     }
 }
@@ -295,9 +314,11 @@ internal fun StudioWorkspace(
     a: Album,
     lib: Library,
     sequence: List<Photo>,
-    draft: MutableState<String?>,
+    displayColor: DisplayColorInfo,
     open: () -> Unit,
     help: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenQueue: () -> Unit,
     recent: (() -> Unit)?,
     folder: String,
     filterFolder: (String) -> Unit,
@@ -322,8 +343,23 @@ internal fun StudioWorkspace(
         if (index > 0) a.mark(sequence[index - 1]).recipe else null
     }
     val mark = focus?.let { a.mark(it) } ?: Mark()
-    val edit = remember(draft.value, mark.recipe) { draft.value?.let(Recipe::parse) ?: mark.recipe }
-    val dirty = edit != mark.recipe
+
+    // Typed in-session draft + undo/redo stack owned by Library (survives recomposition, zero TOML churn on drags).
+    val liveDraftKey by lib.liveDraftKey.collectAsState()
+    val liveDraft by lib.liveDraft.collectAsState()
+    val draftCanUndo by lib.draftCanUndo.collectAsState()
+    val draftCanRedo by lib.draftCanRedo.collectAsState()
+    LaunchedEffect(p?.key, mark.recipe) {
+        if (p == null) {
+            lib.bindDraftPhoto(null, Recipe())
+        } else if (liveDraftKey != p.key) {
+            lib.bindDraftPhoto(p, mark.recipe)
+        } else if (liveDraft == null) {
+            lib.clearDraft(mark.recipe)
+        }
+    }
+    val edit = if (p != null && liveDraftKey == p.key && liveDraft != null) liveDraft!! else mark.recipe
+    val dirty = p != null && edit != mark.recipe
 
     var original by remember(p) { mutableStateOf(false) }
     var view by remember(base) { mutableStateOf(Viewport()) }
@@ -333,24 +369,35 @@ internal fun StudioWorkspace(
     var quad by rememberSaveable { mutableStateOf(false) }
     var beforeAfter by remember(p, base) { mutableStateOf(false) }
     var pinnedSnapshot by remember(p, base) { mutableStateOf<Bitmap?>(null) }
+    var comparedVersionRecipe by remember(p, base) { mutableStateOf<Recipe?>(null) }
     var detail by remember(p) { mutableStateOf(false) }
     var clipboard by remember { mutableStateOf<Recipe?>(null) }
     var selectivePasteOpen by remember { mutableStateOf(false) }
     var batchGradeOpen by remember { mutableStateOf(false) }
+    var pendingBatchPreset by remember { mutableStateOf<AdjustmentPreset?>(null) }
     var pending by remember { mutableStateOf<(() -> Unit)?>(null) }
     var saving by remember { mutableStateOf(false) }
 
-    // Interactive canvas tools (White Balance Gray Pipette, Local Point, Clone Patch)
+    // Interactive canvas tools (White Balance Gray Pipette, Local Point, Clone Patch) + feather mask overlay
     var canvasTool by remember(p, base) { mutableStateOf(CanvasTool.None) }
     var activeLocal by remember(p) { mutableIntStateOf(0) }
     var activePatch by remember(p) { mutableIntStateOf(0) }
+    var showLocalMask by remember(p) { mutableStateOf(false) }
     var pendingCloneSource by remember(p, canvasTool) { mutableStateOf<Pair<Float, Float>?>(null) }
 
-    // Viewer overlay toggles persisted in Library
+    // Cancel-safe denoise transaction (Task 5)
+    val denoiseTx = remember(p?.key) { DenoiseTransaction() }
+    var denoiseTxSeq by remember(p?.key) { mutableLongStateOf(0L) }
+    var denoiseBusy by remember(p?.key) { mutableStateOf(false) }
+
+    // Viewer overlay toggles & adaptive performance budget persisted in Library
     val showShootingCard by lib.showShootingCard.collectAsState()
     val showFocusBox by lib.showFocusBox.collectAsState()
     val showGrid by lib.showGridLines.collectAsState()
     val showCanvasHistogram by lib.showCanvasHistogram.collectAsState()
+    val showClipping by lib.showClippingWarning.collectAsState()
+    val renderBudget by lib.renderBudget.collectAsState()
+    val progress by lib.progress.collectAsState()
 
     val scope = rememberCoroutineScope()
     val undo by lib.history.collectAsState()
@@ -362,44 +409,71 @@ internal fun StudioWorkspace(
     var retry by remember { mutableIntStateOf(0) }
 
     val developMode by lib.developMode.collectAsState()
+    val previewColorSpace = displayColor.activePreviewColorSpaceWire
     val proof = when {
         p == null || original -> null
-        dirty || mark.edited || detail || (focus?.raw==true && developMode==DevelopMode.CameraMatched) -> edit
+        dirty || mark.edited || detail || (focus?.raw == true && developMode == DevelopMode.CameraMatched) -> edit
         else -> null
     }
     var rendered by remember(focus) { mutableStateOf<Recipe?>(null) }
     var renderedMode by remember(focus) { mutableStateOf<DevelopMode?>(null) }
     var renderedStatus by remember(focus) { mutableStateOf<DevelopStatus?>(null) }
 
+    // Neighbor preview prefetch when thermal & memory budget allow
+    LaunchedEffect(p?.key, sequence) {
+        if (p != null && base == null) lib.prefetchAround(sequence, p)
+    }
+
     LaunchedEffect(focus, edit.turns, edit.straighten, edit.crop, edit.distortion, edit.perspective) {
-        // First metadata for a new photo remains immediate. While adjusting
-        // geometry, keep the last coherent info and coalesce intermediate work.
         if (info != null) delay(65)
         val latest = focus?.let { lib.inspect(it, edit) }
         ensureActive()
         info = latest
     }
 
-    LaunchedEffect(focus, proof, p == null, retry,developMode) {
+    LaunchedEffect(focus, proof, p == null, retry, developMode, previewColorSpace, renderBudget.previewEdge) {
         ready = false
         failure = ""
         if (focus == null) return@LaunchedEffect
         try {
-            val frame=when {
-                proof==null || p==null -> null
-                dirty -> { delay(65);lib.studio.previewFrame(focus,proof,mode=developMode) }
-                else -> lib.proofFrame(focus,proof,developMode)
+            val frame = when {
+                proof == null || p == null -> null
+                dirty -> {
+                    val waitMs = if (proof.rawDenoise != rendered?.rawDenoise) 110L else renderBudget.debounceMs
+                    delay(waitMs)
+                    lib.studio.previewFrame(
+                        focus,
+                        proof,
+                        mode = developMode,
+                        maxEdge = renderBudget.previewEdge,
+                        colorSpaceWire = previewColorSpace,
+                        lruSlots = renderBudget.nativeLruSlots
+                    )
+                }
+                else -> lib.proofFrame(focus, proof, developMode, previewColorSpace)
             }
-            val result=frame?.bitmap ?: lib.load(focus,if(p==null) 0 else 1)
+            val result = frame?.bitmap ?: lib.load(focus, if (p == null) 0 else 1)
             ensureActive()
             image = checkNotNull(result) { "暂无预览，请检查原片" }
             rendered = proof
-            renderedMode=developMode
-            renderedStatus=frame?.status
+            renderedMode = developMode
+            renderedStatus = frame?.status
             ready = true
+            if (denoiseTx.inProgress) {
+                denoiseTx.commit(denoiseTxSeq)
+                denoiseBusy = false
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (denoiseTx.inProgress) {
+                val rollback = denoiseTx.cancel(denoiseTxSeq)
+                denoiseBusy = false
+                if (rollback != null && p != null) {
+                    lib.updateDraft(p, mark.recipe, rollback, null)
+                    lib.notice("降噪渲染失败，已安全还原至修改前配方")
+                }
+            }
             failure = e.message ?: "读取失败"
         }
     }
@@ -413,12 +487,12 @@ internal fun StudioWorkspace(
     }
 
     fun save(after: (() -> Unit)? = null) {
-        if (p == null || !ready || rendered != edit || renderedMode!=developMode || original || saving) return
+        if (p == null || !ready || rendered != edit || renderedMode != developMode || original || saving) return
         saving = true
         scope.launch {
             try {
-                if (lib.commit(p, edit, image,developMode,renderedStatus)) {
-                    draft.value = null
+                if (lib.commit(p, edit, image, developMode, renderedStatus, previewColorSpace)) {
+                    lib.clearDraft(edit)
                     pending = null
                     after?.invoke()
                 }
@@ -428,11 +502,50 @@ internal fun StudioWorkspace(
         }
     }
 
-    val canSave = ready && rendered == edit && renderedMode==developMode && !original && !saving
-    val change: (Recipe) -> Unit = { recipe ->
-        if (!saving) {
+    val canSave = ready && rendered == edit && renderedMode == developMode && !original && !saving
+    val change: (Recipe, String?) -> Unit = { recipe, coalesceKey ->
+        if (!saving && p != null) {
             original = false
-            draft.value = if (recipe == mark.recipe) null else recipe.encode()
+            comparedVersionRecipe = null
+            if (recipe.rawDenoise != edit.rawDenoise && recipe.rawDenoise > 0) {
+                if (!denoiseTx.inProgress) {
+                    denoiseTxSeq++
+                    denoiseTx.begin(denoiseTxSeq, edit)
+                }
+                denoiseBusy = true
+            }
+            lib.updateDraft(p, mark.recipe, recipe, coalesceKey)
+        }
+    }
+
+    val cancelDenoise: () -> Unit = {
+        lib.studio.cancelActiveRender()
+        val prev = denoiseTx.cancel()
+        denoiseBusy = false
+        if (prev != null && p != null) {
+            lib.updateDraft(p, mark.recipe, prev, null)
+            lib.notice("已取消降噪并还原至修改前配方")
+        }
+    }
+
+    val canUndoAction = !saving && ((p != null && draftCanUndo) || (!dirty && undo > 0))
+    val canRedoAction = !saving && ((p != null && draftCanRedo) || (!dirty && redo > 0))
+    fun performUndo() {
+        if (saving) return
+        if (p != null && draftCanUndo) {
+            original = false
+            lib.undoDraft(p, mark.recipe)
+        } else if (!dirty && undo > 0) {
+            lib.undo()
+        }
+    }
+    fun performRedo() {
+        if (saving) return
+        if (p != null && draftCanRedo) {
+            original = false
+            lib.redoDraft(p, mark.recipe)
+        } else if (!dirty && redo > 0) {
+            lib.redo()
         }
     }
 
@@ -442,7 +555,7 @@ internal fun StudioWorkspace(
             isRaw = focus.raw,
             onDismiss = { selectivePasteOpen = false },
             onApply = { fields ->
-                change(fields.apply(edit, clipboard!!, focus.raw))
+                change(fields.apply(edit, clipboard!!, focus.raw), null)
                 selectivePasteOpen = false
             }
         )
@@ -460,6 +573,30 @@ internal fun StudioWorkspace(
         )
     }
 
+    pendingBatchPreset?.let { preset ->
+        val targets = remember(sequence, selected) {
+            if (selected.isNotEmpty()) sequence.filter { it.key in selected } else sequence
+        }
+        AlertDialog(
+            shape = menuShape,
+            onDismissRequest = { pendingBatchPreset = null },
+            title = { Text("批量套用预设「${preset.name}」") },
+            text = {
+                Text(
+                    "将套用到当前${if (selected.isNotEmpty()) "已选" else "可见"}的 ${targets.size} 张照片（自动跳过受保护照片，支持一键撤销）。",
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                TextButton({
+                    lib.applyPresetBatch(preset, targets)
+                    pendingBatchPreset = null
+                }) { Text("确认套用") }
+            },
+            dismissButton = { TextButton({ pendingBatchPreset = null }) { Text("取消") } }
+        )
+    }
+
     pending?.let { action ->
         AlertDialog(
             shape = menuShape,
@@ -469,7 +606,7 @@ internal fun StudioWorkspace(
             confirmButton = { TextButton({ save(action) }, enabled = canSave) { Text("保存并继续") } },
             dismissButton = {
                 TextButton({ pending = null }, enabled = !saving) { Text("继续调整") }
-                TextButton({ pending = null; draft.value = null; action() }, enabled = !saving) { Text("放弃修改") }
+                TextButton({ pending = null; lib.clearDraft(mark.recipe); action() }, enabled = !saving) { Text("放弃修改") }
             }
         )
     }
@@ -487,9 +624,10 @@ internal fun StudioWorkspace(
     }
     fun back() {
         when {
-            canvasTool != CanvasTool.None -> canvasTool = CanvasTool.None
+            canvasTool != CanvasTool.None -> { canvasTool = CanvasTool.None; pendingCloneSource = null }
             detail -> detail = false
             hidden -> hidden = false
+            comparedVersionRecipe != null -> comparedVersionRecipe = null
             pinnedSnapshot != null -> pinnedSnapshot = null
             beforeAfter -> beforeAfter = false
             base != null -> lib.compare(null, p!!)
@@ -497,9 +635,64 @@ internal fun StudioWorkspace(
             else -> clear()
         }
     }
-    BackHandler(p != null || selected.isNotEmpty() || canvasTool != CanvasTool.None) { back() }
+    BackHandler(p != null || selected.isNotEmpty() || canvasTool != CanvasTool.None || comparedVersionRecipe != null) { back() }
 
-    BoxWithConstraints(Modifier.fillMaxSize().background(Color(0xff111111))) {
+    val toGallery: () -> Unit = { navigate { view = Viewport(); lib.select(null) } }
+    val toSingle: () -> Unit = { focus?.let { lib.compare(null, it) } }
+    val compare: () -> Unit = {
+        if (focus != null && base == null && sequence.size > 1) navigate {
+            quad = false
+            lib.compare(focus, sequence.getOrNull(index + 1) ?: sequence.first())
+        }
+    }
+    val deliver: () -> Unit = {
+        navigate { export(if (p != null) listOf(p) else if (selected.isEmpty()) sequence else sequence.filter { it.key in selected }) }
+    }
+
+    // Hardware keyboard shortcut handler for tablets/Chromebooks (bubbles after text fields so search/XMP typing is never intercepted).
+    val keyboardModifier = Modifier.focusable().onKeyEvent { ev ->
+        if (ev.type != KeyEventType.KeyDown) return@onKeyEvent false
+        val ctrl = ev.isCtrlPressed || ev.isMetaPressed
+        val shift = ev.isShiftPressed
+        when {
+            ctrl && ev.key == Key.Z && shift -> { if (canRedoAction) performRedo(); true }
+            ctrl && ev.key == Key.Z -> { if (canUndoAction) performUndo(); true }
+            ctrl && ev.key == Key.Y -> { if (canRedoAction) performRedo(); true }
+            ctrl && ev.key == Key.S -> { if (dirty && canSave) save(); true }
+            ctrl && ev.key == Key.C && p != null -> { clipboard = edit; lib.notice("已复制全部调整"); true }
+            ctrl && ev.key == Key.V && shift && p != null && clipboard != null -> { selectivePasteOpen = true; true }
+            ctrl && ev.key == Key.V && p != null && clipboard != null -> {
+                clipboard?.let { src -> change(PasteFields.all().apply(edit, src, p.raw), null) }
+                true
+            }
+            ctrl && ev.key == Key.E && focus != null -> { deliver(); true }
+            ctrl && ev.key == Key.O -> { navigate(open); true }
+            ctrl && ev.key == Key.Comma -> { onOpenSettings(); true }
+            ev.key == Key.Escape -> { back(); true }
+            !ctrl && p != null && ev.key == Key.DirectionLeft -> { move(-1); true }
+            !ctrl && p != null && ev.key == Key.DirectionRight -> { move(1); true }
+            !ctrl && p != null && ev.key == Key.Zero -> { lib.change(p) { it.copy(stars = 0) }; true }
+            !ctrl && p != null && ev.key == Key.One -> { lib.change(p) { it.copy(stars = if (it.stars == 1) 0 else 1) }; true }
+            !ctrl && p != null && ev.key == Key.Two -> { lib.change(p) { it.copy(stars = if (it.stars == 2) 0 else 2) }; true }
+            !ctrl && p != null && ev.key == Key.Three -> { lib.change(p) { it.copy(stars = if (it.stars == 3) 0 else 3) }; true }
+            !ctrl && p != null && ev.key == Key.Four -> { lib.change(p) { it.copy(stars = if (it.stars == 4) 0 else 4) }; true }
+            !ctrl && p != null && ev.key == Key.Five -> { lib.change(p) { it.copy(stars = if (it.stars == 5) 0 else 5) }; true }
+            !ctrl && p != null && ev.key == Key.X && !mark.protected -> { lib.change(p) { it.copy(stars = if (it.stars < 0) 0 else -1) }; true }
+            !ctrl && p != null && ev.key == Key.P -> { lib.change(p) { it.copy(protected = !it.protected) }; true }
+            !ctrl && p != null && ev.key == Key.L -> { lib.change(p) { it.copy(favorite = !it.favorite) }; true }
+            !ctrl && ev.key == Key.G -> { toGallery(); true }
+            !ctrl && ev.key == Key.Enter && p == null && focus != null -> { toSingle(); true }
+            !ctrl && ev.key == Key.C && sequence.size >= 2 -> { compare(); true }
+            !ctrl && p != null && ev.key == Key.Backslash -> {
+                original = false; pinnedSnapshot = null; comparedVersionRecipe = null; beforeAfter = !beforeAfter; true
+            }
+            !ctrl && p != null && ev.key == Key.J -> { lib.setShowClippingWarning(!showClipping); true }
+            !ctrl && p != null && ev.key == Key.F -> { hidden = !hidden; true }
+            else -> false
+        }
+    }
+
+    BoxWithConstraints(Modifier.fillMaxSize().background(Color(0xff111111)).then(keyboardModifier)) {
         val phone = !tablet
         val landscapePhone = phone && maxWidth >= 540.dp && maxWidth > maxHeight
         val portrait = if (phone) !landscapePhone else maxHeight > maxWidth * 1.13f
@@ -509,7 +702,7 @@ internal fun StudioWorkspace(
         var right by key(tablet, spacious, p == null) { rememberSaveable { mutableStateOf(spacious || p != null) } }
         val showLeft = tablet && left && !hidden && !detail
         val showRight = !hidden && !detail && if (phone)
-            p != null && base == null && phoneTools && !beforeAfter && pinnedSnapshot == null && (landscapePhone || maxHeight >= 330.dp)
+            p != null && base == null && phoneTools && !beforeAfter && pinnedSnapshot == null && comparedVersionRecipe == null && (landscapePhone || maxHeight >= 330.dp)
         else right && (!showLeft || spacious)
         val leftWidth = (maxWidth * .176f).coerceIn(164.dp, 260.dp)
         val rightWidth = if (phone) (maxWidth * .39f).coerceIn(244.dp, 352.dp) else (maxWidth * .26f).coerceIn(256.dp, 372.dp)
@@ -529,7 +722,14 @@ internal fun StudioWorkspace(
                     group = phoneGroup, pick = { phoneGroup = it }, change = change,
                     canvasTool = canvasTool, onCanvasTool = { canvasTool = it },
                     activeLocal = activeLocal, onSelectLocal = { activeLocal = it },
-                    activePatch = activePatch, onSelectPatch = { activePatch = it }
+                    activePatch = activePatch, onSelectPatch = { activePatch = it },
+                    showLocalMask = showLocalMask, onToggleLocalMask = { showLocalMask = it },
+                    denoiseBusy = denoiseBusy, onCancelDenoise = cancelDenoise,
+                    onBatchApplyPreset = { pendingBatchPreset = it },
+                    onCompareRecipe = { r ->
+                        original = false; pinnedSnapshot = null; beforeAfter = false; comparedVersionRecipe = r
+                    },
+                    displayColor = displayColor
                 )
             } else {
                 Inspector(
@@ -543,9 +743,16 @@ internal fun StudioWorkspace(
                     onSelectivePaste = { selectivePasteOpen = true },
                     onPinGrade = { focus?.let { lib.pinGrade(it, edit) } },
                     onOpenBatchGrade = { batchGradeOpen = true },
+                    onBatchApplyPreset = { pendingBatchPreset = it },
+                    onCompareRecipe = { r ->
+                        original = false; pinnedSnapshot = null; beforeAfter = false; comparedVersionRecipe = r
+                    },
                     canvasTool = canvasTool, onCanvasTool = { canvasTool = it },
                     activeLocal = activeLocal, onSelectLocal = { activeLocal = it },
                     activePatch = activePatch, onSelectPatch = { activePatch = it },
+                    showLocalMask = showLocalMask, onToggleLocalMask = { showLocalMask = it },
+                    denoiseBusy = denoiseBusy, onCancelDenoise = cancelDenoise,
+                    displayColor = displayColor,
                     horizontal = horizontal
                 )
             }
@@ -558,6 +765,8 @@ internal fun StudioWorkspace(
                 recent?.let { { sources = false; navigate(it) } },
                 { sources = false; navigate { lib.open(null) } },
                 { sources = false; navigate { a.tree?.let { lib.open(Uri.parse(it)) } } },
+                { sources = false; onOpenQueue() },
+                { sources = false; onOpenSettings() },
                 { sources = false; help() }
             )
         }
@@ -568,17 +777,6 @@ internal fun StudioWorkspace(
             confirmButton = { TextButton({ sources = false }) { Text("关闭") } }
         )
 
-        val toGallery: () -> Unit = { navigate { view = Viewport(); lib.select(null) } }
-        val toSingle: () -> Unit = { focus?.let { lib.compare(null, it) } }
-        val compare: () -> Unit = {
-            if (focus != null && base == null && sequence.size > 1) navigate {
-                quad = false
-                lib.compare(focus, sequence.getOrNull(index + 1) ?: sequence.first())
-            }
-        }
-        val deliver: () -> Unit = {
-            navigate { export(if (p != null) listOf(p) else if (selected.isEmpty()) sequence else sequence.filter { it.key in selected }) }
-        }
         val bottom = showRight && portrait && p != null
         val aspect = remember(p, image != null) { image?.let { it.width.toFloat() / it.height } ?: 1.5f }
         val bottomHeight = if (phone) phonePanelHeight(maxWidth, maxHeight, if (showStrip) filmHeight else 0.dp, aspect)
@@ -594,8 +792,9 @@ internal fun StudioWorkspace(
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     val current = image
                     if (failure.isNotEmpty()) DeskButton("读取失败 · 重试") { retry++ }
-                    else if (ready && rendered == edit && renderedMode==developMode && current != null) DetailCanvas(p, lib, edit, current)
-                    else CircularProgressIndicator()
+                    else if (ready && rendered == edit && renderedMode == developMode && current != null) {
+                        DetailCanvas(p, lib, edit, current, previewColorSpace)
+                    } else CircularProgressIndicator()
                 }
             }
             return@BoxWithConstraints
@@ -606,41 +805,44 @@ internal fun StudioWorkspace(
                 val menu = buildList {
                     if (p != null && base == null) {
                         if (dirty) add(PhoneCommand("取消调整") { navigate { original = false } })
-                        if (focus?.raw == true) add(PhoneCommand(if(developMode==DevelopMode.CameraMatched) "切换至独立显影" else "切换至机内基准") {
-                            lib.setDevelopMode(if(developMode==DevelopMode.CameraMatched) DevelopMode.Independent else DevelopMode.CameraMatched)
+                        if (focus?.raw == true) add(PhoneCommand(if (developMode == DevelopMode.CameraMatched) "切换至独立显影" else "切换至机内基准") {
+                            lib.setDevelopMode(if (developMode == DevelopMode.CameraMatched) DevelopMode.Independent else DevelopMode.CameraMatched)
                         })
                         if (dirty || mark.edited) add(PhoneCommand(if (beforeAfter) "关闭前后对照" else "调整前后对照") {
-                            original = false; pinnedSnapshot = null; beforeAfter = !beforeAfter
+                            original = false; pinnedSnapshot = null; comparedVersionRecipe = null; beforeAfter = !beforeAfter
                         })
                         add(PhoneCommand(if (pinnedSnapshot != null) "退出固定对比" else "固定当前画面对比", image != null) {
                             pinnedSnapshot = if (pinnedSnapshot != null) null else image
-                            beforeAfter = false
+                            beforeAfter = false; comparedVersionRecipe = null
                         })
-                        add(PhoneCommand("顺时针旋转 90°") { change(edit.rotate(1)) })
-                        add(PhoneCommand("逆时针旋转 90°") { change(edit.rotate(3)) })
+                        add(PhoneCommand("顺时针旋转 90°") { change(edit.rotate(1), null) })
+                        add(PhoneCommand("逆时针旋转 90°") { change(edit.rotate(3), null) })
                         add(PhoneCommand("复制调整") { clipboard = edit; lib.notice("已复制全部调整") })
-                        add(PhoneCommand("粘贴调整", clipboard != null) { clipboard?.let { src -> change(PasteFields.all().apply(edit, src, p.raw)) } })
+                        add(PhoneCommand("粘贴调整", clipboard != null) { clipboard?.let { src -> change(PasteFields.all().apply(edit, src, p.raw), null) } })
                         add(PhoneCommand("选择性粘贴…", clipboard != null) { selectivePasteOpen = true })
-                        add(PhoneCommand("上一张设置", previousRecipe != null) { previousRecipe?.let { prev -> change(PasteFields.all().apply(edit, prev, p.raw)) } })
+                        add(PhoneCommand("上一张设置", previousRecipe != null) { previousRecipe?.let { prev -> change(PasteFields.all().apply(edit, prev, p.raw), null) } })
                         add(PhoneCommand("设为调色样片") { lib.pinGrade(p, edit) })
                         add(PhoneCommand("批量调色…") { batchGradeOpen = true })
-                        add(PhoneCommand(if (edit.bypass) "恢复全部调整" else "暂停全部调整") { change(edit.copy(bypass = !edit.bypass)) })
-                        add(PhoneCommand("重置全部参数") { change(Recipe()) })
+                        add(PhoneCommand(if (edit.bypass) "恢复全部调整" else "暂停全部调整") { change(edit.copy(bypass = !edit.bypass), null) })
+                        add(PhoneCommand("重置全部参数") { change(Recipe(), null) })
                     }
                     if (base != null) add(PhoneCommand(if (original) "看调整" else "看原图") { original = !original })
                     add(PhoneCommand("连拍审片工作台…", sequence.any { it.raw }, onOpenBurst))
+                    add(PhoneCommand(if (showClipping) "关闭溢出警示" else "显示高光/暗部溢出警示") { lib.setShowClippingWarning(!showClipping) })
                     add(PhoneCommand(if (showShootingCard) "隐藏拍摄信息卡" else "显示拍摄信息卡") { lib.setShowShootingCard(!showShootingCard) })
                     add(PhoneCommand(if (showFocusBox) "隐藏相机对焦框" else "显示相机对焦框") { lib.setShowFocusBox(!showFocusBox) })
                     add(PhoneCommand(if (showGrid) "隐藏参考网格" else "显示参考网格") { lib.setShowGridLines(!showGrid) })
                     add(PhoneCommand(if (showCanvasHistogram) "隐藏图上直方图" else "显示图上直方图") { lib.setShowCanvasHistogram(!showCanvasHistogram) })
-                    add(PhoneCommand("撤销", undo > 0 && !dirty && !saving) { lib.undo() })
-                    add(PhoneCommand("重做", redo > 0 && !dirty && !saving) { lib.redo() })
+                    add(PhoneCommand("撤销", canUndoAction) { performUndo() })
+                    add(PhoneCommand("重做", canRedoAction) { performRedo() })
                     if (p != null) {
                         add(PhoneCommand(if (strip) "隐藏胶片条" else "显示胶片条") { strip = !strip })
                         add(PhoneCommand("适窗") { view = Viewport() })
                         add(PhoneCommand("上一张") { move(-1) })
                         add(PhoneCommand("下一张") { move(1) })
                     }
+                    add(PhoneCommand("任务队列…") { onOpenQueue() })
+                    add(PhoneCommand("设置…") { onOpenSettings() })
                     add(PhoneCommand("目录与离线原片") { sources = true })
                     add(PhoneCommand("使用说明") { help() })
                 }
@@ -663,9 +865,13 @@ internal fun StudioWorkspace(
                         DeskButton("替换") { lib.compare(p, base) }
                     } else {
                         DeskButton("1:1") { original = false; detail = true }
-                        DeskButton("原图", active = original) { beforeAfter = false; original = !original }
-                        DeskButton(if (beforeAfter) "前后" else "调整", active = beforeAfter || showRight) {
-                            if (beforeAfter) beforeAfter = false else phoneTools = !phoneTools
+                        DeskButton("原图", active = original) { beforeAfter = false; comparedVersionRecipe = null; original = !original }
+                        DeskButton(if (beforeAfter || comparedVersionRecipe != null) "返回" else "调整", active = beforeAfter || comparedVersionRecipe != null || showRight) {
+                            when {
+                                comparedVersionRecipe != null -> comparedVersionRecipe = null
+                                beforeAfter -> beforeAfter = false
+                                else -> phoneTools = !phoneTools
+                            }
                         }
                     }
                 }
@@ -687,13 +893,18 @@ internal fun StudioWorkspace(
                     )
                     Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
                         Text(
-                            when {
-                                dirty -> "未保存"
-                                p == null -> "${sequence.size} 张"
-                                renderedStatus!=null && ready && renderedMode==developMode -> renderedStatus!!.title
-                                mark.edited -> "已调整"
-                                p.raw -> "内嵌预览"
-                                else -> p.ext.uppercase()
+                            buildString {
+                                append(
+                                    when {
+                                        dirty -> "未保存"
+                                        p == null -> "${sequence.size} 张"
+                                        renderedStatus != null && ready && renderedMode == developMode -> renderedStatus!!.title
+                                        mark.edited -> "已调整"
+                                        p.raw -> "内嵌预览"
+                                        else -> p.ext.uppercase()
+                                    }
+                                )
+                                if (previewColorSpace == 1) append(" · P3")
                             },
                             color = if (dirty) deskOrange else muted,
                             fontSize = 12.sp
@@ -706,8 +917,8 @@ internal fun StudioWorkspace(
                             left = !showLeft; if (left && !spacious) right = false
                         }
                         DeskButton("打开", icon = StudioIcon.Open, showLabel = !tiny) { navigate(open) }
-                        DeskButton("撤销", icon = StudioIcon.Undo, enabled = undo > 0 && !dirty && !saving) { lib.undo() }
-                        if (redo > 0) DeskButton("重做", icon = StudioIcon.Redo, enabled = !dirty && !saving) { lib.redo() }
+                        DeskButton("撤销", icon = StudioIcon.Undo, enabled = canUndoAction) { performUndo() }
+                        if (canRedoAction) DeskButton("重做", icon = StudioIcon.Redo, enabled = canRedoAction) { performRedo() }
                         DeskButton("连拍", icon = StudioIcon.Burst, showLabel = !tiny, enabled = sequence.any { it.raw }, click = onOpenBurst)
                     }
                     val tab = Modifier.width(if (tiny) 60.dp else 78.dp)
@@ -716,6 +927,8 @@ internal fun StudioWorkspace(
                     DeskTab("对比", tab, active = base != null, enabled = sequence.size >= 2, click = compare)
                     Row(Modifier.weight(1f), horizontalArrangement = Arrangement.End) {
                         if (dirty) DeskButton("保存", icon = StudioIcon.Save, showLabel = !tiny, active = true, enabled = canSave) { save() }
+                        DeskButton("队列", icon = StudioIcon.Queue, active = progress.pending > 0 || progress.busy, click = onOpenQueue)
+                        DeskButton("设置", icon = StudioIcon.Settings, click = onOpenSettings)
                         DeskButton(
                             if (p == null && selected.isNotEmpty()) "批量" else "导出",
                             icon = StudioIcon.Export,
@@ -732,9 +945,11 @@ internal fun StudioWorkspace(
             }
 
             Row(Modifier.fillMaxWidth().weight(1f)) {
-                if (showLeft) {
-                    Box(Modifier.width(leftWidth)) { navigation() }
-                    VerticalDivider(color = rule)
+                NefKonSidePanel(visible = showLeft, fromEnd = false) {
+                    Row {
+                        Box(Modifier.width(leftWidth)) { navigation() }
+                        VerticalDivider(color = rule)
+                    }
                 }
                 Column(Modifier.weight(1f).fillMaxHeight()) {
                     if (p == null) gallery(focus)
@@ -750,6 +965,7 @@ internal fun StudioWorkspace(
                                 DeskButton("对焦框", icon = StudioIcon.Focus, active = showFocusBox) { lib.setShowFocusBox(!showFocusBox) }
                                 DeskButton("参考网格", icon = StudioIcon.Grid, active = showGrid) { lib.setShowGridLines(!showGrid) }
                                 DeskButton("图上直方图", icon = StudioIcon.Histogram, active = showCanvasHistogram) { lib.setShowCanvasHistogram(!showCanvasHistogram) }
+                                DeskButton("溢出", active = showClipping) { lib.setShowClippingWarning(!showClipping) }
                                 DeskButton("全屏", icon = StudioIcon.Fullscreen) { hidden = true }
                                 if (base != null) {
                                     DeskButton(if (quad) "双图" else "四图", enabled = sequence.size >= 4) { quad = !quad }
@@ -759,11 +975,14 @@ internal fun StudioWorkspace(
                                 } else {
                                     DeskButton(if (original) "看调整" else "看原图", active = original) { original = !original }
                                     if (dirty || mark.edited) DeskButton("前后", active = beforeAfter) {
-                                        original = false; pinnedSnapshot = null; beforeAfter = !beforeAfter
+                                        original = false; pinnedSnapshot = null; comparedVersionRecipe = null; beforeAfter = !beforeAfter
                                     }
                                     DeskButton(if (pinnedSnapshot != null) "退出固定" else "固定对比", active = pinnedSnapshot != null, enabled = image != null) {
                                         pinnedSnapshot = if (pinnedSnapshot != null) null else image
-                                        beforeAfter = false
+                                        beforeAfter = false; comparedVersionRecipe = null
+                                    }
+                                    if (comparedVersionRecipe != null) {
+                                        DeskButton("退出版本对比", active = true) { comparedVersionRecipe = null }
                                     }
                                     if (dirty) DeskButton("取消") { navigate { original = false } }
                                 }
@@ -788,11 +1007,14 @@ internal fun StudioWorkspace(
                             ) {
                                 val hint = when (canvasTool) {
                                     CanvasTool.GrayPipette -> "白平衡吸管：轻点画面中的中性灰区域采样"
-                                    CanvasTool.LocalPoint -> "控制点模式：轻点画面添加或移动局部控制点"
-                                    CanvasTool.ClonePatch -> if (pendingCloneSource == null) "克隆补丁：先轻点采样来源位置" else "克隆补丁：再轻点需要修复的目标位置"
+                                    CanvasTool.LocalPoint -> "控制点模式：轻点添加控制点，或直接拖动已有标记微调位置"
+                                    CanvasTool.ClonePatch -> if (pendingCloneSource == null) "克隆补丁：轻点采样来源，或直接拖动已有源/目标标记" else "克隆补丁：再轻点需要修复的目标位置"
                                     CanvasTool.None -> ""
                                 }
                                 Text(hint, Modifier.weight(1f), fontSize = 12.sp, color = Color.White)
+                                if (canvasTool == CanvasTool.LocalPoint) {
+                                    DeskButton("蒙版", active = showLocalMask) { showLocalMask = !showLocalMask }
+                                }
                                 DeskButton("结束", active = true) { canvasTool = CanvasTool.None; pendingCloneSource = null }
                             }
                         }
@@ -802,21 +1024,29 @@ internal fun StudioWorkspace(
                                 CompareCanvas(
                                     a, lib, sequence, p, base, quad && sequence.size >= 4,
                                     linked, view, { view = it }, move, { hidden = !hidden }, select,
-                                    original, portrait, phone, showShootingCard, showFocusBox, showGrid
+                                    original, portrait, phone, showShootingCard, showFocusBox, showGrid,
+                                    showClipping, previewColorSpace
                                 )
                             } else {
                                 val current = image
-                                if (current != null && pinnedSnapshot != null) {
+                                if (current != null && comparedVersionRecipe != null) {
                                     val pair: @Composable (Modifier) -> Unit = { mod ->
-                                        CanvasPhoto(mod, lib, p, view, { view = it }, {}, { hidden = !hidden }, "固定快照", null, pinnedSnapshot)
-                                        CanvasPhoto(mod, lib, p, view, { view = it }, move, { hidden = !hidden }, "当前画面", null, current)
+                                        CanvasPhoto(mod, lib, p, view, { view = it }, {}, { comparedVersionRecipe = null }, "对比版本（点按退出）", comparedVersionRecipe, colorSpaceWire = previewColorSpace)
+                                        CanvasPhoto(mod, lib, p, view, { view = it }, move, { hidden = !hidden }, "当前画面", null, current, showClipping = showClipping, colorSpaceWire = previewColorSpace)
+                                    }
+                                    if (portrait) Column { pair(Modifier.weight(1f).fillMaxWidth()) }
+                                    else Row { pair(Modifier.weight(1f)) }
+                                } else if (current != null && pinnedSnapshot != null) {
+                                    val pair: @Composable (Modifier) -> Unit = { mod ->
+                                        CanvasPhoto(mod, lib, p, view, { view = it }, {}, { hidden = !hidden }, "固定快照", null, pinnedSnapshot, colorSpaceWire = previewColorSpace)
+                                        CanvasPhoto(mod, lib, p, view, { view = it }, move, { hidden = !hidden }, "当前画面", null, current, showClipping = showClipping, colorSpaceWire = previewColorSpace)
                                     }
                                     if (portrait) Column { pair(Modifier.weight(1f).fillMaxWidth()) }
                                     else Row { pair(Modifier.weight(1f)) }
                                 } else if (current != null && beforeAfter && !original && (dirty || mark.edited)) {
                                     val pair: @Composable (Modifier) -> Unit = { mod ->
-                                        CanvasPhoto(mod, lib, p, view, { view = it }, {}, { hidden = !hidden }, "调整前", Recipe())
-                                        CanvasPhoto(mod, lib, p, view, { view = it }, move, { hidden = !hidden }, "调整后", null, current)
+                                        CanvasPhoto(mod, lib, p, view, { view = it }, {}, { hidden = !hidden }, "调整前", Recipe(), colorSpaceWire = previewColorSpace)
+                                        CanvasPhoto(mod, lib, p, view, { view = it }, move, { hidden = !hidden }, "调整后", null, current, showClipping = showClipping, colorSpaceWire = previewColorSpace)
                                     }
                                     if (portrait) Column { pair(Modifier.weight(1f).fillMaxWidth()) }
                                     else Row { pair(Modifier.weight(1f)) }
@@ -831,16 +1061,25 @@ internal fun StudioWorkspace(
                                         showFocusBox = showFocusBox,
                                         showGrid = showGrid,
                                         showHistogram = showCanvasHistogram,
+                                        showClipping = showClipping,
+                                        colorSpaceWire = previewColorSpace,
                                         canvasTool = canvasTool,
                                         activeEdit = edit,
+                                        activeLocal = activeLocal,
+                                        activePatch = activePatch,
+                                        showLocalMask = showLocalMask,
                                         pendingCloneSource = pendingCloneSource,
+                                        onSelectLocal = { activeLocal = it },
+                                        onSelectPatch = { activePatch = it },
+                                        onDragCommit = { updated -> change(updated, null) },
                                         onToolTap = { nx, ny, rgb ->
+                                            val imgAspect = current.width.toFloat() / current.height.coerceAtLeast(1)
                                             when (canvasTool) {
                                                 CanvasTool.GrayPipette -> {
                                                     if (rgb != null) {
                                                         val res = lib.studio.grayBalance(rgb.first, rgb.second, rgb.third, edit.warmth, edit.tint)
                                                         if (res != null) {
-                                                            change(edit.copy(warmth = res.first, tint = res.second, wbPreset = 0, wbKelvin = 0))
+                                                            change(edit.copy(warmth = res.first, tint = res.second, wbPreset = 0, wbKelvin = 0), null)
                                                             canvasTool = CanvasTool.None
                                                         } else {
                                                             lib.notice("该区域过亮或过暗，请选择中性灰区域")
@@ -848,38 +1087,43 @@ internal fun StudioWorkspace(
                                                     }
                                                 }
                                                 CanvasTool.LocalPoint -> {
-                                                    val freeIdx = edit.local.indexOfFirst { !it.active }
-                                                    val targetIdx = if (freeIdx >= 0) freeIdx else activeLocal.coerceIn(0, 7)
-                                                    val existing = edit.local[targetIdx]
-                                                    activeLocal = targetIdx
-                                                    change(
-                                                        edit.setLocalPoint(
-                                                            targetIdx,
-                                                            LocalPointState(
-                                                                active = true,
-                                                                x = nx,
-                                                                y = ny,
-                                                                radius = if (existing.active) existing.radius else 0.15f,
-                                                                ev = if (existing.active) existing.ev else 0f,
-                                                                saturation = if (existing.active) existing.saturation else 0f
-                                                            )
-                                                        ).setGroupEnabled(GROUP_LOCAL, true)
-                                                    )
+                                                    val src = LocalGeometry.toSource(nx to ny, edit, imgAspect) ?: (nx to ny)
+                                                    val added = LocalGeometry.addControl(edit, src)
+                                                    if (added != null) {
+                                                        activeLocal = added.second
+                                                        change(added.first, null)
+                                                    } else {
+                                                        val targetIdx = activeLocal.coerceIn(0, 7)
+                                                        val existing = edit.local[targetIdx]
+                                                        change(
+                                                            edit.setLocalPoint(
+                                                                targetIdx,
+                                                                existing.copy(active = true, x = src.first, y = src.second)
+                                                            ).setGroupEnabled(GROUP_LOCAL, true).copy(bypass = false),
+                                                            null
+                                                        )
+                                                    }
                                                 }
                                                 CanvasTool.ClonePatch -> {
+                                                    val mapped = LocalGeometry.toSource(nx to ny, edit, imgAspect) ?: (nx to ny)
                                                     val src = pendingCloneSource
                                                     if (src == null) {
-                                                        pendingCloneSource = nx to ny
+                                                        pendingCloneSource = mapped
                                                     } else {
-                                                        val freeIdx = edit.patches.indexOfFirst { !it.active }
-                                                        val targetIdx = if (freeIdx >= 0) freeIdx else activePatch.coerceIn(0, 7)
-                                                        activePatch = targetIdx
-                                                        change(
-                                                            edit.setClonePatch(
-                                                                targetIdx,
-                                                                ClonePatchState(true, src.first, src.second, nx, ny, 0.06f)
+                                                        val added = LocalGeometry.addClone(edit, src, mapped)
+                                                        if (added != null) {
+                                                            activePatch = added.second
+                                                            change(added.first, null)
+                                                        } else {
+                                                            val targetIdx = activePatch.coerceIn(0, 7)
+                                                            change(
+                                                                edit.setClonePatch(
+                                                                    targetIdx,
+                                                                    ClonePatchState(true, src.first, src.second, mapped.first, mapped.second, 0.06f)
+                                                                ).setGroupEnabled(GROUP_LOCAL, true).copy(bypass = false),
+                                                                null
                                                             )
-                                                        )
+                                                        }
                                                         pendingCloneSource = null
                                                     }
                                                 }
@@ -903,9 +1147,11 @@ internal fun StudioWorkspace(
                         }
                     }
                 }
-                if (showRight && !bottom) {
-                    VerticalDivider(color = rule)
-                    Box(Modifier.width(rightWidth)) { inspector(false) }
+                NefKonSidePanel(visible = showRight && !bottom, fromEnd = true) {
+                    Row {
+                        VerticalDivider(color = rule)
+                        Box(Modifier.width(rightWidth)) { inspector(false) }
+                    }
                 }
             }
             if (bottom) {

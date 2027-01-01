@@ -119,6 +119,45 @@ pub(crate) fn working_image(pixels: DynamicImage, icc: &[u8]) -> Result<(Dynamic
     Ok((converted, true))
 }
 
+/// Built-in SDR output profiles, generated from moxcms standard RGB
+/// matrices and transfer curves. They are not monitor calibration profiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuiltinRgb {
+    DisplayP3,
+    AdobeRgb,
+}
+
+impl BuiltinRgb {
+    pub fn target(self) -> Result<Target> {
+        let mut profile = match self {
+            Self::DisplayP3 => ColorProfile::new_display_p3(),
+            Self::AdobeRgb => ColorProfile::new_adobe_rgb(),
+        };
+        // The ICC matrix/TRC is authoritative. Do not attach conflicting
+        // video-range CICP metadata (moxcms 0.8.2 P3 defaults to SMPTE 431).
+        profile.cicp = None;
+        let mut bytes = profile.encode()?;
+        // moxcms 0.8.2's writer inserts the current date independently of
+        // the profile field. Freeze this synthetic profile creation date so
+        // a saved queue can authenticate the same bytes in a new process.
+        // The writer leaves the profile ID all-zero (ICC v4 unspecified ID).
+        bytes[24..36].copy_from_slice(&[0x07, 0xeb, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+        Target::parse(bytes)
+    }
+}
+
+/// Built-in standard sRGB ICC profile bytes with a frozen creation timestamp so
+/// cross-platform exports (including Android) embed deterministic sRGB ICC data.
+pub fn srgb_icc() -> Result<Vec<u8>> {
+    let mut profile = ColorProfile::new_srgb();
+    profile.cicp = None;
+    let mut bytes = profile.encode()?;
+    bytes[24..36].copy_from_slice(&[0x07, 0xeb, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+    let _ = matrix_profile(&bytes)?;
+    Ok(bytes)
+}
+
 pub struct Target {
     bytes: Vec<u8>,
     transform: Arc<dyn InPlaceTransformExecutor<u16> + Send + Sync>,
@@ -134,6 +173,10 @@ impl Target {
         let mut data = Vec::new();
         file.take(LIMIT as u64 + 1).read_to_end(&mut data)?;
         Self::parse(data)
+    }
+
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        Self::parse(bytes)
     }
 
     fn parse(bytes: Vec<u8>) -> Result<Self> {
@@ -270,6 +313,80 @@ mod tests {
         for i in 0..3 {
             assert!(sample[i].abs_diff(original[i]) < 12, "{sample:?}");
         }
+    }
+
+    #[test]
+    fn builtin_multicolor_card_has_stable_identity_and_export_roundtrip() {
+        use crate::{
+            decode::{RasterColor, raster},
+            output,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let colors = [
+            Rgb([0, 0, 0]),
+            Rgb([65535, 65535, 65535]),
+            Rgb([12000, 12000, 12000]),
+            Rgb([45000, 45000, 45000]),
+            Rgb([60000, 12000, 16000]),
+            Rgb([10000, 58000, 19000]),
+            Rgb([13000, 22000, 60000]),
+            Rgb([48000, 38000, 9000]),
+        ];
+        // Solid swatches ensure JPEG's block/subsampling edges do not dominate.
+        let card = Rgb16::from_fn(128, 128, |x, y| colors[((y / 64) * 4 + x / 32) as usize]);
+        let mut fingerprints = Vec::new();
+        for space in [BuiltinRgb::DisplayP3, BuiltinRgb::AdobeRgb] {
+            let target = space.target().unwrap();
+            let again = space.target().unwrap();
+            assert_eq!(target.icc(), again.icc());
+            assert_eq!(target.fingerprint(), again.fingerprint());
+            fingerprints.push(target.fingerprint());
+            assert!(matrix_profile(target.icc()).is_ok());
+            let mut converted = card.clone();
+            target.convert(&mut converted).unwrap();
+            assert_ne!(converted, card);
+            for (ext, tiff8) in [("tif", false), ("jpg", false)] {
+                let path = root.path().join(format!("{space:?}.{ext}"));
+                output::export_with(
+                    &path,
+                    converted.clone(),
+                    Some(target.icc().to_vec()),
+                    output::Options {
+                        tiff8,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let (same, status) = raster(&path, Some(target.icc())).unwrap();
+                assert_eq!(status, RasterColor::Original, "embedded profile identity");
+                if ext == "tif" {
+                    assert_eq!(same.into_rgb16(), converted);
+                }
+                let (preview, status) = raster(&path, None).unwrap();
+                assert_eq!(status, RasterColor::Converted);
+                let preview = preview.into_rgb16();
+                for (i, expected) in colors.iter().enumerate() {
+                    let actual =
+                        preview.get_pixel((i % 4) as u32 * 32 + 16, (i / 4) as u32 * 64 + 32);
+                    let budget = if ext == "tif" { 24 } else { 2000 };
+                    for c in 0..3 {
+                        assert!(
+                            actual[c].abs_diff(expected[c]) <= budget,
+                            "{space:?} {ext} swatch {i}: {actual:?} vs {expected:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_ne!(fingerprints[0], fingerprints[1]);
+    }
+
+    #[test]
+    fn builtin_profile_tag_table_rejects_lut_override() {
+        let mut bytes = BuiltinRgb::DisplayP3.target().unwrap().icc().to_vec();
+        // Replace the first tag signature with a forbidden transform table.
+        bytes[132..136].copy_from_slice(b"A2B0");
+        assert!(Target::parse(bytes).is_err());
     }
 
     #[test]

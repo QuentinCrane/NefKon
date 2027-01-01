@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.ContentValues
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ColorSpace
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
@@ -19,7 +20,28 @@ import java.security.MessageDigest
 internal object Native {
     init { System.loadLibrary("nefkon_android") }
     external fun decode(fd: Int, target: Bitmap, mode: Int): Int
-    external fun developToml(fd: Int, hash: ByteArray, target: Bitmap?, recipeUtf8: ByteArray, mode: Int, arg: Int, engineMode:Int): Long
+    external fun cancelDevelop(): Long
+    external fun developToml(
+        fd: Int,
+        hash: ByteArray,
+        target: Bitmap?,
+        recipeUtf8: ByteArray,
+        mode: Int,
+        arg: Int,
+        engineMode: Int
+    ): Long
+    external fun developTomlEx(
+        fd: Int,
+        hash: ByteArray,
+        target: Bitmap?,
+        recipeUtf8: ByteArray,
+        mode: Int,
+        arg: Int,
+        engineMode: Int,
+        maxEdge: Int,
+        colorSpace: Int,
+        cancelToken: Long
+    ): Long
     external fun exportToml(
         fd: Int,
         outFd: Int,
@@ -32,18 +54,41 @@ internal object Native {
         keepExif: Int,
         engineMode: Int
     ): Int
+    external fun exportTomlEx(
+        fd: Int,
+        outFd: Int,
+        recipeUtf8: ByteArray,
+        xmpUtf8: ByteArray?,
+        format: Int,
+        quality: Int,
+        limitEdge: Int,
+        shortEdge: Int,
+        keepExif: Int,
+        engineMode: Int,
+        colorSpace: Int,
+        embedIcc: Int,
+        iccBytes: ByteArray?
+    ): Int
     external fun inspect(fd: Int, isTiff: Int, recipeUtf8: ByteArray?): ByteArray?
     external fun estimateCameraFit(fd: Int): ByteArray?
-    external fun estimateAwb(fd: Int, hash: ByteArray, engineMode:Int): ByteArray?
+    external fun estimateAwb(fd: Int, hash: ByteArray, engineMode: Int): ByteArray?
     external fun grayBalance(r: Int, g: Int, b: Int, warmth: Float, tint: Float): ByteArray?
     external fun normalizeRecipe(tomlUtf8: ByteArray): ByteArray?
     external fun renderXmp(fieldsUtf8: ByteArray): ByteArray?
+    external fun parseXmp(xmpUtf8: ByteArray): ByteArray?
+    external fun validateIcc(colorSpace: Int, iccBytes: ByteArray?): ByteArray?
+    external fun analyzeTone(fd: Int, hash: ByteArray, recipeUtf8: ByteArray, engineMode: Int): ByteArray?
 }
 
 data class CameraFitResult(val fit: CameraFitState, val matched: Int)
 data class AwbResult(val kelvin: Int, val warmth: Float, val tint: Float)
 
-fun digest(input: InputStream, destination: File? = null, syncDestination:Boolean=true, checkActive:()->Unit={}): String {
+fun digest(
+    input: InputStream,
+    destination: File? = null,
+    syncDestination: Boolean = true,
+    checkActive: () -> Unit = {}
+): String {
     val hash = MessageDigest.getInstance("SHA-256")
     val block = ByteArray(131072)
     destination?.outputStream().use { output ->
@@ -59,22 +104,23 @@ fun digest(input: InputStream, destination: File? = null, syncDestination:Boolea
         }
         check(size > 0) { "文件为空" }
         checkActive()
-        if(syncDestination)output?.fd?.sync()
+        if (syncDestination) output?.fd?.sync()
     }
     return hash.digest().joinToString("") { "%02x".format(it) }
 }
 
 class Studio(private val app: Application, private val db: Archive) {
     private val resolver = app.contentResolver
-    private val revisions=app.getSharedPreferences("source_revisions",0)
+    private val revisions = app.getSharedPreferences("source_revisions", 0)
     private val gate = Mutex()
     private val copies = File(app.filesDir, "originals").apply { mkdirs() }
     private val temp = File(app.cacheDir, "studio").apply { mkdirs() }
-    private val lowRam=(app.getSystemService(android.content.Context.ACTIVITY_SERVICE) as? android.app.ActivityManager)?.isLowRamDevice ?: true
-    private val staged=StageCache(if(lowRam) 1 else 3,192L*1024*1024)
-    private var cleanedOrphans=false
-    private var lastLayout:Pair<PreviewLayout,Pair<Int,Int>>?=null
-    private var nativePreviewPrepared=false
+    val deviceTier: DeviceTier = DeviceTier.detect(app)
+    private val lowRam = deviceTier == DeviceTier.Low
+    private val staged = StageCache(if (lowRam) 1 else 3, deviceTier.stageBytesLimit)
+    private var cleanedOrphans = false
+    private var lastLayout: Pair<PreviewLayout, Pair<Int, Int>>? = null
+    private var nativePreviewPrepared = false
 
     private fun original(p: Photo, hash: String) = File(copies, hash + p.extension)
     fun offline(p: Photo, hash: String) = hash.isNotBlank() && original(p, hash).isFile
@@ -84,39 +130,46 @@ class Studio(private val app: Application, private val db: Archive) {
         return if (offline(p, hash)) Uri.fromFile(original(p, hash)) else p.uri
     }
 
-    fun currentRevision(p:Photo):Photo {
-        val key=SourceRevision.mappingKey(p.uri.toString(),p.revision)
-        val digest=revisions.getString(key,null) ?: return p
-        val revised=runCatching{SourceRevision.withDigest(p.revision,digest)}.getOrNull()?:return p
-        return p.copy(revision=revised)
+    fun currentRevision(p: Photo): Photo {
+        val key = SourceRevision.mappingKey(p.uri.toString(), p.revision)
+        val digest = revisions.getString(key, null) ?: return p
+        val revised = runCatching { SourceRevision.withDigest(p.revision, digest) }.getOrNull() ?: return p
+        return p.copy(revision = revised)
     }
 
-    private suspend fun stage(p: Photo, verify:Boolean=false): Pair<File, String> {
-        val context=currentCoroutineContext()
+    fun cancelActiveRender(): Long = runCatching { Native.cancelDevelop() }.getOrDefault(0L)
+
+    private suspend fun stage(p: Photo, verify: Boolean = false): Pair<File, String> {
+        val context = currentCoroutineContext()
         context.ensureActive()
         val hash = db.hash(p)
-        if (offline(p,hash)) {
-            val f=original(p,hash)
-            if (verify) check(f.inputStream().use { digest(it,checkActive={context.ensureActive()}) }==hash) { "离线原片校验失败" }
+        if (offline(p, hash)) {
+            val f = original(p, hash)
+            if (verify) check(f.inputStream().use { digest(it, checkActive = { context.ensureActive() }) } == hash) { "离线原片校验失败" }
             return f to hash
         }
-        if(!cleanedOrphans){temp.listFiles()?.filter{it.name.startsWith("input-")}?.forEach{it.delete()};cleanedOrphans=true}
-        if(!verify) staged.get(p.key,hash)?.let{return it to hash} else staged.forget(p.key)
-        if(temp.usableSpace<=p.bytes+128L*1024*1024)staged.clear()
+        if (!cleanedOrphans) {
+            temp.listFiles()?.filter { it.name.startsWith("input-") || it.name.startsWith("export-") }?.forEach { it.delete() }
+            cleanedOrphans = true
+        }
+        if (!verify) staged.get(p.key, hash)?.let { return it to hash } else staged.forget(p.key)
+        if (temp.usableSpace <= p.bytes + 128L * 1024 * 1024) staged.clear()
         check(temp.usableSpace > p.bytes + 128L * 1024 * 1024) { "本机可用空间不足" }
         val f = File.createTempFile("input-", p.extension, temp)
         try {
-            val actual = checkNotNull(resolver.openInputStream(p.uri)).use { digest(it, f,syncDestination=verify){context.ensureActive()} }
+            val actual = checkNotNull(resolver.openInputStream(p.uri)).use {
+                digest(it, f, syncDestination = verify) { context.ensureActive() }
+            }
             check(p.bytes <= 0L || f.length() == p.bytes) { "读取不完整，请检查存储设备" }
-            val expected=SourceRevision.expected(p.revision)?:hash.takeIf{it.isNotEmpty()}
-            if(expected!=null && expected!=actual) {
-                val key=SourceRevision.mappingKey(p.uri.toString(),p.revision)
-                check(revisions.edit().putString(key,actual).commit()) { "原片内容已变化；无法记录新版本，旧配方未更改" }
+            val expected = SourceRevision.expected(p.revision) ?: hash.takeIf { it.isNotEmpty() }
+            if (expected != null && expected != actual) {
+                val key = SourceRevision.mappingKey(p.uri.toString(), p.revision)
+                check(revisions.edit().putString(key, actual).commit()) { "原片内容已变化；无法记录新版本，旧配方未更改" }
                 error("原片内容已变化，旧配方已保留；重新扫描后作为新照片")
             }
             context.ensureActive()
             db.identify(p, actual)
-            staged.put(p.key,f,actual)
+            staged.put(p.key, f, actual)
             return f to actual
         } catch (e: Exception) {
             f.delete()
@@ -124,19 +177,24 @@ class Studio(private val app: Application, private val db: Archive) {
         }
     }
 
-    suspend fun invalidateStage()=withContext(Dispatchers.IO) { gate.withLock {
-        staged.clear();lastLayout=null
-        Native.developToml(-1,ByteArray(0),null,ByteArray(0),-3,0,0)
-    } }
+    suspend fun invalidateStage() = withContext(Dispatchers.IO) {
+        cancelActiveRender()
+        gate.withLock {
+            staged.clear()
+            lastLayout = null
+            Native.developToml(-1, ByteArray(0), null, ByteArray(0), -3, 0, 0)
+        }
+    }
 
     /** Discard only derived native preview buffers, after any active render. */
-    suspend fun trimPreparedPreview()=withContext(Dispatchers.IO) { gate.withLock {
-        if(nativePreviewPrepared){
-            Native.developToml(-1,ByteArray(0),null,ByteArray(0),-4,0,0)
-            nativePreviewPrepared=false
+    suspend fun trimPreparedPreview() = withContext(Dispatchers.IO) {
+        gate.withLock {
+            if (nativePreviewPrepared) {
+                Native.developToml(-1, ByteArray(0), null, ByteArray(0), -4, 0, 0)
+                nativePreviewPrepared = false
+            }
         }
-    } }
-
+    }
 
     suspend fun inspect(p: Photo, recipe: Recipe? = null): ShootingInfo? = withContext(Dispatchers.IO) {
         runCatching {
@@ -150,41 +208,129 @@ class Studio(private val app: Application, private val db: Archive) {
         }.getOrNull()
     }
 
-    suspend fun preview(p: Photo, edit: Recipe, point: Int? = null,mode:DevelopMode=DevelopMode.Independent):Bitmap=previewFrame(p,edit,point,mode).bitmap
+    fun parseXmpXml(bytes: ByteArray): List<String>? {
+        val raw = runCatching { Native.parseXmp(bytes) }.getOrNull() ?: return null
+        val parts = raw.toString(Charsets.UTF_8).split('\u001f')
+        return parts.takeIf { it.size == xmpFieldLabels.size && it.any { v -> v.isNotEmpty() } }
+    }
 
-    suspend fun previewFrame(p: Photo, edit: Recipe, point: Int? = null,mode:DevelopMode=DevelopMode.Independent): DevelopedFrame = withContext(Dispatchers.IO) {
+    suspend fun validateIcc(space: OutputColorSpace, customUri: Uri? = null): IccValidation = withContext(Dispatchers.IO) {
+        val bytes = if (space == OutputColorSpace.CustomIcc) {
+            if (customUri == null) return@withContext IccValidation(false, error = "请选择 ICC 文件")
+            readBoundedIcc(customUri) ?: return@withContext IccValidation(false, error = "ICC 文件无法读取或超过 4 MiB")
+        } else null
+        val raw = runCatching { Native.validateIcc(space.wire, bytes)?.toString(Charsets.UTF_8) }.getOrNull()
+        IccValidation.parseJson(raw)
+    }
+
+    private fun readBoundedIcc(uri: Uri): ByteArray? = runCatching {
+        resolver.openInputStream(uri)?.use { input ->
+            val max = 4 * 1024 * 1024
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(16384)
+            var total = 0
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > max) return@runCatching null
+                out.write(buf, 0, n)
+            }
+            out.toByteArray().takeIf { it.size >= 132 }
+        }
+    }.getOrNull()
+
+    suspend fun preview(
+        p: Photo,
+        edit: Recipe,
+        point: Int? = null,
+        mode: DevelopMode = DevelopMode.Independent,
+        maxEdge: Int = 1280,
+        colorSpaceWire: Int = 0
+    ): Bitmap = previewFrame(p, edit, point, mode, maxEdge, colorSpaceWire).bitmap
+
+    suspend fun previewFrame(
+        p: Photo,
+        edit: Recipe,
+        point: Int? = null,
+        mode: DevelopMode = DevelopMode.Independent,
+        maxEdge: Int = 1280,
+        colorSpaceWire: Int = 0,
+        lruSlots: Int = if (lowRam) 1 else 2
+    ): DevelopedFrame = withContext(Dispatchers.IO) {
+        // Supersede any older queued native render immediately.
+        val token = cancelActiveRender()
         gate.withLock {
             ensureActive()
             val (file, hash) = stage(p)
             val recipeBytes = edit.toToml().toByteArray(Charsets.UTF_8)
-            val layout=PreviewLayout.of(hash,mode,edit)
-            val prior=lastLayout?.takeIf{point==null&&it.first==layout}?.second
-            var buffer=Bitmap.createBitmap(prior?.first?:1280,prior?.second?:1280,Bitmap.Config.ARGB_8888)
+            val clampedEdge = maxEdge.coerceIn(512, 1280)
+            val targetSpace = if (colorSpaceWire == 1) {
+                ColorSpace.get(ColorSpace.Named.DISPLAY_P3)
+            } else {
+                ColorSpace.get(ColorSpace.Named.SRGB)
+            }
+            val layout = PreviewLayout.of(hash, mode, edit, clampedEdge, colorSpaceWire)
+            val prior = lastLayout?.takeIf { point == null && it.first == layout }?.second
+            val initW = prior?.first ?: clampedEdge
+            val initH = prior?.second ?: clampedEdge
+            var buffer = Bitmap.createBitmap(initW, initH, Bitmap.Config.ARGB_8888, false, targetSpace)
             try {
-                val hashBytes=sourceDigest(hash)
-                val report=ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                    nativePreviewPrepared = nativePreviewPrepared || point==null
-                    fun render()=PreviewReport.fromPacked(Native.developToml(pfd.fd,hashBytes,buffer,recipeBytes,
-                        if(point==null)-1 else -2,point?:if(lowRam)1 else 2,mode.wire))
-                        ?: error("无法显影此照片，请检查格式或原片完整性")
-                    var result=render()
-                    if(result.needsResize){
-                        // Native never downsamples to an incorrect guessed buffer size.
-                        ensureActive();buffer.recycle()
-                        buffer=Bitmap.createBitmap(result.width,result.height,Bitmap.Config.ARGB_8888)
-                        result=render();check(!result.needsResize){"显影尺寸发生变化"}
+                val hashBytes = sourceDigest(hash)
+                val report = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                    nativePreviewPrepared = nativePreviewPrepared || point == null
+                    fun renderOnce(): PreviewReport {
+                        val packed = Native.developTomlEx(
+                            pfd.fd,
+                            hashBytes,
+                            buffer,
+                            recipeBytes,
+                            if (point == null) -1 else -2,
+                            point ?: lruSlots.coerceIn(1, 2),
+                            mode.wire,
+                            clampedEdge,
+                            colorSpaceWire,
+                            token
+                        )
+                        if (packed == PreviewReport.CANCELLED) throw CancellationException("preview superseded")
+                        return PreviewReport.fromPacked(packed)
+                            ?: error("无法显影此照片，请检查格式或原片完整性")
+                    }
+                    var result = renderOnce()
+                    if (result.needsResize) {
+                        ensureActive()
+                        buffer.recycle()
+                        buffer = Bitmap.createBitmap(result.width, result.height, Bitmap.Config.ARGB_8888, false, targetSpace)
+                        result = renderOnce()
+                        check(!result.needsResize) { "显影尺寸发生变化" }
                     }
                     result
                 }
                 ensureActive()
-                val frame=Bitmap.createBitmap(buffer,0,0,report.width,report.height)
-                    .also{if(it!==buffer)buffer.recycle()}
-                if(point==null)lastLayout=layout to (report.width to report.height)
-                DevelopedFrame(frame,DevelopStatus.fromWire(report.status),hash)
-            }catch(t:Throwable) {
-                if(!buffer.isRecycled) buffer.recycle()
+                val frame = Bitmap.createBitmap(buffer, 0, 0, report.width, report.height)
+                    .also { if (it !== buffer) buffer.recycle() }
+                if (point == null) lastLayout = layout to (report.width to report.height)
+                DevelopedFrame(frame, DevelopStatus.fromWire(report.status), hash)
+            } catch (t: Throwable) {
+                if (!buffer.isRecycled) buffer.recycle()
                 throw t
             }
+        }
+    }
+
+    suspend fun analyzeTone(
+        p: Photo,
+        edit: Recipe,
+        mode: DevelopMode = DevelopMode.Independent
+    ): ToneAnalysisResult? = withContext(Dispatchers.IO) {
+        gate.withLock {
+            ensureActive()
+            val (file, hash) = stage(p)
+            val recipeBytes = edit.toToml().toByteArray(Charsets.UTF_8)
+            val raw = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use {
+                Native.analyzeTone(it.fd, sourceDigest(hash), recipeBytes, mode.wire)
+            }?.toString(Charsets.UTF_8)
+            ToneAnalysisResult.parseJson(raw)
         }
     }
 
@@ -200,7 +346,8 @@ class Studio(private val app: Application, private val db: Archive) {
             if (!obj.optBoolean("ok", false)) {
                 error(obj.optString("error", "无法估算机内观感"))
             }
-            val fit = CameraFitState(
+            val parsedFit = Recipe.parseDocument("version = 2\n[edits]\n" + obj.getString("section")).recipe.cameraFit
+            val fit = parsedFit ?: CameraFitState(
                 tomlSection = obj.getString("section"),
                 tone = obj.optBoolean("tone", true),
                 geometry = obj.optBoolean("geometry", false),
@@ -214,12 +361,12 @@ class Studio(private val app: Application, private val db: Archive) {
         }
     }
 
-    suspend fun estimateAwb(p: Photo,mode:DevelopMode=DevelopMode.Independent): AwbResult? = withContext(Dispatchers.IO) {
+    suspend fun estimateAwb(p: Photo, mode: DevelopMode = DevelopMode.Independent): AwbResult? = withContext(Dispatchers.IO) {
         gate.withLock {
             ensureActive()
             val (file, hash) = stage(p)
             val raw = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use {
-                Native.estimateAwb(it.fd, sourceDigest(hash),mode.wire)
+                Native.estimateAwb(it.fd, sourceDigest(hash), mode.wire)
             }?.toString(Charsets.UTF_8) ?: return@withLock null
             val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@withLock null
             AwbResult(
@@ -240,7 +387,7 @@ class Studio(private val app: Application, private val db: Archive) {
     suspend fun execute(task: Work) = gate.withLock {
         val p = task.photo
         if (task.kind == "copy") {
-            val (file, hash) = stage(p,verify=true)
+            val (file, hash) = stage(p, verify = true)
             val target = original(p, hash)
             if (file != target) {
                 check(file.inputStream().use { digest(it) } == hash) { "副本校验失败" }
@@ -250,9 +397,21 @@ class Studio(private val app: Application, private val db: Archive) {
             return@withLock
         }
         val opts = task.options
-        val outFile = File(temp, "export${opts.extension}")
+        val outFile = File(temp, "export-${task.id}${opts.extension}")
         try {
-            val (srcFile, _) = stage(p,verify=true)
+            val customIccBytes = if (opts.colorSpace == OutputColorSpace.CustomIcc.wire) {
+                check(opts.iccUri.isNotBlank()) { "缺少自选 ICC 配置文件" }
+                val bytes = readBoundedIcc(Uri.parse(opts.iccUri))
+                    ?: error("无法读取自选 ICC 配置文件（可能已移动或超过 4 MiB）")
+                if (opts.iccSha256.length == 64) {
+                    val actual = MessageDigest.getInstance("SHA-256").digest(bytes)
+                        .joinToString("") { "%02x".format(it) }
+                    check(actual == opts.iccSha256) { "自选 ICC 文件已变更，请重新选择后再导出" }
+                }
+                bytes
+            } else null
+
+            val (srcFile, _) = stage(p, verify = true)
             val recipeBytes = task.edit.toToml().toByteArray(Charsets.UTF_8)
             val xmpBytes = if (opts.embedXmp) {
                 val vals = db.xmp(p)
@@ -263,7 +422,7 @@ class Studio(private val app: Application, private val db: Archive) {
                     outFile,
                     ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_TRUNCATE or ParcelFileDescriptor.MODE_WRITE_ONLY
                 ).use { dst ->
-                    Native.exportToml(
+                    Native.exportTomlEx(
                         src.fd,
                         dst.fd,
                         recipeBytes,
@@ -272,10 +431,15 @@ class Studio(private val app: Application, private val db: Archive) {
                         opts.quality,
                         opts.limitEdge,
                         if (opts.shortEdge) 1 else 0,
-                        if (opts.keepExif) 1 else 0, opts.developMode.wire
+                        if (opts.keepExif) 1 else 0,
+                        opts.developMode.wire,
+                        opts.colorSpace,
+                        if (opts.embedIcc) 1 else 0,
+                        customIccBytes
                     )
                 }
             }
+            check(result != -2) { "输出 ICC 配置文件无效（仅支持矩阵/曲线型 RGB ICC）" }
             check(result == 1) { "无法生成${if (opts.isTiff) " TIFF" else " JPEG"}，请检查照片格式" }
             check(outFile.length() > 16) { "编码输出为空" }
             if (!opts.isTiff) {
@@ -289,7 +453,7 @@ class Studio(private val app: Application, private val db: Archive) {
         }
     }
 
-    private fun outputName(task: Work): String {
+    internal fun outputName(task: Work): String {
         val opts = task.options
         val stem = task.photo.name.substringBeforeLast('.').take(64)
         val cleanPre = opts.prefix.filter { it >= ' ' && it !in "/\\:*?\"<>|" }.take(24)
@@ -317,8 +481,9 @@ class Studio(private val app: Application, private val db: Archive) {
                 try {
                     checkNotNull(resolver.openOutputStream(uri, "w")).use { out -> file.inputStream().use { it.copyTo(out) } }
                 } catch (e: Exception) {
-                    if (runCatching { DocumentsContract.deleteDocument(resolver, uri) }.getOrDefault(false))
+                    if (runCatching { DocumentsContract.deleteDocument(resolver, uri) }.getOrDefault(false)) {
                         db.clearOutput(task.id)
+                    }
                     throw e
                 }
             }

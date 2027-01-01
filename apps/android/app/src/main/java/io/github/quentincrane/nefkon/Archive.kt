@@ -17,13 +17,14 @@ data class Photo(val uri: Uri, val name: String, val revision: String, val folde
     val png = ext == "png"
     val extension = if (ext.isNotEmpty()) ".$ext" else ".jpg"
     val bytes = revision.substringBefore('|').toLongOrNull() ?: 0
-    val modifiedMs=SourceRevision.modified(revision)
+    val modifiedMs = SourceRevision.modified(revision)
 }
 
 data class Mark(
     val stars: Int = 0,
     val label: Int = 0,
     val protected: Boolean = false,
+    val favorite: Boolean = false,
     val recipe: Recipe = Recipe(),
     val edited: Boolean = false,
     val offline: Boolean = false,
@@ -60,17 +61,31 @@ data class ExportOptions(
     val naming: Int = 0,       // 0=stem_export, 1=stem_NK_id, 2=stem
     val prefix: String = "",
     val suffix: String = "",
-    val developMode:DevelopMode=DevelopMode.Independent
+    val developMode: DevelopMode = DevelopMode.Independent,
+    val colorSpace: Int = 0,   // 0=sRGB, 1=Display P3, 2=Adobe RGB, 3=Custom ICC
+    val embedIcc: Boolean = true,
+    val iccUri: String = "",
+    val iccSha256: String = ""
 ) {
     val isTiff get() = format in 1..4
     val extension get() = if (isTiff) ".tif" else ".jpg"
     val mimeType get() = if (isTiff) "image/tiff" else "image/jpeg"
+    val outputColorSpace get() = OutputColorSpace.fromWire(colorSpace)
 
-    fun encode(): String = listOf(
-        format, quality.coerceIn(1, 100), limitEdge.coerceAtLeast(0),
-        if (shortEdge) 1 else 0, if (keepExif) 1 else 0, if (embedXmp) 1 else 0,
-        naming, prefix.replace("\t", ""), suffix.replace("\t", ""), developMode.wire
-    ).joinToString("\t")
+    fun encode(): String {
+        val base = mutableListOf(
+            format, quality.coerceIn(1, 100), limitEdge.coerceAtLeast(0),
+            if (shortEdge) 1 else 0, if (keepExif) 1 else 0, if (embedXmp) 1 else 0,
+            naming, prefix.replace("\t", ""), suffix.replace("\t", ""), developMode.wire
+        )
+        if (colorSpace != 0 || !embedIcc || iccUri.isNotEmpty() || iccSha256.isNotEmpty()) {
+            base += colorSpace.coerceIn(0, 3)
+            base += if (embedIcc) 1 else 0
+            base += iccUri.replace("\t", "")
+            base += iccSha256.replace("\t", "")
+        }
+        return base.joinToString("\t")
+    }
 
     companion object {
         fun parse(raw: String?, legacyKind: String): ExportOptions {
@@ -93,7 +108,11 @@ data class ExportOptions(
                 naming = p.getOrNull(6)?.toIntOrNull() ?: 0,
                 prefix = p.getOrNull(7) ?: "",
                 suffix = p.getOrNull(8) ?: "",
-                developMode=DevelopMode.fromWire(p.getOrNull(9)?.toIntOrNull())
+                developMode = DevelopMode.fromWire(p.getOrNull(9)?.toIntOrNull()),
+                colorSpace = (p.getOrNull(10)?.toIntOrNull() ?: 0).coerceIn(0, 3),
+                embedIcc = p.getOrNull(11) != "0",
+                iccUri = p.getOrNull(12) ?: "",
+                iccSha256 = p.getOrNull(13) ?: ""
             )
         }
     }
@@ -104,21 +123,22 @@ data class Work(
     val photo: Photo,
     val kind: String,
     val edit: Recipe,
-    val options: ExportOptions = ExportOptions()
+    val options: ExportOptions = ExportOptions(),
+    val error: String = ""
 )
 
 data class NamedVersion(val name: String, val recipe: Recipe, val created: Long)
 data class Shelf(val photos: List<Photo>, val marks: Map<String, Mark>)
 
-class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 2) {
+class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
     private val legacy = app.getSharedPreferences("album", 0)
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """CREATE TABLE photos(k TEXT PRIMARY KEY, uri TEXT, name TEXT, revision TEXT,
             folder TEXT, tree TEXT, stars INTEGER DEFAULT 0, label INTEGER DEFAULT 0,
-            protected INTEGER DEFAULT 0, recipe TEXT, xmp TEXT, hash TEXT DEFAULT '',
-            visible INTEGER DEFAULT 1, changed INTEGER DEFAULT 0)"""
+            protected INTEGER DEFAULT 0, favorite INTEGER DEFAULT 0, recipe TEXT, xmp TEXT,
+            hash TEXT DEFAULT '', visible INTEGER DEFAULT 1, changed INTEGER DEFAULT 0)"""
         )
         db.execSQL("CREATE INDEX by_tree ON photos(tree, visible)")
         db.execSQL(
@@ -128,6 +148,10 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 2) {
         db.execSQL(
             """CREATE TABLE versions(k TEXT, name TEXT, recipe TEXT, created INTEGER,
             PRIMARY KEY(k, name))"""
+        )
+        db.execSQL(
+            """CREATE TABLE presets(name TEXT PRIMARY KEY, category TEXT DEFAULT '自定义',
+            recipe TEXT, fields_mask INTEGER DEFAULT 103, created INTEGER)"""
         )
     }
 
@@ -139,6 +163,13 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 2) {
             db.execSQL(
                 """CREATE TABLE IF NOT EXISTS versions(k TEXT, name TEXT, recipe TEXT, created INTEGER,
                 PRIMARY KEY(k, name))"""
+            )
+        }
+        if (oldVersion < 3) {
+            db.execSQL("ALTER TABLE photos ADD COLUMN favorite INTEGER DEFAULT 0")
+            db.execSQL(
+                """CREATE TABLE IF NOT EXISTS presets(name TEXT PRIMARY KEY, category TEXT DEFAULT '自定义',
+                recipe TEXT, fields_mask INTEGER DEFAULT 103, created INTEGER)"""
             )
         }
     }
@@ -168,20 +199,73 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 2) {
         }
     }
 
-    // Import desktop NefKon Edits/*.toml read-only only when the photo has not been locally edited yet.
-    fun importDesktopRecipeIfUnchanged(p: Photo, doc: ParsedRecipeDoc) = transaction { db ->
+    /**
+     * Import desktop `NefKon Edits` TOML sidecars read-only when the photo has not been locally
+     * modified on Android (`changed = 0`). Updating on rescan allows desktop -> Android round-trips
+     * to reflect subsequent desktop edits without overwriting local Android work.
+     */
+    fun importDesktopRecipeIfUnchanged(
+        p: Photo,
+        doc: ParsedRecipeDoc,
+        favorite: Boolean? = null,
+        overwriteLocal: Boolean = false
+    ): Boolean = transaction { db ->
         val edited = doc.recipe != Recipe()
-        db.execSQL(
-            """UPDATE photos SET stars=?, label=?, protected=?, recipe=?
-               WHERE k=? AND changed=0 AND recipe IS NULL AND stars=0 AND label=0 AND protected=0""",
-            arrayOf<Any?>(
-                doc.rating,
-                doc.label,
-                if (doc.protected) 1 else 0,
-                if (edited) doc.recipe.encode() else null,
-                p.key
+        val guard = if (overwriteLocal) "" else "AND changed=0"
+        if (favorite != null) {
+            db.execSQL(
+                """UPDATE photos SET stars=?, label=?, protected=?, favorite=?, recipe=?
+                   WHERE k=? $guard""",
+                arrayOf<Any?>(
+                    doc.rating,
+                    doc.label,
+                    if (doc.protected) 1 else 0,
+                    if (favorite) 1 else 0,
+                    if (edited) doc.recipe.encode() else null,
+                    p.key
+                )
             )
+        } else {
+            db.execSQL(
+                """UPDATE photos SET stars=?, label=?, protected=?, recipe=?
+                   WHERE k=? $guard""",
+                arrayOf<Any?>(
+                    doc.rating,
+                    doc.label,
+                    if (doc.protected) 1 else 0,
+                    if (edited) doc.recipe.encode() else null,
+                    p.key
+                )
+            )
+        }
+        db.rawQuery("SELECT changes()", null).use { c -> c.moveToFirst() && c.getInt(0) > 0 }
+    }
+
+    fun isLocallyChanged(p: Photo): Boolean =
+        readableDatabase.rawQuery("SELECT changed FROM photos WHERE k=?", arrayOf(p.key))
+            .use { it.moveToFirst() && it.getInt(0) != 0 }
+
+    fun importDesktopVersionIfMissing(p: Photo, name: String, recipe: Recipe) {
+        val clean = name.trim()
+        if (clean.isEmpty() || clean.length > 150 || clean.any { it in "/\\:*?\"<>|" }) return
+        writableDatabase.execSQL(
+            "INSERT OR IGNORE INTO versions(k, name, recipe, created) VALUES(?,?,?,?)",
+            arrayOf<Any>(p.key, clean, recipe.encode(), System.currentTimeMillis())
         )
+    }
+
+    fun importDesktopXmpIfEmpty(p: Photo, values: List<String>, overwriteLocal: Boolean = false) {
+        val normalized = List(xmpFieldLabels.size) { values.getOrElse(it) { "" } }
+        if (normalized.none { it.isNotEmpty() }) return
+        val encoded = normalized.joinToString("\u001f")
+        if (overwriteLocal) {
+            writableDatabase.execSQL("UPDATE photos SET xmp=? WHERE k=?", arrayOf<Any>(encoded, p.key))
+        } else {
+            writableDatabase.execSQL(
+                "UPDATE photos SET xmp=? WHERE k=? AND (xmp IS NULL OR xmp='') AND changed=0",
+                arrayOf<Any>(encoded, p.key)
+            )
+        }
     }
 
     fun finish(tree: String, photos: List<Photo>) = transaction { db ->
@@ -197,22 +281,23 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 2) {
         val defaultRecipe = shelfDefaultRecipe()
         val selection = shelfSelection(tree, keys)
         readableDatabase.rawQuery(
-            """SELECT uri,name,revision,folder,stars,label,protected,recipe,hash,xmp FROM photos
+            """SELECT uri,name,revision,folder,stars,label,protected,favorite,recipe,hash,xmp FROM photos
                WHERE ${selection.where} ORDER BY folder,name COLLATE NOCASE""",
             selection.args.toTypedArray()
         ).use { c ->
             while (c.moveToNext()) {
                 val p = c.photo()
-                val offline = studio.offline(p, c.getString(8))
+                val offline = studio.offline(p, c.getString(9))
                 if (tree == null && !offline) continue
                 items += p
-                val rawRecipe = c.getString(7)
+                val rawRecipe = c.getString(8)
                 val parsed = rawRecipe?.let { runCatching { Recipe.parse(it) }.getOrNull() } ?: defaultRecipe
-                val hasXmp = !c.isNull(9) && c.getString(9).split('\u001f').any { it.isNotEmpty() }
+                val hasXmp = !c.isNull(10) && c.getString(10).split('\u001f').any { it.isNotEmpty() }
                 marks[p.key] = Mark(
                     stars = c.getInt(4),
                     label = c.getInt(5),
                     protected = c.getInt(6) != 0,
+                    favorite = c.getInt(7) != 0,
                     recipe = parsed,
                     edited = rawRecipe != null && parsed != defaultRecipe,
                     offline = offline,
@@ -231,6 +316,7 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 2) {
                     put("stars", mark.stars)
                     put("label", mark.label)
                     put("protected", if (mark.protected) 1 else 0)
+                    put("favorite", if (mark.favorite) 1 else 0)
                     put("recipe", if (mark.edited) mark.recipe.encode() else null)
                     put("changed", 1)
                 },
@@ -253,7 +339,10 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 2) {
         val encoded = if (normalized.any { it.isNotEmpty() }) normalized.joinToString("\u001f") else null
         writableDatabase.update(
             "photos",
-            ContentValues().apply { put("xmp", encoded) },
+            ContentValues().apply {
+                put("xmp", encoded)
+                put("changed", 1)
+            },
             "k=?",
             arrayOf(p.key)
         )
@@ -288,8 +377,69 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 2) {
         )
     }
 
+    fun renameVersion(p: Photo, oldName: String, newName: String) {
+        val clean = newName.trim()
+        require(clean.isNotEmpty() && clean.length <= 150 && clean.none { it in "/\\:*?\"<>|" }) {
+            "版本名称无效"
+        }
+        check(
+            writableDatabase.update(
+                "versions",
+                ContentValues().apply { put("name", clean) },
+                "k=? AND name=?",
+                arrayOf(p.key, oldName)
+            ) == 1
+        )
+    }
+
     fun deleteVersion(p: Photo, name: String) {
         writableDatabase.delete("versions", "k=? AND name=?", arrayOf(p.key, name))
+    }
+
+    // User adjustment presets (portable v2 TOML + PasteFields bitmask).
+    fun presets(): List<AdjustmentPreset> = buildList {
+        readableDatabase.rawQuery(
+            "SELECT name, category, recipe, fields_mask, created FROM presets ORDER BY created DESC, name COLLATE NOCASE",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                val recipe = runCatching { Recipe.parse(c.getString(2)) }.getOrNull() ?: continue
+                add(
+                    AdjustmentPreset(
+                        name = c.getString(0),
+                        category = c.getString(1).ifBlank { "自定义" },
+                        recipe = recipe,
+                        fields = decodePasteFieldsMask(c.getInt(3)),
+                        builtin = false,
+                        createdMs = c.getLong(4)
+                    )
+                )
+            }
+        }
+    }
+
+    fun savePreset(name: String, category: String, recipe: Recipe, fields: PasteFields) {
+        val clean = name.trim()
+        require(clean.isNotEmpty() && clean.length <= 80 && clean.none { it in "/\\:*?\"<>|" }) {
+            "预设名称无效"
+        }
+        require(fields.any()) { "请至少选择一个调整模块" }
+        writableDatabase.insertWithOnConflict(
+            "presets",
+            null,
+            ContentValues().apply {
+                put("name", clean)
+                put("category", category.trim().ifEmpty { "自定义" }.take(24))
+                put("recipe", recipe.encode())
+                put("fields_mask", fields.encodeMask())
+                put("created", System.currentTimeMillis())
+            },
+            SQLiteDatabase.CONFLICT_REPLACE
+        )
+    }
+
+    fun deletePreset(name: String) {
+        writableDatabase.delete("presets", "name=?", arrayOf(name))
     }
 
     fun identify(p: Photo, hash: String) {
@@ -308,15 +458,22 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 2) {
         val encodedOpts = if (kind == "copy") "" else options.encode()
         items.forEach { p ->
             db.execSQL(
-                "INSERT INTO tasks(id,k,kind,recipe,options) VALUES(?,?,?,?,?)",
-                arrayOf(UUID.randomUUID().toString(), p.key, kind, marks.getValue(p.key).recipe.encode(), encodedOpts)
+                "INSERT INTO tasks(id,k,kind,recipe,options,error) VALUES(?,?,?,?,?,?)",
+                arrayOf(
+                    UUID.randomUUID().toString(),
+                    p.key,
+                    kind,
+                    marks.getValue(p.key).recipe.encode(),
+                    encodedOpts,
+                    ""
+                )
             )
         }
     }
 
     fun queue(): List<Work> = buildList {
         readableDatabase.rawQuery(
-            """SELECT p.uri,p.name,p.revision,p.folder,t.id,t.kind,t.recipe,t.options
+            """SELECT p.uri,p.name,p.revision,p.folder,t.id,t.kind,t.recipe,t.options,COALESCE(t.error,'')
                FROM tasks t JOIN photos p ON p.k=t.k ORDER BY t.rowid""",
             null
         ).use {
@@ -328,15 +485,32 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 2) {
                         photo = it.photo(),
                         kind = kind,
                         edit = Recipe.parse(it.getString(6)),
-                        options = ExportOptions.parse(it.getString(7), kind)
+                        options = ExportOptions.parse(it.getString(7), kind),
+                        error = it.getString(8) ?: ""
                     )
                 )
             }
         }
     }
 
+    fun recordTaskError(id: String, error: String) {
+        writableDatabase.execSQL("UPDATE tasks SET error=? WHERE id=?", arrayOf(error.take(240), id))
+    }
+
+    fun clearTaskErrors() {
+        writableDatabase.execSQL("UPDATE tasks SET error=''")
+    }
+
     fun complete(task: Work) {
         writableDatabase.delete("tasks", "id=?", arrayOf(task.id))
+    }
+
+    fun deleteTask(id: String) {
+        writableDatabase.delete("tasks", "id=?", arrayOf(id))
+    }
+
+    fun clearQueue() {
+        writableDatabase.delete("tasks", null, null)
     }
 
     fun clearOutput(id: String) {

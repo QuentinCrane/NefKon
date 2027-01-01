@@ -14,6 +14,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 internal val phoneGroups = listOf("光影", "色彩", "曲线", "LCh", "人像", "细节", "局部", "裁切", "镜头", "版本")
 
@@ -36,16 +37,24 @@ internal fun PhoneInspector(
     edit: Recipe,
     group: String,
     pick: (String) -> Unit,
-    change: (Recipe) -> Unit,
+    change: (Recipe, String?) -> Unit,
     canvasTool: CanvasTool,
     onCanvasTool: (CanvasTool) -> Unit,
     activeLocal: Int,
     onSelectLocal: (Int) -> Unit,
     activePatch: Int,
-    onSelectPatch: (Int) -> Unit
+    onSelectPatch: (Int) -> Unit,
+    showLocalMask: Boolean = false,
+    onToggleLocalMask: ((Boolean) -> Unit)? = null,
+    denoiseBusy: Boolean = false,
+    onCancelDenoise: (() -> Unit)? = null,
+    onBatchApplyPreset: ((AdjustmentPreset) -> Unit)? = null,
+    onCompareRecipe: ((Recipe) -> Unit)? = null,
+    displayColor: DisplayColorInfo? = null
 ) {
     // 0 = tools, 1 = info, 2 = xmp
     var viewTab by rememberSaveable { mutableIntStateOf(0) }
+    val developMode by lib.developMode.collectAsState()
     val scope = rememberCoroutineScope()
     val active = !edit.bypass
 
@@ -62,7 +71,9 @@ internal fun PhoneInspector(
             else -> 3
         }
         Column {
-            edit.desktopRenderNotice()?.let { Text(it,Modifier.padding(horizontal=8.dp,vertical=3.dp),color=muted,fontSize=11.sp,maxLines=2,overflow=TextOverflow.Ellipsis) }
+            edit.desktopRenderNotice()?.let {
+                Text(it, Modifier.padding(horizontal = 8.dp, vertical = 3.dp), color = muted, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
             Row(
                 Modifier.fillMaxWidth().padding(start = if (small) 0.dp else 10.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -71,7 +82,10 @@ internal fun PhoneInspector(
                     viewTab = 0; pick(phoneGroups[it])
                 }
                 Box(Modifier.weight(1f)) { Histogram(image, compact = true) }
-                DeskMenu(looks[edit.style], looks, edit.style) { change(edit.copy(style = it)) }
+                if (p.raw) DeskButton(if (developMode == DevelopMode.CameraMatched) "机内" else "独立", active = developMode == DevelopMode.CameraMatched) {
+                    lib.setDevelopMode(if (developMode == DevelopMode.CameraMatched) DevelopMode.Independent else DevelopMode.CameraMatched)
+                }
+                DeskMenu(looks[edit.style], looks, edit.style) { change(edit.copy(style = it), null) }
                 DeskButton("XMP", active = viewTab == 2) { viewTab = if (viewTab == 2) 0 else 2 }
                 DeskButton(
                     if (viewTab == 1) "返回" else "信息",
@@ -99,110 +113,138 @@ internal fun PhoneInspector(
             key(currentGroup, viewTab) {
                 Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
                     when (viewTab) {
-                        1 -> PhotoInfo(p, mark, image, info)
+                        1 -> PhotoInfo(p, mark, image, info, lib, displayColor)
                         2 -> XmpPanel(p, lib)
                         else -> Column(Modifier.padding(start = 13.dp, end = 6.dp, bottom = 8.dp)) {
                             if (edit.bypass) {
-                                DeskButton("当前已暂停全部调整 · 点击恢复", active = true) { change(edit.copy(bypass = false)) }
+                                DeskButton("当前已暂停全部调整 · 点击恢复", active = true) { change(edit.copy(bypass = false), null) }
                             }
+                            NativeParametersCard(edit, active) { change(it, null) }
                             when (currentGroup) {
                                 "光影" -> {
-                                    FloatParam("曝光", edit.ev, -5f..5f, 0.01f, 2, " EV", rowHeight, enabled = active) { change(edit.copy(ev = it)) }
-                                    FloatParam("阴影", edit.shadows * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(shadows = it / 100f)) }
-                                    FloatParam("高光", edit.highlights * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(highlights = it / 100f)) }
-                                    FloatParam("对比度", edit.contrast * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(contrast = it / 100f)) }
+                                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                                        DeskButton("自动影调", enabled = active) {
+                                            scope.launch {
+                                                val tone = lib.studio.analyzeTone(p, edit, lib.developMode.value)
+                                                if (tone != null) {
+                                                    change(
+                                                        edit.copy(
+                                                            ev = (edit.ev + tone.suggestedEv).coerceIn(-5f, 5f),
+                                                            highlights = if (tone.suggestedHighlights != 0f) tone.suggestedHighlights else edit.highlights,
+                                                            shadows = if (tone.suggestedShadows != 0f) tone.suggestedShadows else edit.shadows
+                                                        ),
+                                                        null
+                                                    )
+                                                    lib.notice("已套用自动影调建议")
+                                                }
+                                            }
+                                        }
+                                        BuiltinPresets.dynamicLevels.forEach { (label, v) ->
+                                            DeskButton("动态:$label", active = abs(edit.dynamicTone - v) < 0.01f, enabled = active) {
+                                                change(edit.copy(dynamicTone = v), null)
+                                            }
+                                        }
+                                    }
+                                    FloatParam("曝光", edit.ev, -5f..5f, 0.01f, 2, " EV", rowHeight, enabled = active) { change(edit.copy(ev = it), "ev") }
+                                    FloatParam("阴影", edit.shadows * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(shadows = it / 100f), "shadows") }
+                                    FloatParam("高光", edit.highlights * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(highlights = it / 100f), "highlights") }
+                                    FloatParam("对比度", edit.contrast * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(contrast = it / 100f), "contrast") }
                                     FloatParam("白电平", edit.toneEnds[1] * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) {
-                                        change(edit.copy(toneEnds = listOf(edit.toneEnds[0], it / 100f)))
+                                        change(edit.copy(toneEnds = listOf(edit.toneEnds[0], it / 100f)), "white_end")
                                     }
                                     FloatParam("黑电平", edit.toneEnds[0] * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) {
-                                        change(edit.copy(toneEnds = listOf(it / 100f, edit.toneEnds[1])))
+                                        change(edit.copy(toneEnds = listOf(it / 100f, edit.toneEnds[1])), "black_end")
                                     }
-                                    FloatParam("亮度", edit.brightness * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(brightness = it / 100f)) }
-                                    FloatParam("动态范围", edit.dynamicTone * 100f, 0f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(dynamicTone = it / 100f)) }
+                                    FloatParam("亮度", edit.brightness * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(brightness = it / 100f), "brightness") }
+                                    FloatParam("动态范围", edit.dynamicTone * 100f, 0f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(dynamicTone = it / 100f), "dynamic_tone") }
                                 }
                                 "色彩" -> {
                                     WhiteBalanceControls(edit, active, canvasTool, onCanvasTool, {
                                         scope.launch {
-                                            val est = lib.studio.estimateAwb(p,lib.developMode.value)
-                                            if (est != null) change(edit.copy(wbPreset = 1, wbKelvin = est.kelvin, warmth = est.warmth, tint = est.tint))
+                                            val est = lib.studio.estimateAwb(p, lib.developMode.value)
+                                            if (est != null) change(edit.copy(wbPreset = 1, wbKelvin = est.kelvin, warmth = est.warmth, tint = est.tint), null)
                                             else lib.notice("没有足够中性样本供独立白平衡估计")
                                         }
                                     }, change)
-                                    FloatParam("饱和度", edit.saturation * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(saturation = it / 100f)) }
-                                    FloatParam("鲜艳度", edit.colorBoost * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(colorBoost = it / 100f)) }
-                                    FloatParam("去雾", edit.dehaze * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(dehaze = it / 100f)) }
+                                    FloatParam("饱和度", edit.saturation * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(saturation = it / 100f), "saturation") }
+                                    FloatParam("鲜艳度", edit.colorBoost * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(colorBoost = it / 100f), "color_boost") }
+                                    FloatParam("去雾", edit.dehaze * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(dehaze = it / 100f), "dehaze") }
                                 }
                                 "曲线" -> {
-                                    CurveEditorPanel(edit, compact = true, change = change)
+                                    CurveEditorPanel(edit, compact = true, change = { change(it, "curve") }, image = image)
                                 }
                                 "LCh" -> {
-                                    FloatParam("色相旋转", edit.hue, -180f..180f, 1f, 0, "°", rowHeight, enabled = active) { change(edit.copy(hue = it)) }
+                                    ColorGradingPanel(edit, enabled = active, compact = true) { change(it, "grading") }
+                                    HorizontalDivider(color = rule, modifier = Modifier.padding(vertical = 4.dp))
+                                    FloatParam("色相旋转", edit.hue, -180f..180f, 1f, 0, "°", rowHeight, enabled = active) { change(edit.copy(hue = it), "hue") }
                                     FloatParam("L · 明度", edit.lch[0] * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) {
-                                        change(edit.copy(lch = listOf(it / 100f, edit.lch[1], edit.lch[2])))
+                                        change(edit.copy(lch = listOf(it / 100f, edit.lch[1], edit.lch[2])), "lch_l")
                                     }
                                     FloatParam("C · 色度", edit.lch[1] * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) {
-                                        change(edit.copy(lch = listOf(edit.lch[0], it / 100f, edit.lch[2])))
+                                        change(edit.copy(lch = listOf(edit.lch[0], it / 100f, edit.lch[2])), "lch_c")
                                     }
                                     FloatParam("h · 色相", edit.lch[2] * 180f, -180f..180f, 1f, 0, "°", rowHeight, enabled = active) {
-                                        change(edit.copy(lch = listOf(edit.lch[0], edit.lch[1], it / 180f)))
+                                        change(edit.copy(lch = listOf(edit.lch[0], edit.lch[1], it / 180f)), "lch_h")
                                     }
                                 }
                                 "人像" -> {
-                                    FloatParam("肤色柔化", edit.skinSoftness * 100f, 0f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(skinSoftness = it / 100f)) }
-                                    FloatParam("肤色色调", edit.skinTone * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(skinTone = it / 100f)) }
-                                    Text("独立肤色色域混合，非人脸识别。", fontSize = 11.sp, color = muted)
+                                    FloatParam("肤色柔化", edit.skinSoftness * 100f, 0f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(skinSoftness = it / 100f), "skin_soft") }
+                                    FloatParam("肤色色调", edit.skinTone * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(skinTone = it / 100f), "skin_tone") }
+                                    Text("独立肤色色域平滑与色调混合，保护眉眼唇缘细节，非人脸识别。", fontSize = 11.sp, color = muted)
                                 }
                                 "细节" -> {
-                                    if (p.raw) {
-                                        FloatParam("RAW降噪", edit.rawDenoise.toFloat(), 0f..100f, 1f, 0, "", rowHeight, enabled = active) {
-                                            val v = it.toInt().coerceIn(0, 100)
-                                            change(edit.copy(rawDenoise = v, aiDenoise = if (v > 0) 0 else edit.aiDenoise))
-                                        }
-                                    }
-                                    FloatParam("独立降噪", edit.denoise.coerceAtLeast(0f) * 100f, 0f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(denoise = it / 100f)) }
-                                    FloatParam("快锐化", edit.quickSharp * 2f, -2f..2f, 0.1f, 1, "", rowHeight, enabled = active) { change(edit.copy(quickSharp = it / 2f)) }
-                                    FloatParam("锐化", edit.sharpness.coerceIn(-1f, 1f) * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(sharpness = it / 100f)) }
-                                    FloatParam("纹理", edit.midSharp * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(midSharp = it / 100f)) }
-                                    FloatParam("清晰度", edit.clarity * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(clarity = it / 100f)) }
-                                    FloatParam("颗粒", edit.grain * 100f, 0f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(grain = it / 100f)) }
+                                    DenoiseControlPanel(
+                                        p = p, info = info, lib = lib, edit = edit, enabled = active,
+                                        compactHeight = rowHeight, denoiseBusy = denoiseBusy, onCancelDenoise = onCancelDenoise
+                                    ) { change(it, "denoise") }
+                                    FloatParam("快锐化", edit.quickSharp * 2f, -2f..2f, 0.1f, 1, "", rowHeight, enabled = active) { change(edit.copy(quickSharp = it / 2f), "quick_sharp") }
+                                    FloatParam("锐化", edit.sharpness.coerceIn(-1f, 1f) * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(sharpness = it / 100f), "sharpness") }
+                                    FloatParam("纹理", edit.midSharp * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(midSharp = it / 100f), "mid_sharp") }
+                                    FloatParam("清晰度", edit.clarity * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(clarity = it / 100f), "clarity") }
+                                    FloatParam("颗粒", edit.grain * 100f, 0f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(grain = it / 100f), "grain") }
                                     if (edit.grain > 0f) DeskButton("重新生成颗粒") {
-                                        change(edit.copy(grainSeed = (edit.grainSeed + 1L) and 0xffffffffL))
+                                        change(edit.copy(grainSeed = (edit.grainSeed + 1L) and 0xffffffffL), null)
                                     }
                                 }
                                 "局部" -> {
-                                    LocalRetouchPanel(edit, canvasTool, onCanvasTool, activeLocal, onSelectLocal, activePatch, onSelectPatch, change)
+                                    LocalRetouchPanel(
+                                        edit, canvasTool, onCanvasTool, activeLocal, onSelectLocal,
+                                        activePatch, onSelectPatch, showLocalMask, onToggleLocalMask
+                                    ) { change(it, null) }
                                 }
                                 "裁切" -> {
                                     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                                        DeskButton("顺时针90°") { change(edit.rotate(1)) }
-                                        DeskButton("逆时针90°") { change(edit.rotate(3)) }
+                                        DeskButton("顺时针90°") { change(edit.rotate(1), null) }
+                                        DeskButton("逆时针90°") { change(edit.rotate(3), null) }
                                         val fullAspect = image?.let { it.width.toFloat() / it.height.coerceAtLeast(1) } ?: 1.5f
                                         listOf("1:1" to 1f, "4:3" to 4f / 3f, "3:2" to 1.5f, "16:9" to 16f / 9f).forEach { (n, r) ->
-                                            DeskButton(n) { change(edit.cropWithAspect(fullAspect, r)) }
+                                            DeskButton(n) { change(edit.cropWithAspect(fullAspect, r), null) }
                                         }
                                     }
                                     listOf("裁左", "裁上", "裁右", "裁下").forEachIndexed { idx, name ->
                                         val hi = minOf(95f, (96f - edit.crop[(idx + 2) % 4] * 100f).coerceAtLeast(0f))
                                         FloatParam(name, edit.crop[idx] * 100f, 0f..hi.coerceAtLeast(1f), 1f, 0, "%", rowHeight, enabled = active) {
-                                            change(edit.setCropEdge(idx, it / 100f))
+                                            change(edit.setCropEdge(idx, it / 100f), "crop_$idx")
                                         }
                                     }
-                                    FloatParam("矫正", edit.straighten, -15f..15f, 0.1f, 1, "°", rowHeight, enabled = active) { change(edit.copy(straighten = it)) }
+                                    FloatParam("矫正", edit.straighten, -15f..15f, 0.1f, 1, "°", rowHeight, enabled = active) { change(edit.copy(straighten = it), "straighten") }
                                     FloatParam("垂直透视", edit.perspective[1] * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) {
-                                        change(edit.copy(perspective = listOf(edit.perspective[0], it / 100f)))
+                                        change(edit.copy(perspective = listOf(edit.perspective[0], it / 100f)), "persp_y")
                                     }
                                     FloatParam("水平透视", edit.perspective[0] * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) {
-                                        change(edit.copy(perspective = listOf(it / 100f, edit.perspective[1])))
+                                        change(edit.copy(perspective = listOf(it / 100f, edit.perspective[1])), "persp_x")
                                     }
                                 }
                                 "镜头" -> {
-                                    CameraFitPanel(p, lib, edit, change)
-                                    FloatParam("畸变", edit.distortion * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(distortion = it / 100f)) }
-                                    FloatParam("暗角", edit.vignette * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(vignette = it / 100f)) }
-                                    CheckRow("启用独立负片转换", edit.negative, active) { change(edit.copy(negative = it)) }
+                                    CameraFitPanel(p, lib, edit) { change(it, null) }
+                                    FloatParam("畸变", edit.distortion * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(distortion = it / 100f), "distortion") }
+                                    FloatParam("暗角", edit.vignette * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(vignette = it / 100f), "vignette") }
+                                    CheckRow("启用独立负片转换", edit.negative, active) { change(edit.copy(negative = it), null) }
                                 }
                                 "版本" -> {
-                                    VersionsPanel(p, lib, edit, change)
+                                    PresetsPanel(p, lib, edit, { change(it, null) }, onBatchApplyPreset)
+                                    HorizontalDivider(color = rule, modifier = Modifier.padding(vertical = 6.dp))
+                                    VersionsPanel(p, lib, edit, { change(it, null) }, onCompareRecipe)
                                 }
                             }
                         }
