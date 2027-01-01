@@ -97,6 +97,16 @@ class FreehandStrokeTest {
             .updateLayer(1,base.layers[1].copy(ev=-.75f,saturation=-.3f))
         val android=Recipe(maskStack=authored).setGroupEnabled(GROUP_LOCAL,true)
         publish("android-stroke.toml",android.toToml())
+        val normalizedFile=File(root,"rust-android-stroke.toml")
+        if(normalizedFile.isFile){
+            val normalized=Recipe.parse(normalizedFile.readText())
+            assertEquals(android.maskStack.strokePool,normalized.maskStack.strokePool)
+            assertEquals(android.maskStack.layers,normalized.maskStack.layers)
+            assertEquals(android.maskStack.components.map{it.operation},normalized.maskStack.components.map{it.operation})
+            assertEquals(android.maskStack.components.map{ManualMaskGeometry.from(it,android.maskStack.strokePool)},
+                normalized.maskStack.components.map{ManualMaskGeometry.from(it,normalized.maskStack.strokePool)})
+            publish("android-rust-android-stroke.toml",normalized.toToml())
+        }
         val desktopFile=File(root,"desktop-stroke.toml")
         if(desktopFile.isFile){
             val desktop=Recipe.parse(desktopFile.readText())
