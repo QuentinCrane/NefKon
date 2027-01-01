@@ -996,6 +996,24 @@ impl Cache {
             };
             let fast = if !r.full_pixels {
                 mac_raster::preview(&decoded, &r.edit, limit.min(2048))
+                    .map(|image| {
+                        let histogram = crate::image_histogram(&image);
+                        (image, histogram)
+                    })
+                    .or_else(|| {
+                        if r.embedded || r.mask_overlay.is_some() {
+                            return None;
+                        }
+                        let cancelled = || active.load(Ordering::Acquire) != r.id;
+                        let (w, h, pixels, histogram) = render::fitted_raster_display(
+                            &decoded, &r.edit, limit.min(2048), &cancelled,
+                        )?;
+                        preview_trace("fitted-raster", r.id, &r.path, "exact global transfer box resample");
+                        Some((
+                            ColorImage::from_rgb([w as usize, h as usize], &pixels.into_flattened()),
+                            histogram,
+                        ))
+                    })
             } else {
                 None
             };
@@ -1039,11 +1057,11 @@ impl Cache {
                     .flatten()
                 })
             };
-            let mut rendered = if let Some(image) = fast {
+            let mut rendered = if let Some((image, histogram)) = fast {
                 let label = info(decoded.width(), decoded.height());
                 retain_source(decoded);
                 Frame {
-                    histogram: Box::new(crate::image_histogram(&image)),
+                    histogram: Box::new(histogram),
                     image: Arc::new(image),
                     label,
                     native: false,
