@@ -4798,7 +4798,7 @@ impl Workspace {
             raw_preserved |= preserved;
             if e != before && e.validate().is_ok() {
                 if clip.edits.masks.contains_raster() && fields.is_none_or(|f| f.local)
-                    && nefkon_core::mask_assets::MaskAssets::load(&path, &e).is_err()
+                    && nefkon_core::mask_assets::verify_references(&path, &e).is_err()
                 {
                     mask_unavailable = true;
                     continue;
@@ -8637,7 +8637,7 @@ if let Some(path)=selection.as_ref() && components::visible(ui,Module::Batch) {c
                             } else {
                                 let (candidate, preserved) = c.transfer(path, edit, None);
                                 if c.edits.masks.contains_raster()
-                                    && nefkon_core::mask_assets::MaskAssets::load(path, &candidate).is_err()
+                                    && nefkon_core::mask_assets::verify_references(path, &candidate).is_err()
                                 {
                                     self.status = "AI 蒙版资源已变化，请重新识别".into();
                                 } else {

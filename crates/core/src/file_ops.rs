@@ -238,7 +238,7 @@ pub fn save_as(source: &Path, target: &Path, edits: crate::catalog::Edits) -> Re
         .ok_or("choose an existing destination folder")?;
     let root = parent.canonicalize()?;
     let dest = root.join(leaf);
-    crate::mask_assets::MaskAssets::load(source, &edits)?;
+    crate::mask_assets::verify_references(source, &edits)?;
     let target_recipe = recipe::path_for(&dest)?;
     copy_to(
         source,

@@ -159,7 +159,7 @@ impl Workspace {
                     let current = self.edits.get(&path).copied().unwrap_or_default();
                     let (after, raw_preserved, local_preserved) = clip.transfer_previous(&path, current);
                     if after.masks.contains_raster()
-                        && nefkon_core::mask_assets::MaskAssets::load(&path, &after).is_err()
+                        && nefkon_core::mask_assets::verify_references(&path, &after).is_err()
                     {
                         self.status = "目标智能蒙版资源已变化，请重新识别".into();
                     } else {
