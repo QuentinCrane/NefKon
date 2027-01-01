@@ -160,6 +160,33 @@ internal fun writeMarkColumns(db:SQLiteDatabase,key:String,mark:Mark,recipe:Reci
     },"k=?",arrayOf(key))==1)
 }
 
+/** Only automatic discovery columns may change; authored values and the original tree stay intact. */
+internal fun indexPhotoRow(db: SQLiteDatabase, tree: String, p: Photo, legacyStars: Int, upsert: Boolean) {
+    val values = arrayOf<Any>(p.key,p.uri.toString(),p.name,p.revision,p.folder,tree,legacyStars)
+    if(upsert) db.execSQL(GalleryIndexSql.upsert,values)
+    else {
+        db.execSQL(GalleryIndexSql.insert,values)
+        db.execSQL(GalleryIndexSql.update,arrayOf(p.name,p.folder,p.key,p.name,p.folder))
+    }
+}
+
+/** Called within the archive transaction on its owning SQLite connection. The temporary key table
+ * avoids a variable-count limit and updates only rows whose visibility actually changes. */
+internal fun finishPhotoIndex(db: SQLiteDatabase, tree: String, seen: Sequence<String>) {
+    check(db.inTransaction())
+    db.execSQL(GalleryIndexSql.createSeen)
+    db.execSQL(GalleryIndexSql.emptySeen)
+    db.compileStatement(GalleryIndexSql.insertSeen).use { stmt ->
+        for (key in seen) {
+            stmt.bindString(1,key)
+            stmt.executeInsert()
+        }
+    }
+    db.execSQL(GalleryIndexSql.hideMissing,arrayOf(tree))
+    db.execSQL(GalleryIndexSql.reactivateSeen)
+    db.execSQL(GalleryIndexSql.dropSeen)
+}
+
 class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
     private val legacy = app.getSharedPreferences("album", 0)
     private val maskAssets = MaskAssetStore(java.io.File(app.filesDir,"mask-assets"))
@@ -226,17 +253,15 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
         }
     }
 
+    private var galleryUpsertAvailable: Boolean? = null
+
     fun index(tree: String, batch: List<Photo>) = transaction { db ->
-        for (p in batch) {
-            db.execSQL(
-                "INSERT OR IGNORE INTO photos(k,uri,name,revision,folder,tree,stars) VALUES(?,?,?,?,?,?,?)",
-                arrayOf<Any>(p.key, p.uri.toString(), p.name, p.revision, p.folder, tree, legacy.getInt(p.key, 0))
-            )
-            db.execSQL(
-                "UPDATE photos SET visible=1,name=?,folder=? WHERE k=?",
-                arrayOf(p.name, p.folder, p.key)
-            )
+        val upsert = galleryUpsertAvailable ?: db.rawQuery("SELECT sqlite_version()",null).use {
+            (it.moveToFirst() && GalleryIndexSql.supportsUpsert(it.getString(0))).also { supported ->
+                galleryUpsertAvailable = supported
+            }
         }
+        for (p in batch) indexPhotoRow(db, tree, p, legacy.getInt(p.key, 0), upsert)
     }
 
     /**
@@ -311,8 +336,7 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
     }
 
     fun finish(tree: String, photos: List<Photo>) = transaction { db ->
-        db.execSQL("UPDATE photos SET visible=0 WHERE tree=?", arrayOf(tree))
-        for (p in photos) db.execSQL("UPDATE photos SET visible=1 WHERE k=?", arrayOf(p.key))
+        finishPhotoIndex(db, tree, photos.asSequence().map { it.key })
     }
 
     private fun Cursor.photo() = Photo(Uri.parse(getString(0)), getString(1), getString(2), getString(3))
