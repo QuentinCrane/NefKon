@@ -3,7 +3,6 @@ package io.github.quentincrane.nefkon
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -16,10 +15,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -41,6 +38,13 @@ internal data class SettingsViewport(val side:Boolean,val width:Int,val height:I
             return SettingsViewport(side,panelWidth,panelHeight,if(side)148 else 0)
         }
     }
+}
+internal object SettingsReadingPlan {
+    const val MAX_CONTENT_DP=500
+    fun contentWidth(available:Int):Int = available.coerceIn(0,MAX_CONTENT_DP)
+    fun twoStyleChoices(width:Float,fontScale:Float):Boolean =
+        width >= 300f * fontScale.coerceIn(1f,1.6f)
+    fun previewTools(layout:AdjustmentLayout)=MobileTools.list(layout).take(3)
 }
 internal enum class SettingsPage(val title:String,val short:String) {
     Appearance("外观与工具","外观"), Workspace("图库与工作流","图库"), Viewer("查看与色彩","查看"),
@@ -88,7 +92,10 @@ internal fun SettingsScaffold(current:Int,choose:(Int)->Unit,onDismiss:()->Unit,
                         verticalAlignment=Alignment.CenterVertically) {
                         StudioGlyph(StudioIcon.Settings,deskOrange)
                         Spacer(Modifier.width(10.dp))
-                        Text("设置",Modifier.weight(1f),fontSize=20.sp,fontWeight=FontWeight.SemiBold)
+                        Column(Modifier.weight(1f)) {
+                            Text("设置",fontSize=20.sp,fontWeight=FontWeight.SemiBold)
+                            Text("更改即时应用",fontSize=11.sp,color=muted)
+                        }
                         DeskButton("完成",showLabel=true,active=true,click=onDismiss)
                     }
                     HorizontalDivider(color=rule)
@@ -98,20 +105,20 @@ internal fun SettingsScaffold(current:Int,choose:(Int)->Unit,onDismiss:()->Unit,
                             SettingsPage.entries.forEachIndexed{idx,item->SettingsNavItem(item,current==idx,true){choose(idx)}}
                         }
                         VerticalDivider(color=rule)
-                        Box(Modifier.weight(1f).fillMaxHeight()){key(current){content()}}
+                        Box(Modifier.weight(1f).fillMaxHeight(),contentAlignment=Alignment.TopCenter){
+                            Box(Modifier.widthIn(max=SettingsReadingPlan.contentWidth(plan.width-plan.navWidth).dp).fillMaxWidth().fillMaxHeight()){key(current){content()}}
+                        }
                     } else {
                         Row(Modifier.fillMaxWidth().background(deskDark).horizontalScroll(rememberScrollState())
                             .padding(horizontal=6.dp,vertical=3.dp),horizontalArrangement=Arrangement.spacedBy(3.dp)) {
                             SettingsPage.entries.forEachIndexed{idx,item->SettingsNavItem(item,current==idx,false){choose(idx)}}
                         }
                         HorizontalDivider(color=rule)
-                        Box(Modifier.weight(1f).fillMaxWidth()){key(current){content()}}
+                        Box(Modifier.weight(1f).fillMaxWidth(),contentAlignment=Alignment.TopCenter){
+                            Box(Modifier.widthIn(max=SettingsReadingPlan.contentWidth(plan.width).dp).fillMaxWidth().fillMaxHeight()){key(current){content()}}
+                        }
                     }
-                    HorizontalDivider(color=rule)
-                    Row(Modifier.fillMaxWidth().padding(horizontal=14.dp,vertical=5.dp),verticalAlignment=Alignment.CenterVertically) {
-                        Text("更改即时保存",Modifier.weight(1f),fontSize=11.sp,color=muted,maxLines=1)
-                        Text(SettingsPage.entries.getOrElse(current){SettingsPage.Appearance}.title,fontSize=11.sp,color=deskOrange)
-                    }
+
                 }
             }
         }
@@ -122,7 +129,7 @@ internal fun SettingsScaffold(current:Int,choose:(Int)->Unit,onDismiss:()->Unit,
 internal fun SettingSwitch(title:String,checked:Boolean,enabled:Boolean=true,change:(Boolean)->Unit) {
     Row(Modifier.fillMaxWidth().heightIn(min=52.dp).clip(controlShape)
         .toggleable(checked,enabled=enabled,role=Role.Switch,onValueChange=change)
-        .padding(horizontal=10.dp,vertical=4.dp),verticalAlignment=Alignment.CenterVertically) {
+        .padding(start=0.dp,end=2.dp,top=4.dp,bottom=4.dp),verticalAlignment=Alignment.CenterVertically) {
         Text(title,Modifier.weight(1f),fontSize=13.sp,color=if(enabled)Color.White else muted)
         Spacer(Modifier.width(12.dp))
         Switch(checked=checked,onCheckedChange=null,enabled=enabled,
@@ -136,39 +143,30 @@ private fun LayoutChoiceCard(value:AdjustmentLayout,active:Boolean,modifier:Modi
     val lr=value==AdjustmentLayout.Lightroom
     Column(modifier.clip(controlShape).background(if(active)studioSelected else deskDark)
         .selectable(selected=active,onClick=choose,role=Role.RadioButton)
-        .padding(10.dp),horizontalAlignment=Alignment.Start) {
-        Canvas(Modifier.fillMaxWidth().height(70.dp)) {
-            val pad=6.dp.toPx()
-            val w=size.width-pad*2;val h=size.height-pad*2
-            val r=CornerRadius(3.dp.toPx())
-            drawRoundRect(Color(0xff121416),Offset(pad,pad),Size(w,h),r)
-            if(lr) {
-                drawRoundRect(Color(0xff39434a),Offset(pad+w*.12f,pad+h*.08f),Size(w*.76f,h*.57f),r)
-                val span=w*.82f/5f
-                repeat(5) { i ->
-                    val x=pad+w*.09f+span*i
-                    drawRoundRect(if(i==0)deskOrange else Color(0xff6b7176),Offset(x,pad+h*.77f),Size(span*.62f,h*.12f),r)
-                }
-            } else {
-                drawRoundRect(Color(0xff39434a),Offset(pad+w*.06f,pad+h*.10f),Size(w*.54f,h*.80f),r)
-                repeat(4) { i ->
-                    drawRoundRect(if(i==0)deskOrange else Color(0xff74797d),Offset(pad+w*.66f,pad+h*(.16f+i*.18f)),Size(w*.26f,h*.055f),r)
+        .semantics{contentDescription=if(lr)"Lightroom 式" else "工坊式"}
+        .padding(horizontal=12.dp,vertical=13.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
+        Text(if(lr)"Lightroom 式" else "工坊式",fontSize=13.sp,fontWeight=FontWeight.Medium,color=if(active)deskOrange else Color.White)
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+            SettingsReadingPlan.previewTools(value).forEach { spec ->
+                Column(Modifier.weight(1f),horizontalAlignment=Alignment.CenterHorizontally) {
+                    StudioGlyph(mobileToolIcon(spec.key),if(active)deskOrange else muted)
+                    Spacer(Modifier.height(4.dp))
+                    Text(spec.label,fontSize=11.sp,color=Color.White,textAlign=TextAlign.Center,maxLines=2)
                 }
             }
         }
-        Text(if(lr)"Lightroom 式" else "工坊式",fontSize=13.sp,fontWeight=FontWeight.Medium,color=if(active)deskOrange else Color.White)
-        Text(if(lr)"光线、颜色、效果、蒙版" else "光影、色彩、曲线与传统工具",fontSize=11.sp,color=muted,lineHeight=15.sp)
+        Text(if(lr)"蒙版 · 光学 · 预设" else "LCh · 局部 · 版本",fontSize=11.sp,color=muted,lineHeight=15.sp)
     }
 }
 
 @Composable
 internal fun SettingsLayoutChoices(current:AdjustmentLayout,choose:(AdjustmentLayout)->Unit) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        if(maxWidth>=300.dp)Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+        if(SettingsReadingPlan.twoStyleChoices(maxWidth.value,LocalDensity.current.fontScale))Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
             AdjustmentLayout.entries.forEach{value->LayoutChoiceCard(value,current==value,Modifier.weight(1f)){choose(value)}}
         } else Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(8.dp)) {
             AdjustmentLayout.entries.forEach{value->LayoutChoiceCard(value,current==value,Modifier.fillMaxWidth()){choose(value)}}
         }
     }
-    Text("只调整工具组织，显影引擎和配方不变。",fontSize=11.sp,color=muted)
+    Text("切换工具分组与顺序，显影引擎和配方不变。",fontSize=11.sp,color=muted)
 }

@@ -42,21 +42,22 @@ internal fun SettingsDialog(
     var confirmReset by remember { mutableStateOf(false) }
 
     SettingsScaffold(page,{next -> page=next},onDismiss) {
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal=14.dp,vertical=12.dp),
-            verticalArrangement=Arrangement.spacedBy(10.dp)) {
-            Text(SettingsPage.entries.getOrElse(page){SettingsPage.Appearance}.title,fontSize=17.sp,fontWeight=FontWeight.Medium)
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal=18.dp,vertical=16.dp),
+            verticalArrangement=Arrangement.spacedBy(4.dp)) {
+            Text(SettingsPage.entries.getOrElse(page){SettingsPage.Appearance}.title,fontSize=18.sp,fontWeight=FontWeight.Medium)
+            Spacer(Modifier.height(8.dp))
                     when (page) {
                         0 -> {
-                            Text("调整面板布局", fontSize = 13.sp, color = deskOrange)
+                            SettingsSectionTitle("调整面板布局")
                             SettingsLayoutChoices(layout,lib::setAdjustmentLayout)
-                            HorizontalDivider(color = rule)
-                            Text("动态效果", fontSize = 13.sp, color = deskOrange)
+                            Spacer(Modifier.height(14.dp))
+                            SettingsSectionTitle("动态效果")
                             SettingSwitch("减少界面动效", reducedMotion) {
                                 lib.setReducedMotion(it)
                             }
-                            Text("动画仅用于面板与折叠视觉过渡，绝不阻塞修图、缩放或保存。", fontSize = 11.sp, color = muted)
-                            HorizontalDivider(color = rule)
-                            Text("工具习惯", fontSize = 13.sp, color = deskOrange)
+                            Text("缩短面板与折叠过渡。", fontSize = 11.sp, color = muted)
+                            Spacer(Modifier.height(14.dp))
+                            SettingsSectionTitle("工具习惯")
                             SettingSwitch("常用工具推荐（仅本地）", toolHabits) {
                                 lib.setToolHabitsEnabled(it)
                             }
@@ -65,18 +66,18 @@ internal fun SettingsDialog(
                             }
                         }
                         1 -> {
-                            Text("图库与文件", fontSize = 13.sp, color = deskOrange)
+                            SettingsSectionTitle("图库与文件")
                             SettingSwitch("合并同名 RAW + JPEG", pairRawJpeg) { lib.setPairRawJpeg(it) }
                             SettingSwitch("默认列表视图", listView) { lib.setListView(it) }
-                            HorizontalDivider(color = rule)
-                            Text("批量任务策略", fontSize = 13.sp, color = deskOrange)
+                            Spacer(Modifier.height(14.dp))
+                            SettingsSectionTitle("批量任务策略")
                             SettingSwitch("批量失败时继续下一张", continueOnError) {
                                 lib.setContinueBatchOnError(it)
                             }
-                            Text("所有失败项均保留在任务队列中，可随时查看原因并一键重试。", fontSize = 11.sp, color = muted)
+                            Text("失败任务会保留在队列中，支持重试。", fontSize = 11.sp, color = muted)
                         }
                         2 -> {
-                            Text("色彩管理", fontSize = 13.sp, color = deskOrange)
+                            SettingsSectionTitle("色彩管理")
                             Column(Modifier.fillMaxWidth().clip(controlShape).background(deskDark).padding(10.dp)) {
                                 Text("当前屏幕：${displayColor.displaySpaceName}", fontSize = 12.sp, color = Color.White)
                                 Text("预览状态：${displayColor.statusLabel}", fontSize = 12.sp, color = deskOrange)
@@ -87,8 +88,8 @@ internal fun SettingsDialog(
                                 wideColor && displayColor.wideGamutHardware,
                                 enabled = displayColor.wideGamutHardware
                             ) { lib.setWideColorPreview(it) }
-                            HorizontalDivider(color = rule)
-                            Text("画面叠层", fontSize = 13.sp, color = deskOrange)
+                            Spacer(Modifier.height(14.dp))
+                            SettingsSectionTitle("画面叠层")
                             SettingSwitch("高光 / 阴影溢出提示", showClip) { lib.setShowClippingWarning(it) }
                             SettingSwitch("拍摄信息", showCard) { lib.setShowShootingCard(it) }
                             SettingSwitch("对焦框", showFocus) { lib.setShowFocusBox(it) }
@@ -96,15 +97,15 @@ internal fun SettingsDialog(
                             SettingSwitch("画布直方图", showHist) { lib.setShowCanvasHistogram(it) }
                         }
                         3 -> {
-                            Text("RAW 显影默认模式", fontSize = 13.sp, color = deskOrange)
-                            Row {
+                            SettingsSectionTitle("RAW 显影默认模式")
+                            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
                                 DevelopMode.entries.forEach { m ->
                                     DeskButton(m.title, active = developMode == m) { lib.setDevelopMode(m) }
                                 }
                             }
                             Text("「机内基准」基于共享 Rust 引擎自动匹配机内色调与色度，无需原厂 SDK。", fontSize = 11.sp, color = muted)
-                            HorizontalDivider(color = rule)
-                            Text("默认导出色彩空间", fontSize = 13.sp, color = deskOrange)
+                            Spacer(Modifier.height(14.dp))
+                            SettingsSectionTitle("默认导出色彩空间")
                             Row(Modifier.horizontalScroll(rememberScrollState())) {
                                 listOf(OutputColorSpace.Srgb, OutputColorSpace.DisplayP3, OutputColorSpace.AdobeRgb).forEach { sp ->
                                     DeskButton(sp.shortTitle, active = defaultExportSpace == sp) {
@@ -112,8 +113,8 @@ internal fun SettingsDialog(
                                     }
                                 }
                             }
-                            HorizontalDivider(color = rule)
-                            Text("设备性能与温控", fontSize = 13.sp, color = deskOrange)
+                            Spacer(Modifier.height(14.dp))
+                            SettingsSectionTitle("设备性能与温控")
                             Column(Modifier.fillMaxWidth().clip(controlShape).background(deskDark).padding(10.dp)) {
                                 Text(budget.summary, fontSize = 12.sp, color = Color.White)
                                 Text("原生缓存槽位：${budget.nativeLruSlots} · 邻图预读：${budget.prefetchNeighbors} 张", fontSize = 11.sp, color = muted)
@@ -121,7 +122,7 @@ internal fun SettingsDialog(
                             SettingSwitch("温控时降低预览负载", thermalGuard) {
                                 lib.setThermalGuardEnabled(it)
                             }
-                            HorizontalDivider(color = rule)
+                            Spacer(Modifier.height(14.dp))
                             if (confirmReset) {
                                 Column(verticalArrangement=Arrangement.spacedBy(4.dp)) {
                                     Text("恢复默认界面与查看设置？（保留原片、配方与预设）",fontSize=12.sp,color=deskOrange)
@@ -139,7 +140,7 @@ internal fun SettingsDialog(
                             }
                         }
                         4 -> {
-                            Text("平板外接键盘快捷键", fontSize = 13.sp, color = deskOrange)
+                            SettingsSectionTitle("平板外接键盘快捷键")
                             val rows = listOf(
                                 "← / →" to "上一张 / 下一张照片",
                                 "1 – 5 / 0" to "评 1–5 星 / 清除星级",
@@ -158,10 +159,15 @@ internal fun SettingsDialog(
                                 "F" to "切换全屏沉浸模式",
                                 "Esc" to "退出当前工具、全屏或返回图库"
                             )
-                            rows.forEach { (k, desc) ->
-                                Row(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
-                                    Text(k, Modifier.width(118.dp), fontSize = 12.sp, fontWeight = FontWeight.Medium, color = deskOrange)
-                                    Text(desc, Modifier.weight(1f), fontSize = 12.sp, color = Color.White)
+                            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                                val keyWidth=minOf(126.dp,maxWidth*.44f)
+                                Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
+                                    rows.forEach { (k,desc) ->
+                                        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+                                            Text(k,Modifier.width(keyWidth),fontSize=12.sp,fontWeight=FontWeight.Medium,color=deskOrange)
+                                            Text(desc,Modifier.weight(1f),fontSize=12.sp,color=Color.White)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -169,4 +175,9 @@ internal fun SettingsDialog(
                     }
         }
     }
+}
+
+@Composable
+private fun SettingsSectionTitle(title:String) {
+    Text(title,fontSize=13.sp,fontWeight=FontWeight.Medium,color=Color(0xffc5c7ca))
 }
