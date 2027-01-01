@@ -182,24 +182,57 @@ internal object MaskPostprocess {
             val b=probabilities[y1[y]+x0[x]]*(1-ax[x])+probabilities[y1[y]+x1[x]]*ax[x]
             return a*(1-ay[y])+b*ay[y]
         }
-        for(q in candidates){check();prepare(q);for(y in 0 until h){if(y%32==0)check();for(x in 0 until w){
-            val i=y*w+x;val p=sample(x,y)*scores[q];if(p>best[i]){best[i]=p;winner[i]=q}
-        }}}
-        val objects=mutableListOf<MobileMaskCandidate>();val stuff=mutableMapOf<Int,MobileMaskCandidate>()
+        // Each query's sigmoid + bilinear probability is computed once. Keep
+        // the winning soft alpha (one byte per pixel) alongside its weighted
+        // competition score. This avoids a second full-resolution resample
+        // for every candidate, without changing the strict tie-break, coverage
+        // threshold, byte rounding or sparse COCO label semantics.
+        val support=IntArray(100)
+        val winningAlpha=ByteArray(w*h)
         for(q in candidates){
-            check();prepare(q);val alpha=ByteArray(w*h);var support=0;var won=0;var nonzero=false
+            check();prepare(q)
+            var count=0
             for(y in 0 until h){if(y%32==0)check();for(x in 0 until w){
-                val i=y*w+x;val p=sample(x,y)
-                if(p*scores[q]>=.5f)support++
-                if(winner[i]==q){won++;if(p>.5f){val v=round(((p-.5f)*2f).coerceIn(0f,1f)*255f).toInt();alpha[i]=v.toByte();nonzero=nonzero || v!=0}}
+                val i=y*w+x;val p=sample(x,y);val weighted=p*scores[q]
+                if(weighted>=.5f)count++
+                if(weighted>best[i]){
+                    best[i]=weighted;winner[i]=q
+                    winningAlpha[i]=if(p>.5f)round(((p-.5f)*2f).coerceIn(0f,1f)*255f).toInt().toByte() else 0
+                }
             }}
-            if(won==0||support==0||won.toDouble()/support<=.8||!nonzero)continue
+            support[q]=count
+        }
+        val won=IntArray(100);val nonzero=BooleanArray(100)
+        for(i in winner.indices){
+            if(i%65536==0)check()
+            val q=winner[i]
+            if(q>=0){won[q]++;if(winningAlpha[i].toInt()!=0)nonzero[q]=true}
+        }
+        val accepted=candidates.filter{q->won[q]>0&&support[q]>0&&won[q].toDouble()/support[q]>.8&&nonzero[q]}
+        // Allocate masks only for accepted queries, then scatter each winning
+        // pixel to its own plane once; rejected queries never allocate a plane.
+        val planes=arrayOfNulls<ByteArray>(100)
+        val scenePlanes=mutableMapOf<Int,ByteArray>()
+        for(q in accepted){
+            check()
+            // Accepted scene queries of the same class have disjoint winning
+            // pixels, so they can share one output plane (equivalent to max).
+            planes[q]=if(labels[q]<=90)ByteArray(w*h) else scenePlanes.getOrPut(labels[q]){ByteArray(w*h)}
+        }
+        for(i in winner.indices){
+            if(i%65536==0)check()
+            val q=winner[i]
+            if(q>=0)planes[q]?.set(i,winningAlpha[i])
+        }
+        val objects=mutableListOf<MobileMaskCandidate>();val stuff=mutableMapOf<Int,MobileMaskCandidate>()
+        for(q in accepted){
+            check();val alpha=checkNotNull(planes[q]);planes[q]=null
             val c=labels[q];val thing=c<=90
             val item=MobileMaskCandidate(c,names.getValue(c),thing,if(thing)q else null,scores[q],listOf(q),alpha,w,h)
             if(thing)objects+=item else{
                 val old=stuff[c]
                 if(old==null)stuff[c]=item else{
-                    for(i in alpha.indices)if((alpha[i].toInt() and 255)>(old.alpha[i].toInt() and 255))old.alpha[i]=alpha[i]
+                    kotlin.check(old.alpha === alpha)
                     stuff[c]=old.copy(confidence=maxOf(old.confidence,item.confidence),queries=old.queries+q)
                 }
             }

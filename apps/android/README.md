@@ -1,6 +1,8 @@
-# NefKon Android 1.4.0
+# NefKon Android 1.4.1
 
-本页介绍源码与发布候选 1.4.0（`versionCode = 11`），涵盖四大阶段 Android 端全部工程与摄影工作流能力。独立安装包适用于 Android 11（API 30）及以上的 64 位 ARM 手机、平板和 x86_64 设备。包名为 `io.github.quentincrane.nefkon`，沿用原签名证书。覆盖安装自动将本地 SQLite 数据库由 v1/v2 升级至 **v3**（新增收藏字段与用户预设表），并兼容迁移 1.0.x / 1.2.x / 1.3.x 的旧评分、配方、版本与任务队列。无需原厂 SDK、电脑、网络或账号。
+> r45：智能蒙版竞争与软蒙版后处理只重采样一次，同类场景共用输出平面；四组精确指纹与原策略一致。[测试与性能记录](../../docs/android/R45_POSTPROCESS_20270101.md)。
+
+本页介绍源码与发布候选 1.4.1（`versionCode = 12`），涵盖四大阶段 Android 端全部工程与摄影工作流能力。独立安装包适用于 Android 11（API 30）及以上的 64 位 ARM 手机、平板和 x86_64 设备。包名为 `io.github.quentincrane.nefkon`，沿用原签名证书。覆盖安装自动将本地 SQLite 数据库由 v1/v2 升级至 **v3**（新增收藏字段与用户预设表），并兼容迁移 1.0.x / 1.2.x / 1.3.x 的旧评分、配方、版本与任务队列。无需原厂 SDK、电脑、网络或账号。
 
 [移动端路线图](../../docs/android/ANDROID_TABLET.md) · [技术选型](../../docs/android/ANDROID_STACK.md) · [手势与性能验收](../../docs/android/ANDROID_TOUCH_PERFORMANCE.md) · [仓库导航](../../docs/README.md)
 
