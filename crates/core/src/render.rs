@@ -17,7 +17,7 @@ mod monochrome;
 mod raster_fitted;
 mod local_transform;
 pub use local_transform::LocalTransform;
-pub use raster_fitted::{fitted_raster_display, raster_preview_active_fields};
+pub use raster_fitted::{RasterBoxPlan, fitted_raster_display, raster_preview_active_fields, turned_crop_pixel_rect};
 pub use bayer::develop_owned_profiled;
 pub(crate) use bayer::{StreamingPreview, denoise_raw, develop_owned};
 use rawler::{
@@ -2481,7 +2481,18 @@ fn finish_geometry(mut img: Rgb16, e: &Edits) -> Result<Rgb16> {
         return Ok(img);
     }
     let (w, h) = img.dimensions();
-    let [left, top, right, bottom] = e.crop;
+    let [x, y, cw, ch] = crop_pixel_rect(w, h, e.crop).ok_or("invalid crop dimensions")?;
+    Ok(image::imageops::crop_imm(&img, x, y, cw, ch).to_image())
+}
+
+/// Exact rectangle used by the normal post-geometry crop. A fitted raster
+/// may sample this rectangle directly only when it has no earlier spatial
+/// operation. Edits must already have passed validation.
+pub fn crop_pixel_rect(w: u32, h: u32, crop: [f32; 4]) -> Option<[u32; 4]> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let [left, top, right, bottom] = crop;
     let x = ((w as f32 * left).floor() as u32).min(w - 1);
     let y = ((h as f32 * top).floor() as u32).min(h - 1);
     let cw = (w - x)
@@ -2490,7 +2501,7 @@ fn finish_geometry(mut img: Rgb16, e: &Edits) -> Result<Rgb16> {
     let ch = (h - y)
         .saturating_sub((h as f32 * bottom).floor() as u32)
         .max(1);
-    Ok(image::imageops::crop_imm(&img, x, y, cw, ch).to_image())
+    Some([x, y, cw, ch])
 }
 
 #[cfg(test)]
