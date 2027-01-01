@@ -2,6 +2,8 @@
 
 # NefKon
 
+**r38 Mac 真机测试：** [拉取、下载四种模型、独立配置和本地构建](docs/macos/R38_TEST_SETUP.md)。
+
 Windows 可选原厂 SDK：[四步接入教程](docs/SDK_USER_GUIDE.md)。统一安装包安装后即可使用，选择本地兼容适配器一次，后续升级会保留。
 
 

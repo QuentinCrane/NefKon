@@ -2,6 +2,8 @@
 
 # NefKon
 
+**r38 Mac device testing:** [clone, fetch four models, build and run](docs/macos/R38_TEST_SETUP.md).
+
 Windows optional RAW SDK: [setup guide](docs/CONNECT_LOCAL_PROVIDER.md). Install NefKon, connect a compatible local adapter once, and keep the selection across updates.
 
 

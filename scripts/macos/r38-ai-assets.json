@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "assets": [
+    {
+      "path": "models/rawnind.onnx",
+      "key": "rawnind_model",
+      "bytes": 31057086,
+      "sha256": "5111f19a66a9377002e2ff4ca87de8e3303085b33e6dc11746e42ce811bf6cc1",
+      "url": "https://huggingface.co/pch/rawmakase-models/resolve/b30064fadff9b0fcd86efbd547e5a7de7d188459/rawnind-utnet2-bayer/model_bayer.onnx",
+      "license": "CC-BY-4.0",
+      "license_url": "https://huggingface.co/pch/rawmakase-models/blob/b30064fadff9b0fcd86efbd547e5a7de7d188459/rawnind-utnet2-bayer/LICENSE"
+    },
+    {
+      "path": "models/greycard-v20.onnx",
+      "key": "greycard_model",
+      "bytes": 20297204,
+      "sha256": "c20aed71a45b2a984570e09d8456c54ce8eff43a334b54c7ebb480c21518f9be",
+      "url": "https://huggingface.co/jessolmstead/greycard-denoise/resolve/39bced6dec9a9d61ff07b888d55c814fa3cc9064/denoise-v20.onnx",
+      "license": "GPL-3.0",
+      "license_url": "https://huggingface.co/jessolmstead/greycard-denoise/blob/39bced6dec9a9d61ff07b888d55c814fa3cc9064/README.md"
+    },
+    {
+      "path": "models/nonlocal.onnx",
+      "key": "nonlocal_model",
+      "bytes": 86325002,
+      "sha256": "ba788a97f247058ea03d14bbf2f289adc8f4666039f27d0d530e6f67d23dd73c",
+      "url": "https://huggingface.co/sheldonxxxx/RapidRAW-Nonlocal-Denoise/resolve/af6bf36ca55591d103e465200efc4f13b7112a7b/onnx/model.onnx",
+      "license": "MIT",
+      "license_url": "https://huggingface.co/sheldonxxxx/RapidRAW-Nonlocal-Denoise/blob/af6bf36ca55591d103e465200efc4f13b7112a7b/LICENSE"
+    },
+    {
+      "path": "models/greycard_denoise_raw.py",
+      "key": "greycard_code",
+      "bytes": 30944,
+      "sha256": "023c69ee1009cd3e1d40a39d7c8ef2d615d6bdc9353e7dac7711db12a53a50eb",
+      "url": "https://raw.githubusercontent.com/agriggio/greycard-denoise-raw/89d203b5dca2f83a1ecc96df8e3c7c0b1fcd48e1/greycard_denoise_raw.py",
+      "license": "GPL-3.0-or-later",
+      "license_url": "https://github.com/agriggio/greycard-denoise-raw/tree/89d203b5dca2f83a1ecc96df8e3c7c0b1fcd48e1"
+    },
+    {
+      "path": "models/nonlocal_noise.py",
+      "key": "nonlocal_noise",
+      "bytes": 5410,
+      "sha256": "ac5faab5f82c49dda9bd71a390e007a32e78fa8b92a0941a109816991b03ae12",
+      "url": "https://raw.githubusercontent.com/sheldonxxxx/RapidRAW/f9729e0c6edeb1303e309e125ce79c582683d2f1/denoise/rapidraw_denoise/noise.py",
+      "source_bytes": 4996,
+      "source_sha256": "c0a9fc237762f774abc36274508226343a391a151810d118b5918c5ba8e5c14c",
+      "transform": "numpy-nnls-v1",
+      "license": "separate upstream source terms; local patch only",
+      "license_url": "https://github.com/sheldonxxxx/RapidRAW/tree/f9729e0c6edeb1303e309e125ce79c582683d2f1"
+    },
+    {
+      "path": "smart-mask/detr-panoptic.onnx",
+      "bytes": 172282717,
+      "sha256": "f41a80cd659d1ae2e4981f2423955d983d28657d747e965ddc980b7768042de1",
+      "url": "https://huggingface.co/Xenova/detr-resnet-50-panoptic/resolve/ea24b2d4e0bfae31f0a1299ba3fb892a2df064de/onnx/model.onnx",
+      "license": "Apache-2.0 upstream Meta; fixed Xenova conversion",
+      "license_url": "https://huggingface.co/facebook/detr-resnet-50-panoptic"
+    }
+  ]
+}
