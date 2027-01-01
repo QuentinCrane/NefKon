@@ -18,16 +18,18 @@ pub struct MaskPreview {
 const MAX_OVERLAY_EDGE: u32 = 768;
 const MAX_SAMPLE_EDGE: u32 = 1024;
 
-fn limit(img: Rgb16, edge: u32) -> Rgb16 {
-    if img.width().max(img.height()) <= edge {
-        return img;
+fn fit(img: &Rgb16, edge: u32) -> Option<[usize; 2]> {
+    let side = img.width().max(img.height());
+    if side <= edge {
+        return None;
     }
-    image::DynamicImage::ImageRgb16(img)
-        .thumbnail(edge, edge)
-        .into_rgb16()
+    let ratio = f64::from(edge) / f64::from(side);
+    Some([img.width(), img.height()].map(|d| ((f64::from(d) * ratio).round() as usize).max(1)))
 }
-fn overlay(img: Rgb16) -> ColorImage {
-    let img = limit(img, MAX_OVERLAY_EDGE);
+fn overlay(img: &Rgb16) -> ColorImage {
+    let thumbnail = fit(img, MAX_OVERLAY_EDGE)
+        .map(|[w, h]| image::imageops::thumbnail(img, w as u32, h as u32));
+    let img = thumbnail.as_ref().unwrap_or(img);
     let size = [img.width() as usize, img.height() as usize];
     let pixels = img
         .pixels()
@@ -38,6 +40,57 @@ fn overlay(img: Rgb16) -> ColorImage {
         .collect();
     ColorImage::new(size, pixels)
 }
+fn sample(base: &Rgb16) -> Arc<ColorImage> {
+    let size = [base.width() as usize, base.height() as usize];
+    let small = if let Some([w, h]) = fit(base, MAX_SAMPLE_EDGE) {
+        if let Some(image) =
+            super::mac_raster::box_sample(base.as_raw(), size, [w, h], |value, _| value)
+        {
+            return Arc::new(image);
+        }
+        image::imageops::thumbnail(base, w as u32, h as u32)
+    } else {
+        base.clone()
+    };
+    Arc::new(super::to_color(&image::DynamicImage::ImageRgb16(small)))
+}
+pub(super) fn combined(
+    request: MaskOverlayRequest,
+    data: &dyn nefkon_core::engine::Prepared,
+    edit: &nefkon_core::catalog::Edits,
+    assets: &nefkon_core::mask_assets::MaskAssets,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Result<(Rgb16, Option<MaskPreview>)>> {
+    let mut preview = None;
+    let mut emit = |layer: Option<usize>, img: &Rgb16| {
+        if cancelled() {
+            return;
+        }
+        if let Some(layer) = layer {
+            preview = Some(MaskPreview {
+                layer,
+                overlay: Arc::new(overlay(img)),
+                sample_base: None,
+            });
+        } else if let Some(mask) = &mut preview {
+            mask.sample_base = Some(sample(img));
+        }
+    };
+    let view = nefkon_core::render::MaskView {
+        layer: request.layer,
+        sample_base: request.sample_base,
+        overlay_edge: MAX_OVERLAY_EDGE,
+        emit: &mut emit,
+        cancelled,
+    };
+    let image = data.render_with_mask_view(edit, assets, view)?;
+    // A failed verification may have selected Rust after the SDK emitted a plane.
+    if data.actual_source().is_some_and(|s| s.fallback.is_some()) {
+        preview = None;
+    }
+    Some(image.map(|img| (img, preview)))
+}
+
 pub(super) fn build(
     request: MaskOverlayRequest,
     mut render: impl FnMut(Option<usize>) -> Result<Option<Rgb16>>,
@@ -45,16 +98,10 @@ pub(super) fn build(
     let Some(alpha) = render(Some(request.layer))? else {
         return Ok(None);
     };
-    let overlay = Arc::new(overlay(alpha));
+    let overlay = Arc::new(overlay(&alpha));
+    drop(alpha);
     let sample_base = if request.sample_base {
-        render(None)?.map(|base| {
-            let base = limit(base, MAX_SAMPLE_EDGE);
-            let size = [base.width() as usize, base.height() as usize];
-            Arc::new(ColorImage::from_rgb(
-                size,
-                image::DynamicImage::ImageRgb16(base).into_rgb8().as_raw(),
-            ))
-        })
+        render(None)?.as_ref().map(sample)
     } else {
         None
     };
@@ -107,6 +154,31 @@ mod tests {
             &ColorImage::from_rgb([3, 1], original.as_raw())
         );
     }
+    #[test]
+    fn fused_sample_matches_original_thumbnail() {
+        for (w, h) in [(1831, 1207), (114, 1333), (147, 93)] {
+            let base = Rgb16::from_fn(w, h, |x, y| {
+                image::Rgb([
+                    (x * 311 + y * 91) as u16,
+                    (x * y * 13) as u16,
+                    (x + y * 155) as u16,
+                ])
+            });
+            let result = sample(&base);
+            let mut reference = image::DynamicImage::ImageRgb16(base);
+            if w.max(h) > MAX_SAMPLE_EDGE {
+                reference = reference.thumbnail(MAX_SAMPLE_EDGE, MAX_SAMPLE_EDGE);
+            }
+            assert!(
+                result.as_ref()
+                    == &ColorImage::from_rgb(
+                        [reference.width() as usize, reference.height() as usize],
+                        reference.into_rgb8().as_raw()
+                    )
+            );
+        }
+    }
+
     #[test]
     fn missing_provider_alpha_does_not_invent_overlay() {
         assert!(

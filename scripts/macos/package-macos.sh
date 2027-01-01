@@ -23,6 +23,7 @@ app="$stage/root/NefKon.app"
 contents="$app/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources"
 install -m 755 target/release/nefkon "$contents/MacOS/NefKon"
+install -m 644 docs/macos/R38_TEST_SETUP.md "$contents/Resources/LOCAL_PROVIDER.md"
 install -m 644 packaging/macos/NefKon.icns "$contents/Resources/NefKon.icns"
 sed -e "s/@SHORT_VERSION@/${version%%-*}/g" -e "s/@BUILD_VERSION@/${version##*.}/g" \
     packaging/macos/Info.plist.in > "$contents/Info.plist"

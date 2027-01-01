@@ -3,7 +3,7 @@
 //! this crate has no discovery, SDK bindings, or Nikon code.
 use crate::{Result, Rgb16, catalog::Edits, decode, render};
 mod camera_match;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod external;
 use camera_match::{CameraMatchCache, MatchedPrepared};
 use std::{
@@ -21,6 +21,9 @@ pub enum Mode {
     Auto,
     /// Never silently use the independent engine.
     AlternateRequired,
+    /// Manual only. Remains available alongside an enrolled SDK.
+    #[cfg(target_os = "macos")]
+    CoreImage,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quality {
@@ -87,6 +90,16 @@ pub trait Prepared: Send {
             return Err("render cancelled".into());
         }
         Ok(result)
+    }
+    /// Optional fused viewer path. Providers that return None keep using the
+    /// separate image and overlay calls. Export never requests an overlay.
+    fn render_with_mask_view(
+        &self,
+        _edits: &Edits,
+        _assets: &crate::mask_assets::MaskAssets,
+        _view: render::MaskView<'_>,
+    ) -> Option<Result<Rgb16>> {
+        None
     }
     /// Preview-only coverage (Some layer) or unmasked pre-local working colors
     /// (None for eyedropper). None means the provider cannot produce an honest
@@ -816,6 +829,8 @@ impl Selection<'_> {
 pub struct Registry {
     primary: Arc<dyn Provider>,
     alternate: Option<Arc<dyn Provider>>,
+    #[cfg(target_os = "macos")]
+    core_image: Option<Arc<dyn Provider>>,
     native: Arc<NativeSlot>,
     ai_preview: Arc<AiPreviewSlot>,
     camera_match: Arc<CameraMatchCache>,
@@ -825,13 +840,30 @@ impl Default for Registry {
         Self {
             primary: Arc::new(Independent),
             alternate: None,
+            #[cfg(target_os = "macos")]
+            core_image: None,
             native: Arc::default(),
             ai_preview: Arc::default(),
             camera_match: Arc::default(),
         }
     }
 }
+impl Mode {
+    pub fn requires_specific_engine(self) -> bool {
+        !matches!(self, Self::Independent | Self::CameraMatched | Self::Auto)
+    }
+}
 impl Registry {
+    #[cfg(target_os = "macos")]
+    pub fn with_core_image(mut self, provider: Arc<dyn Provider>) -> Self {
+        self.core_image = Some(provider);
+        self
+    }
+    #[cfg(target_os = "macos")]
+    pub fn has_core_image(&self) -> bool {
+        self.core_image.is_some()
+    }
+
     /// Opt-in host configuration only. Normal builds, default registry and
     /// other platforms remain independent with no lookup of SDK files.
     pub fn configured() -> Self {
@@ -854,7 +886,7 @@ impl Registry {
     }
     /// Enrolled provider retains its exact dependency information; subsequent
     /// cached or cold renders revalidate if any registered file changes.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn with_local_provider(provider: crate::local_provider::LocalProvider) -> Result<Self> {
         Self::with_alternate(Arc::new(external::ExternalWorker::registered(provider)?))
     }
@@ -890,12 +922,17 @@ impl Registry {
             effective.raw_denoise > 0 || effective.ai_denoise > 0 || effective.camera_fit.is_some();
         // This is an explicit independent operation, not an external worker
         // failure. Native recipe approximations still retain their own notice.
-        if matches!(mode, Mode::Auto | Mode::AlternateRequired)
+        if (mode == Mode::Auto || mode.requires_specific_engine())
             && !(mode == Mode::Auto && sensor_domain)
         {
-            match &self.alternate {
+            let provider = match mode {
+                #[cfg(target_os = "macos")]
+                Mode::CoreImage => &self.core_image,
+                _ => &self.alternate,
+            };
+            match provider {
                 Some(alt)
-                    if (mode == Mode::AlternateRequired || alt.automatic())
+                    if (mode.requires_specific_engine() || alt.automatic())
                         && e.effective().raw_denoise == 0
                         && e.effective().ai_denoise == 0
                         && (if mode == Mode::Auto {
@@ -926,7 +963,7 @@ impl Registry {
                 Some(_) => fallback = Some("alternate does not support this input or edit"),
                 None => fallback = Some("no alternate provider registered"),
             }
-            if mode == Mode::AlternateRequired {
+            if mode.requires_specific_engine() {
                 return Err(fallback.unwrap_or("alternate unavailable").into());
             }
         }

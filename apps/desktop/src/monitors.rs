@@ -364,7 +364,7 @@ impl Workspace {
                 .on_disabled_hover_text("需要副屏和至少一个已分离的窗口")
                 .clicked()
             {
-                if let Some(root) = native::rect("NefKon   /   影像工作区") {
+                if let Some(root) = native::rect(WORKSPACE_TITLE) {
                     for (role, rect) in arrange(&self.monitors.screens, root, &open) {
                         self.monitors.panels[index(role)].placement = Some(rect);
                     }
@@ -415,7 +415,7 @@ impl Workspace {
                                 [x + 12, y + 12, (w - 24).max(200), (h - 24).max(150)],
                                 screen,
                             );
-                            native::move_window("NefKon   /   影像工作区", target);
+                            native::move_window(WORKSPACE_TITLE, target);
                             ui.close();
                         }
                     }
@@ -498,12 +498,12 @@ impl Workspace {
                 }
             }
             if !self.full_frame
-                && native::window_can_recover("NefKon   /   影像工作区")
-                && let Some(root) = native::rect("NefKon   /   影像工作区")
+                && native::window_can_recover(WORKSPACE_TITLE)
+                && let Some(root) = native::rect(WORKSPACE_TITLE)
                 && needs_recovery(root, &self.monitors.screens)
                 && let Some(target) = safe_position(root, &self.monitors.screens)
             {
-                native::move_window("NefKon   /   影像工作区", target);
+                native::move_window(WORKSPACE_TITLE, target);
             }
         }
     }

@@ -44,12 +44,11 @@ impl ProviderUi {
     /// switches providers without interrupting or changing pending jobs.
     pub(super) fn controls(&mut self, ui: &mut egui::Ui, preference: Option<&Path>) -> bool {
         ui.horizontal_wrapped(|ui| {
-            ui.strong("可选原厂 SDK 接入");
-            ui.hyperlink_to("官方获取 SDK", local_provider::OFFICIAL_SDK_URL);
+            ui.hyperlink_to("获取 Nikon SDK", local_provider::OFFICIAL_SDK_URL);
         });
         match &self.state {
             State::Absent => {
-                ui.weak("未接入 · 内置 Rust 显影可直接使用");
+                ui.weak("未接入 · 使用 Rust 显影");
             }
             State::Disabled => {
                 ui.weak("已断开 · 内置 Rust 显影");
@@ -69,17 +68,28 @@ impl ProviderUi {
                 ui.colored_label(ui.visuals().warn_fg_color, format!("接入无效：{e}"));
             }
         }
-        ui.weak("接入一次，更新自动保留；重启后生效。");
+        ui.weak("接入一次，重启生效，升级自动保留。");
         ui.collapsing("接入教程", |ui| {
             ui.label("1. 从官网获取并安装本地 Nikon SDK。");
+            #[cfg(target_os = "macos")]
+            ui.label("2. 用本地 SDK 构建 Mac 适配器，选择生成的 nefkon-local-render 可执行文件。");
+            #[cfg(windows)]
             ui.label("2. 准备兼容适配器 EXE，或将它与所需运行库打包成 ZIP。");
             ui.label("3. 浏览适配器，确认授权并验证接入。");
             ui.label("4. 重启 NefKon，开始原厂显影。");
-            if let Some(guide) = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.join("LOCAL_PROVIDER.md")))
-                .filter(|p| p.is_file())
-                && ui.button("打开完整接入指南").clicked()
+            if ui.button("打开完整接入指南").clicked()
+                && let Some(guide) = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| {
+                        p.parent().map(|d| {
+                            d.join(if cfg!(target_os = "macos") {
+                                "../Resources/LOCAL_PROVIDER.md"
+                            } else {
+                                "LOCAL_PROVIDER.md"
+                            })
+                        })
+                    })
+                    .filter(|p| p.is_file())
                 && let Err(e) = crate::platform::open_local(&guide)
             {
                 self.feedback = format!("打开指南失败：{e}");
@@ -88,11 +98,21 @@ impl ProviderUi {
         let busy = self.pending.is_some();
         let mut disconnect = false;
         ui.add_enabled_ui(!busy && preference.is_some(), |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                let available = ui.available_width();
+                let width = if available >= 292. {
+                    available - 96.
+                } else {
+                    available
+                };
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut self.path)
-                        .hint_text("兼容适配器 ZIP / EXE 路径")
-                        .desired_width((ui.available_width() - 80.).max(130.)),
+                        .hint_text(if cfg!(windows) {
+                            "兼容适配器 ZIP / EXE 路径"
+                        } else {
+                            "Mac 适配器 nefkon-local-render 路径"
+                        })
+                        .desired_width(width.max(80.)),
                 );
                 // The upstream text widget exposes a value but does not handle
                 // AccessKit SetValue. Implement it for this explicit path field.
@@ -116,12 +136,24 @@ impl ProviderUi {
                     builder.set_label("本地适配器路径");
                     builder.add_action(Action::SetValue);
                 });
-                if ui.button("浏览适配器").clicked()
-                    && let Some(p) = rfd::FileDialog::new()
-                        .add_filter("Windows x64 适配器", &["exe", "zip"])
-                        .pick_file()
-                {
-                    self.path = p.display().to_string();
+                if ui.button("浏览适配器").clicked() {
+                    let dialog = rfd::FileDialog::new();
+                    #[cfg(target_os = "macos")]
+                    let dialog = if let Some(dir) = std::env::home_dir()
+                        .map(|h| {
+                            h.join("Library/Application Support/NefKon/local-provider/nikon-1.47.1")
+                        })
+                        .filter(|p| p.is_dir())
+                    {
+                        dialog.set_directory(dir)
+                    } else {
+                        dialog
+                    };
+                    #[cfg(windows)]
+                    let dialog = dialog.add_filter("Windows x64 适配器", &["exe", "zip"]);
+                    if let Some(p) = dialog.pick_file() {
+                        self.path = p.display().to_string();
+                    }
                 }
             });
             ui.checkbox(&mut self.authorized, "我已获得本地 SDK 和适配器的使用授权");

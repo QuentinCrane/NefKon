@@ -23,7 +23,7 @@ pub(super) fn compact_editor(ctx: &Context) -> bool {
 
 const STEPS: [u16; 12] = [80, 90, 100, 110, 115, 120, 125, 130, 140, 150, 160, 175];
 
-fn step(current: u16, larger: bool) -> u16 {
+pub(super) fn step(current: u16, larger: bool) -> u16 {
     if larger {
         STEPS
             .into_iter()

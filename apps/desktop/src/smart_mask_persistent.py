@@ -1,4 +1,4 @@
-"""Research-only persistent smart mask worker. No application integration."""
+"""Persistent local smart mask worker. One verified ORT session per backend."""
 import baseline as b
 import argparse, collections, hashlib, json, os, pathlib, stat, sys, threading, time
 from dataclasses import dataclass
@@ -12,12 +12,35 @@ def emit(**data): print(json.dumps(data,ensure_ascii=True,allow_nan=False),flush
 def signature(p):
  s=p.stat();return (s.st_size,s.st_mtime_ns,s.st_ctime_ns,s.st_dev,s.st_ino)
 
+SELECTED_SHA = "50400e26ea62ccd94c4bf363813db3010f2b61ec7d44cfaaa2cda4ca2f9908ab"
+SELECTED_SIZE = 172283417
+
+
+def expand_queries(logits, masks, ids, threshold, h, w):
+    # Recover original DETR instance IDs before competition and persistence.
+    if (logits.shape != (1, 100, 251) or ids.dtype != np.int64 or ids.ndim != 1
+            or not 1 <= ids.size <= 100 or ids[0] != 0 or ids[-1] >= 100
+            or not np.all(ids[1:] > ids[:-1])
+            or masks.shape != (1, ids.size, (h+3)//4, (w+3)//4)):
+        raise RuntimeError("invalid selected query tensor")
+    probabilities = b.softmax(logits[0])
+    required = (probabilities.max(-1) > threshold) & (probabilities.argmax(-1) != 250)
+    required[ids] = False
+    if required.any():
+        raise RuntimeError("incomplete DETR mask selection")
+    full = np.zeros((1, 100, *masks.shape[2:]), dtype=masks.dtype)
+    full[:, ids] = masks
+    return full
+
+
 class Session:
  def __init__(self,model,backend,gpu_limit):
+  self.selected=False;self.selected_signature=None
   self.model=model;self.backend=backend;self.gpu_limit=gpu_limit
   self.session=None;self.model_signature=None;self.nodes=None;self.requested=MODES[backend];self.profile_path=None
  def check_identity(self):
   if self.model_signature is not None and signature(self.model)!=self.model_signature:raise RuntimeError('model changed; restart required')
+  if self.selected and signature(self.model.with_name('detr-selected.onnx'))!=self.selected_signature:raise RuntimeError('selected query model changed; restart required')
  def init(self,check,out_dir):
   check();t=time.perf_counter();st=signature(self.model)
   if st[0]!=b.SIZE:raise RuntimeError('unpinned model bytes')
@@ -25,12 +48,24 @@ class Session:
   with self.model.open('rb') as f:data=f.read(b.SIZE+1)
   check()
   if len(data)!=b.SIZE or hashlib.sha256(data).hexdigest()!=b.SHA or signature(self.model)!=st:raise RuntimeError('unpinned model bytes')
+  selected=self.model.with_name("detr-selected.onnx")
+  if sys.platform=="darwin" and os.path.lexists(selected):
+   ordinary(selected,"file")
+   self.selected_signature=signature(selected)
+   del data
+   with selected.open("rb") as f:data=f.read(SELECTED_SIZE+1)
+   if len(data)!=SELECTED_SIZE or hashlib.sha256(data).hexdigest()!=SELECTED_SHA:raise RuntimeError("unpinned selected query model")
+   self.selected=True
   hash_ms=(time.perf_counter()-t)*1000;check()
   if self.requested not in ort.get_available_providers():raise RuntimeError(f'{self.requested} unavailable')
   so=ort.SessionOptions();so.intra_op_num_threads=4;so.inter_op_num_threads=1;so.graph_optimization_level=ort.GraphOptimizationLevel.ORT_ENABLE_ALL;so.enable_cpu_mem_arena=False;so.enable_mem_pattern=False;so.enable_profiling=True;so.profile_file_prefix=str(out_dir/'ort');so.log_severity_level=3
+  # Yield CPU cores while Core ML or another operator owns the work.
+  if sys.platform=="darwin":
+   so.add_session_config_entry("session.intra_op.allow_spinning","0")
+   so.add_session_config_entry("session.inter_op.allow_spinning","0")
   providers=[self.requested]
   if self.backend=='cuda':providers=[(self.requested,{'gpu_mem_limit':str(self.gpu_limit*1024**2),'arena_extend_strategy':'kSameAsRequested','cudnn_conv_algo_search':'HEURISTIC','use_tf32':'0'}),'CPUExecutionProvider']
-  elif self.backend=='coreml':providers=[(self.requested,{'ModelFormat':'MLProgram','MLComputeUnits':'ALL'}),'CPUExecutionProvider']
+  elif self.backend=='coreml':providers=[(self.requested,{'ModelFormat':'NeuralNetwork' if sys.platform=='darwin' else 'MLProgram','MLComputeUnits':'ALL'}),'CPUExecutionProvider']
   t=time.perf_counter();self.session=ort.InferenceSession(data,sess_options=so,providers=providers);del data;self.session.disable_fallback();load_ms=(time.perf_counter()-t)*1000;check()
   if self.session.get_providers()[0]!=self.requested:raise RuntimeError('requested provider could not be initialized')
   spec={v.name:v for v in self.session.get_inputs()}
@@ -58,11 +93,14 @@ class Session:
    self.check_identity();
    if self.session.get_providers()[0]!=self.requested:raise RuntimeError('provider changed; restart required')
    run[0]=ort.RunOptions();t=time.perf_counter()
-   try:logits,masks=self.session.run(['logits','pred_masks'],{'pixel_values':x,'pixel_mask':np.ones((1,64,64),np.int64)},run_options=run[0])
+   try:
+    outputs=['logits','pred_masks']+(['query_ids'] if self.selected else [])
+    logits,masks,*indices=self.session.run(outputs,{'pixel_values':x,'pixel_mask':np.ones((1,64,64),np.int64)},run_options=run[0])
    except Exception:
     check();raise
    finally:run[0]=None
    infer_ms=(time.perf_counter()-t)*1000;check()
+   if self.selected:masks=expand_queries(logits,masks,indices[0],a.score_threshold,h,w)
    if self.session.get_providers()[0]!=self.requested:raise RuntimeError('provider changed during run')
    t=time.perf_counter()
    if cold:

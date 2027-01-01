@@ -25,7 +25,7 @@ pub fn valid(e: &Edits) -> bool {
         && e.native_grain
             .is_none_or(|v| v[0] <= 6 && (v[1] as usize) < GRAIN.len())
 }
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn request(e: &Edits, buf: &mut String) {
     use std::fmt::Write;
     if e.native_nr != 0 {

@@ -93,9 +93,11 @@ def main():
     if not python.is_file():
         venv.EnvBuilder(with_pip=True).create(env)
     subprocess.run([str(python), "-m", "pip", "install", "--only-binary=:all:",
-                    "onnxruntime==1.22.0", "numpy==2.2.6", "Pillow==11.2.1", "psutil==7.0.0"], check=True)
+                    "onnxruntime==1.22.0", "onnx==1.18.0", "numpy==2.2.6", "Pillow==11.2.1", "psutil==7.0.0"], check=True)
     subprocess.run([str(python), "-c",
                     "import numpy,PIL,psutil,onnxruntime as o; print(o.__version__, o.get_available_providers()); assert 'CPUExecutionProvider' in o.get_available_providers()"], check=True)
+    subprocess.run([str(python), str(Path(__file__).with_name("prepare_detr.py")),
+                    str(base / "smart-mask/detr-panoptic.onnx")], check=True)
     def quote(value):
         return json.dumps(str(value), ensure_ascii=False)
     config = base / "runtime.toml"

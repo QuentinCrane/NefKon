@@ -549,6 +549,67 @@ fn combine<'a>(
         alpha
     }
 }
+/// Evaluate alpha directly into image::thumbnail's boxes. Round each original
+/// sample to u16 *before* averaging. No full-sized alpha plane is allocated.
+/// Degenerate boxes use the standard renderer and its fractional sampling.
+pub(crate) fn alpha_thumbnail(
+    img: &Rgb16,
+    stack: &MaskStack,
+    layer: usize,
+    assets: &MaskAssets,
+    edge: u32,
+) -> Option<Rgb16> {
+    let (w, h) = img.dimensions();
+    if edge == 0 || w.min(h) == 0 || w.max(h) <= edge {
+        return None;
+    }
+    let scale = f64::from(edge) / f64::from(w.max(h));
+    let size = |n: u32| ((f64::from(n) * scale).round() as u32).max(1);
+    let (dw, dh) = (size(w), size(h));
+    let ranges = |n: u32, d: u32| {
+        let ratio = n as f32 / d as f32;
+        (0..d)
+            .map(|i| {
+                let start = i as f32 * ratio;
+                let lo = (start.ceil() as u32).min(n - 1);
+                let hi = ((start + ratio).ceil() as u32).min(n);
+                (lo < hi).then_some(lo..hi)
+            })
+            .collect::<Option<Vec<_>>>()
+    };
+    let xs = ranges(w, dw)?;
+    let ys = ranges(h, dh)?;
+    let mut out = Rgb16::new(dw, dh);
+    let Some(sampler) = stack
+        .sampler_with_assets(layer, w as f32 / h as f32, assets)
+        .ok()?
+    else {
+        return Some(out);
+    };
+    let dx = 1. / w.saturating_sub(1).max(1) as f32;
+    let dy = 1. / h.saturating_sub(1).max(1) as f32;
+    let src = img.as_raw().as_chunks::<3>().0;
+    out.as_mut()
+        .par_chunks_mut(3 * dw as usize)
+        .zip(ys)
+        .for_each(|(row, yr)| {
+            for (dst, xr) in row.as_chunks_mut::<3>().0.iter_mut().zip(&xs) {
+                let n = xr.len() as u64 * yr.len() as u64;
+                let mut total = n / 2;
+                for y in yr.clone() {
+                    let offset = y as usize * w as usize;
+                    for x in xr.clone() {
+                        let p = [(x as f32 * dx).min(1.), (y as f32 * dy).min(1.)];
+                        let base = src[offset + x as usize].map(|v| v as f32 / 65535.);
+                        total += (sampler.weight(p, base) * 65535.).round() as u16 as u64;
+                    }
+                }
+                *dst = [(total / n) as u16; 3];
+            }
+        });
+    Some(out)
+}
+
 /// Produce the exact selected layer alpha from the same pre-mask base pixels.
 pub(crate) fn write_alpha_with_assets(
     img: &mut Rgb16,

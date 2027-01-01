@@ -75,18 +75,109 @@ pub fn client_area_animations_enabled() -> Option<bool> {
     }
 }
 
-/// Refresh command availability and drain the native photo menu on the UI thread.
-pub fn photo_menu(title: &str, copy: bool, paste: bool) -> (bool, bool) {
-    unsafe extern "C" {
-        fn nk_photo_menu(name: *const c_char, copy: bool, paste: bool) -> u8;
+/// Matches NKWindowState in macos_titlebar.m. Values are copied by AppKit.
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct WindowState {
+    pub studio: bool,
+    pub toolbar: bool,
+    pub menus: bool,
+    pub focus: bool,
+    pub enabled: bool,
+    pub selected: bool,
+    pub paste: bool,
+    pub edited: bool,
+    pub page: u8,
+    pub left: bool,
+    pub right: bool,
+    pub browser_docked: bool,
+    pub inspector_docked: bool,
+    pub undo: bool,
+    pub redo: bool,
+    pub rotate: bool,
+    pub hidden: u8,
+    pub file: bool,
+    pub count: usize,
+}
+#[derive(Default)]
+pub struct Titlebar {
+    last: Option<WindowState>,
+    path: std::path::PathBuf,
+    status: String,
+}
+impl Titlebar {
+    pub fn separate_settings(&self) -> bool {
+        unsafe extern "C" {
+            fn nk_separate_settings() -> bool;
+        }
+        // SAFETY: no raw arguments, and AppKit checks the UI thread.
+        unsafe { nk_separate_settings() }
     }
-    let Ok(title) = CString::new(title) else {
-        return (false, false);
-    };
-    // SAFETY: AppKit consumes this string synchronously, retaining only a
-    // weak window reference. Calls off the main thread are ignored.
-    let actions = unsafe { nk_photo_menu(title.as_ptr(), copy, paste) };
-    (actions & 1 != 0, actions & 2 != 0)
+
+    /// Page order mirrors Page::ALL. None selects the embedded tab strip.
+    pub fn settings_page(&self, page: u8, save: &mut bool) -> Option<u8> {
+        unsafe extern "C" {
+            fn nk_settings_page(current: u8, save: *mut bool) -> u8;
+        }
+        // SAFETY: AppKit checks the main thread and uses the flag synchronously.
+        let selected = unsafe { nk_settings_page(page, save) };
+        (selected != u8::MAX).then_some(selected)
+    }
+
+    pub fn customize(&self) {
+        unsafe extern "C" {
+            fn nk_customize_toolbar();
+        }
+        // SAFETY: no raw arguments. AppKit checks the main thread and active window.
+        unsafe { nk_customize_toolbar() };
+    }
+
+    /// Only send changes to the native controls. Draining an idle event queue
+    /// does not allocate, update the toolbar, read a file, or schedule a frame.
+    pub fn update(&mut self, state: WindowState, path: &Path, status: &str) -> (bool, String) {
+        unsafe extern "C" {
+            fn nk_titlebar(
+                name: *const c_char,
+                state: *const WindowState,
+                path: *const c_char,
+                status: *const c_char,
+                action: *mut u8,
+                capacity: usize,
+            ) -> bool;
+        }
+        let new_path = self.last.is_none_or(|last| last.file != state.file) || self.path != path;
+        let changed = new_path || self.last != Some(state) || self.status != status;
+        let file =
+            new_path.then(|| CString::new(path.to_string_lossy().as_bytes()).unwrap_or_default());
+        let message = changed.then(|| CString::new(status).unwrap_or_default());
+        let mut action = [0; 32];
+        // SAFETY: no references escape the synchronous main-thread call.
+        // All strings are nul-terminated and the output capacity is exact.
+        let active = unsafe {
+            nk_titlebar(
+                c"NefKon".as_ptr(),
+                if changed { &state } else { std::ptr::null() },
+                file.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                message.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                action.as_mut_ptr(),
+                action.len(),
+            )
+        };
+        if active || !state.studio {
+            if new_path {
+                self.path = path.to_owned();
+            }
+            if changed {
+                self.status.clear();
+                self.status.push_str(status);
+            }
+            self.last = Some(state);
+        } else {
+            self.last = None;
+        }
+        let end = action.iter().position(|&v| v == 0).unwrap_or(0);
+        (active, String::from_utf8_lossy(&action[..end]).into_owned())
+    }
 }
 
 pub fn raw_available() -> bool {
@@ -99,13 +190,18 @@ pub fn raw_available() -> bool {
 
 /// Develop an oriented sRGB16 image. A zero edge requests full resolution.
 pub fn raw_rgb16(path: &Path, edge: u32) -> Option<([u32; 2], Vec<u16>)> {
+    raw_rgb16_with_dimensions(path, edge).map(|(size, _, pixels)| (size, pixels))
+}
+
+/// Oriented output size, native sensor raster size, and RGB16 samples.
+pub fn raw_rgb16_with_dimensions(path: &Path, edge: u32) -> Option<([u32; 2], [u32; 2], Vec<u16>)> {
     use std::ffi::c_void;
     unsafe extern "C" {
         fn nk_raw_open(path: *const c_char, edge: u32, size: *mut usize) -> *mut c_void;
         fn nk_raw_render(handle: *mut c_void, rgba: *mut u16, length: usize) -> bool;
     }
     let path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut size = [0; 2];
+    let mut size = [0; 4];
     // SAFETY: the URL is copied synchronously. The native side caps dimensions
     // at 32768 and area at 100 MP before returning the retained image.
     let image = unsafe { nk_raw_open(path.as_ptr(), edge, size.as_mut_ptr()) };
@@ -128,7 +224,8 @@ pub fn raw_rgb16(path: &Path, edge: u32) -> Option<([u32; 2], Vec<u16>)> {
         return None;
     }
     pack_rgb16(&mut buf)?;
-    Some((size.map(|n| n as u32), buf))
+    let [w, h, nw, nh] = size.map(|n| n as u32);
+    Some(([w, h], [nw, nh], buf))
 }
 
 /// Subsample only the JPEG payload of a RAW. Orientation comes from the outer TIFF.

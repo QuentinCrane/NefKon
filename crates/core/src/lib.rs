@@ -10,7 +10,7 @@ pub mod engine;
 pub mod file_ops;
 pub mod flexible_color;
 pub mod ingest;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod local_provider;
 pub mod looks;
 pub mod mask_assets;

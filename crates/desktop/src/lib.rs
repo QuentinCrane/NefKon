@@ -623,7 +623,8 @@ mod native {
 mod native;
 #[cfg(target_os = "macos")]
 pub use native::{
-    embedded_preview, jpeg_thumbnail, photo_menu, raw_available, raw_rgb16, rotate_rgba,
+    Titlebar, WindowState, embedded_preview, jpeg_thumbnail, raw_available, raw_rgb16,
+    raw_rgb16_with_dimensions, rotate_rgba,
 };
 
 #[cfg(not(any(windows, target_os = "macos")))]

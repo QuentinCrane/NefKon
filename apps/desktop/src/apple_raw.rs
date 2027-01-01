@@ -8,11 +8,11 @@ use nefkon_core::{
 };
 use std::{path::Path, sync::Arc};
 
-pub fn registry() -> Registry {
+pub fn registry(base: Registry) -> Registry {
     if nefkon_desktop::raw_available() {
-        Registry::with_alternate(Arc::new(AppleRaw)).expect("valid Core Image provider")
+        base.with_core_image(Arc::new(AppleRaw))
     } else {
-        Registry::default()
+        base
     }
 }
 
@@ -36,9 +36,10 @@ impl Provider for AppleRaw {
             Quality::Full => 0,
             Quality::Preview(n) => n.max(1),
         };
-        let ([w, h], pixels) = nefkon_desktop::raw_rgb16(path, edge)
+        let ([w, h], native, pixels) = nefkon_desktop::raw_rgb16_with_dimensions(path, edge)
             .ok_or("macOS 无法显影此 RAW，请检查相机型号、压缩格式和文件完整性")?;
         Ok(Box::new(ApplePrepared {
+            native,
             info: format!("macOS   {w} × {h}"),
             pixels: Rgb16::from_raw(w, h, pixels).ok_or("Core Image 像素尺寸无效")?,
         }))
@@ -46,15 +47,38 @@ impl Provider for AppleRaw {
 }
 
 struct ApplePrepared {
+    native: [u32; 2],
     info: String,
     pixels: Rgb16,
 }
 impl Prepared for ApplePrepared {
+    fn source_dimensions(&self) -> Option<[u32; 2]> {
+        Some(self.native)
+    }
     fn description(&self) -> &str {
         &self.info
     }
     fn render(&self, edits: &Edits) -> Result<Rgb16> {
         self.render_with_progress(edits, &|_| {})
+    }
+    fn render_with_mask_view(
+        &self,
+        edits: &Edits,
+        assets: &nefkon_core::mask_assets::MaskAssets,
+        view: render::MaskView<'_>,
+    ) -> Option<Result<Rgb16>> {
+        if (view.cancelled)()
+            || nefkon_core::native_raw::active(&edits.effective())
+            || edits.camera_fit.is_some()
+        {
+            return None;
+        }
+        Some(render::adjust_rgb_mask_view(
+            self.pixels.clone(),
+            edits,
+            assets,
+            view,
+        ))
     }
     fn render_mask_preview(
         &self,
@@ -140,7 +164,7 @@ impl Prepared for ApplePrepared {
 #[test]
 fn core_image_is_never_implicitly_selected() {
     use nefkon_core::engine::Mode;
-    let engines = registry();
+    let engines = registry(Registry::default());
     let path = Path::new("sample.NEF");
     for mode in [Mode::Independent, Mode::Auto] {
         assert_eq!(
@@ -155,7 +179,7 @@ fn core_image_is_never_implicitly_selected() {
     if nefkon_desktop::raw_available() {
         assert_eq!(
             engines
-                .select(Mode::AlternateRequired, path, &Edits::default())
+                .select(Mode::CoreImage, path, &Edits::default())
                 .unwrap()
                 .source
                 .provider,
@@ -163,11 +187,7 @@ fn core_image_is_never_implicitly_selected() {
         );
         assert!(
             engines
-                .select(
-                    Mode::AlternateRequired,
-                    Path::new("photo.jpg"),
-                    &Edits::default()
-                )
+                .select(Mode::CoreImage, Path::new("photo.jpg"), &Edits::default())
                 .is_err()
         );
     }

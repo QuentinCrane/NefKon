@@ -1,16 +1,59 @@
 //! Explicit local provider enrollment. User-selected executables are never
 //! downloaded, scanned for, or started as part of an unauthorised install.
-//! The SDK and all adapter-specific code remain outside this project.
+//! Vendor runtimes are installed separately and never linked into the host.
 use crate::{Result, decode};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::register_selected;
+#[cfg(target_os = "macos")]
+use macos::runtime_version;
+#[cfg(windows)]
+use nefkon_windows_file_ops::pe_file_version as runtime_version;
+
+pub(crate) fn run_worker(
+    cmd: &mut Command,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<std::process::ExitStatus> {
+    #[cfg(windows)]
+    let (job, mut child) = nefkon_windows_worker_job::Job::spawn(cmd)?;
+    #[cfg(target_os = "macos")]
+    let mut child = cmd.spawn()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if !cancelled() && start.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            result => {
+                #[cfg(windows)]
+                drop(job);
+                #[cfg(target_os = "macos")]
+                let _ = child.kill();
+                let _ = child.wait();
+                result?;
+                return Err(if cancelled() {
+                    "provider cancelled"
+                } else {
+                    "provider timed out"
+                }
+                .into());
+            }
+        }
+    }
+}
 
 const MAX_TEXT: u64 = 128 * 1024;
 const MAX_FILE: u64 = 256 * 1024 * 1024;
@@ -104,7 +147,10 @@ fn validate_info(info: &ProviderInfo) -> Result<()> {
         || !safe_label(&info.adapter_version)
         || info.render_protocols != [1, 2]
         || !simple_name(&info.runtime_name)
-        || !info.runtime_name.to_ascii_lowercase().ends_with(".dll")
+        || !info
+            .runtime_name
+            .to_ascii_lowercase()
+            .ends_with(if cfg!(windows) { ".dll" } else { ".dylib" })
         || info.runtime_version.split('.').count() != 4
         || info
             .runtime_version
@@ -127,7 +173,9 @@ fn validate_info(info: &ProviderInfo) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(windows)]
 fn check_pe_x64(path: &Path) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
     let mut f = File::open(path)?;
     let mut dos = [0u8; 64];
     f.read_exact(&mut dos)?;
@@ -146,9 +194,21 @@ fn check_pe_x64(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn same_dir(parent: &Path, name: &str) -> Result<PathBuf> {
+pub(crate) fn dependency_path(parent: &Path, name: &str) -> Result<PathBuf> {
     if !simple_name(name) {
         return Err("invalid runtime dependency name".into());
+    }
+    #[cfg(target_os = "macos")]
+    if name == "prm.bin" {
+        let path = parent.join("Contents/Resources/prm.bin");
+        if path.canonicalize()? != path {
+            return Err("redirected SDK resource".into());
+        }
+        return Ok(path);
+    }
+    #[cfg(target_os = "macos")]
+    if fs::symlink_metadata(parent.join(name))?.is_symlink() {
+        return Err("redirected runtime dependency".into());
     }
     let path = fs::canonicalize(parent.join(name))?;
     if path.parent() != Some(parent) {
@@ -157,11 +217,20 @@ fn same_dir(parent: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 fn fingerprint(parent: &Path, name: &str, runtime: &str) -> Result<Fingerprint> {
-    let path = same_dir(parent, name)?;
+    let path = dependency_path(parent, name)?;
+    #[cfg(target_os = "macos")]
+    if name.ends_with(".framework") {
+        return macos::framework(&path, name);
+    }
     let meta = fs::metadata(&path)?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FILE {
         return Err(format!("invalid runtime dependency {name}").into());
     }
+    #[cfg(target_os = "macos")]
+    if name != runtime && name.ends_with(".dylib") {
+        macos::check_binary(&path, "DYLIB")?;
+    }
+    #[cfg(windows)]
     if name.eq_ignore_ascii_case(runtime) || name.to_ascii_lowercase().ends_with(".dll") {
         check_pe_x64(&path)?;
     }
@@ -180,14 +249,18 @@ fn adapter_path(path: &Path) -> Result<PathBuf> {
     if !meta.is_file()
         || meta.len() == 0
         || meta.len() > MAX_FILE
-        || !path
-            .extension()
-            .and_then(|x| x.to_str())
-            .is_some_and(|x| x.eq_ignore_ascii_case("exe"))
+        || (cfg!(windows)
+            && !path
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| x.eq_ignore_ascii_case("exe")))
     {
         return Err("invalid adapter executable".into());
     }
+    #[cfg(windows)]
     check_pe_x64(&path)?;
+    #[cfg(target_os = "macos")]
+    macos::check_adapter(&path)?;
     Ok(path)
 }
 /// Runs exactly the executable explicitly chosen by the user once, with a
@@ -206,33 +279,18 @@ pub fn enroll(path: &Path) -> Result<LocalProvider> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let (job, mut child) = nefkon_windows_worker_job::Job::spawn(&mut cmd)?;
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait()? {
-            if !status.success() {
-                return Err(
-                    format!("adapter did not pass compatibility handshake: {status}").into(),
-                );
-            }
-            break;
-        }
-        if start.elapsed() > Duration::from_secs(12) {
-            drop(job);
-            let _ = child.wait();
-            return Err("adapter handshake timed out".into());
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    let status = run_worker(&mut cmd, Duration::from_secs(12), &|| false)?;
+    if !status.success() {
+        return Err(format!("adapter did not pass compatibility handshake: {status}").into());
     }
-    drop(job);
     if decode::file_digest(&adapter)? != before {
         return Err("adapter changed during enrollment".into());
     }
     let info: ProviderInfo = toml::from_str(&read_bounded(&output)?)?;
     validate_info(&info)?;
     let parent = adapter.parent().ok_or("adapter missing parent directory")?;
-    let runtime = same_dir(parent, &info.runtime_name)?;
-    if nefkon_windows_file_ops::pe_file_version(&runtime)? != info.runtime_version {
+    let runtime = dependency_path(parent, &info.runtime_name)?;
+    if runtime_version(&runtime)? != info.runtime_version {
         return Err("declared and actual SDK runtime versions differ".into());
     }
     let dependencies = info
@@ -270,7 +328,7 @@ pub fn verify(provider: &LocalProvider) -> Result<()> {
         return Err("adapter changed; validate it again".into());
     }
     let parent = adapter.parent().ok_or("adapter missing parent")?;
-    if nefkon_windows_file_ops::pe_file_version(&same_dir(parent, &provider.info.runtime_name)?)?
+    if runtime_version(&dependency_path(parent, &provider.info.runtime_name)?)?
         != provider.info.runtime_version
     {
         return Err("SDK version changed; validate again".into());
@@ -287,6 +345,7 @@ pub fn verify(provider: &LocalProvider) -> Result<()> {
 /// The file picker accepts a compatible, user-authorised adapter, not a
 /// vendor installer. ZIPs are imported into a private per-user directory.
 /// No archive path is ever interpreted as a command or executed by the host.
+#[cfg(windows)]
 pub fn register_selected(path: &Path, preference: &Path) -> Result<LocalProvider> {
     if !path.is_absolute() {
         return Err("Choose an absolute local path".into());
@@ -348,6 +407,7 @@ pub fn register_selected(path: &Path, preference: &Path) -> Result<LocalProvider
     let _ = staging.keep();
     Ok(p)
 }
+#[cfg(windows)]
 fn compatible_adapter_name(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     simple_name(name)
@@ -356,6 +416,7 @@ fn compatible_adapter_name(name: &str) -> bool {
             || n.starts_with("nefkon-local-render-")
             || n.starts_with("nefkon-local-provider-"))
 }
+#[cfg(windows)]
 fn extract_adapter_zip(archive: &Path, dest: &Path) -> Result<()> {
     // Windows .NET Framework's ZIP reader; constant script, paths via env,
     // no shell interpolation and no archive-supplied executable invocation.
@@ -546,14 +607,19 @@ pub fn save(preference: &Path, provider: Option<&LocalProvider>) -> Result<()> {
 mod tests {
     use super::*;
     fn info() -> ProviderInfo {
+        let runtime = if cfg!(windows) {
+            "runtime.dll"
+        } else {
+            "runtime.dylib"
+        };
         ProviderInfo {
             schema: 1,
             adapter_name: "Local RAW provider".into(),
             adapter_version: "r24".into(),
             render_protocols: vec![1, 2],
-            runtime_name: "runtime.dll".into(),
+            runtime_name: runtime.into(),
             runtime_version: "1.2.3.4".into(),
-            required_files: vec!["runtime.dll".into(), "resource.bin".into()],
+            required_files: vec![runtime.into(), "resource.bin".into()],
         }
     }
     #[test]
@@ -571,13 +637,14 @@ mod tests {
             assert!(validate_info(&m).is_err());
         }
         let mut m = info();
-        m.required_files.push("RUNTIME.DLL".into());
+        m.required_files.push(m.runtime_name.to_uppercase());
         assert!(validate_info(&m).is_err());
         let mut m = info();
         m.runtime_version = "1.x".into();
         assert!(validate_info(&m).is_err());
     }
     #[test]
+    #[cfg(windows)]
     fn official_installer_names_are_not_launched() {
         assert!(compatible_adapter_name("nefkon-local-render-r25.exe"));
         assert!(compatible_adapter_name("NefKon-local-provider-012345.exe"));
@@ -607,6 +674,7 @@ mod tests {
         assert_eq!(load_unified(Some(&pref), None, true), State::Disabled);
     }
     #[test]
+    #[cfg(windows)]
     fn pe_machine_validation() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("sample.exe");

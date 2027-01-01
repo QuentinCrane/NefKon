@@ -1,6 +1,9 @@
 //! Memory-only SHA cache for exact, verified local NTFS source identity.
 //! Full-size delivery and unsupported files still hash the actual bytes.
+#[cfg(target_os = "macos")]
+use crate::local_provider::macos::{FileStamp, file_stamp as local_preview_stamp};
 use crate::{Result, decode};
+#[cfg(windows)]
 use nefkon_windows_file_ops::{FileStamp, local_preview_stamp};
 use std::{
     collections::VecDeque,

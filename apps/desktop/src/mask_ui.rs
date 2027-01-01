@@ -7,6 +7,7 @@ use crate::{
 use eframe::egui::{self, Color32, Pos2, Rect, Ui};
 use nefkon_core::{
     catalog::Edits,
+    engine::Mode,
     masks::{MaskAdjustments, MaskOp, MaskShape, MaskStack},
 };
 
@@ -35,6 +36,7 @@ impl SmartStamp {
 }
 #[derive(Clone, PartialEq, Eq)]
 struct SmartKey {
+    mode: Mode,
     photo: PathBuf,
     source_stamp: SmartStamp,
     model: Option<PathBuf>,
@@ -55,12 +57,12 @@ fn stamp(path: &Path) -> Option<SmartStamp> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        return Some(SmartStamp {
+        Some(SmartStamp {
             len: m.len(),
             modified: m.modified().ok(),
             identity: Some((m.dev(), m.ino())),
             changed: Some((m.ctime(), m.ctime_nsec())),
-        });
+        })
     }
     #[cfg(not(unix))]
     Some(SmartStamp {
@@ -71,9 +73,14 @@ fn stamp(path: &Path) -> Option<SmartStamp> {
     })
 }
 impl SmartKey {
-    fn new(photo: &Path, model: Option<PathBuf>, backend: Backend) -> Option<Self> {
+    fn new(photo: &Path, mode: Mode, model: Option<PathBuf>, backend: Backend) -> Option<Self> {
         Some(Self {
             photo: photo.to_owned(),
+            mode: match mode {
+                #[cfg(target_os = "macos")]
+                Mode::CoreImage if nefkon_core::decode::is_raw(photo) => Mode::CoreImage,
+                _ => Mode::CameraMatched,
+            },
             source_stamp: stamp(photo)?,
             model_stamp: model.as_ref().and_then(|p| stamp(p)),
             model,
@@ -277,9 +284,10 @@ impl SmartState {
         self.cache.photo_changed();
         self.message.clear();
     }
-    fn key(&self, photo: &Path) -> Option<SmartKey> {
+    fn key(&self, photo: &Path, mode: Mode) -> Option<SmartKey> {
         SmartKey::new(
             photo,
+            mode,
             self.model.clone().or_else(smart_mask::default_model_path),
             self.backend,
         )
@@ -298,6 +306,7 @@ impl SmartState {
         std::thread::spawn(move || {
             let result = smart_mask::infer(
                 &worker_key.photo,
+                worker_key.mode,
                 worker_key.model.as_deref(),
                 worker_key.backend,
                 &|| cancel.load(Ordering::Acquire),
@@ -621,7 +630,7 @@ impl State {
             *status = "蒙版组件已满，最多 32 个".into();
         }
     }
-    fn smart_panel(&mut self, ui: &mut Ui, edit: &mut Edits, photo: Option<&Path>) {
+    fn smart_panel(&mut self, ui: &mut Ui, edit: &mut Edits, photo: Option<&Path>, mode: Mode) {
         ui.separator();
         ui.label(egui::RichText::new("AI 对象识别").strong());
         let Some(photo) = photo else {
@@ -635,7 +644,7 @@ impl State {
                 ui.selectable_value(&mut self.smart.backend, Backend::Cuda, "CUDA");
             }
             if cfg!(target_os = "macos") {
-                ui.selectable_value(&mut self.smart.backend, Backend::CoreMl, "Core ML（实验）");
+                ui.selectable_value(&mut self.smart.backend, Backend::CoreMl, "Core ML");
             }
             if previous != self.smart.backend {
                 self.smart.cancel();
@@ -664,7 +673,7 @@ impl State {
             .model
             .clone()
             .or_else(smart_mask::default_model_path);
-        if let Some(path) = model.as_ref() {
+        if let Some(path) = model.as_ref().filter(|p| p.is_file()) {
             ui.weak(format!(
                 "模型：{}",
                 path.file_name().unwrap_or_default().to_string_lossy()
@@ -672,11 +681,13 @@ impl State {
             .on_hover_text(path.display().to_string());
         } else {
             ui.weak("尚未选择识别模型");
+            #[cfg(target_os = "macos")]
+            ui.weak("请先运行 scripts/macos/setup-r38-ai.py 安装本地模型和运行环境。");
         }
         if self.smart.backend == Backend::CoreMl {
-            ui.weak("Core ML 仍待实体 Mac 验证。");
+            ui.weak("Core ML 与 CPU 协同推理，边缘可能与纯 CPU 略有不同。");
         }
-        let Some(key) = self.smart.key(photo) else {
+        let Some(key) = self.smart.key(photo, mode) else {
             ui.weak("照片不可读取");
             self.smart.cancel();
             return;
@@ -850,6 +861,7 @@ impl State {
         edit: &mut Edits,
         status: &mut String,
         photo: Option<&Path>,
+        mode: Mode,
     ) {
         self.select_valid(&edit.masks);
         ui.label(egui::RichText::new("蒙版").strong());
@@ -886,7 +898,7 @@ impl State {
                 self.picking = false;
             }
         }
-        self.smart_panel(ui, edit, photo);
+        self.smart_panel(ui, edit, photo, mode);
         self.asset_labels.sync(photo, edit, ui.ctx());
         if !edit.masks.layers[self.selected].active {
             ui.weak("新建蒙版后在照片上拖动，或添加色彩 / 亮度范围。");
@@ -1657,6 +1669,7 @@ mod smart_selection_tests {
         };
         SmartKey {
             photo: PathBuf::from(format!("photo-{n}.NEF")),
+            mode: Mode::CameraMatched,
             source_stamp: stamp,
             model: Some(PathBuf::from("detr.onnx")),
             model_stamp: Some(stamp),

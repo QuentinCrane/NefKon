@@ -257,39 +257,49 @@ impl Workspace {
         if ui.checkbox(&mut self.show_toolbar, "工具栏显示").changed() {
             self.save_toolbar_state();
         }
-        ui.menu_button("自定义工具栏", |ui| {
-            motion::popup_entry(ui);
-            if ui.checkbox(&mut self.icons_only, "仅图标").changed() {
-                self.save_toolbar_state();
-            }
-            ui.separator();
-            for (kind, label) in COMMANDS {
-                if matches!(kind, CommandIcon::PictureControl | CommandIcon::PixelShift) {
-                    continue;
+        #[cfg(target_os = "macos")]
+        let mac_studio = components::studio(ctx);
+        #[cfg(not(target_os = "macos"))]
+        let mac_studio = false;
+        #[cfg(target_os = "macos")]
+        if mac_studio && action(ui, self.show_toolbar, "自定义工具栏…") {
+            self.mac_chrome.native.customize();
+        }
+        if !mac_studio {
+            ui.menu_button("自定义工具栏", |ui| {
+                motion::popup_entry(ui);
+                if ui.checkbox(&mut self.icons_only, "仅图标").changed() {
+                    self.save_toolbar_state();
                 }
-                let mut shown = !self.hidden_commands.contains(&kind);
-                let cb = ui.checkbox(&mut shown, label);
-                cb.widget_info(|| {
-                    egui::WidgetInfo::selected(
-                        egui::WidgetType::Checkbox,
-                        true,
-                        shown,
-                        format!("工具栏 {label}"),
-                    )
-                });
-                if cb.changed() {
-                    if shown {
-                        self.hidden_commands.retain(|v| *v != kind);
-                    } else {
-                        self.hidden_commands.push(kind);
+                ui.separator();
+                for (kind, label) in COMMANDS {
+                    if matches!(kind, CommandIcon::PictureControl | CommandIcon::PixelShift) {
+                        continue;
+                    }
+                    let mut shown = !self.hidden_commands.contains(&kind);
+                    let cb = ui.checkbox(&mut shown, label);
+                    cb.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::Checkbox,
+                            true,
+                            shown,
+                            format!("工具栏 {label}"),
+                        )
+                    });
+                    if cb.changed() {
+                        if shown {
+                            self.hidden_commands.retain(|v| *v != kind);
+                        } else {
+                            self.hidden_commands.push(kind);
+                        }
                     }
                 }
-            }
-            ui.separator();
-            if action(ui, !self.hidden_commands.is_empty(), "恢复默认工具栏") {
-                self.hidden_commands.clear();
-            }
-        });
+                ui.separator();
+                if action(ui, !self.hidden_commands.is_empty(), "恢复默认工具栏") {
+                    self.hidden_commands.clear();
+                }
+            });
+        }
         ui.separator();
         ui.menu_button("调整面板样式", |ui| {
             motion::popup_entry(ui);
@@ -404,7 +414,7 @@ impl Workspace {
         });
         ui.separator();
         if action(ui, true, "选项 Ctrl+K") {
-            self.preference_dialog = true;
+            self.open_settings(ui.ctx());
         }
     }
 
@@ -954,7 +964,7 @@ impl Workspace {
                         let available = self.camera_tool.available() && !self.embedded && !e.bypass;
                         if action(
                             ui,
-                            available && self.mode != Mode::AlternateRequired,
+                            available && !self.mode.requires_specific_engine(),
                             "从内嵌预览估算机内观感",
                         ) {
                             self.camera_tool.start(ctx, p, e);

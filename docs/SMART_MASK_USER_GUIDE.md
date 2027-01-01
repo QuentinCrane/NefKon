@@ -4,9 +4,11 @@
 
 ## 第一次使用
 
+Apple Silicon 机型可[运行 Mac 安装脚本](macos/R38_TEST_SETUP.md)准备原版和加速模型、运行环境及 SDK。安装后进入「蒙版工具 → 识别照片对象」。
+
 1. 在「蒙版工具」点击「获取识别模型」，下载下方固定版本 ONNX（172 MB）。
 2. 点击「选择本地 ONNX 模型」选择下载的文件。也可将文件保存为 Windows `%LOCALAPPDATA%\NefKonAI\smart-mask\detr-panoptic.onnx` 或 macOS `~/Library/Application Support/NefKonAI/smart-mask/detr-panoptic.onnx`，应用会自动发现。
-3. 复用独立 AI 去杂色的本地 Python 运行环境：NumPy、Pillow、onnxruntime（CPU）或对应的 ONNX Runtime GPU。运行设置使用现有 NefKonAI `runtime.toml`，或 `NEFKON_AI_PYTHON` 指定本地 Python。CUDA 需已正确安装匹配的 CUDA/ORT 运行时。默认 CPU，Windows 可选 CUDA；macOS CoreML 为实验路径。无需把模型或照片上传到识别服务。
+3. 复用独立 AI 去杂色的本地 Python 运行环境：NumPy、Pillow、onnxruntime（CPU）或对应的 ONNX Runtime GPU。运行设置使用现有 NefKonAI `runtime.toml`，或 `NEFKON_AI_PYTHON` 指定本地 Python。CUDA 需已正确安装匹配的 CUDA/ORT 运行时。默认 CPU，Windows 可选 CUDA；macOS 可选 Core ML 和 CPU 协同推理。无需把模型或照片上传到识别服务。
 4. 点击识别，选择实际候选。照片未识别出某个类别时不会显示可选的假蒙版。选择保存后的蒙版是本地编辑资产，重启、导出时不再依赖模型或 AI 运行环境。
 
 ### 新电脑配置本地 AI（仅首次）

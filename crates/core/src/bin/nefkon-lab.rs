@@ -1,4 +1,4 @@
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use nefkon_core::Rgb16;
 use nefkon_core::{
     Result,
@@ -357,7 +357,7 @@ fn main() -> Result<()> {
             if after.changed_pixels != 0 { return Err("transformed pixels differ".into()); }
         }
         (Some("engines"),1)=>println!("rust=available alternate={:?}",engines.alternate_id()),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         (Some("provider-enroll"),3)=>{
             use nefkon_core::local_provider as lp;
             let p=lp::enroll(Path::new(&args[1]))?;
@@ -366,7 +366,7 @@ fn main() -> Result<()> {
             lp::save_at(dest,Some(&p))?;
             println!("Validated {} {}, runtime {}, {} files",p.info.adapter_name,p.info.adapter_version,p.info.runtime_version,p.dependencies.len());
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         (Some("provider-register"),3)=>{
             use nefkon_core::local_provider as lp;
             let p=lp::enroll(Path::new(&args[1]))?;
@@ -375,14 +375,14 @@ fn main() -> Result<()> {
             nefkon_core::preferences::update_engine(preference,true,false)?;
             println!("Validated and registered {} {}, runtime {}",p.info.adapter_name,p.info.adapter_version,p.info.runtime_version);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         (Some("provider-import"),3)=>{
             let pref=Path::new(&args[2]);
             let p=nefkon_core::local_provider::register_selected(Path::new(&args[1]),pref)?;
             nefkon_core::preferences::update_engine(pref,true,false)?;
             println!("Ready {} SDK {}",p.info.adapter_name,p.info.runtime_version);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         (Some("provider-check"),2)=>{
             use nefkon_core::local_provider as lp;
             match lp::load(None,Some(Path::new(&args[1]))){
@@ -391,7 +391,7 @@ fn main() -> Result<()> {
                 _=>return Err("provider is not enabled".into()),
             }
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         (Some("provider-capability-test"),4)=>{
             use nefkon_core::{local_provider as lp,native_capabilities::Selection};
             let lp::State::Ready(p)=lp::load(None,Some(Path::new(&args[1])))else{return Err("provider is not valid".into());};
@@ -423,7 +423,7 @@ fn main() -> Result<()> {
             }
             println!("NATIVE_CAPABILITY_TEST_PASS");
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         (Some("provider-hybrid-test"),5)=>{
             use nefkon_core::local_provider as lp;
             use std::time::{Instant,Duration};
@@ -471,7 +471,7 @@ fn main() -> Result<()> {
             assert_eq!(engines.select(Mode::Auto,raw,&Edits{raw_denoise:20,..base})?.source.provider,"rust");
             println!("HYBRID_TEST_PASS");
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         (Some("provider-cache-test"),4)=>{
             use nefkon_core::local_provider as lp;
             let lp::State::Ready(p)=lp::load(None,Some(Path::new(&args[1])))else{return Err("provider not valid".into());};
@@ -545,7 +545,7 @@ fn main() -> Result<()> {
             lp::verify(&original)?;
             println!("PROVIDER_RUNTIME_GUARD_PASS");
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         (Some("provider-render"),5)=>{
             use nefkon_core::local_provider as lp;
             let lp::State::Ready(p)=lp::load(None,Some(Path::new(&args[1])))else{return Err("provider is not valid".into());};

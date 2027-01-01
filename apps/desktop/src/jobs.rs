@@ -962,6 +962,7 @@ impl Cache {
                 self.info,
                 r.edit.effective().ev,
             );
+            let mut combined_mask = None;
             let mut rendered = if let Some(mut frame) = predicted {
                 frame.label = info;
                 frame
@@ -1008,9 +1009,16 @@ impl Cache {
                     mask_preview: None,
                 }
             } else {
-                let rgb = data.render_controlled_with_assets(&r.edit, &assets, &|| {
-                    active.load(Ordering::Acquire) != r.id
-                })?;
+                let cancelled = || active.load(Ordering::Acquire) != r.id;
+                let rgb = if let Some(result) = r.mask_overlay.and_then(|request| {
+                    mask_preview::combined(request, data.as_ref(), &r.edit, &assets, &cancelled)
+                }) {
+                    let (rgb, mask) = result?;
+                    combined_mask = Some(mask);
+                    rgb
+                } else {
+                    data.render_controlled_with_assets(&r.edit, &assets, &cancelled)?
+                };
                 if active.load(Ordering::Acquire) != r.id {
                     return Ok(());
                 }
@@ -1036,19 +1044,21 @@ impl Cache {
             if r.mode == Mode::CameraMatched {
                 rendered.resolved_edits = Some(Box::new(data.resolved_edits(&r.edit)));
             }
-            rendered.mask_preview = r.mask_overlay.and_then(|request| {
-                if r.embedded || active.load(Ordering::Acquire) != r.id {
-                    return None;
-                }
-                mask_preview::build(request, |layer| {
-                    let cancelled = || active.load(Ordering::Acquire) != r.id;
-                    if cancelled() {
-                        return Ok(None);
+            rendered.mask_preview = combined_mask.unwrap_or_else(|| {
+                r.mask_overlay.and_then(|request| {
+                    if r.embedded || active.load(Ordering::Acquire) != r.id {
+                        return None;
                     }
-                    data.render_mask_preview_with_assets(&r.edit, layer, &assets, &cancelled)
+                    mask_preview::build(request, |layer| {
+                        let cancelled = || active.load(Ordering::Acquire) != r.id;
+                        if cancelled() {
+                            return Ok(None);
+                        }
+                        data.render_mask_preview_with_assets(&r.edit, layer, &assets, &cancelled)
+                    })
+                    .ok()
+                    .flatten()
                 })
-                .ok()
-                .flatten()
             });
             if !r.embedded {
                 verify_mask_stamps(&r.path, &r.edit, &mask_stamps_before)?;
@@ -1209,7 +1219,22 @@ impl Jobs {
                 ..Default::default()
             };
             let mut cache = new_cache();
-            for r in requests {
+            let mut coalesce_sdk = false;
+            while let Ok(mut r) = requests.recv() {
+                // A cancelled external render is much slower than a slider tick.
+                // Drain only that burst. Never delay a fitted brush stroke or
+                // eyedropper update, which can reuse the RGB16 preview cache.
+                if coalesce_sdk {
+                    while !r.embedded
+                        && (r.full_pixels || r.mask_overlay.is_none())
+                        && matches!(r.mode, Mode::Auto | Mode::AlternateRequired)
+                        && decode::is_raw(&r.path)
+                        && let Ok(newer) =
+                            requests.recv_timeout(std::time::Duration::from_millis(35))
+                    {
+                        r = newer;
+                    }
+                }
                 if r.id != active.load(Ordering::Acquire) {
                     continue;
                 }
@@ -1227,6 +1252,14 @@ impl Jobs {
                         publish(&ctx, &tx, Event::Failed(r.id, "解码失败".into()));
                     }
                 }
+                coalesce_sdk = cfg!(target_os = "macos")
+                    && active.load(Ordering::Acquire) != r.id
+                    && matches!(r.mode, Mode::Auto | Mode::AlternateRequired)
+                    && !r.embedded
+                    && decode::is_raw(&r.path)
+                    && preview_engines
+                        .select(r.mode, &r.path, &r.edit)
+                        .is_ok_and(|c| c.requires_verified_render());
             }
         });
         let (comparison, compare_requests) = mpsc::channel::<(Request, std::sync::Weak<()>)>();
@@ -1735,4 +1768,125 @@ fn mask_overlay_is_separate_from_raster_image_histogram_and_normal_cache() {
     };
     assert!(normal.mask_preview.is_none());
     assert_eq!(normal.image, before.image);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires a local SDK, NEFKON_BENCH_PROVIDER and NEFKON_BENCH_NEF"]
+fn macos_sdk_edit_cost() -> Result<()> {
+    use nefkon_core::{
+        local_provider,
+        masks::{MaskOp, MaskShape},
+    };
+    use std::time::{Duration, Instant};
+    let config = PathBuf::from(std::env::var_os("NEFKON_BENCH_PROVIDER").unwrap());
+    let local_provider::State::Ready(provider) = local_provider::load(None, Some(&config)) else {
+        return Err("invalid test provider".into());
+    };
+    let registry = Registry::with_local_provider(provider)?;
+    let path = PathBuf::from(std::env::var_os("NEFKON_BENCH_NEF").unwrap());
+    let ctx = Context::default();
+    ctx.input_mut(|i| i.max_texture_side = 16384);
+    let jobs = Jobs::start(&ctx, registry);
+    let send = |id, edit, full_pixels, mask_overlay| {
+        jobs.generation.store(id, Ordering::Release);
+        jobs.preview
+            .send(Request {
+                id,
+                path: path.clone(),
+                edit,
+                embedded: false,
+                full_pixels,
+                mode: Mode::Auto,
+                mask_overlay,
+            })
+            .unwrap();
+    };
+    let wait = |id| {
+        loop {
+            match jobs.events.recv_timeout(Duration::from_secs(90)).unwrap() {
+                Event::Preview(n, _, frame, shown, PreviewState::Ready) if n == id => {
+                    let source = frame.source.as_ref().unwrap();
+                    assert!(
+                        source.fallback.is_none() && source.provider.starts_with("local RGB16")
+                    );
+                    return (frame, shown);
+                }
+                Event::Failed(_, e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+    };
+    let mut edit = Edits::default();
+    send(1, edit, false, None);
+    drop(wait(1));
+    let start = Instant::now();
+    for id in 2..=31 {
+        edit.ev = (id - 1) as f32 * 0.05;
+        send(id, edit, false, None);
+        if id != 31 {
+            thread::sleep(Duration::from_millis(16));
+        }
+    }
+    let last = Instant::now();
+    let (frame, shown) = wait(31);
+    assert_eq!(shown.ev, edit.ev);
+    println!(
+        "SDK drag 30 elapsed={:?} final={:?}",
+        start.elapsed(),
+        last.elapsed()
+    );
+    drop(frame);
+    edit.ev = 0.;
+    let layer = edit.masks.add_layer().unwrap();
+    edit.masks.layers[layer].adjustments.ev = 0.75;
+    edit.masks
+        .push_component(
+            layer,
+            MaskOp::Add,
+            MaskShape::Linear {
+                start: [0.2, 0.5],
+                end: [0.8, 0.5],
+            },
+        )
+        .unwrap();
+    let mut times = Vec::new();
+    for id in 32..=41 {
+        edit.masks.layers[layer].adjustments.ev = (id - 31) as f32 * 0.1;
+        let start = Instant::now();
+        let full = id == 41;
+        send(
+            id,
+            edit,
+            full,
+            Some(MaskOverlayRequest {
+                layer,
+                sample_base: true,
+            }),
+        );
+        let (frame, _) = wait(id);
+        let elapsed = start.elapsed();
+        let mask = frame.mask_preview.unwrap();
+        assert_eq!(frame.native, full);
+        assert!(mask.sample_base.is_some());
+        assert!(mask.overlay.pixels.iter().any(|p| p.a() > 0 && p.a() < 128));
+        assert_eq!(*frame.histogram, crate::image_histogram(&frame.image));
+        if full {
+            times.sort();
+            println!("SDK mask fit median={:?} full={elapsed:?}", times[4]);
+            for image in [
+                &frame.image,
+                &mask.overlay,
+                mask.sample_base.as_ref().unwrap(),
+            ] {
+                use std::hash::{Hash, Hasher};
+                let mut hash = std::collections::hash_map::DefaultHasher::new();
+                image.pixels.hash(&mut hash);
+                println!("pixels {:?} {:016x}", image.size, hash.finish());
+            }
+        } else {
+            times.push(elapsed);
+        }
+    }
+    Ok(())
 }

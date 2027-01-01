@@ -82,7 +82,7 @@ pub fn active(e: &Edits) -> bool {
         || e.native_pc_clarity.is_some()
         || e.native_pc_mid_sharp.is_some()
 }
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn request(e: &Edits) -> crate::Result<String> {
     if !valid(e) {
         return Err("invalid native RAW controls".into());

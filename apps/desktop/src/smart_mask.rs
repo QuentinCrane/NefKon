@@ -86,19 +86,7 @@ struct RuntimeConfig {
     dependencies: Option<PathBuf>,
     dll_paths: Vec<PathBuf>,
 }
-fn runtime_config_path() -> Option<PathBuf> {
-    env_path("NEFKON_AI_CONFIG").or_else(|| {
-        if cfg!(windows) {
-            env_path("LOCALAPPDATA").map(|p| p.join("NefKonAI/runtime.toml"))
-        } else if cfg!(target_os = "macos") {
-            env_path("HOME").map(|p| p.join("Library/Application Support/NefKonAI/runtime.toml"))
-        } else {
-            env_path("XDG_CONFIG_HOME")
-                .or_else(|| env_path("HOME").map(|p| p.join(".config")))
-                .map(|p| p.join("NefKonAI/runtime.toml"))
-        }
-    })
-}
+use nefkon_core::render::ai_runtime_config_path as runtime_config_path;
 fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
         .filter(|v| !v.is_empty())
@@ -194,12 +182,18 @@ fn orient_dimensions([w, h]: [u32; 2], preview: [u32; 2]) -> Result<[u32; 2]> {
     Ok(dims)
 }
 
-fn source_frame(photo: &Path, cancelled: &dyn Fn() -> bool) -> Result<(image::RgbImage, [u32; 2])> {
+fn source_frame(
+    photo: &Path,
+    mode: Mode,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(image::RgbImage, [u32; 2])> {
     check(cancelled)?;
     if decode::is_raw(photo) {
         let registry = Registry::default();
+        #[cfg(target_os = "macos")]
+        let registry = crate::apple_raw::registry(registry);
         let edits = Edits::default();
-        let select = registry.select(Mode::CameraMatched, photo, &edits)?;
+        let select = registry.select(mode, photo, &edits)?;
         let prepared = select.prepare(photo, Quality::Preview(EDGE))?;
         check(cancelled)?;
         let full = prepared
@@ -925,6 +919,7 @@ fn validate_manifest_data(
 /// Run an explicitly configured model without editing the source or writing mask assets.
 pub fn infer(
     photo: &Path,
+    mode: Mode,
     model: Option<&Path>,
     backend: Backend,
     cancelled: &dyn Fn() -> bool,
@@ -958,7 +953,7 @@ pub fn infer(
     let key = SessionKey::new(model, backend, python, cfg)?;
     let prep = Instant::now();
     let original_sha = mask_assets::sha256_file(photo)?;
-    let (rgb, dims) = source_frame(photo, cancelled)?;
+    let (rgb, dims) = source_frame(photo, mode, cancelled)?;
     let frame = [rgb.width(), rgb.height()];
     let before_worker = prep.elapsed().as_secs_f64() * 1000.;
     check(cancelled)?;

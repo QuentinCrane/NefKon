@@ -17,7 +17,7 @@ impl Selection {
             process: e.native_process,
         }
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn request(self) -> Result<String> {
         crate::native_raw::request(&Edits {
             native_wb: self.wb,

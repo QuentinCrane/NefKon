@@ -32,7 +32,7 @@ pub fn valid(e: &Edits) -> bool {
         && e.native_flex_shared
             .is_none_or(|v| (0..=100).contains(&v[0]) && (-100..=100).contains(&v[1]))
 }
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn request(e: &Edits, buf: &mut String) {
     fn field<const N: usize>(buf: &mut String, k: &str, value: Option<[i16; N]>) {
         use std::fmt::Write;

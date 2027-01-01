@@ -236,7 +236,7 @@ fn raw_review_save_reopen_and_export() {
 #[cfg(target_os = "macos")]
 #[ignore = "requires NEFKON_BENCH_NEF pointing to a macOS supported RAW"]
 fn core_image_review_save_reopen_and_export() {
-    review_round_trip(Mode::AlternateRequired);
+    review_round_trip(Mode::CoreImage);
 }
 
 fn review_round_trip(mode: Mode) {
@@ -461,4 +461,176 @@ fn tool_drag_in_both_layouts() {
             assert_eq!(tool_order::restore(&saved.tool_order), ws.tool_order);
         }
     }
+}
+
+/// Exercises the actual worker, asset storage, mask coverage and editor export.
+/// Choose a local RAW with a recognizable subject or landscape.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires NEFKON_BENCH_NEF, the pinned model and a native ORT runtime"]
+fn macos_smart_mask_round_trip() -> nefkon_core::Result<()> {
+    use nefkon_core::{
+        mask_assets::{MaskAssets, sha256_file},
+        masks::{MaskOp, MaskShape},
+    };
+    use smart_mask::{Backend, infer, persist};
+    let input = PathBuf::from(std::env::var_os("NEFKON_BENCH_NEF").unwrap());
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join(input.file_name().unwrap());
+    std::fs::copy(&input, &path)?;
+    let hash = sha256_file(&path)?;
+    let (registry, mode, source_mode) = match std::env::var_os("NEFKON_BENCH_PROVIDER") {
+        Some(p) => {
+            let nefkon_core::local_provider::State::Ready(provider) =
+                nefkon_core::local_provider::load(None, Some(std::path::Path::new(&p)))
+            else {
+                return Err("invalid test provider".into());
+            };
+            let registry = apple_raw::registry(Registry::with_local_provider(provider)?);
+            assert!(registry.has_core_image());
+            (registry, Mode::Auto, Mode::CameraMatched)
+        }
+        None => (
+            apple_raw::registry(Registry::default()),
+            Mode::CoreImage,
+            Mode::CoreImage,
+        ),
+    };
+    let mut edit = Edits::default();
+    let layer = edit.masks.add_layer().unwrap();
+    edit.masks.layers[layer].adjustments.ev = 1.;
+    for backend in [Backend::Cpu, Backend::CoreMl] {
+        smart_mask::retire();
+        let mut prior = None;
+        for cold in [true, false] {
+            let result = infer(&path, source_mode, None, backend, &|| false)?;
+            assert_eq!(result.cold_session, cold);
+            let found = result
+                .candidates
+                .first()
+                .ok_or("fixture has no recognized region")?;
+            println!(
+                "{backend:?} cold={cold} host={:.1}ms inference={:.1}ms rss={:?} nodes={:?} labels={:?}",
+                result.host_elapsed_ms,
+                result.inference_ms,
+                result.peak_rss_bytes_observed,
+                result.provider_nodes,
+                result
+                    .candidates
+                    .iter()
+                    .map(|v| &v.label)
+                    .collect::<Vec<_>>()
+            );
+            if let Some(previous) = prior {
+                assert!(found.alpha == previous);
+            }
+            prior = Some(found.alpha.clone());
+            if backend == Backend::CoreMl && !cold {
+                let id = persist(&path, found)?;
+                edit.masks
+                    .push_component(layer, MaskOp::Add, MaskShape::Raster { content_sha256: id })
+                    .unwrap();
+            }
+        }
+    }
+    assert!(infer(&path, source_mode, None, Backend::CoreMl, &|| true).is_err());
+    smart_mask::retire();
+    edit.masks
+        .push_component(
+            layer,
+            MaskOp::Add,
+            MaskShape::Linear {
+                start: [0.2, 0.5],
+                end: [0.8, 0.5],
+            },
+        )
+        .unwrap();
+    let ctx = Context::default();
+    ctx.input_mut(|i| i.max_texture_side = 16384);
+    let open = || Workspace::new_with_registry(&ctx, path.clone(), mode, None, registry.clone());
+    let mut ws = open();
+    await_frame(&ctx, &mut ws, Edits::default());
+    let base = ws.preview_pixels.clone();
+    ws.change_edit(&ctx, edit);
+    await_frame(&ctx, &mut ws, edit);
+    if mode == Mode::Auto {
+        assert!(ws.info.contains("local RGB16"), "{}", ws.info);
+    }
+    let changed = ws.preview_pixels.take();
+    assert!(base != changed);
+    assert!(ws.flush(), "{}", ws.status);
+    drop(ws);
+    let mut ws = open();
+    await_frame(&ctx, &mut ws, edit);
+    assert!(ws.preview_pixels == changed);
+    let assets = MaskAssets::load(&path, &ws.edits[&path])?;
+    let prepared = ws
+        .engines
+        .select(mode, &path, &edit)?
+        .prepare(&path, Quality::Preview(768))?;
+    let alpha = prepared
+        .render_mask_preview_with_assets(&edit, Some(layer), &assets, &|| false)?
+        .unwrap();
+    assert!(alpha.as_raw().iter().any(|&v| v > 0 && v < 65535));
+    // Check the optimized view against separate calls with real persisted AI
+    // assets. A neutral placeholder or a silent Rust fallback must not pass.
+    let sample = prepared
+        .render_mask_preview_with_assets(&edit, None, &assets, &|| false)?
+        .unwrap();
+    let reference = prepared.render_with_assets(&edit, &assets)?;
+    let mut seen = Vec::new();
+    let view = nefkon_core::render::MaskView {
+        layer,
+        sample_base: true,
+        overlay_edge: 384,
+        cancelled: &|| false,
+        emit: &mut |which, img| {
+            seen.push(which);
+            if which.is_some() {
+                let reduced = image::DynamicImage::ImageRgb16(alpha.clone())
+                    .thumbnail(384, 384)
+                    .into_rgb16();
+                assert!(*img == reduced);
+            } else {
+                assert!(*img == sample);
+            }
+        },
+    };
+    let actual = prepared
+        .render_with_mask_view(&edit, &assets, view)
+        .unwrap()?;
+    assert_eq!(seen, [Some(layer), None]);
+    assert!(actual == reference);
+    if mode == Mode::Auto {
+        assert_eq!(
+            prepared.actual_source().unwrap().provider,
+            "local RGB16 + Rust raster"
+        );
+    }
+    ws.small_export = false;
+    ws.export_selected("tif");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while ws.exporting {
+        ws.receive(&ctx);
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(ws.status.starts_with("已导出"), "{}", ws.status);
+    let files = catalog::scan(&tmp.path().join("NefKon Exports"))?;
+    assert_eq!(files.len(), 1);
+    let out = nefkon_core::verify::Reference::open(&files[0])?;
+    let full = ws
+        .engines
+        .select(mode, &path, &edit)?
+        .prepare(&path, Quality::Full)?;
+    let expected = full.render_with_assets(&edit, &assets)?;
+    if mode == Mode::Auto {
+        assert_eq!(
+            full.actual_source().unwrap().provider,
+            "local RGB16 + Rust raster"
+        );
+    }
+    assert!(expected == out.pixels);
+    assert_eq!(sha256_file(&path)?, hash);
+    Ok(())
 }

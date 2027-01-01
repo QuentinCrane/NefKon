@@ -152,8 +152,14 @@ pub fn set_mode(ctx: &Context, value: Appearance) {
     ctx.data_mut(|d| d.insert_temp(Id::new("nefkon.appearance"), value));
     ctx.request_repaint();
 }
-pub fn tab(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
-    crate::studio::text_tab(ui, label, label, active, ui.available_width())
+pub fn tab(ui: &mut Ui, pane: &crate::Inspector, label: &str, active: bool) -> egui::Response {
+    use crate::{Inspector, studio::Icon};
+    let icon = match pane {
+        Inspector::Adjust => Icon::Options,
+        Inspector::Info => Icon::Info,
+        Inspector::Metadata => Icon::Metadata,
+    };
+    crate::studio::tab(ui, label, label, active, ui.available_width(), Some(icon))
 }
 /// Visual-only interaction state. Input responses are never delayed by the
 /// animation; disabled controls cannot report hover/press. Stable IDs allow

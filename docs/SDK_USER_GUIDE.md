@@ -1,5 +1,7 @@
 # 四步接入 Nikon SDK
 
+macOS 源码版请按 [Mac 原厂显影接入指南](macos/R38_TEST_SETUP.md)构建本机适配器。以下步骤适用于 Windows。
+
 Windows 安装包只有一个。安装好就能修图，原厂显影可按需接入一次。
 
 ## ① 获取本地 SDK

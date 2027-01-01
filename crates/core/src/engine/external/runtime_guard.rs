@@ -1,9 +1,12 @@
 //! Revalidate an enrolled provider if any exact runtime file identity changes.
 //! No directory discovery: only explicitly registered manifest entries are read.
+#[cfg(target_os = "macos")]
+use crate::local_provider::macos::{FileStamp, file_stamp};
 use crate::{
     Result, decode,
     local_provider::{self, LocalProvider},
 };
+#[cfg(windows)]
 use nefkon_windows_file_ops::{FileStamp, file_stamp};
 use std::{path::PathBuf, sync::Mutex};
 
@@ -30,13 +33,11 @@ impl Guard {
         let mut files = vec![file_stamp(&self.executable).ok()?];
         for dep in &provider.dependencies {
             // The manifest is cryptographically verified before this result is trusted.
-            let path = root.join(&dep.name);
-            if path.parent() != Some(root) {
-                return None;
-            }
-            let actual = path.canonicalize().ok()?;
-            if actual.parent() != Some(root) {
-                return None;
+            let actual = local_provider::dependency_path(root, &dep.name).ok()?;
+            #[cfg(target_os = "macos")]
+            if dep.name.ends_with(".framework") {
+                local_provider::macos::framework_stamps(&actual, &mut files).ok()?;
+                continue;
             }
             files.push(file_stamp(&actual).ok()?);
         }

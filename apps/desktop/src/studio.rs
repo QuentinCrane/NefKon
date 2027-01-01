@@ -1,6 +1,8 @@
 //! Workspace chrome and context-sensitive controls for the photo desk.
 use super::*;
+mod icons;
 use egui::{Align, Align2, FontId, Rect, Sense, StrokeKind};
+pub(crate) use icons::Icon;
 
 pub(super) const ORANGE: Color32 = Color32::from_rgb(255, 139, 60);
 pub(super) const SELECTED: Color32 = Color32::from_rgb(76, 51, 37);
@@ -14,7 +16,7 @@ pub(super) fn film_height(thumb: f32, height: f32) -> f32 {
     (104. * thumb / 168.).clamp(68., (height * 0.18).clamp(70., 158.))
 }
 
-fn page(view: ViewMode, pinned: bool) -> ViewMode {
+pub(super) fn page(view: ViewMode, pinned: bool) -> ViewMode {
     match view {
         ViewMode::Grid | ViewMode::List => ViewMode::Grid,
         ViewMode::Single if !pinned => ViewMode::Single,
@@ -70,6 +72,17 @@ pub(super) fn text_tab(
     active: bool,
     width: f32,
 ) -> egui::Response {
+    tab(ui, label, accessible, active, width, None)
+}
+
+pub(super) fn tab(
+    ui: &mut Ui,
+    label: &str,
+    accessible: &str,
+    active: bool,
+    width: f32,
+    icon: Option<Icon>,
+) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(width, 28.), Sense::click());
     resp.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -97,13 +110,19 @@ pub(super) fn text_tab(
         ORANGE,
         selected,
     );
-    p.text(
-        r.center(),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(12.5),
-        color,
-    );
+    let font = FontId::proportional(12.5);
+    if let Some(icon) = icon {
+        let text = p.layout_no_wrap(label.into(), font, color);
+        if text.size().x + 26. <= r.width() {
+            let left = r.center() - vec2((text.size().x + 23.) / 2., 0.);
+            icon.paint(p, left + vec2(9., 0.), color);
+            p.galley(left + vec2(23., -text.size().y / 2.), text, color);
+        } else {
+            icon.paint(p, r.center(), color);
+        }
+    } else {
+        p.text(r.center(), Align2::CENTER_CENTER, label, font, color);
+    }
     if selected > 0.001 || hovered > 0.001 {
         let dx = (r.width() * 0.34).min(29.) * (0.65 + 0.35 * selected);
         p.hline(
@@ -112,7 +131,11 @@ pub(super) fn text_tab(
             (1. + selected, color.gamma_multiply(selected.max(hovered))),
         );
     }
-    resp
+    if icon.is_some() {
+        resp.on_hover_text(accessible)
+    } else {
+        resp
+    }
 }
 
 pub(super) fn flat_controls(ui: &mut Ui) {
@@ -145,16 +168,25 @@ impl Workspace {
             })
             .inner
         {
-            if floating {
-                self.floating_panel = (!active).then_some(panel);
-            } else if left {
-                self.show_navigation = !active;
-                if single && !active {
-                    self.show_inspector = false;
-                }
+            self.toggle_studio_panel(ui.ctx(), left, active);
+        }
+    }
+
+    pub(super) fn toggle_studio_panel(&mut self, ctx: &Context, left: bool, active: bool) {
+        if ui_scale::floating_panels(ctx) {
+            let panel = if left {
+                FloatingPanel::Navigation
             } else {
-                self.show_inspector = !active;
+                FloatingPanel::Inspector
+            };
+            self.floating_panel = (!active).then_some(panel);
+        } else if left {
+            self.show_navigation = !active;
+            if ui_scale::single_panel(ctx) && !active {
+                self.show_inspector = false;
             }
+        } else {
+            self.show_inspector = !active;
         }
     }
 
@@ -172,7 +204,7 @@ impl Workspace {
             }
         }
         if width >= 535. {
-            let tab = if small { 55. } else { 71. };
+            let tab = if small { 28. } else { 61. };
             let center = ui.ctx().content_rect().center().x;
             ui.add_space((center - tab * 1.5 - 6. - ui.next_widget_position().x).max(0.));
             let selected = page(self.current_view(), self.reference.is_some());
@@ -182,8 +214,14 @@ impl Workspace {
                 (ViewMode::Two, "对比"),
             ] {
                 let active = selected == target;
-                if text_tab(ui, label, &format!("{label}工作区"), active, tab).clicked() && !active
-                {
+                let response = Icon::Mode(target).named_button(
+                    ui,
+                    label,
+                    &format!("{label}工作区"),
+                    active,
+                    !small,
+                );
+                if response.on_hover_text(label).clicked() && !active {
                     self.set_view(target);
                 }
             }
@@ -245,23 +283,15 @@ impl Workspace {
             &[]
         };
         let mut stack = false;
-        let compact = width < if comparison { 665. } else { 566. };
+        // Reserve the whole zoom cluster before spending space on captions.
+        let compare = comparison || self.reference.is_some();
+        let compact = width < 610.;
+        let captions = width >= if modes.len() > 3 { 735. } else { 618. };
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 3.;
             for &mode in modes {
                 let active = self.current_view() == mode && self.reference.is_none();
-                let clicked = if comparison || self.reference.is_some() {
-                    let label = match mode {
-                        ViewMode::Two => "双图选片",
-                        ViewMode::Four => "四图选片",
-                        ViewMode::BeforeAfter => "同图前后",
-                        _ => mode.name(),
-                    };
-                    ui.selectable_label(active, label).clicked()
-                } else {
-                    viewer_mode_icon(ui, mode, active)
-                };
-                if clicked {
+                if icons::mode_button(ui, mode, active, captions) {
                     self.set_view(mode);
                 }
             }
@@ -271,12 +301,20 @@ impl Workspace {
                 } else {
                     "锁定参考图"
                 };
+                let enabled = (self.canvas.is_some() && self.preview_state == PreviewState::Ready)
+                    || self.reference.is_some();
                 if ui
-                    .add_enabled(
-                        (self.canvas.is_some() && self.preview_state == PreviewState::Ready)
-                            || self.reference.is_some(),
-                        egui::Button::new(caption).frame(false),
-                    )
+                    .add_enabled_ui(enabled, |ui| {
+                        Icon::Pin
+                            .button(
+                                ui,
+                                caption,
+                                self.reference.is_some(),
+                                !compare && !compact || width >= 925.,
+                            )
+                            .on_hover_text(caption)
+                    })
+                    .inner
                     .clicked()
                 {
                     self.pin_reference();
@@ -287,8 +325,11 @@ impl Workspace {
             }
             ui.separator();
             self.compare_menu(ui);
-            if compact && !self.grid && comparison {
-                ui.menu_button("更多", |ui| {
+            if !self.grid && ui.available_size_before_wrap().x < 385. {
+                let more = Icon::More
+                    .button(ui, "更多", self.filter_open || self.filter.active(), false)
+                    .on_hover_text("筛选与排序");
+                egui::Popup::menu(&more).show(|ui| {
                     super::motion::popup_entry(ui);
                     ui.set_min_width(159.);
                     self.filter_row(ui, false);
@@ -296,7 +337,7 @@ impl Workspace {
             } else {
                 self.filter_row(ui, false);
             }
-            if ui.available_width() > 210. {
+            if ui.available_size_before_wrap().x > 196. {
                 self.zoom_row(ui, false);
             } else {
                 stack = true;
@@ -330,12 +371,14 @@ impl Workspace {
                 }
                 if self.show_strip && ui_scale::compact_editor(ctx) {
                     let compact = self.compact_film(ctx);
-                    if ui
-                        .small_button(if compact {
-                            "展开胶片"
-                        } else {
-                            "紧凑胶片"
-                        })
+                    let caption = if compact {
+                        "展开胶片"
+                    } else {
+                        "紧凑胶片"
+                    };
+                    if Icon::FilmSize
+                        .button(ui, caption, !compact, width >= 805.)
+                        .on_hover_text(caption)
                         .clicked()
                     {
                         ctx.data_mut(|d| {

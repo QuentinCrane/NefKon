@@ -89,12 +89,15 @@ size_t nk_screens(int32_t *out, size_t capacity) {
     }
 }
 
+extern NSWindow *nk_workspace_for_title(NSString *title);
+
 bool nk_window(const char *name, int32_t *rect, bool move) {
     if (!NSThread.isMainThread) return false;
     @autoreleasepool {
         NSString *title = [NSString stringWithUTF8String:name];
+        NSWindow *root = nk_workspace_for_title(title);
         for (NSWindow *window in NSApp.windows) {
-            if (!window.isVisible || ![window.title isEqualToString:title]) continue;
+            if (!window.isVisible || (root ? window != root : ![window.title isEqualToString:title])) continue;
             if (move) {
                 if ((window.styleMask & NSWindowStyleMaskFullScreen) || rect[2] <= 0 || rect[3] <= 0)
                     return false;
@@ -136,64 +139,6 @@ void nk_music_stop(void *handle) {
     }
 }
 
-// Handle photo commands before the generic key handler turns Cmd+Shift+V
-// into a text paste (and drops it entirely if the system clipboard is empty).
-@interface NKPhotoMenu : NSObject <NSMenuItemValidation>
-@property(nonatomic, weak) NSWindow *root;
-@property(nonatomic) BOOL canCopy, canPaste;
-@property(nonatomic) uint8_t pending;
-@end
-@implementation NKPhotoMenu
-- (BOOL)validateMenuItem:(NSMenuItem *)item {
-    return self.root && NSApp.keyWindow == self.root && !self.root.attachedSheet &&
-           (item.tag == 1 ? self.canCopy : self.canPaste);
-}
-- (void)adjustments:(NSMenuItem *)item {
-    self.pending |= (uint8_t)item.tag;
-    self.root.contentView.needsDisplay = YES;
-}
-@end
-
-uint8_t nk_photo_menu(const char *title, bool copy, bool paste) {
-    if (!NSThread.isMainThread) return 0;
-    static NKPhotoMenu *handler;
-    if (!handler) {
-        NSMenu *bar = NSApp.mainMenu;
-        if (!bar || !bar.numberOfItems) return 0;
-        NSString *name = [NSString stringWithUTF8String:title];
-        for (NSWindow *window in NSApp.windows) {
-            if (![window.title isEqualToString:name]) continue;
-            handler = [NKPhotoMenu new];
-            handler.root = window;
-            // Cmd+Q must go through the same close checks as the red button.
-            for (NSMenuItem *item in [bar itemAtIndex:0].submenu.itemArray) {
-                if (item.action == @selector(terminate:)) {
-                    item.target = window;
-                    item.action = @selector(performClose:);
-                }
-            }
-            NSMenu *menu = [[NSMenu alloc] initWithTitle:@"照片"];
-            [bar addItemWithTitle:menu.title action:NULL keyEquivalent:@""].submenu = menu;
-            for (int i=0;i<2;++i) {
-                NSMenuItem *item = [menu addItemWithTitle:i ? @"粘贴调整" : @"复制调整"
-                                                 action:@selector(adjustments:)
-                                          keyEquivalent:i ? @"v" : @"c"];
-                item.target = handler;
-                item.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
-                item.tag = i+1;
-            }
-            [menu addItem:NSMenuItem.separatorItem];
-            [menu addItemWithTitle:@"关闭窗口" action:@selector(performClose:) keyEquivalent:@"w"];
-            break;
-        }
-    }
-    handler.canCopy = copy;
-    handler.canPaste = paste;
-    uint8_t actions = handler.pending;
-    handler.pending = 0;
-    return actions;
-}
-
 #import <CoreImage/CoreImage.h>
 #import <CoreImage/CIRAWFilter.h>
 
@@ -211,6 +156,8 @@ void *nk_raw_open(const char *path, uint32_t edge, size_t *size) {
             if (!raw) return NULL;
             CGFloat side = MAX(raw.nativeSize.width, raw.nativeSize.height);
             if (!(side > 0 && side <= 32768)) return NULL;
+            size[2] = (size_t)raw.nativeSize.width;
+            size[3] = (size_t)raw.nativeSize.height;
             raw.draftModeEnabled = NO;
             if (edge && edge < side) raw.scaleFactor = edge / side;
             CIImage *image = raw.outputImage;

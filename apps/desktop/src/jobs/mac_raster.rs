@@ -68,12 +68,6 @@ fn downsample<T: Copy + Into<usize> + Sync>(
     edit: &Edits,
     levels: u32,
 ) -> Option<ColorImage> {
-    let xs = spans(w, dw)?;
-    let ys = spans(h, dh)?;
-    // Keep channel sums and the rounding offset within u32.
-    if xs.iter().map(|r| r.len()).max()? * ys.iter().map(|r| r.len()).max()? > 65535 {
-        return None;
-    }
     // Evaluate the actual renderer on every possible sample, never interpolate.
     let ramp = nefkon_core::Rgb16::from_fn(levels, 1, |i, _| {
         image::Rgb([(i * (65535 / (levels - 1))) as u16; 3])
@@ -82,6 +76,25 @@ fn downsample<T: Copy + Into<usize> + Sync>(
         .ok()?
         .into_rgb16();
     let lut = table.as_raw().as_chunks::<3>().0;
+    box_sample(src, [w, h], [dw, dh], |value, channel| {
+        lut[value.into()][channel]
+    })
+}
+
+/// Shared with the mask eyedropper. Identity sampling skips the lookup table
+/// and writes display pixels directly, with the exact same two rounding steps.
+pub(super) fn box_sample<T: Copy + Sync>(
+    src: &[T],
+    [w, h]: [usize; 2],
+    [dw, dh]: [usize; 2],
+    channel: impl Fn(T, usize) -> u16 + Sync,
+) -> Option<ColorImage> {
+    let xs = spans(w, dw)?;
+    let ys = spans(h, dh)?;
+    // Keep channel sums and the rounding offset within u32.
+    if xs.iter().map(|r| r.len()).max()? * ys.iter().map(|r| r.len()).max()? > 65535 {
+        return None;
+    }
     let mut out = ColorImage::filled([dw, dh], Color32::BLACK);
     out.pixels.par_chunks_mut(dw).zip(ys).for_each(|(row, y)| {
         for (dst, x) in row.iter_mut().zip(&xs) {
@@ -91,7 +104,7 @@ fn downsample<T: Copy + Into<usize> + Sync>(
                 let start = 3 * (w * sy + x.start);
                 for p in src[start..start + 3 * x.len()].as_chunks::<3>().0 {
                     for c in 0..3 {
-                        sum[c] += u32::from(lut[p[c].into()][c]);
+                        sum[c] += u32::from(channel(p[c], c));
                     }
                 }
             }

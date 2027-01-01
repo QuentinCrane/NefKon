@@ -251,6 +251,23 @@ pub(super) fn picture(
     if !advanced {
         return;
     }
+    #[cfg(target_os = "macos")]
+    if edit.native_picture == 0
+        && [
+            edit.native_pc_contrast,
+            edit.native_pc_brightness,
+            edit.native_pc_saturation,
+            edit.native_pc_sharpness,
+            edit.native_pc_clarity,
+            edit.native_pc_mid_sharp,
+            edit.native_pc_hue,
+        ]
+        .iter()
+        .all(Option::is_none)
+    {
+        ui.weak("选择原厂优化校准后可调整对比度、锐度等参数。");
+        return;
+    }
     if edit.native_picture != 12 {
         let search = crate::components::filtering(ui.ctx());
         egui::CollapsingHeader::new("原厂高级设定")

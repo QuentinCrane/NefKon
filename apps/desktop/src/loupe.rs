@@ -101,10 +101,9 @@ impl Workspace {
             Some(_) => "退出对比",
             None => "局部对比",
         };
-        if ui
-            .selectable_label(active, title)
+        if studio::Icon::Detail.button(ui,title,active,ui.available_width() >= 530.)
             .on_hover_text(
-                "移动鼠标查看同一区域，单击固定或释放。按住反斜杠键（\\）暂看调整前，保留构图。",
+                "局部对比，移动鼠标查看同一区域，单击固定或释放。按住反斜杠键（\\）暂看调整前，保留构图。",
             )
             .clicked()
         {

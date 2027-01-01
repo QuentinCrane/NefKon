@@ -1430,15 +1430,23 @@ struct RuntimeConfig {
     cpu: bool,
     backend: Option<String>,
 }
-fn runtime_config_path() -> Option<PathBuf> {
+pub fn runtime_config_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("NEFKON_AI_CONFIG").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(p));
     }
     if cfg!(target_os = "windows") {
         std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("NefKonAI/runtime.toml"))
     } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME")
-            .map(|p| PathBuf::from(p).join("Library/Application Support/NefKonAI/runtime.toml"))
+        std::env::var_os("HOME").map(|p| {
+            let root = PathBuf::from(p).join("Library/Application Support/NefKonAI");
+            let normal = root.join("runtime.toml");
+            let local = root.join("r38-test/runtime.toml");
+            if matches!(normal.try_exists(), Ok(false)) && local.is_file() {
+                local
+            } else {
+                normal
+            }
+        })
     } else {
         std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)

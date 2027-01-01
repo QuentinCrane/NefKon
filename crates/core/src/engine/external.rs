@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub(super) struct ExternalWorker {
@@ -178,23 +178,11 @@ impl Provider for ExternalWorker {
         if cancelled() {
             return Err("capability request cancelled".into());
         }
-        let (job, mut child) = nefkon_windows_worker_job::Job::spawn(&mut cmd)?;
-        let started = Instant::now();
-        loop {
-            if let Some(status) = child.try_wait()? {
-                if !status.success() {
-                    return Err("provider capability readback unavailable".into());
-                }
-                break;
-            }
-            if cancelled() || started.elapsed() > Duration::from_secs(12) {
-                drop(job);
-                let _ = child.wait();
-                return Err("capability request superseded or timed out".into());
-            }
-            std::thread::sleep(Duration::from_millis(20));
+        let status =
+            crate::local_provider::run_worker(&mut cmd, Duration::from_secs(12), cancelled)?;
+        if !status.success() {
+            return Err(format!("provider capability readback unavailable: {status}").into());
         }
-        drop(job);
         if cancelled()
             || before.verify(source, cancelled).is_err()
             || decode::file_digest_controlled(&raw, cancelled)? != before.hash
@@ -322,28 +310,11 @@ impl ExternalPrepared {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let (job, mut child) = nefkon_windows_worker_job::Job::spawn(&mut cmd)?;
-        let started = Instant::now();
-        loop {
-            if let Some(status) = child.try_wait()? {
-                if !status.success() {
-                    return Err(format!("external worker process failed: {status}").into());
-                }
-                break;
-            }
-            if cancelled() || started.elapsed() > Duration::from_secs(120) {
-                drop(job);
-                let _ = child.wait();
-                return Err(if cancelled() {
-                    "render cancelled"
-                } else {
-                    "external worker timed out"
-                }
-                .into());
-            }
-            std::thread::sleep(Duration::from_millis(20));
+        let status =
+            crate::local_provider::run_worker(&mut cmd, Duration::from_secs(120), cancelled)?;
+        if !status.success() {
+            return Err(format!("external worker process failed: {status}").into());
         }
-        drop(job);
         if cancelled() {
             return Err("render cancelled".into());
         }
@@ -385,6 +356,16 @@ impl Prepared for ExternalPrepared {
             cancelled,
             &crate::mask_assets::MaskAssets::default(),
         )
+    }
+    #[cfg(target_os = "macos")]
+    fn render_with_mask_view(
+        &self,
+        e: &Edits,
+        assets: &crate::mask_assets::MaskAssets,
+        view: crate::render::MaskView<'_>,
+    ) -> Option<Result<Rgb16>> {
+        self.automatic
+            .then(|| self.render_inner(e, None, view.cancelled, assets, Some(view)))
     }
     fn render_mask_preview(
         &self,
@@ -499,6 +480,16 @@ impl ExternalPrepared {
         cancelled: &dyn Fn() -> bool,
         assets: &crate::mask_assets::MaskAssets,
     ) -> Result<Rgb16> {
+        self.render_inner(e, target, cancelled, assets, None)
+    }
+    fn render_inner(
+        &self,
+        e: &Edits,
+        target: Option<&crate::color::Target>,
+        cancelled: &dyn Fn() -> bool,
+        assets: &crate::mask_assets::MaskAssets,
+        view: Option<crate::render::MaskView<'_>>,
+    ) -> Result<Rgb16> {
         let (base, post) = split_edits(e)?;
         let hybrid = post != Edits::default();
         if hybrid && !self.automatic {
@@ -550,13 +541,21 @@ impl ExternalPrepared {
             if cancelled() {
                 return Err("render cancelled".into());
             }
-            if hybrid {
+            if let Some(view) = view {
+                let mut authored = post;
+                if !e.bypass && e.disabled_groups & 32 == 0 {
+                    authored.masks = e.masks;
+                }
+                image = crate::render::adjust_rgb_mask_view(image, &authored, assets, view)?;
+            } else if hybrid {
                 image = crate::render::adjust_rgb_with_assets(
                     image::DynamicImage::ImageRgb16(image),
                     &post,
                     assets,
                 )?
                 .into_rgb16();
+            }
+            if hybrid {
                 if let Some(target) = target {
                     target.convert(&mut image)?;
                 }

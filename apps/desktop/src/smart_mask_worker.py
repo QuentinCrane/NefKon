@@ -105,7 +105,7 @@ def main():
   so=ort.SessionOptions();so.intra_op_num_threads=4;so.inter_op_num_threads=1;so.graph_optimization_level=ort.GraphOptimizationLevel.ORT_ENABLE_ALL;so.enable_profiling=True;so.profile_file_prefix=str(a.out_dir/'ort');so.log_severity_level=3
   providers=[requested]
   if a.backend=='cuda':providers=[(requested,{'gpu_mem_limit':str(a.gpu_limit_mib*1024**2),'arena_extend_strategy':'kSameAsRequested','cudnn_conv_algo_search':'HEURISTIC','use_tf32':'0'}),'CPUExecutionProvider']
-  elif a.backend=='coreml':providers=[(requested,{'ModelFormat':'MLProgram','MLComputeUnits':'ALL'}),'CPUExecutionProvider']
+  elif a.backend=='coreml':providers=[(requested,{'ModelFormat':'NeuralNetwork' if sys.platform=='darwin' else 'MLProgram','MLComputeUnits':'ALL'}),'CPUExecutionProvider']
   t=time.perf_counter();session=ort.InferenceSession(str(a.model),sess_options=so,providers=providers);load_ms=(time.perf_counter()-t)*1000;check()
   if session.get_providers()[0]!=requested:raise RuntimeError('requested provider could not be initialized')
   spec={v.name:v for v in session.get_inputs()}

@@ -20,6 +20,8 @@ mod local_tools;
 mod loupe;
 #[cfg(all(test, target_os = "macos"))]
 mod mac_tests;
+#[cfg(target_os = "macos")]
+mod mac_titlebar;
 mod mask_ui;
 mod menu_style;
 mod menus;
@@ -27,7 +29,7 @@ mod monitors;
 mod motion;
 mod native_controls;
 mod platform;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod provider_ui;
 mod quick_export;
 mod review;
@@ -228,6 +230,11 @@ fn startup_trace(phase: &str) {
         }
     }
 }
+#[cfg(target_os = "macos")]
+const WORKSPACE_TITLE: &str = "NefKon";
+#[cfg(not(target_os = "macos"))]
+const WORKSPACE_TITLE: &str = "NefKon   /   影像工作区";
+
 fn main() -> eframe::Result {
     startup_trace("process entry");
     let preferred_dx12 = cfg!(target_os = "windows")
@@ -242,6 +249,18 @@ fn main() -> eframe::Result {
             .with_min_inner_size(platform::minimum_size()),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
+    };
+    #[cfg(target_os = "macos")]
+    let opts = eframe::NativeOptions {
+        viewport: opts
+            .viewport
+            .with_decorations(true)
+            .with_titlebar_shown(true)
+            .with_titlebar_buttons_shown(true)
+            .with_title_shown(true)
+            .with_fullsize_content_view(false)
+            .with_movable_by_background(false),
+        ..opts
     };
     #[cfg(target_os = "windows")]
     let opts = eframe::NativeOptions {
@@ -268,7 +287,7 @@ fn main() -> eframe::Result {
         opts
     };
     let result = eframe::run_native(
-        "NefKon   /   影像工作区",
+        WORKSPACE_TITLE,
         opts,
         Box::new(move |cc| {
             creator_flag.store(true, Ordering::Release);
@@ -377,6 +396,10 @@ fn main() -> eframe::Result {
                     || (cfg!(target_os = "macos") && arg == "--engine=core-image")
                 {
                     mode = Mode::AlternateRequired;
+                    #[cfg(target_os = "macos")]
+                    if arg == "--engine=core-image" {
+                        mode = Mode::CoreImage;
+                    }
                     explicit_engine = true;
                 } else if arg == "--engine=auto" {
                     mode = Mode::Auto;
@@ -478,7 +501,20 @@ fn main() -> eframe::Result {
                     }
                 }
             };
-            #[cfg(windows)]
+            #[cfg(target_os = "macos")]
+            let provider_state =
+                nefkon_core::local_provider::load(preference_path.as_deref(), None);
+            #[cfg(target_os = "macos")]
+            let engines = {
+                let base = match &provider_state {
+                    nefkon_core::local_provider::State::Ready(p) => {
+                        Registry::with_local_provider(p.clone()).unwrap_or_default()
+                    }
+                    _ => Registry::default(),
+                };
+                apple_raw::registry(base)
+            };
+            #[cfg(any(windows, target_os = "macos"))]
             if !explicit_engine
                 && provider_state.ready_path().is_some()
                 && !preference_path.as_ref().is_some_and(|p| p.exists())
@@ -486,11 +522,11 @@ fn main() -> eframe::Result {
                 mode = Mode::Auto;
             }
             startup_trace("before workspace");
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             let mut workspace = Workspace::new_with_registry(ctx, dir, mode, capture, engines);
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             let mut workspace = Workspace::new(ctx, dir, mode, capture);
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             {
                 workspace.local_provider_ui = provider_ui::ProviderUi::with_state(provider_state);
             }
@@ -1021,6 +1057,8 @@ struct Workspace {
     browser: browser::Browser,
     reveal_selected: bool,
     gallery_ui: gallery_ui::GalleryUi,
+    #[cfg(target_os = "macos")]
+    mac_chrome: mac_titlebar::Chrome,
     menu_icon: Option<TextureHandle>,
     export_dialog: Option<quick_export::QuickExport>,
     favorites: Vec<PathBuf>,
@@ -1115,7 +1153,7 @@ struct Workspace {
     sync: sidecar::Settings,
     preference_path: Option<PathBuf>,
     preference_dialog: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     local_provider_ui: provider_ui::ProviderUi,
     native_capability_reader: native_controls::Reader,
     review_selection: Option<Filter>,
@@ -2294,10 +2332,10 @@ fn source_caption_uses_completed_result_not_requested_mode() {
     );
 }
 impl Workspace {
-    #[cfg(any(not(windows), test))]
+    #[cfg(any(not(any(windows, target_os = "macos")), test))]
     fn new(ctx: &Context, dir: PathBuf, mode: Mode, capture: Option<PathBuf>) -> Self {
         #[cfg(target_os = "macos")]
-        let engines = apple_raw::registry();
+        let engines = apple_raw::registry(Registry::default());
         #[cfg(not(target_os = "macos"))]
         let engines = Registry::configured();
         Self::new_with_registry(ctx, dir, mode, capture, engines)
@@ -2321,6 +2359,8 @@ impl Workspace {
             browser: browser::Browser::new(ctx),
             reveal_selected: false,
             gallery_ui: Default::default(),
+            #[cfg(target_os = "macos")]
+            mac_chrome: Default::default(),
             menu_icon: None,
             export_dialog: None,
             favorites: Vec::new(),
@@ -2418,7 +2458,7 @@ impl Workspace {
             sync: Default::default(),
             preference_path: None,
             preference_dialog: false,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             local_provider_ui: Default::default(),
             native_capability_reader: Default::default(),
             review_selection: None,
@@ -3157,7 +3197,7 @@ impl Workspace {
                     let reason = if err.contains("HighEfficency") || err.contains("HighEfficiency")
                     {
                         "独立引擎暂不支持此 NEF 的高效率压缩格式"
-                    } else if self.mode == Mode::AlternateRequired
+                    } else if self.mode.requires_specific_engine()
                         && self
                             .selected
                             .as_ref()
@@ -4531,8 +4571,8 @@ impl Workspace {
         self.thumb_size = p.thumb_size;
         self.ui_scale = p.ui_scale_percent;
         self.favorites = p.favorites;
-        let mode = if self.mode == Mode::AlternateRequired {
-            Mode::AlternateRequired
+        let mode = if self.mode.requires_specific_engine() {
+            self.mode
         } else if force_auto || p.automatic_engine {
             Mode::Auto
         } else if p.camera_matched_engine {
@@ -5549,18 +5589,18 @@ impl Workspace {
         } else {
             "筛选与排序"
         };
-        let button = ui.add(egui::Button::new(RichText::new(label).color(
-            if components::studio(ui.ctx()) && (self.filter_open || self.filter.active()) {
-                ACCENT
-            } else {
-                ui.visuals().text_color()
-            },
-        )));
-        if components::studio(ui.ctx()) {
-            button.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "筛选与排序")
-            });
-        }
+        let button = if components::studio(ui.ctx()) {
+            let button = studio::Icon::Filter.named_button(
+                ui,
+                label,
+                "筛选与排序",
+                self.filter_open || self.filter.active(),
+                true,
+            );
+            button.on_hover_text("筛选与排序")
+        } else {
+            ui.button(label)
+        };
         if button.clicked() && components::first_action(ui.ctx(), button.id) {
             self.filter_open = !self.filter_open;
             if !self.filter_open {
@@ -5606,22 +5646,33 @@ impl Workspace {
                 .unwrap_or_default()
                 .appearance();
             if v.kind == ViewMode::BeforeAfter {
-                ui.menu_button(format!("基准：{}", v.baseline_short()), |ui| {
+                let label = format!("基准：{}", v.baseline_short());
+                let button = studio::Icon::Options
+                    .button(ui, &label, false, ui.available_size_before_wrap().x >= 485.)
+                    .on_hover_text(label);
+                egui::Popup::menu(&button).show(|ui| {
                     motion::popup_entry(ui);
                     v.baseline_controls(ui, current);
                     ui.separator();
                     ui.weak("左图为基准，右图用于当前编辑。");
                 });
-            } else {
-                ui.weak("多图选片");
             }
-            ui.toggle_value(&mut v.linked, "联动缩放")
-                .on_hover_text("联动时同步相对位置与缩放比例");
-        } else if self.reference.is_some() {
-            ui.weak("锁定参考图 · 固定画面");
+            if studio::Icon::Link
+                .button(
+                    ui,
+                    "联动缩放",
+                    v.linked,
+                    ui.available_size_before_wrap().x >= 347.,
+                )
+                .on_hover_text("联动缩放，同步相对位置与缩放比例")
+                .clicked()
+            {
+                v.linked = !v.linked;
+            }
         }
     }
     fn zoom_row(&mut self, ui: &mut Ui, reference: bool) {
+        let show_ratio = ui.available_size_before_wrap().x >= 220.;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if reference {
                 ui.add_space(12.);
@@ -5637,14 +5688,20 @@ impl Workspace {
                 if if reference {
                     chrome::zoom(ui, true)
                 } else {
-                    ui.small_button("+").on_hover_text("放大").clicked()
+                    studio::Icon::Zoom(true)
+                        .button(ui, "放大", false, false)
+                        .on_hover_text("放大")
+                        .clicked()
                 } {
                     self.adjust_zoom(1.25);
                 }
                 if if reference {
                     chrome::zoom(ui, false)
                 } else {
-                    ui.small_button("−").on_hover_text("缩小").clicked()
+                    studio::Icon::Zoom(false)
+                        .button(ui, "缩小", false, false)
+                        .on_hover_text("缩小")
+                        .clicked()
                 } {
                     self.adjust_zoom(0.8);
                 }
@@ -5703,17 +5760,30 @@ impl Workspace {
                 combo
                     .response
                     .on_hover_text("源图物理像素比例；未确认原图尺寸时显示适窗倍率");
-                let native = ui.add_enabled(
-                    self.reference.is_none(),
-                    egui::Button::new(if reference { "×1" } else { "1:1" }),
-                );
-                native.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::WidgetType::Button,
-                        ui.is_enabled(),
-                        "100% 原尺寸",
-                    )
-                });
+                let native = ui
+                    .add_enabled_ui(self.reference.is_none(), |ui| {
+                        if reference {
+                            ui.button("×1")
+                        } else {
+                            studio::Icon::Pixels.named_button(
+                                ui,
+                                "1:1",
+                                "100% 原尺寸",
+                                self.native_zoom,
+                                show_ratio,
+                            )
+                        }
+                    })
+                    .inner;
+                if reference {
+                    native.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            ui.is_enabled(),
+                            "100% 原尺寸",
+                        )
+                    });
+                }
                 if native
                     .on_hover_text("载入原尺寸纹理，比较时可拖动查看细节")
                     .clicked()
@@ -5726,10 +5796,7 @@ impl Workspace {
                     }
                     return;
                 }
-                let fit = ui.button("适窗");
-                fit.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "适合窗口")
-                });
+                let fit = studio::Icon::Fit.button(ui, "适合窗口", false, false);
                 if fit.on_hover_text("适合窗口").clicked() {
                     self.fit_view();
                 }
@@ -6539,7 +6606,7 @@ impl Workspace {
                         }
                         r
                     } else if components::mode(col.ctx()) == Appearance::Studio {
-                        components::tab(col, name, active)
+                        components::tab(col, &value, name, active)
                     } else {
                         col.add_sized(
                             [col.available_width(), 30.],
@@ -7024,7 +7091,7 @@ impl Workspace {
         let eligible = !empty
             && !self.embedded
             && !edit.bypass
-            && self.mode != Mode::AlternateRequired
+            && !self.mode.requires_specific_engine()
             && self.preview_state == PreviewState::Ready
             && self.canvas.is_some();
         let busy = self.ai_initial_busy();
@@ -7182,8 +7249,13 @@ impl Workspace {
             let mask_allowed = (!raw || (!self.embedded && self.mode != Mode::AlternateRequired))
                 && !self.ai_initial_busy();
             ui.add_enabled_ui(mask_allowed, |ui| {
-                self.masks_ui
-                    .panel(ui, &mut edit, &mut self.status, selection.as_deref())
+                self.masks_ui.panel(
+                    ui,
+                    &mut edit,
+                    &mut self.status,
+                    selection.as_deref(),
+                    self.mode,
+                )
             });
             if raw && self.mode == Mode::AlternateRequired {
                 ui.weak("纯外部显影模式不执行独立蒙版；切换自动或独立显影后编辑。");
@@ -7211,13 +7283,27 @@ impl Workspace {
         if !searching {
             ui.horizontal(|ui| {
                 let width = (ui.available_width() - 46.).max(80.) * 0.49;
-                if studio::text_tab(ui, "常用", "常用编辑工具", !self.advanced_tools, width)
-                    .clicked()
+                if studio::tab(
+                    ui,
+                    "常用",
+                    "常用编辑工具",
+                    !self.advanced_tools,
+                    width,
+                    Some(studio::Icon::Options),
+                )
+                .clicked()
                 {
                     self.advanced_tools = false;
                 }
-                if studio::text_tab(ui, "全部工具", "全部编辑工具", self.advanced_tools, width)
-                    .clicked()
+                if studio::tab(
+                    ui,
+                    "全部工具",
+                    "全部编辑工具",
+                    self.advanced_tools,
+                    width,
+                    Some(studio::Icon::Mode(ViewMode::Grid)),
+                )
+                .clicked()
                 {
                     self.advanced_tools = true;
                 }
@@ -7267,7 +7353,7 @@ impl Workspace {
                 {
                     self.open_engine_settings(ui.ctx());
                 }
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 if !native_present && ui.small_button("接入 SDK…").clicked() {
                     self.open_engine_settings(ui.ctx());
                 }
@@ -7529,6 +7615,8 @@ tool_order::Block::Picture=>{
                                 Mode::Independent => "NefKon 独立显影",
                                 Mode::CameraMatched => "机内色调基准 · Rust",
                                 Mode::Auto => "自动选择（原厂优先）",
+                                #[cfg(target_os = "macos")]
+                                Mode::CoreImage => "Core Image",
                                 Mode::AlternateRequired => self.engines.alternate_id().unwrap_or("外部引擎"),
                             }})
                             .show_ui(ui, |ui| {
@@ -7547,6 +7635,10 @@ tool_order::Block::Picture=>{
                                     Mode::Auto,
                                     "自动选择（可回退到 Rust）",
                                 );
+                                #[cfg(target_os = "macos")]
+                                if self.engines.has_core_image() {
+                                    ui.selectable_value(&mut self.mode, Mode::CoreImage, "Core Image");
+                                }
                                 ui.add_enabled_ui(self.engines.alternate_id().is_some(), |ui| {
                                     ui.selectable_value(
                                         &mut self.mode,
@@ -7864,7 +7956,7 @@ tool_order::Block::Detail=>{
 
                             egui::CollapsingHeader::new("传统 RAW 降噪").default_open(edit.raw_denoise>0).show(ui,|ui|{
                                 let mut strength=edit.raw_denoise as f32;
-                                ui.add_enabled_ui(self.mode!=Mode::AlternateRequired,|ui|{nx_slider(ui,"RAW 降噪","RAW 降噪",&mut strength,0.,100.,1.,1.);});
+                                ui.add_enabled_ui(!self.mode.requires_specific_engine(),|ui|{nx_slider(ui,"RAW 降噪","RAW 降噪",&mut strength,0.,100.,1.,1.);});
                                 if strength.round() as u8!=edit.raw_denoise{edit.raw_denoise=strength.round() as u8;if edit.raw_denoise>0{if edit.ai_denoise>0{edit.ai_last_amount=edit.ai_denoise;}edit.ai_denoise=0;}}
                             });
                         }
@@ -8085,7 +8177,7 @@ tool_order::Block::Lens=>{
                 if !compact { components::heading(ui,"相机和镜头校正",&[Module::Lens,Module::Negative]); }
                 lightroom::group(ui,compact,Module::Lens,"相机校正 / 镜头校正",|ui| {
                         if raw {
-                            let apple = self.mode == Mode::AlternateRequired;
+                            let apple = self.mode.requires_specific_engine();
                             if apple {ui.weak("机内观感估算仅适用于独立显影。");}
                             if !apple || edit.camera_fit.is_some(){
                                 self.camera_tool.controls(ui,path,&mut edit,self.embedded || apple);
@@ -8420,17 +8512,19 @@ impl eframe::App for Workspace {
             && self.sidecar_review.is_none()
             && !self.sync.choosing
             && self.sync.notice.is_none()
-            && !self.preference_dialog
+            && self.settings_allow_shortcuts(ctx)
             && self.export_dialog.is_none()
             && !self.utility.dialog_open();
         #[cfg(target_os = "macos")]
+        let (native_toolbar, copy, paste) = self.mac_titlebar(ctx, shortcuts);
+        #[cfg(target_os = "macos")]
+        let show_menus = !native_toolbar || self.mac_chrome.menus || self.capture_menu;
+        #[cfg(not(target_os = "macos"))]
+        let native_toolbar = false;
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let show_menus = true;
+        #[cfg(target_os = "macos")]
         let (copy_photo, paste_photo) = {
-            let eligible = shortcuts && self.selected.is_some();
-            let (copy, paste) = nefkon_desktop::photo_menu(
-                "NefKon   /   影像工作区",
-                eligible,
-                eligible && self.clipboard.is_some(),
-            );
             // Non-menu events (including accessibility keyboard input) can
             // arrive as clipboard events instead of key presses.
             ctx.input(|i| {
@@ -8541,7 +8635,7 @@ impl eframe::App for Workspace {
                 self.history_step(redo);
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::K)) {
-                self.preference_dialog = true;
+                self.open_settings(ctx);
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::A)) {
                 self.mark_all();
@@ -8658,106 +8752,109 @@ impl eframe::App for Workspace {
             );
             startup_trace("titlebar done");
             #[cfg(not(target_os = "windows"))]
-            let in_menu = egui::TopBottomPanel::top("menus")
-                .frame(
-                    egui::Frame::new()
-                        .fill(if modern {
-                            menu_style::BAR
-                        } else {
-                            Color32::from_gray(if reference { 62 } else { 57 })
-                        })
-                        .inner_margin(egui::Margin::symmetric(4, 1)),
-                )
-                .show(ctx, |ui| {
-                    if modern {
-                        ui.spacing_mut().interact_size.y = 24.;
-                    } else if reference {
-                        ui.spacing_mut().interact_size.y = 18.;
-                        ui.spacing_mut().item_spacing.x = 0.;
-                        ui.spacing_mut().button_padding = vec2(6., 1.);
-                    }
-                    self.menu_bar(ctx, ui)
-                })
-                .inner;
-            let toolbar_open = self.show_toolbar;
-            let frame = egui::Frame::new()
-                .fill(if modern { menu_style::RAIL } else { PANEL })
-                .inner_margin(if desk {
-                    egui::Margin::symmetric(6, 3)
-                } else if reference {
-                    egui::Margin::symmetric(0, 1)
-                } else {
-                    egui::Margin::symmetric(7, 5)
-                });
-            let fallback_height = if self.icons_only || desk {
-                36.
-            } else if reference && !modern {
-                55.
-            } else {
-                57.
-            };
-            motion::slide_top(
-                ctx,
-                egui::Id::new(("command-bar-motion", modern, desk, reference)),
-                toolbar_open,
-                egui::TopBottomPanel::top("command_bar"),
-                frame,
-                fallback_height,
-                |ui| {
-                    ui.horizontal(|ui| {
-                        {
-                            if reference {
-                                ui.spacing_mut().item_spacing.x = 4.;
-                            }
-                            let height = if self.icons_only || desk {
-                                30.
-                            } else if reference && !modern {
-                                53.
+            let in_menu = show_menus
+                && egui::TopBottomPanel::top("menus")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(if modern {
+                                menu_style::BAR
                             } else {
-                                47.
-                            };
-                            let r = chrome::hit(ui, "收起工具栏", vec2(17., height), false);
-                            let p = ui.painter();
-                            if !modern {
-                                p.rect_filled(r.rect, 1., Color32::from_gray(86));
-                            }
-                            chrome::triangle(
-                                p,
-                                if modern {
-                                    r.rect.center()
+                                Color32::from_gray(if reference { 62 } else { 57 })
+                            })
+                            .inner_margin(egui::Margin::symmetric(4, 1)),
+                    )
+                    .show(ctx, |ui| {
+                        if modern {
+                            ui.spacing_mut().interact_size.y = 24.;
+                        } else if reference {
+                            ui.spacing_mut().interact_size.y = 18.;
+                            ui.spacing_mut().item_spacing.x = 0.;
+                            ui.spacing_mut().button_padding = vec2(6., 1.);
+                        }
+                        self.menu_bar(ctx, ui)
+                    })
+                    .inner;
+            if !native_toolbar {
+                let toolbar_open = self.show_toolbar;
+                let frame = egui::Frame::new()
+                    .fill(if modern { menu_style::RAIL } else { PANEL })
+                    .inner_margin(if desk {
+                        egui::Margin::symmetric(6, 3)
+                    } else if reference {
+                        egui::Margin::symmetric(0, 1)
+                    } else {
+                        egui::Margin::symmetric(7, 5)
+                    });
+                let fallback_height = if self.icons_only || desk {
+                    36.
+                } else if reference && !modern {
+                    55.
+                } else {
+                    57.
+                };
+                motion::slide_top(
+                    ctx,
+                    egui::Id::new(("command-bar-motion", modern, desk, reference)),
+                    toolbar_open,
+                    egui::TopBottomPanel::top("command_bar"),
+                    frame,
+                    fallback_height,
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            {
+                                if reference {
+                                    ui.spacing_mut().item_spacing.x = 4.;
+                                }
+                                let height = if self.icons_only || desk {
+                                    30.
+                                } else if reference && !modern {
+                                    53.
                                 } else {
-                                    r.rect.center_bottom() - vec2(0., 11.)
-                                },
+                                    47.
+                                };
+                                let r = chrome::hit(ui, "收起工具栏", vec2(17., height), false);
+                                let p = ui.painter();
+                                if !modern {
+                                    p.rect_filled(r.rect, 1., Color32::from_gray(86));
+                                }
+                                chrome::triangle(
+                                    p,
+                                    if modern {
+                                        r.rect.center()
+                                    } else {
+                                        r.rect.center_bottom() - vec2(0., 11.)
+                                    },
+                                    true,
+                                    true,
+                                    Color32::from_gray(170),
+                                );
+                                if r.clicked() {
+                                    self.show_toolbar = false;
+                                    self.save_toolbar_state();
+                                }
+                            }
+                            self.command_bar(ui);
+                        });
+                    },
+                );
+                if !toolbar_open {
+                    egui::TopBottomPanel::top("show_toolbar")
+                        .frame(egui::Frame::new().fill(PANEL))
+                        .show(ctx, |ui| {
+                            let r = chrome::hit(ui, "展开工具栏", vec2(18., 11.), false);
+                            chrome::triangle(
+                                ui.painter(),
+                                r.rect.center(),
                                 true,
-                                true,
-                                Color32::from_gray(170),
+                                false,
+                                Color32::from_gray(180),
                             );
                             if r.clicked() {
-                                self.show_toolbar = false;
+                                self.show_toolbar = true;
                                 self.save_toolbar_state();
                             }
-                        }
-                        self.command_bar(ui);
-                    });
-                },
-            );
-            if !toolbar_open {
-                egui::TopBottomPanel::top("show_toolbar")
-                    .frame(egui::Frame::new().fill(PANEL))
-                    .show(ctx, |ui| {
-                        let r = chrome::hit(ui, "展开工具栏", vec2(18., 11.), false);
-                        chrome::triangle(
-                            ui.painter(),
-                            r.rect.center(),
-                            true,
-                            false,
-                            Color32::from_gray(180),
-                        );
-                        if r.clicked() {
-                            self.show_toolbar = true;
-                            self.save_toolbar_state();
-                        }
-                    });
+                        });
+                }
             }
             if !in_menu && self.export_width() > 0. {
                 self.export_bottom(ctx);
@@ -9396,15 +9493,15 @@ impl eframe::App for Workspace {
                         ui.horizontal_wrapped(|ui| {
                             ui.colored_label(ACCENT, message).on_hover_text(&self.info);
                             #[cfg(target_os = "macos")]
-                            if self.mode != Mode::AlternateRequired
-                                && self.engines.alternate_id().is_some()
+                            if self.mode != Mode::CoreImage
+                                && self.engines.has_core_image()
                                 && self.selected.as_deref().is_some_and(decode::is_raw)
                                 && ui
                                     .button("切换到 Core Image")
                                     .on_hover_text("本次会话的 RAW 预览和导出将改用 macOS 显影")
                                     .clicked()
                             {
-                                self.mode = Mode::AlternateRequired;
+                                self.mode = Mode::CoreImage;
                                 self.canvas = None;
                                 self.request();
                             }

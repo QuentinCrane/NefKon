@@ -6,6 +6,7 @@ pub mod awb;
 #[cfg(feature = "denoise-lab")]
 pub use bayer::lab;
 mod bayer;
+pub use bayer::ai::runtime_config_path as ai_runtime_config_path;
 pub(crate) use bayer::ai::{PreviewPair, develop_ai, verified_runtime_identity};
 mod chroma;
 mod denoise;
@@ -1936,10 +1937,69 @@ fn display_cuts() -> &'static [f32; 256] {
     })
 }
 
-#[derive(Clone, Copy)]
-enum MaskPreviewKind {
+/// The viewer consumes each plane immediately, so neither a second native
+/// decode nor a retained full-resolution overlay is necessary.
+pub struct MaskView<'a> {
+    pub layer: usize,
+    pub sample_base: bool,
+    pub overlay_edge: u32,
+    pub emit: &'a mut dyn FnMut(Option<usize>, &Rgb16),
+    pub cancelled: &'a dyn Fn() -> bool,
+}
+
+enum MaskPreviewKind<'a> {
     Alpha(usize),
     BaseColor,
+    View(MaskView<'a>),
+}
+
+/// Render the normal image and observe the very same pre-mask working colors.
+/// The neutral raster path must preserve the input even for a dormant layer.
+pub fn adjust_rgb_mask_view(
+    mut rgb: Rgb16,
+    edit: &Edits,
+    assets: &crate::mask_assets::MaskAssets,
+    view: MaskView<'_>,
+) -> Result<Rgb16> {
+    edit.validate()?;
+    let effective = edit.independent_effective().appearance();
+    let mut global = effective;
+    global.masks = Default::default();
+    // For local-only edits, skip two transfer lookups per channel. Guard the
+    // shortcut once with every possible input on the current math library.
+    static IDENTITY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if global == Edits::default()
+        && *IDENTITY.get_or_init(|| {
+            linear_table()
+                .iter()
+                .enumerate()
+                .all(|(i, &x)| srgb(x) as usize == i)
+        })
+    {
+        effective.masks.verify_assets(assets)?;
+        emit_mask_view(
+            view,
+            &rgb,
+            &effective,
+            &edit.masks,
+            edit.bypass || edit.disabled_groups & 32 != 0,
+            assets,
+        )?;
+        crate::masks::apply_with_assets(&mut rgb, &effective.masks, assets)?;
+        return Ok(rgb);
+    }
+    let passthrough = (effective == Edits::default()).then(|| rgb.clone());
+    let table = linear_table();
+    let result = render_into(
+        rgb,
+        image::metadata::Orientation::NoTransforms,
+        edit,
+        &|_| {},
+        |_, p| p.map(|v| table[usize::from(v)]),
+        Some(MaskPreviewKind::View(view)),
+        assets,
+    )?;
+    Ok(passthrough.unwrap_or(result))
 }
 
 fn render_into(
@@ -1948,7 +2008,7 @@ fn render_into(
     e: &Edits,
     report: &Reporter<'_>,
     sample: impl Fn(usize, [u16; 3]) -> [f32; 3] + Sync,
-    preview: Option<MaskPreviewKind>,
+    preview: Option<MaskPreviewKind<'_>>,
     assets: &crate::mask_assets::MaskAssets,
 ) -> Result<Rgb16> {
     e.validate()?;
@@ -2084,7 +2144,7 @@ fn render_into(
     skin_adjust(&mut oriented, e);
     vignette(&mut oriented, e);
     local_color(&mut oriented, e);
-    let mut img = match preview {
+    let img = match preview {
         Some(MaskPreviewKind::Alpha(layer)) => {
             if mask_bypass {
                 oriented.as_mut().fill(0);
@@ -2094,7 +2154,10 @@ fn render_into(
             oriented
         }
         Some(MaskPreviewKind::BaseColor) => oriented,
-        None => {
+        view => {
+            if let Some(MaskPreviewKind::View(view)) = view {
+                emit_mask_view(view, &oriented, e, authored_mask, mask_bypass, assets)?;
+            }
             crate::masks::apply_with_assets(&mut oriented, &e.masks, assets)?;
             let mut img = detail(oriented, e, report);
             if e.grain != 0. {
@@ -2105,6 +2168,63 @@ fn render_into(
         }
     };
     report(Progress::Geometry);
+    finish_geometry(img, e)
+}
+
+fn emit_mask_view(
+    view: MaskView<'_>,
+    oriented: &Rgb16,
+    e: &Edits,
+    authored: &crate::masks::MaskStack,
+    bypass: bool,
+    assets: &crate::mask_assets::MaskAssets,
+) -> Result<()> {
+    if (view.cancelled)() {
+        return Err("render cancelled".into());
+    }
+    if view.layer >= crate::masks::MAX_LAYERS {
+        return Ok(());
+    }
+    let unchanged = e.turns == 0
+        && e.straighten == 0.
+        && e.perspective == [0.; 2]
+        && e.distortion == 0.
+        && e.camera_fit.is_none()
+        && e.crop == [0.; 4];
+    let empty = crate::masks::MaskStack::default();
+    let stack = if bypass { &empty } else { authored };
+    // Emit small planes synchronously. A malformed optional overlay never
+    // replaces the main render. Geometry still runs on full-resolution alpha.
+    let small = if unchanged {
+        crate::masks::alpha_thumbnail(oriented, stack, view.layer, assets, view.overlay_edge)
+    } else {
+        None
+    };
+    let alpha = if let Some(alpha) = small {
+        alpha
+    } else {
+        let mut alpha = oriented.clone();
+        if crate::masks::write_alpha_with_assets(&mut alpha, stack, view.layer, assets).is_err() {
+            return Ok(());
+        }
+        finish_geometry(alpha, e)?
+    };
+    (view.emit)(Some(view.layer), &alpha);
+    drop(alpha);
+    if view.sample_base && !(view.cancelled)() {
+        if unchanged {
+            (view.emit)(None, oriented);
+        } else {
+            (view.emit)(None, &finish_geometry(oriented.clone(), e)?);
+        }
+    }
+    if (view.cancelled)() {
+        return Err("render cancelled".into());
+    }
+    Ok(())
+}
+
+fn finish_geometry(mut img: Rgb16, e: &Edits) -> Result<Rgb16> {
     img = match e.turns {
         1 => orient_rgb16(img, image::metadata::Orientation::Rotate90),
         2 => image::imageops::rotate180(&img),
@@ -3390,4 +3510,105 @@ fn independent_look_outputs_are_distinct_and_monochrome_neutral() {
         .validate()
         .is_err()
     );
+}
+
+#[test]
+fn fused_mask_view_matches_individual_outputs() -> Result<()> {
+    use crate::{
+        mask_assets::MaskAssets,
+        masks::{MaskOp, MaskShape},
+    };
+    let assets = MaskAssets::default();
+    let mut e = Edits::default();
+    let layer = e.masks.add_layer().unwrap();
+    e.masks
+        .push_component(
+            layer,
+            MaskOp::Add,
+            MaskShape::Linear {
+                start: [0.12, 0.24],
+                end: [0.7, 0.8],
+            },
+        )
+        .unwrap();
+    e.masks
+        .push_component(
+            layer,
+            MaskOp::Subtract,
+            MaskShape::Color {
+                target: [0.6, 0.25, 0.3],
+                tolerance: 0.21,
+                feather: 0.35,
+            },
+        )
+        .unwrap();
+    let dormant = e;
+    e.masks.layers[layer].adjustments.ev = 0.85;
+    let global = Edits {
+        contrast: 0.13,
+        warmth: -0.2,
+        ev: 0.35,
+        ..e
+    };
+    let rotated = Edits {
+        turns: 1,
+        crop: [0.13, 0.1, 0., 0.2],
+        ..global
+    };
+    let disabled = Edits {
+        disabled_groups: 32,
+        ..e
+    };
+    for (w, h, edit) in [
+        (211, 337, dormant),
+        (162, 93, e),
+        (355, 151, global),
+        (129, 253, rotated),
+        (93, 177, disabled),
+        (39, 9, e),
+    ] {
+        let rgb = Rgb16::from_fn(w, h, |x, y| {
+            image::Rgb([
+                (x * 911 + y * 397) as u16,
+                (x * y * 83) as u16,
+                ((x + y) * 251) as u16,
+            ])
+        });
+        let input = || image::DynamicImage::ImageRgb16(rgb.clone());
+        let expected = adjust_rgb(input(), &edit)?.into_rgb16();
+        let alpha = adjust_rgb_mask_preview(input(), &edit, layer)?;
+        let base = adjust_rgb_mask_base_preview(input(), &edit)?;
+        let thumbnail = |img: Rgb16| {
+            if img.width().max(img.height()) <= 63 {
+                img
+            } else {
+                image::DynamicImage::ImageRgb16(img)
+                    .thumbnail(63, 63)
+                    .into_rgb16()
+            }
+        };
+        let mut planes = vec![];
+        let view = MaskView {
+            layer,
+            sample_base: true,
+            overlay_edge: 63,
+            cancelled: &|| false,
+            emit: &mut |layer, img| planes.push((layer, img.clone())),
+        };
+        let out = adjust_rgb_mask_view(rgb.clone(), &edit, &assets, view)?;
+        assert!(out == expected);
+        assert_eq!(planes.len(), 2);
+        assert_eq!(planes[0].0, Some(layer));
+        assert!(thumbnail(planes.remove(0).1) == thumbnail(alpha));
+        assert!(planes[0].0.is_none() && planes[0].1 == base);
+        let cancelled = MaskView {
+            layer,
+            sample_base: false,
+            overlay_edge: 63,
+            cancelled: &|| true,
+            emit: &mut |_, _| panic!("stale overlay"),
+        };
+        assert!(adjust_rgb_mask_view(rgb, &edit, &assets, cancelled).is_err());
+    }
+    Ok(())
 }
