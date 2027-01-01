@@ -228,9 +228,9 @@ impl Workspace {
                 &d.current
             };
             ui.label(format!(
-                "样片  {}   {:+.2} EV",
+                "样片  {}   {}",
                 name(&sample.path),
-                sample.edits.ev
+                super::input_edit::exposure_caption(&sample.path,sample.edits.ev)
             ))
             .on_hover_text(sample.path.display().to_string());
             ui.horizontal(|ui| {

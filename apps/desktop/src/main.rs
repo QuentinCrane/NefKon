@@ -16,6 +16,8 @@ mod gallery_ui;
 mod grade;
 mod jobs;
 mod lightroom;
+mod input_edit;
+mod exposure_feedback;
 mod local_tools;
 mod loupe;
 #[cfg(all(test, target_os = "macos"))]
@@ -751,6 +753,9 @@ struct PaneView {
     zoom: f32,
     // Displacement from the image centre as a fraction of the oriented raster.
     offset: Vec2,
+    // A normalized anchor survives replacement of the fitted preview by
+    // full-resolution pixels and differing Retina/Windows DPI.
+    anchor: Option<ZoomAnchor>,
 }
 impl Default for PaneView {
     fn default() -> Self {
@@ -758,6 +763,7 @@ impl Default for PaneView {
             native: false,
             zoom: 1.,
             offset: Vec2::ZERO,
+            anchor: None,
         }
     }
 }
@@ -771,7 +777,10 @@ impl PaneView {
         };
         let size = src * scale;
         let limit = ((size - area.size()) * 0.5).max(Vec2::ZERO);
-        let shift = (self.offset * size).clamp(-limit, limit);
+        let offset = self.anchor.filter(|_| !self.native || ready).map_or(self.offset, |anchor| {
+            Vec2::splat(0.5) - anchor.center(size, area.size())
+        });
+        let shift = (offset * size).clamp(-limit, limit);
         let mut min = area.center() + shift - size * 0.5;
         if self.native && ready {
             min = (min * dpi).round() / dpi;
@@ -779,10 +788,42 @@ impl PaneView {
         egui::Rect::from_min_size(min, size)
     }
 
+    fn toggle_original(self, anchor: ZoomAnchor) -> Self {
+        if self.native || (self.zoom-1.).abs()>1e-5 {
+            Self::default()
+        } else {
+            Self { native: true, anchor: Some(anchor), ..Default::default() }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "one comparison viewport geometry and zoom operation")]
+    fn wheel(self, ratio: f32, anchor: ZoomAnchor, area: egui::Rect, src: Vec2, source: Option<Vec2>, dpi: f32, ready: bool) -> Self {
+        if !ratio.is_finite() || ratio<=0. {return self;}
+        if self.native {
+            // A rapid wheel gesture while full pixels load updates the desired
+            // scale and normalized anchor, without restarting the worker.
+            let source=if ready {Some(src)} else {source};
+            let target=(self.zoom*ratio).clamp(0.01,5.);
+            if ratio<1. && source.is_some_and(|size|target<=(area.shrink(4.).size()/size).min_elem()*dpi) {return Self::default();}
+            Self{zoom:target,anchor:Some(anchor),..self}
+        } else {
+            let target=(self.zoom*ratio).clamp(1.,5.);
+            if target<=1. {return Self::default();}
+            if let Some(source)=source {
+                let fit=(area.shrink(4.).size()/source).min_elem()*dpi;
+                if target*fit>=1. {
+                    return Self{native:true,zoom:(target*fit).clamp(0.01,5.),anchor:Some(anchor),..self};
+                }
+            }
+            Self{zoom:target,anchor:Some(anchor),..self}
+        }
+    }
+
     fn dragged(self, area: egui::Rect, image: egui::Rect, delta: Vec2) -> Vec2 {
         let size = image.size().max(Vec2::splat(1.));
         let limit = ((size - area.size()) * 0.5).max(Vec2::ZERO) / size;
-        (self.offset.clamp(-limit, limit) + delta / size).clamp(-limit, limit)
+        let current = self.anchor.map_or(self.offset, |anchor| Vec2::splat(0.5)-anchor.center(size, area.size()));
+        (current.clamp(-limit, limit) + delta / size).clamp(-limit, limit)
     }
 }
 #[derive(Default)]
@@ -833,9 +874,11 @@ impl CompareView {
             "无调整 · 当前显影方式".into()
         } else {
             format!(
-                "{} {:+.2} EV",
+                "{} {}",
                 self.baseline_short(),
-                self.before.effective().ev
+                self.panes.first().and_then(|p| p.path.as_deref())
+                    .map_or_else(|| format!("{:+.2} EV", self.before.effective().ev),
+                        |p| input_edit::exposure_caption(p, self.before.effective().ev))
             )
         }
     }
@@ -874,6 +917,15 @@ impl CompareView {
         for (i, pane) in self.panes.iter_mut().enumerate() {
             if self.linked || index == i {
                 pane.view.offset = offset;
+                pane.view.anchor = None;
+            }
+        }
+    }
+
+    fn set_viewport(&mut self, index: usize, viewport: PaneView) {
+        for (i,pane) in self.panes.iter_mut().enumerate() {
+            if self.linked || i == index {
+                pane.view = viewport;
             }
         }
     }
@@ -888,7 +940,7 @@ enum CanvasTool {
     Retouch,
     Mask,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct ZoomAnchor {
     photo: Vec2,
     viewport: Vec2, // Normalized pointer position in the viewport.
@@ -932,6 +984,15 @@ fn single_drag(center: Vec2, delta: Vec2, shown: Vec2, available: Vec2) -> Vec2 
         shown,
         available,
     )
+}
+fn oriented_metadata_size(meta: &nefkon_core::photo::Photo, edits: Edits) -> Option<Vec2> {
+    let [w,h]=meta.image_dimensions()?;
+    let mut size=vec2(w as f32,h as f32);
+    if (meta.orientation>=5) ^ (edits.turns%2==1) {size=vec2(size.y,size.x);}
+    let [l,t,r,b]=edits.crop;
+    size.x *= 1.-l-r;
+    size.y *= 1.-t-b;
+    (size.x>0. && size.y>0.).then(||size.round())
 }
 fn image_anchor(pointer: egui::Pos2, image: egui::Rect, viewport: egui::Rect) -> ZoomAnchor {
     ZoomAnchor {
@@ -1111,6 +1172,7 @@ struct Workspace {
     show_focus: bool,
     shown_edits: Edits,
     preview_pixels: Option<Arc<egui::ColorImage>>,
+    exposure_feedback: Option<(u64, TextureHandle)>,
     show_grid: bool,
     show_focus_center: bool,
     show_focus_box: bool,
@@ -1343,9 +1405,10 @@ fn viewer_hist(
 fn section(ui: &mut Ui, module: Module, body: impl FnOnce(&mut Ui)) {
     components::section(ui, module, body);
 }
-fn exposure_slider(ui: &mut Ui, label: &str, edit: &mut Edits) {
+fn exposure_slider(ui: &mut Ui, label: &str, edit: &mut Edits, raw: bool) {
     let before = edit.ev;
-    nx_slider(ui, label, "EV", &mut edit.ev, -5., 5., 1., 0.01);
+    let p = input_edit::ExposurePresentation::for_raw(raw);
+    nx_slider(ui, if raw { label } else { p.label }, p.key, &mut edit.ev, -p.range, p.range, p.factor, p.step);
     if edit.ev != before {
         edit.disabled_groups &= !4;
     }
@@ -2248,6 +2311,7 @@ impl Workspace {
             show_focus: !components::modern(ctx),
             shown_edits: Edits::default(),
             preview_pixels: None,
+            exposure_feedback: None,
             show_grid: false,
             show_focus_center: true,
             show_focus_box: true,
@@ -2552,6 +2616,7 @@ impl Workspace {
         }
         self.meta = path.as_ref().and_then(|p| nefkon_core::photo::read(p).ok());
         self.preview_pixels = None;
+        self.exposure_feedback = None;
         self.cursor_rgb = None;
         self.finish_canvas_tool();
         self.camera_tool.leave();
@@ -2928,6 +2993,7 @@ impl Workspace {
                         ai_trace(id, "ready AI off");
                     }
                     self.shown_edits = resolved_edits.map_or(*shown, |e| *e);
+                    self.exposure_feedback = None;
                     self.preview_pixels = Some(img.clone());
                     self.histogram = *histogram;
                     let options = if native {
@@ -3235,9 +3301,12 @@ impl Workspace {
             if pane.stamp.as_ref() == Some(&stamp) {
                 continue;
             }
+            let same_photo = pane.stamp.as_ref().is_some_and(|old| {
+                old.path == stamp.path && old.edits == stamp.edits && old.mode == stamp.mode && old.embedded == stamp.embedded
+            });
             self.compare_serial += 1;
             pane.request = self.compare_serial;
-            pane.texture = None;
+            if !same_photo { pane.texture = None; }
             pane.failed = false;
             pane.label.clear();
             pane.stamp = Some(stamp);
@@ -3263,7 +3332,7 @@ impl Workspace {
             v.panes
                 .iter()
                 .enumerate()
-                .all(|(i, p)| i == v.active || p.path.is_none() || p.texture.is_some() || p.failed)
+                .all(|(i, p)| i == v.active || p.path.is_none() || p.failed || (p.texture.is_some() && (p.request==0 || !p.label.is_empty())))
         })
     }
     fn activate_comparison_pane(&mut self, i: usize) {
@@ -3326,6 +3395,18 @@ impl Workspace {
         };
         let mut activated = None;
         let mut drag = None;
+        let mut zoom_action = None;
+        let dpi = ui.ctx().pixels_per_point();
+        #[cfg(target_os = "windows")]
+        let wheel_pointer = if ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel{..}))) {
+            nefkon_desktop::window_pointer_client("NefKon   /   影像工作区")
+                .map(|[x,y]| ui.ctx().viewport_rect().min + vec2(x as f32,y as f32)/dpi)
+        } else {None};
+        #[cfg(not(target_os = "windows"))]
+        let wheel_pointer = None;
+        let plain = self.canvas_tool == CanvasTool::None && self.review_selection.is_none()
+            && !self.preference_dialog && self.export_dialog.is_none() && !self.utility.dialog_open()
+            && !self.curve_popup;
         for i in 0..n {
             if only.is_some_and(|k| k != i) {
                 continue;
@@ -3381,7 +3462,7 @@ impl Workspace {
                 egui::Id::new(("compare-pane", i)),
                 egui::Sense::click_and_drag(),
             );
-            if response.clicked() {
+            if response.clicked() && view.kind != ViewMode::BeforeAfter && !active {
                 activated = Some(i);
             }
             let native_ready = if active {
@@ -3393,14 +3474,50 @@ impl Workspace {
                 let dst = pane.view.image_rect(
                     content,
                     t.size_vec2(),
-                    ui.ctx().pixels_per_point(),
+                    dpi,
                     native_ready,
                 );
-                if response.dragged()
+                if plain {
+                    if response.hovered() {
+                        ui.ctx().set_cursor_icon(if response.dragged() {egui::CursorIcon::Grabbing}
+                            else if pane.view.native || pane.view.zoom>1. {egui::CursorIcon::ZoomOut}
+                            else {egui::CursorIcon::ZoomIn});
+                    }
+                    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button,true,
+                        if view.kind == ViewMode::BeforeAfter { if active {"调整后画布，点击切换原尺寸"}else{"调整前画布，点击切换原尺寸"} } else {"对比画布，点击切换原尺寸"}));
+                    if response.clicked() && (view.kind == ViewMode::BeforeAfter || active)
+                        && let Some(pt) = response.interact_pointer_pos().filter(|p| dst.contains(*p))
+                        && components::first_action(ui.ctx(),response.id.with("click-zoom"))
+                    {
+                        zoom_action=Some((i, pane.view.toggle_original(image_anchor(pt,dst,content))));
+                    }
+                    let hover = ui.input(|input| input.pointer.hover_pos()).filter(|p|content.contains(*p)&&dst.contains(*p));
+                    if let Some(point) = viewer_wheel_point(hover,wheel_pointer,content,dst)
+                        && !egui::Popup::is_any_open(ui.ctx())
+                    {
+                        let (ratio,pan)=ui.input_mut(|input|{
+                            let (ratio,pan,used)=viewer_wheel(&input.events,input.modifiers,cfg!(target_os="macos"),true);
+                            if used {input.raw_scroll_delta=Vec2::ZERO;input.smooth_scroll_delta=Vec2::ZERO;}
+                            (ratio,pan)
+                        });
+                        if (ratio-1.).abs()>1e-5 && components::first_action(ui.ctx(),response.id.with("wheel")) {
+                            // Relative FIT magnification preserves the preview; once native
+                            // is requested, the ratio represents physical source pixels.
+                            let meta=if active {self.meta.as_ref()} else {pane.meta.as_ref()};
+                            let edits=if active {self.shown_edits} else {pane.resolved_edits.as_deref().copied().or_else(||pane.stamp.as_ref().map(|s|s.edits.effective())).unwrap_or_default()};
+                            let source=meta.and_then(|meta|oriented_metadata_size(meta,edits.effective()));
+                            zoom_action=Some((i,pane.view.wheel(ratio,image_anchor(point,dst,content),content,t.size_vec2(),source,dpi,native_ready)));
+                        } else if pan!=Vec2::ZERO && (!pane.view.native||native_ready)
+                            && components::first_action(ui.ctx(), response.id.with("wheel-pan")) {
+                            drag=Some((i,pane.view.dragged(content,dst,pan)));
+                        }
+                    }
+                }
+                if plain && response.dragged()
                     && (!pane.view.native || native_ready)
                     && components::first_action(ui.ctx(), response.id)
                 {
-                    drag = Some((i, pane.view.dragged(content, dst, response.drag_delta())));
+                    drag = Some((i, pane.view.dragged(content, dst, viewer_drag_delta(ui, &response))));
                 }
                 let appearance = motion::reveal(
                     ui.ctx(),
@@ -3502,6 +3619,8 @@ impl Workspace {
                 "失败".into()
             } else if texture.is_none() || (active && self.preview_state == PreviewState::Loading) {
                 "加载中".into()
+            } else if !active && pane.request!=0 && pane.label.is_empty() {
+                "加载中 · 当前预览".into()
             } else if let Some(t) = texture
                 && pane.view.native
                 && native_ready
@@ -3549,7 +3668,10 @@ impl Workspace {
                 },
             );
         }
-        if let Some((i, offset)) = drag {
+        if let Some((i, viewport)) = zoom_action {
+            self.apply_comparison_viewport(i, viewport);
+            ui.ctx().request_repaint();
+        } else if let Some((i, offset)) = drag {
             self.compare_view.as_mut().unwrap().pan(i, offset);
             ui.ctx().request_repaint();
         }
@@ -3557,6 +3679,18 @@ impl Workspace {
             self.activate_comparison_pane(i);
         }
     }
+    fn apply_comparison_viewport(&mut self, index: usize, viewport: PaneView) {
+        let Some(view)=&mut self.compare_view else{return;};
+        view.set_viewport(index,viewport);
+        let active=view.panes[view.active].view;
+        let changed=self.native_zoom != active.native;
+        self.native_zoom=active.native;
+        self.zoom=active.zoom;
+        self.shown_percent=None;
+        self.fixed_zoom_percent=None;
+        if changed {self.request();}
+    }
+
     fn toggle_full_frame(&mut self, ctx: &Context) {
         self.full_bars_since = std::time::Instant::now();
         self.full_frame = !self.full_frame;
@@ -4912,20 +5046,8 @@ impl Workspace {
         if self.native_zoom && self.canvas_native {
             return self.canvas.as_ref().map(TextureHandle::size_vec2);
         }
-        if let Some(m) = &self.meta
-            && let Some([w, h]) = m.image_dimensions()
-        {
-            let mut size = vec2(w as f32, h as f32);
-            let e = self.shown_edits.effective();
-            if (m.orientation >= 5) ^ (e.turns % 2 == 1) {
-                size = vec2(size.y, size.x);
-            }
-            let [l, t, r, b] = e.crop;
-            size.x *= 1. - l - r;
-            size.y *= 1. - t - b;
-            if size.x > 0. && size.y > 0. {
-                return Some(size.round());
-            }
+        if let Some(size)=self.meta.as_ref().and_then(|m|oriented_metadata_size(m,self.shown_edits.effective())) {
+            return Some(size);
         }
         if self.selected.as_ref().is_some_and(|p| !decode::is_raw(p)) {
             let words: Vec<_> = self.info.split_whitespace().collect();
@@ -7348,7 +7470,7 @@ impl Workspace {
                 !self.embedded && !self.ai_initial_busy() && !edit.bypass,
                 |ui| {
                     section(ui, Module::Exposure, |ui| {
-                        exposure_slider(ui, "曝光补偿 (EV)", &mut edit)
+                        exposure_slider(ui, "曝光补偿 (EV)", &mut edit, raw)
                     });
                     section(ui, Module::WhiteBalance, |ui| {
                         native_controls::wb(ui, &mut edit, &native_view)
@@ -7467,13 +7589,13 @@ tool_order::Block::Basic=>{
                     if native_quick {
                         egui::CollapsingHeader::new("原厂基础调整").default_open(true).show(ui,|ui|{
                             ui.add_enabled_ui(!edit.bypass, |ui|{
-                                exposure_slider(ui,"曝光度",&mut edit);
+                                exposure_slider(ui,"曝光度",&mut edit,raw);
                                 native_controls::wb(ui,&mut edit,&native_view);
                                 native_controls::picture(ui,&mut edit,&native_view,false,true);
                             });
                         });
                     }
-                    self.basic_sliders(ui,&mut edit,native_quick);
+                    self.basic_sliders(ui,&mut edit,native_quick,raw);
                 });}
                 if !inline_basic { lightroom::animated_body(ui,ui.make_persistent_id("basic-body"),self.basic_open||searching,|ui|{
                 if native_present && !native_quick {
@@ -7485,7 +7607,7 @@ tool_order::Block::Basic=>{
                     let mut state=egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(),ui.make_persistent_id("nx_wb"),!self.advanced_tools||empty);
                     if components::filtering(ui.ctx()){state.set_open(true);}
                     let mut header=state.show_header(ui, |ui| {
-                            clicked = ui.add(egui::Button::new(if native_present {"独立 RGB 白平衡"}else{"白平衡"}).frame(false)).clicked();
+                            clicked = ui.add(egui::Button::new(if !raw {"后期白平衡"}else if native_present {"独立 RGB 白平衡"}else{"白平衡"}).frame(false)).clicked();
                             if components::reference(ui.ctx()) {
                                 let (tag,_) = ui.allocate_exact_size(vec2(32.,14.),egui::Sense::hover());
                                 chrome::format_badge(ui.painter(), tag.min, if raw {"RAW"} else {"RGB"});
@@ -7499,8 +7621,12 @@ tool_order::Block::Basic=>{
                         header.toggle();
                     }
                     header.body(|ui| {
-                        self.white_balance_preset(ui,&mut edit,empty);
-                        Self::kelvin(ui,&mut edit);
+                        if raw {
+                            self.white_balance_preset(ui,&mut edit,empty);
+                            Self::kelvin(ui,&mut edit);
+                        } else if edit.wb_preset != 0 || edit.wb_kelvin != 0 {
+                            ui.weak("保留旧白平衡调整；可重设。");
+                        }
                         if ui.small_button("设定灰点").on_hover_text("从照片取中性灰点；独立RGB白平衡以5500K为参考").clicked() {
                             self.activate_canvas_tool(CanvasTool::Gray);
                         }
@@ -7538,42 +7664,42 @@ tool_order::Block::Basic=>{
                         if searching {state.set_open(true);}
                         let mut clicked = false;
                         let mut header = state.show_header(ui, |ui|{
-                                clicked = ui.add(egui::Button::new(RichText::new("曝光补偿").strong()).frame(false)).clicked();
+                                clicked = ui.add(egui::Button::new(RichText::new(if raw {"RAW 曝光补偿"} else {"后期曝光"}).strong()).frame(false)).clicked();
                                 let (tag,_) = ui.allocate_exact_size(vec2(32.,14.),egui::Sense::hover());
                                 chrome::format_badge(ui.painter(), tag.min, if raw {"RAW"} else {"RGB"});
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|group_switch(ui,&mut edit,4,"启用曝光补偿"));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|group_switch(ui,&mut edit,4,if raw {"启用曝光补偿"}else{"启用后期曝光"}));
                             });
                         if clicked {header.toggle();}
                         header.body(|ui|{
-                                egui::ComboBox::from_id_salt("exposure-value-source")
+                                if raw { egui::ComboBox::from_id_salt("exposure-value-source")
                                     .selected_text(if empty { "" } else if edit.ev.abs()<0.005 {"原始值"} else {"当前值"})
                                     .width((ui.available_width()-4.).max(46.))
                                     .show_ui(ui,|ui|{
                                         if ui.selectable_label(edit.ev.abs()<0.005,"原始值").on_hover_text("恢复本地配方的曝光补偿为 0.00 EV").clicked(){edit.ev=0.;edit.disabled_groups &= !4;}
                                         if edit.ev.abs()>=0.005 { ui.label(format!("当前值 {:+.2} EV",edit.ev)); }
-                                    });
-                                exposure_slider(ui, "", &mut edit);
+                                    }); }
+                                exposure_slider(ui, "", &mut edit, raw);
                             });
                         return;
                     }
                     if components::studio(ui.ctx()){
                         ui.horizontal(|ui|{
-                            ui.strong("曝光补偿");
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|group_switch(ui,&mut edit,4,"启用曝光补偿"));
+                            ui.strong(if raw {"RAW 曝光补偿"} else {"后期曝光"});
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|group_switch(ui,&mut edit,4,if raw {"启用曝光补偿"}else{"启用后期曝光"}));
                         });
-                        exposure_slider(ui, "EV", &mut edit);
+                        exposure_slider(ui, "EV", &mut edit, raw);
                         return;
                     }
                     ui.horizontal(|ui| {
-                        ui.strong("曝光补偿");
-                        group_switch(ui, &mut edit, 4, "启用曝光补偿");
-                        ui.colored_label(ACCENT, format!("{:+.2} EV", edit.ev));
+                        ui.strong(if raw {"RAW 曝光补偿"} else {"后期曝光"});
+                        group_switch(ui, &mut edit, 4, if raw {"启用曝光补偿"}else{"启用后期曝光"});
+                        ui.colored_label(ACCENT, if raw {format!("{:+.2} EV", edit.ev)} else {format!("{:+.1}", edit.ev*20.)});
                         if ui.small_button("重置").clicked() {
                             edit.ev = 0.;
                             edit.disabled_groups &= !4;
                         }
                     });
-                    exposure_slider(ui, "曝光补偿 (EV)", &mut edit);
+                    exposure_slider(ui, "曝光补偿 (EV)", &mut edit, raw);
                 }); }
                 }); }
 },
@@ -7589,7 +7715,7 @@ tool_order::Block::Picture=>{
                             clicked = ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new(if lr && !searching {"显影与高级参数"}else if native_present {"独立色彩风格"}else{"色彩风格"}).strong(),
+                                        RichText::new(if lr && !searching && raw {"显影与高级参数"}else if lr && !searching {"后期高级参数"}else if native_present {"独立色彩风格"}else{"色彩风格"}).strong(),
                                     )
                                     .frame(false),
                                 )
@@ -8832,6 +8958,23 @@ impl eframe::App for Workspace {
                         });
                 }
             }
+            // Native AppKit hides its entire toolbar when collapsed, so retain
+            // the same discoverable, compact restore affordance as the custom chrome.
+            #[cfg(target_os = "macos")]
+            if native_toolbar && !self.show_toolbar {
+                egui::TopBottomPanel::top("native_toolbar_restore")
+                    .frame(egui::Frame::new().fill(PANEL))
+                    .show(ctx, |ui| {
+                        let r = chrome::hit(ui, "展开工具栏", vec2(26., 16.), false);
+                        chrome::triangle(ui.painter(), r.rect.center(), true, false,
+                            Color32::from_gray(180));
+                        if r.on_hover_text("展开工具栏  ⌥⌘T").clicked() {
+                            self.show_toolbar = true;
+                            self.save_toolbar_state();
+                            ctx.request_repaint();
+                        }
+                    });
+            }
             if !in_menu && self.export_width() > 0. {
                 self.export_bottom(ctx);
             } else if !components::modern(ctx) || (self.utility.busy() && !self.utility.exporting())
@@ -9735,12 +9878,52 @@ impl eframe::App for Workspace {
                         egui::Id::new((&self.selected, self.current_view() as u8)),
                         motion::Token::Image,
                     );
+                    let feedback = if self.preview_state == PreviewState::Loading
+                        && self.changed.elapsed().as_secs_f32() < 3.
+                        && !self.native_zoom && self.fixed_zoom_percent.is_none()
+                        && self.zoom <= 1.001
+                        && !self.embedded && self.canvas_tool == CanvasTool::None
+                        && !self.loupe.active() && !self.ai_initial_busy()
+                        && matches!(self.mode,Mode::Auto|Mode::AlternateRequired)
+                        && self.shown_source.as_ref().is_some_and(|s|s.provider == "local RGB16 worker" && s.fallback.is_none())
+                        && !ui.input(|i| i.key_down(Key::Backslash))
+                        && let Some(path)=self.selected.as_ref()
+                        && let Some(src)=self.preview_pixels.as_ref()
+                        && let Some(edit)=self.edits.get(path)
+                        && let Some(delta)=exposure_feedback::delta(self.shown_edits,*edit)
+                    {
+                        if self.exposure_feedback.as_ref().is_none_or(|(id,_)|*id!=self.id) {
+                            let image=exposure_feedback::image(src,delta);
+                            if let Some((id,texture)) = &mut self.exposure_feedback
+                                && texture.size() == image.size
+                            {
+                                texture.set_partial([0,0],image,egui::TextureOptions::LINEAR);
+                                *id=self.id;
+                            } else {
+                                let texture=ctx.load_texture("transient-exposure-feedback",image,egui::TextureOptions::LINEAR);
+                                self.exposure_feedback=Some((self.id,texture));
+                            }
+                            ctx.request_repaint_after(std::time::Duration::from_secs(3));
+                            if std::env::var_os("NEFKON_PREVIEW_TRACE").is_some() {
+                                jobs::preview_trace("feedback",self.id,path,"fitted exposure feedback; verified frame pending");
+                            }
+                        }
+                        self.exposure_feedback.as_ref().map(|(_,texture)|texture.id())
+                    } else {
+                        self.exposure_feedback=None;
+                        None
+                    };
                     painter.image(
-                        tex.id(),
+                        feedback.unwrap_or(tex.id()),
                         visual_rect,
                         egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
                         Color32::from_white_alpha((255. * (0.75 + 0.25 * entry)) as u8),
                     );
+                    if feedback.is_some() {
+                        painter.text(viewport.left_bottom()+vec2(10.,-10.),
+                            egui::Align2::LEFT_BOTTOM,"快速预览 · 原厂显影中",
+                            egui::FontId::proportional(11.),Color32::from_gray(200));
+                    }
                     viewer_marks(
                         &painter,
                         visual_rect,
@@ -10711,6 +10894,78 @@ mod tests {
             assert!(area.contains_rect(limited));
             assert_eq!(view.dragged(area, limited, vec2(10., 50.)), Vec2::ZERO);
         }
+    }
+
+    #[test]
+    fn comparison_anchor_uses_native_pixels_at_each_dpi_and_can_toggle_fit() {
+        let area=egui::Rect::from_min_size(egui::pos2(20.,34.),vec2(600.,420.));
+        let preview=vec2(1365.,2048.);
+        let src=vec2(3712.,5568.);
+        for dpi in [1.,1.25,1.5,2.,2.5] {
+            let fit=PaneView::default().image_rect(area,preview,dpi,false);
+            let point=fit.center()+vec2(18.,-25.);
+            let anchor=image_anchor(point,fit,area);
+            let native=PaneView::default().toggle_original(anchor);
+            assert!(native.native);
+            assert_eq!(native.image_rect(area,preview,dpi,false),fit);
+            let actual=native.image_rect(area,src,dpi,true);
+            assert!((actual.size()*dpi-src).length()<0.01);
+            let mapped=actual.min+anchor.photo*actual.size();
+            assert!(((mapped-point)*dpi).length()<1.0);
+            let delta=vec2(9.,-6.);
+            let dragged=PaneView {anchor:None, offset:native.dragged(area,actual,delta), ..native}.image_rect(area,src,dpi,true);
+            assert!(((dragged.min-actual.min-delta)*dpi).length()<1.5);
+            let wheel=native.wheel(1.25,anchor,area,src,Some(src),dpi,true);
+            assert_eq!(wheel.zoom,1.25);
+            assert_eq!(wheel.toggle_original(anchor),PaneView::default());
+            let almost=PaneView { zoom:4.8, ..Default::default() };
+            let small=vec2(1200.,1800.);
+            let crossed=almost.wheel(1.25,anchor,area,preview,Some(small),dpi,true);
+            assert!(crossed.native, "dpi={dpi}");
+        }
+    }
+
+    #[test]
+    fn before_after_canvas_click_and_wheel_route_to_linked_or_independent_panes() {
+        let ctx=Context::default();
+        let mut ws=Workspace::new(&ctx,PathBuf::from("missing-test-folder"),Mode::Independent,None);
+        ws.set_view(ViewMode::BeforeAfter);
+        let texture=ctx.load_texture("compare-fixture",egui::ColorImage::filled([900,600],Color32::WHITE),egui::TextureOptions::NEAREST);
+        {
+            let v=ws.compare_view.as_mut().unwrap();
+            v.panes[0].texture=Some(texture.clone());
+            v.panes[0].native_ready=true;
+            v.panes[0].path=Some(PathBuf::from("fixture.NEF"));
+            v.panes[1].path=Some(PathBuf::from("fixture.NEF"));
+        }
+        ws.canvas=Some(texture);
+        ws.canvas_native=true;
+        ws.preview_state=PreviewState::Ready;
+        let frame=|ws:&mut Workspace,events| {
+            let _=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,vec2(720.,360.))),events,..Default::default()},|ctx|{
+                egui::CentralPanel::default().show(ctx,|ui|ws.compare_area(ui,None));
+            });
+        };
+        let click=|ws:&mut Workspace,point|{
+            let press=|pressed|egui::Event::PointerButton{pos:point,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+            frame(ws,vec![egui::Event::PointerMoved(point),press(true)]);
+            frame(ws,vec![press(false)]);
+        };
+        frame(&mut ws,vec![]);
+        let left=egui::pos2(170.,180.); let right=egui::pos2(550.,180.);
+        click(&mut ws,left);
+        {let v=ws.compare_view.as_ref().unwrap();assert_eq!(v.active,1);assert!(v.panes.iter().all(|p|p.view.native));}
+        assert!(ws.native_zoom);
+        click(&mut ws,right);
+        {let v=ws.compare_view.as_mut().unwrap();assert!(v.panes.iter().all(|p|!p.view.native));v.linked=false;}
+        click(&mut ws,left);
+        {let v=ws.compare_view.as_ref().unwrap();assert!(v.panes[0].view.native);assert!(!v.panes[1].view.native);assert_eq!(v.active,1);}
+        assert!(!ws.native_zoom);
+        let wheel=egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Line,delta:vec2(0.,1.),modifiers:egui::Modifiers::NONE};
+        frame(&mut ws,vec![egui::Event::PointerMoved(right),wheel]);
+        {let v=ws.compare_view.as_ref().unwrap();assert_eq!(v.panes[1].view.zoom,1.25);assert_eq!(v.panes[0].view.zoom,1.);}
+        click(&mut ws,left);
+        {let v=ws.compare_view.as_ref().unwrap();assert!(!v.panes[0].view.native);assert_eq!(v.panes[1].view.zoom,1.25);}
     }
 
     #[test]

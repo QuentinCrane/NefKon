@@ -113,6 +113,9 @@ impl Workspace {
         }
         if action == "exitFocus" {
             self.full_frame = false;
+        } else if action == "toolbar" && !self.full_frame {
+            self.show_toolbar = !self.show_toolbar;
+            self.save_toolbar_state();
         } else if shortcuts {
             match action.as_str() {
                 "open" => self.request_folder_picker(ctx),
@@ -133,10 +136,6 @@ impl Workspace {
                     self.toggle_studio_panel(ctx, false, state.right)
                 }
                 "menus" => self.mac_chrome.menus = !self.mac_chrome.menus,
-                "toolbar" => {
-                    self.show_toolbar = !self.show_toolbar;
-                    self.save_toolbar_state();
-                }
                 "batchExport" => self.utility.export(&self.current_dir),
                 "list" => self.set_view(ViewMode::List),
                 "four" => self.set_view(ViewMode::Four),

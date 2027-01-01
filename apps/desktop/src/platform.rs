@@ -44,7 +44,10 @@ pub fn minimum_size() -> [f32; 2] {
     if let Some(screen) = nefkon_desktop::screens().into_iter().find(|s| s.primary) {
         return minimum_windows_size(screen.work, nefkon_desktop::screen_dpi_scale(screen.work));
     }
-    [920., 620.]
+    // On Retina 920 x 620 points prevents even the existing compact layout
+    // from being reached in a half-screen window. Its floating side panels
+    // and wrapping controls can operate at 640 x 360 points.
+    if cfg!(target_os = "macos") { [640., 360.] } else { [920., 620.] }
 }
 #[cfg(any(test, target_os = "windows"))]
 fn minimum_windows_size(work: [i32; 4], dpi: f32) -> [f32; 2] {

@@ -134,17 +134,19 @@ uint8_t nk_settings_page(uint8_t current, bool *save) {
 @implementation NKWorkspace
 - (BOOL)allowed:(NSString *)command {
     NKWindowState s = self.state;
+    // Explicit chrome control has no text-edit/slider shortcut ambiguity.
+    if ([command isEqual:@"toolbar"]) return s.studio && !s.focus && !self.root.attachedSheet;
     if (!s.enabled || s.focus || self.root.attachedSheet) return NO;
     if ([command isEqual:@"rotate"]) return s.rotate;
     if ([command isEqual:@"customize"]) return s.studio && self.bar.isVisible;
-    if ([command isEqual:@"fit"] || [command isEqual:@"actual"]) return s.selected && s.page == 1;
+    if ([command isEqual:@"fit"] || [command isEqual:@"actual"]) return s.selected && s.page != 0;
     if ([command isEqual:@"paste"]) return s.paste;
     if ([command isEqual:@"undo"]) return s.undo;
     if ([command isEqual:@"redo"]) return s.redo;
     if ([command isEqual:@"left"]) return s.browserDocked;
     if ([command isEqual:@"right"]) return s.inspectorDocked;
     if ([command isEqual:@"slides"] || [command isEqual:@"all"]) return s.count != 0;
-    if ([command isEqual:@"toolbar"] || [command isEqual:@"menus"]) return s.studio;
+    if ([command isEqual:@"menus"]) return s.studio;
     if ([command isEqual:@"save"]) return s.selected || s.edited;
     if ([command isEqual:@"copy"] || [command isEqual:@"print"] ||
         [command isEqual:@"export"] || [command isEqual:@"external"] ||
@@ -163,7 +165,10 @@ uint8_t nk_settings_page(uint8_t current, bool *save) {
     if ([key isEqual:@"left"]) item.state = s.left;
     if ([key isEqual:@"right"]) item.state = s.right;
     if ([key isEqual:@"menus"]) item.state = s.menus;
-    if ([key isEqual:@"toolbar"]) item.state = s.toolbar;
+    if ([key isEqual:@"toolbar"]) {
+        item.state = s.toolbar;
+        item.title = s.toolbar ? @"收起工具栏" : @"展开工具栏";
+    }
     NSUInteger idx = [@[@"grid",@"single",@"compare"] indexOfObject:key];
     if (idx != NSNotFound) item.state = idx == s.page;
     return self.root && NSApp.keyWindow == self.root && [self allowed:key];
@@ -262,7 +267,7 @@ uint8_t nk_settings_page(uint8_t current, bool *save) {
 - (NSArray *)toolbarDefaultItemIdentifiers:(NSToolbar *)bar { return self.items; }
 - (NSArray *)toolbarAllowedItemIdentifiers:(NSToolbar *)bar {
     return @[@"left",@"open",@"import",@"video",@"pages",@"external",@"slides",@"print",
-             @"export",@"menus",@"right",NSToolbarSpaceItemIdentifier,NSToolbarFlexibleSpaceItemIdentifier];
+             @"export",@"menus",@"right",@"toolbar",NSToolbarSpaceItemIdentifier,NSToolbarFlexibleSpaceItemIdentifier];
 }
 - (NSToolbarItem *)toolbar:(NSToolbar *)toolbar itemForItemIdentifier:(NSString *)key
        willBeInsertedIntoToolbar:(BOOL)insert {
@@ -277,7 +282,7 @@ uint8_t nk_settings_page(uint8_t current, bool *save) {
         [pages setAccessibilityLabel:@"工作区"];
         NSArray *symbols = @[@"square.grid.2x2", @"photo", @"rectangle.split.2x1"];
         for (NSInteger i=0;i<3;i++) {
-            [pages setWidth:72 forSegment:i];
+            [pages setWidth:60 forSegment:i];
             if (@available(macOS 11.0,*)) {
                 [pages setImage:[NSImage imageWithSystemSymbolName:symbols[i] accessibilityDescription:nil]
                      forSegment:i];
@@ -301,7 +306,7 @@ uint8_t nk_settings_page(uint8_t current, bool *save) {
         item.target = self;
         item.action = @selector(toolAction:);
         item.enabled = [self allowed:key];
-        if ([key isEqual:@"menus"] || [key isEqual:@"export"])
+        if ([key isEqual:@"menus"] || [key isEqual:@"export"] || [key isEqual:@"toolbar"])
             item.visibilityPriority = NSToolbarItemVisibilityPriorityHigh;
     }
     return item;
@@ -318,7 +323,7 @@ uint8_t nk_settings_page(uint8_t current, bool *save) {
             if (!(s.hidden & 1)) [items addObject:@"import"];
             [items addObjectsFromArray:@[NSToolbarFlexibleSpaceItemIdentifier,@"pages",NSToolbarFlexibleSpaceItemIdentifier]];
             if (!(s.hidden & 32)) [items addObject:@"export"];
-            [items addObjectsFromArray:@[@"menus",@"right"]];
+            [items addObjectsFromArray:@[@"menus",@"right",@"toolbar"]];
             self.items = items;
             self.bar = [[NSToolbar alloc] initWithIdentifier:@"NefKonWorkspace"];
             self.bar.allowsUserCustomization = YES;
@@ -354,7 +359,7 @@ uint8_t nk_settings_page(uint8_t current, bool *save) {
             @"import":@[@"导入",@"square.and.arrow.down"], @"video":@[@"视频信息",@"film"],
             @"external":@[@"其他应用",@"arrow.up.forward.app"], @"slides":@[@"幻灯片",@"play.rectangle"],
             @"print":@[@"打印",@"printer"], @"export":@[@"导出",@"square.and.arrow.up"],
-            @"menus":@[@"完整菜单栏",@"ellipsis.circle"], @"right":@[@"检查器",@"sidebar.right"]};
+            @"menus":@[@"完整菜单栏",@"ellipsis.circle"], @"right":@[@"检查器",@"sidebar.right"], @"toolbar":@[@"收起工具栏",@"chevron.up.square"]};
         window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
         window.titleVisibility = NSWindowTitleVisible;
         window.movableByWindowBackground = NO;

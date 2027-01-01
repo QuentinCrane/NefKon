@@ -265,6 +265,7 @@ impl ExternalPrepared {
         if !supports_edits(e) {
             return Err("worker does not support this effective edit".into());
         }
+        let timing = std::env::var_os("NEFKON_EXTERNAL_TIMING").is_some().then(std::time::Instant::now);
         let scratch = tempfile::Builder::new()
             .prefix("nefkon-external-")
             .tempdir()?;
@@ -310,8 +311,10 @@ impl ExternalPrepared {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        let worker_start = timing.map(|t|t.elapsed());
         let status =
             crate::local_provider::run_worker(&mut cmd, Duration::from_secs(120), cancelled)?;
+        let worker_end = timing.map(|t|t.elapsed());
         if !status.success() {
             return Err(format!("external worker process failed: {status}").into());
         }
@@ -323,6 +326,12 @@ impl ExternalPrepared {
             || before.verify(&self.source, cancelled).is_err()
         {
             return Err("RAW changed during external rendering".into());
+        }
+        if let (Some(timing),Some(worker_start),Some(worker_end))=(timing,worker_start,worker_end) {
+            eprintln!("external-preview edge={edge} scratch_ms={:.3} worker_ms={:.3} output_verify_ms={:.3}",
+                worker_start.as_secs_f64()*1000.,
+                (worker_end-worker_start).as_secs_f64()*1000.,
+                (timing.elapsed()-worker_end).as_secs_f64()*1000.);
         }
         if self.quality == Quality::Full {
             *self.dimensions.lock().map_err(|_| "external result lock")? =
