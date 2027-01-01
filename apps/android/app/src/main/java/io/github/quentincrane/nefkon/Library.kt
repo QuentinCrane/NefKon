@@ -1322,7 +1322,7 @@ class Library(app: Application) : AndroidViewModel(app) {
         progress.value = Progress("正在校验并导入配方包…", true)
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val report = importBundle(resolver, db, studio, uri, currentPhotos, overwriteLocal) { i, total ->
+                val report = importBundle(resolver, db, studio, uri, currentPhotos, overwriteLocal,checkActive={ensureActive()}) { i, total ->
                     ensureActive()
                     progress.value = Progress("导入配方 ${i + 1} / $total", true)
                 }

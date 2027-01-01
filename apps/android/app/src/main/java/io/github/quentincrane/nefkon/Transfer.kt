@@ -6,11 +6,9 @@ import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.util.zip.ZipEntry
-import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 // Full Desktop v2 TOML recipe compatible with crates/core/src/recipe.rs.
@@ -47,42 +45,18 @@ internal data class ParsedBundlePhoto(
     val maskAssets:Map<String,ByteArray> = emptyMap()
 )
 
-internal fun parseBundleZip(input: InputStream, maxEntries: Int = 4096): List<ParsedBundlePhoto> {
-    val files = HashMap<String, ByteArray>()
-    var packageBytes=0L
-    ZipInputStream(input.buffered()).use { zip ->
-        var count = 0
-        while (true) {
-            val entry = zip.nextEntry ?: break
-            count++
-            if (count > maxEntries) error("配方包条目过多")
-            val name = entry.name.replace('\\', '/').trimStart('/')
-            if (!entry.isDirectory && name.split('/').none { it == ".." || it.isBlank() }) {
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(8192)
-                var total = 0
-                val limit = if (name == "manifest.json") 8 * 1024 * 1024 else if(name.endsWith(".nkmask")) MaskEnvelope.MAX_BYTES else 4 * 1024 * 1024
-                while (true) {
-                    val n = zip.read(buf)
-                    if (n < 0) break
-                    total += n
-                    packageBytes+=n
-                    require(packageBytes<=128L*1024*1024) { "Bundle exceeds memory budget" }
-                    if (total > limit) error("配方包单文件超过上限：$name")
-                    out.write(buf, 0, n)
-                }
-                check(files.put(name,out.toByteArray())==null) { "Duplicate bundle entry" }
-            }
-            zip.closeEntry()
-        }
-    }
+internal fun parseBundleZip(input: InputStream, maxEntries: Int = 4096,checkActive:()->Unit={}): List<ParsedBundlePhoto> {
+    val files=readBundleZipEntries(input,maxEntries,checkActive=checkActive)
     val manifestRaw = files["manifest.json"]?.toString(Charsets.UTF_8) ?: error("配方包缺少 manifest.json")
     val manifest = JSONObject(manifestRaw)
     val version = manifest.optInt("version", 0)
     check(version == 2) { "不支持的配方包版本：$version" }
     val arr = manifest.optJSONArray("photos") ?: return emptyList()
+    require(arr.length()<=maxEntries){"配方包照片条目过多"}
+    val maskIndex=BundleMaskIndex(files)
     return buildList {
         for (i in 0 until arr.length()) {
+            checkActive()
             val obj = arr.optJSONObject(i) ?: continue
             val relPath = obj.optString("path", "").replace('\\', '/').trimStart('/')
             val sha = obj.optString("sha256", "").lowercase()
@@ -104,8 +78,7 @@ internal fun parseBundleZip(input: InputStream, maxEntries: Int = 4096): List<Pa
             val leaf=relPath.substringAfterLast('/')
             val parent=relPath.substringBeforeLast('/',"").let { if(it.isEmpty()) "" else "$it/" }
             val prefix=parent+"NefKon Masks/"+leaf+"/"
-            val assets=files.filterKeys { it.startsWith(prefix) && it.removePrefix(prefix).matches(Regex("[0-9a-f]{64}\\.nkmask")) }
-                .mapKeys { it.key.removePrefix(prefix).removeSuffix(".nkmask") }
+            val assets=maskIndex.assets(prefix)
             add(ParsedBundlePhoto(relPath, sha, fav, recipeBytes, versions, xmpBytes,assets))
         }
     }
@@ -219,9 +192,10 @@ fun importBundle(
     bundleUri: Uri,
     photos: List<Photo>,
     overwriteLocal: Boolean = false,
+    checkActive:()->Unit={},
     progress: (Int, Int) -> Unit
 ): BundleImportReport {
-    val entries = checkNotNull(resolver.openInputStream(bundleUri)).use { parseBundleZip(it) }
+    val entries = checkNotNull(resolver.openInputStream(bundleUri)).use { parseBundleZip(it,checkActive=checkActive) }
     val byPath = photos.associateBy { (it.folder + it.name).lowercase() }
     val byName = photos.groupBy { it.name.lowercase() }
     var imported = 0
@@ -233,6 +207,7 @@ fun importBundle(
     var invalidEntries = 0
 
     entries.forEachIndexed { idx, entry ->
+        checkActive()
         progress(idx, entries.size)
         val candidate = byPath[entry.path.lowercase()]
             ?: byName[entry.path.substringAfterLast('/').lowercase()]?.singleOrNull()
@@ -245,8 +220,9 @@ fun importBundle(
             var knownHash = db.hash(candidate)
             if (knownHash.isBlank() || entry.maskAssets.isNotEmpty()) {
                 knownHash = runCatching {
-                    checkNotNull(resolver.openInputStream(studio.source(candidate))).use { digest(it) }
+                    checkNotNull(resolver.openInputStream(studio.source(candidate))).use { digest(it,checkActive=checkActive) }
                 }.getOrDefault("")
+                checkActive()
                 val old=db.hash(candidate)
                 if(old.isNotBlank() && old!=knownHash) {
                     skippedHashMismatch++
@@ -264,13 +240,13 @@ fun importBundle(
             invalidEntries++
             return@forEachIndexed
         }
-        val doc = DesktopRecipeImport.parse(recipeBytes.inputStream(), Native::normalizeRecipe)
+        val doc = DesktopRecipeImport.parse(recipeBytes.inputStream(), Native::normalizeRecipe,checkActive)
         if (doc == null) {
             invalidEntries++
             return@forEachIndexed
         }
         val parsedVersions=entry.versions.mapNotNull { (name,bytes)->
-            DesktopRecipeImport.parse(bytes.inputStream(),Native::normalizeRecipe)?.let { name to it.recipe }
+            DesktopRecipeImport.parse(bytes.inputStream(),Native::normalizeRecipe,checkActive)?.let { name to it.recipe }
         }
         val ids=(doc.recipe.maskStack.rasterIds+parsedVersions.flatMap{it.second.maskStack.rasterIds}).distinct()
         if(ids.isNotEmpty()) {
@@ -278,14 +254,17 @@ fun importBundle(
                 require(entry.sha256.matches(Regex("[0-9a-f]{64}")) && db.hash(candidate)==entry.sha256)
                 var total=0L
                 for(id in ids) {
+                    checkActive()
                     val bytes=entry.maskAssets[id] ?: error("Missing AI mask asset")
                     total+=bytes.size
                     require(total<=64L*1024*1024)
                     db.installMaskAsset(candidate,entry.sha256,id,bytes)
                 }
             }.isSuccess
+            checkActive()
             if(!installed){invalidEntries++;return@forEachIndexed}
         }
+        checkActive()
         if (!overwriteLocal && db.isLocallyChanged(candidate)) {
             skippedConflict++
         } else if (db.importDesktopRecipeIfUnchanged(candidate, doc, entry.favorite, overwriteLocal)) {
@@ -294,10 +273,12 @@ fun importBundle(
             skippedConflict++
         }
         for ((verName, vRecipe) in parsedVersions) {
+            checkActive()
             db.importDesktopVersionIfMissing(candidate, verName, vRecipe)
             versionsImported++
         }
         entry.xmpBytes?.let { rawXmp ->
+            checkActive()
             val fields = studio.parseXmpXml(rawXmp)
             if (fields != null) {
                 db.importDesktopXmpIfEmpty(candidate, fields, overwriteLocal)
