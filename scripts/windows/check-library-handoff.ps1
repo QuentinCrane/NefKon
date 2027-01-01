@@ -80,8 +80,8 @@ function Wait-Result($name){
 }
 function Import-ThroughMenu($from,$to,$preserve){
     Invoke-Control '文件(F)'
-    Wait-ForControl '传输照片(T)*'
-    Invoke-Control '传输照片(T)*'
+    Wait-ForControl '传输照片*'
+    Invoke-Control '传输照片*'
     Wait-ForControl '导入来源目录'
     (Find-Control '导入来源目录').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($from)
     Start-Sleep -Milliseconds 350

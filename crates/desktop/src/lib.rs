@@ -670,7 +670,7 @@ pub use native::{configure_snap_target, snap_target_hovered};
 #[cfg(windows)]
 pub use native::client_area_animations_enabled;
 #[cfg(target_os = "macos")]
-pub use macos::client_area_animations_enabled;
+pub use native::client_area_animations_enabled;
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn client_area_animations_enabled() -> Option<bool> {
     None
