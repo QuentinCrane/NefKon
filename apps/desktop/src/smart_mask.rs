@@ -73,6 +73,7 @@ pub struct Inference {
     pub post_ms: f64,
     pub elapsed_ms: f64,
     pub cold_session: bool,
+    pub selected_query_model: bool,
     pub host_elapsed_ms: f64,
     pub source_prepare_ms: f64,
     pub worker_start_ms: f64,
@@ -297,6 +298,7 @@ struct PersistentChild {
     _root: tempfile::TempDir,
     root_path: PathBuf,
     provider_nodes: Option<BTreeMap<String, u64>>,
+    selected_query_model: Option<bool>,
     child: std::process::Child,
     #[cfg(windows)]
     job: Option<nefkon_windows_worker_job::Job>,
@@ -420,6 +422,7 @@ impl PersistentChild {
             _root: root,
             root_path,
             provider_nodes: None,
+            selected_query_model: None,
             child,
             #[cfg(windows)]
             job: Some(job),
@@ -701,6 +704,8 @@ struct Manifest {
     #[serde(default)]
     cold: Option<bool>,
     #[serde(default)]
+    selected_query_model: bool,
+    #[serde(default)]
     model_hash_ms: Option<f64>,
     #[serde(default)]
     preprocess_ms: Option<f64>,
@@ -781,11 +786,34 @@ fn validate_manifest(
         cancelled,
     )
 }
+fn valid_session_proof(
+    previous: Option<&BTreeMap<String, u64>>,
+    previous_selected: Option<bool>,
+    current: &BTreeMap<String, u64>,
+    current_selected: bool,
+    cold: Option<bool>,
+    backend: Backend,
+) -> bool {
+    match (previous, cold) {
+        (None, Some(true)) => true,
+        (Some(previous), Some(false)) => {
+            previous == current && previous_selected == Some(current_selected)
+        }
+        // A failed optional Windows CPU graph can be replaced once by the
+        // original, but only with a new ORT session/proof and same provider.
+        (Some(_), Some(true)) => {
+            cfg!(windows) && backend == Backend::Cpu
+                && previous_selected == Some(true) && !current_selected
+        }
+        _ => false,
+    }
+}
 fn validate_persistent_envelope(m: &Manifest, reply: &serde_json::Value, id: &str) -> Result<()> {
     let cold = m.cold.ok_or("missing smart session cold/warm metadata")?;
     if m.request_id.as_deref() != Some(id)
         || reply.get("request_id").and_then(|v| v.as_str()) != Some(id)
         || reply.get("cold").and_then(|v| v.as_bool()) != Some(cold)
+        || reply.get("selected_query_model").and_then(|v| v.as_bool()).unwrap_or(false) != m.selected_query_model
         || reply.get("items").and_then(|v| v.as_u64()) != Some(m.items.len() as u64)
         || reply
             .get("inference_ms")
@@ -839,6 +867,7 @@ fn validate_manifest_data(
         || !valid_dim(m.width, fw)
         || !valid_dim(m.height, fh)
         || m.backend != backend.name()
+        || (m.selected_query_model && !(cfg!(target_os = "macos") || (cfg!(windows) && backend == Backend::Cpu)))
         || parse_sha(&m.model_sha256)? != parse_sha(MODEL_SHA)?
         || parse_sha(&m.source_sha256)? != frame_sha
         || m.score_threshold != 0.5
@@ -941,6 +970,7 @@ fn validate_manifest_data(
         post_ms: m.post_ms,
         elapsed_ms: m.elapsed_ms,
         cold_session: m.cold.unwrap_or(true),
+        selected_query_model: m.selected_query_model,
         host_elapsed_ms: m.elapsed_ms,
         source_prepare_ms: 0.,
         worker_start_ms: 0.,
@@ -1075,11 +1105,17 @@ pub fn infer(
         verify_output_root(&out, request.path())?;
         let manifest = read_manifest(&out)?;
         validate_persistent_envelope(&manifest, &reply, &id)?;
-        match (&session.provider_nodes, manifest.cold) {
-            (None, Some(true)) => {}
-            (Some(previous), Some(false)) if previous == &manifest.provider_nodes => {}
-            _ => return Err("smart mask worker changed its session provider proof".into()),
+        if !valid_session_proof(
+            session.provider_nodes.as_ref(),
+            session.selected_query_model,
+            &manifest.provider_nodes,
+            manifest.selected_query_model,
+            manifest.cold,
+            backend,
+        ) {
+            return Err("smart mask worker changed its session provider proof".into());
         }
+        session.selected_query_model = Some(manifest.selected_query_model);
         let mut result = validate_manifest_data(
             &out,
             manifest,
@@ -1161,6 +1197,18 @@ mod tests {
         )
     }
     #[test]
+    fn selected_cpu_fallback_requires_fresh_provider_proof() {
+        let selected = BTreeMap::from([("CPUExecutionProvider".into(), 1272)]);
+        let original = BTreeMap::from([("CPUExecutionProvider".into(), 1254)]);
+        assert!(valid_session_proof(None, None, &selected, true, Some(true), Backend::Cpu));
+        assert!(valid_session_proof(Some(&selected), Some(true), &selected, true, Some(false), Backend::Cpu));
+        assert!(!valid_session_proof(Some(&selected), Some(true), &original, false, Some(false), Backend::Cpu));
+        assert_eq!(valid_session_proof(Some(&selected), Some(true), &original, false, Some(true), Backend::Cpu), cfg!(windows));
+        assert!(!valid_session_proof(Some(&original), Some(false), &selected, true, Some(true), Backend::Cpu));
+        assert!(!valid_session_proof(Some(&selected), Some(true), &original, false, Some(true), Backend::Cuda));
+    }
+
+    #[test]
     fn manifest_binds_source_backend_category_and_alpha() {
         let tmp = tempfile::tempdir().unwrap();
         let baseline = fixture(tmp.path());
@@ -1230,6 +1278,9 @@ mod tests {
         let reply = json!({"ok":true,"request_id":"abc","items":1,"cold":true,"inference_ms":24.});
         let parsed = |m: &Value| serde_json::from_value::<Manifest>(m.clone()).unwrap();
         assert!(validate_persistent_envelope(&parsed(&manifest), &reply, "abc").is_ok());
+        let mut mismatched = reply.clone();
+        mismatched["selected_query_model"] = json!(true);
+        assert!(validate_persistent_envelope(&parsed(&manifest), &mismatched, "abc").is_err());
         assert!(validate_persistent_envelope(&parsed(&manifest), &reply, "other").is_err());
         let mut stale = reply.clone();
         stale["items"] = json!(2);

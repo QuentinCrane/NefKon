@@ -1,7 +1,7 @@
 """Persistent local smart mask worker. One verified ORT session per backend."""
 import baseline as b
 import smart_mask_coreml_cache as cache
-import argparse, collections, hashlib, json, os, pathlib, stat, sys, threading, time
+import argparse, collections, hashlib, json, os, pathlib, platform, stat, sys, threading, time
 from dataclasses import dataclass
 import numpy as np
 import onnxruntime as ort
@@ -17,9 +17,14 @@ SELECTED_SHA = "50400e26ea62ccd94c4bf363813db3010f2b61ec7d44cfaaa2cda4ca2f9908ab
 SELECTED_SIZE = 172283417
 
 
+def windows_cpu_selected(backend):
+ # CPU-only on the verified Windows runtime/architecture. CUDA can use a
+ # different convolution kernel for compact queries and is not byte-exact.
+ return sys.platform=="win32" and backend=="cpu" and ort.__version__=="1.22.0" and platform.machine().lower() in ("amd64","x86_64")
+
 class Session:
  def __init__(self,model,backend,gpu_limit,cache_root=None):
-  self.selected=False;self.selected_signature=None
+  self.selected=False;self.selected_signature=None;self.allow_selected=True
   self.model=model;self.backend=backend;self.gpu_limit=gpu_limit
   self.session=None;self.model_signature=None;self.nodes=None;self.requested=MODES[backend];self.profile_path=None
   self.cache_root=cache_root or cache.default_root();self.cache_lease=None;self.cache_state='off';self.cache_ms=0.
@@ -30,13 +35,16 @@ class Session:
  def check_identity(self):
   if self.model_signature is not None and signature(self.model)!=self.model_signature:raise RuntimeError('model changed; restart required')
   if self.selected and signature(self.model.with_name('detr-selected.onnx'))!=self.selected_signature:raise RuntimeError('selected query model changed; restart required')
- def init(self,check,out_dir):
-  check();t=time.perf_counter();st=signature(self.model)
+ def original_bytes(self,check,st):
   if st[0]!=b.SIZE:raise RuntimeError('unpinned model bytes')
   # Load one immutable verified snapshot; ORT never reopens a mutable model path.
   with self.model.open('rb') as f:data=f.read(b.SIZE+1)
   check()
   if len(data)!=b.SIZE or hashlib.sha256(data).hexdigest()!=b.SHA or signature(self.model)!=st:raise RuntimeError('unpinned model bytes')
+  return data
+ def init(self,check,out_dir):
+  check();t=time.perf_counter();st=signature(self.model)
+  data=self.original_bytes(check,st)
   selected=self.model.with_name("detr-selected.onnx")
   if sys.platform=="darwin" and os.path.lexists(selected):
    ordinary(selected,"file")
@@ -45,6 +53,24 @@ class Session:
    with selected.open("rb") as f:data=f.read(SELECTED_SIZE+1)
    if len(data)!=SELECTED_SIZE or hashlib.sha256(data).hexdigest()!=SELECTED_SHA:raise RuntimeError("unpinned selected query model")
    self.selected=True
+  elif self.allow_selected and windows_cpu_selected(self.backend) and os.path.lexists(selected):
+   # An optional local accelerator must never invalidate the original model.
+   # Free the verified original snapshot before reading the selected graph.
+   del data
+   try:
+    ordinary(selected,"file")
+    stamp=signature(selected)
+    if stamp[0]!=SELECTED_SIZE:raise ValueError("unpinned selected query model")
+    with selected.open("rb") as f:data=f.read(SELECTED_SIZE+1)
+    check()
+    if len(data)!=SELECTED_SIZE or hashlib.sha256(data).hexdigest()!=SELECTED_SHA or signature(selected)!=stamp:raise ValueError("unpinned selected query model")
+    self.selected=True;self.selected_signature=stamp
+   except (OSError,ValueError,RuntimeError):
+    check()
+    # Avoid holding an invalid large optional snapshot while reloading.
+    if "data" in locals():del data
+    self.allow_selected=False;self.selected=False;self.selected_signature=None
+    data=self.original_bytes(check,st)
   hash_ms=(time.perf_counter()-t)*1000;check()
   if self.requested not in ort.get_available_providers():raise RuntimeError(f'{self.requested} unavailable')
   so=ort.SessionOptions();so.intra_op_num_threads=4;so.inter_op_num_threads=1;so.graph_optimization_level=ort.GraphOptimizationLevel.ORT_ENABLE_ALL;so.enable_cpu_mem_arena=False;so.enable_mem_pattern=False;so.enable_profiling=True;so.profile_file_prefix=str(out_dir/'ort');so.log_severity_level=3
@@ -70,13 +96,21 @@ class Session:
   t=time.perf_counter()
   try:self.session=ort.InferenceSession(data,sess_options=so,providers=providers)
   except Exception:
-   # A failed optional compiled cache never changes the provider. Retry this
-   # exact verified model and same CoreML options without the cached files.
-   if self.cache_lease is None:raise
-   self.cache_lease.close();self.cache_lease=None;cache.clear(self.cache_root);self.cache_state='bypass'
    check()
-   options=dict(options);options.pop('ModelCacheDirectory',None)
-   self.session=ort.InferenceSession(data,sess_options=so,providers=[(self.requested,options),'CPUExecutionProvider'])
+   if self.selected and windows_cpu_selected(self.backend):
+    # Optional graph initialization failed; use the same CPU provider and
+    # original pinned model. Never substitute a different backend.
+    del data
+    self.allow_selected=False;self.selected=False;self.selected_signature=None
+    data=self.original_bytes(check,st)
+    self.session=ort.InferenceSession(data,sess_options=so,providers=providers)
+   else:
+    # A failed optional compiled cache never changes the provider. Retry this
+    # exact verified model and same CoreML options without the cached files.
+    if self.cache_lease is None:raise
+    self.cache_lease.close();self.cache_lease=None;cache.clear(self.cache_root);self.cache_state='bypass'
+    options=dict(options);options.pop('ModelCacheDirectory',None)
+    self.session=ort.InferenceSession(data,sess_options=so,providers=[(self.requested,options),'CPUExecutionProvider'])
   del data;self.session.disable_fallback();load_ms=(time.perf_counter()-t)*1000;check()
   if self.session.get_providers()[0]!=self.requested:raise RuntimeError('requested provider could not be initialized')
   spec={v.name:v for v in self.session.get_inputs()}
@@ -108,7 +142,18 @@ class Session:
     outputs=['logits','pred_masks']+(['query_ids'] if self.selected else [])
     logits,masks,*indices=self.session.run(outputs,{'pixel_values':x,'pixel_mask':np.ones((1,64,64),np.int64)},run_options=run[0])
    except Exception:
-    check();raise
+    check()
+    if not (self.selected and windows_cpu_selected(self.backend)):raise
+    # A selected-query runtime failure is recoverable without changing the
+    # requested provider. Invalidate the ORT session proof, then retry once.
+    if cold:
+     profile=pathlib.Path(self.session.end_profiling())
+     if profile.is_file():profile.unlink()
+    self.close();self.nodes=None;self.allow_selected=False;self.selected=False;self.selected_signature=None
+    hash_retry,load_retry=self.init(check,a.out_dir)
+    hash_ms+=hash_retry;load_ms+=load_retry;cold=True
+    run[0]=ort.RunOptions();t=time.perf_counter()
+    logits,masks=self.session.run(['logits','pred_masks'],{'pixel_values':x,'pixel_mask':np.ones((1,64,64),np.int64)},run_options=run[0]);indices=[]
    finally:run[0]=None
    infer_ms=(time.perf_counter()-t)*1000;check()
    query_ids=indices[0] if self.selected else None
@@ -135,7 +180,7 @@ class Session:
     tcache=time.perf_counter()
     if not self.cache_lease.seal(check):self.cache_state='bypass'
     cache_ms+=(time.perf_counter()-tcache)*1000
-   manifest={'version':1,'request_id':a.request_id,'width':w,'height':h,'source_width':source_size[0],'source_height':source_size[1],'backend':self.backend,'provider_nodes':self.nodes,'provider_evidence':'first successful session run; same fixed session thereafter','model_sha256':b.SHA,'source_sha256':source_sha,'score_threshold':a.score_threshold,'mask_threshold':.5,'overlap_area_threshold':.8,'load_ms':load_ms,'inference_ms':infer_ms,'post_ms':post_ms,'elapsed_ms':(time.perf_counter()-start)*1000,'peak_rss_bytes_observed':peak[0] if proc else None,'discarded':discarded,'items':items,'cold':cold,'model_hash_ms':hash_ms,'preprocess_ms':preprocess_ms,'profiling_ms':profiling_ms,'write_ms':write_ms,'compiled_cache':self.cache_state if cold or self.backend!='coreml' else 'warm','compiled_cache_ms':cache_ms}
+   manifest={'version':1,'request_id':a.request_id,'width':w,'height':h,'source_width':source_size[0],'source_height':source_size[1],'backend':self.backend,'provider_nodes':self.nodes,'provider_evidence':'first successful session run; same fixed session thereafter','model_sha256':b.SHA,'source_sha256':source_sha,'score_threshold':a.score_threshold,'mask_threshold':.5,'overlap_area_threshold':.8,'load_ms':load_ms,'inference_ms':infer_ms,'post_ms':post_ms,'elapsed_ms':(time.perf_counter()-start)*1000,'peak_rss_bytes_observed':peak[0] if proc else None,'discarded':discarded,'items':items,'cold':cold,'selected_query_model':self.selected,'model_hash_ms':hash_ms,'preprocess_ms':preprocess_ms,'profiling_ms':profiling_ms,'write_ms':write_ms,'compiled_cache':self.cache_state if cold or self.backend!='coreml' else 'warm','compiled_cache_ms':cache_ms}
    temp=a.out_dir/'manifest.json.part';temp.write_text(json.dumps(manifest,ensure_ascii=True,indent=2),encoding='utf-8');check();os.replace(temp,a.out_dir/'manifest.json')
    return manifest
   finally:stop.set();monitor.join(timeout=.25)
@@ -189,7 +234,7 @@ def main():
     req=parse(data,root)
    except Exception as e:emit(ok=False,request_id=rid,error=str(e),fatal=False);continue
    try:
-    manifest=session.request(req);emit(ok=True,request_id=req.request_id,items=len(manifest['items']),cold=manifest['cold'],inference_ms=manifest['inference_ms'])
+    manifest=session.request(req);emit(ok=True,request_id=req.request_id,items=len(manifest['items']),cold=manifest['cold'],selected_query_model=manifest['selected_query_model'],inference_ms=manifest['inference_ms'])
    except b.Cancelled as e:
     # Restart process on any cancellation to avoid uncertain ORT/driver state and stale provider profiling.
     emit(ok=False,request_id=req.request_id,error=str(e),cancelled=True,fatal=True);return

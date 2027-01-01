@@ -153,7 +153,29 @@ def reject(callback, label):
     raise AssertionError(f"{label}: invalid tensor was accepted")
 
 
+def check_preprocessing():
+    import tempfile
+    # Exhaustive channel values and odd aspect ratios; both orientation and
+    # bilinear resize match the previous HWC float path byte-for-byte.
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "source.png"
+        for width, height in ((256, 1), (1, 256), (767, 513), (31, 47), (768, 768)):
+            data = np.arange(width * height * 3, dtype=np.uint32).astype(np.uint8).reshape(height, width, 3)
+            Image.fromarray(data, "RGB").save(path)
+            size, actual = WORKER.read_rgb_png(path, 512, 768)
+            assert size == (width, height)
+            with Image.open(path) as image:
+                scale = min(512 / min(size), 768 / max(size))
+                w, h = max(1, round(width * scale)), max(1, round(height * scale))
+                scaled = np.asarray(image.resize((w, h), Image.Resampling.BILINEAR), np.float32) / 255.
+                expected = np.ascontiguousarray(((scaled - WORKER.MEAN) / WORKER.STD).transpose(2, 0, 1)[None])
+            assert actual.dtype == np.float32 and actual.flags.c_contiguous
+            assert actual.shape == expected.shape and actual.tobytes() == expected.tobytes()
+    print("PASS: five float32 CHW normalization byte-exact input cases.")
+
+
 def main():
+    check_preprocessing()
     cases = 0
     for w, h in ((768, 512), (512, 768)):
         for n in (0, 1, 3, 12, 30):

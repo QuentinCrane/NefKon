@@ -755,12 +755,16 @@ fn smart_mask_stage_cost() -> nefkon_core::Result<()> {
                 fingerprint = Some(current);
             }
             assert_eq!(v.cold_session, n == 0 || (idle && round == 2 && n == 2));
+            if let Ok(expected) = std::env::var("NEFKON_BENCH_SELECTED") {
+                assert_eq!(v.selected_query_model, expected == "1");
+            }
             println!(
-                "MASK_STAGE backend={:?} round={} request={} cold={} host_ms={:.3} source_ms={:.3} worker_start_ms={:.3} load_ms={:.3} inference_ms={:.3} post_ms={:.3} worker_ms={:.3} rss={} count={} cache={:?} cache_ms={:.3} fingerprint={:02x?}",
+                "MASK_STAGE backend={:?} round={} request={} cold={} selected={} host_ms={:.3} source_ms={:.3} worker_start_ms={:.3} load_ms={:.3} inference_ms={:.3} post_ms={:.3} worker_ms={:.3} rss={} count={} cache={:?} cache_ms={:.3} fingerprint={:02x?}",
                 backend,
                 round,
                 n,
                 v.cold_session,
+                v.selected_query_model,
                 v.host_elapsed_ms,
                 v.source_prepare_ms,
                 v.worker_start_ms,

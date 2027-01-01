@@ -733,9 +733,10 @@ impl State {
             return;
         };
         ui.small(format!(
-            "{} · {} · {:.0} ms 推理",
+            "{} · {}{} · {:.0} ms 推理",
             result.backend.name().to_uppercase(),
             if result.cold_session { "冷会话" } else { "复用会话" },
+            if result.selected_query_model { " · 精简查询" } else { "" },
             result.inference_ms
         ))
         .on_hover_text(format!(
@@ -1698,6 +1699,7 @@ mod smart_selection_tests {
             elapsed_ms: 1.,
             peak_rss_bytes_observed: None,
             cold_session: false,
+            selected_query_model: false,
             host_elapsed_ms: 2.,
             source_prepare_ms: 1.,
             worker_start_ms: 0.,
