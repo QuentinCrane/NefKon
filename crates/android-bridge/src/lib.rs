@@ -2,6 +2,7 @@
 #![cfg(target_os = "android")]
 mod cancel;
 mod mask_overlay;
+mod owned_raster;
 mod preview_lru;
 mod preview_pixels;
 mod tone_assist;
@@ -345,6 +346,18 @@ impl Source {
         }
     }
 
+    /// Full export owns a newly decoded source; cached previews use render_rgb16.
+    fn render_owned_rgb16(
+        self,
+        edit: &Edits,
+        assets: &nefkon_core::mask_assets::MaskAssets,
+    ) -> Result<Rgb16> {
+        match self {
+            Self::Sensor(raw) => raw.render_with_assets(edit, assets),
+            Self::Raster(img) => owned_raster::full(img, edit, assets),
+        }
+    }
+
     fn render_rgb16_controlled(
         &self,
         edit: &Edits,
@@ -682,25 +695,26 @@ unsafe fn develop_toml_impl(
             if check_cancel() {
                 return Ok(PREVIEW_CANCELLED);
             }
-            let rgb16 = match source.render_rgb16_controlled(&edit, &assets, &check_cancel) {
-                Ok(img) => img,
-                Err(_) if check_cancel() => return Ok(PREVIEW_CANCELLED),
-                Err(e) => return Err(e),
+            let (mut region, mut status) = match source {
+                Source::Raster(img) => {
+                    let region = match owned_raster::detail(img, &edit, &assets, arg, &check_cancel) {
+                        Ok(img) => img,
+                        Err(_) if check_cancel() => return Ok(PREVIEW_CANCELLED),
+                        Err(e) => return Err(e),
+                    };
+                    (region, 0)
+                }
+                source => {
+                    let rgb16 = match source.render_rgb16_controlled(&edit, &assets, &check_cancel) {
+                        Ok(img) => img,
+                        Err(_) if check_cancel() => return Ok(PREVIEW_CANCELLED),
+                        Err(e) => return Err(e),
+                    };
+                    let status = source.status(&edit, engine);
+                    drop(source);
+                    (owned_raster::crop_detail(rgb16, arg), status)
+                }
             };
-            let mut status = source.status(&edit, engine);
-            drop(source);
-            let (w, h) = rgb16.dimensions();
-            let x = ((arg as u32 >> 16) as f32 / 10000.0 * w as f32) as u32;
-            let y = ((arg as u32 & 65535) as f32 / 10000.0 * h as f32) as u32;
-            let mut region = image::imageops::crop_imm(
-                &rgb16,
-                x.saturating_sub(640).min(w.saturating_sub(1280)),
-                y.saturating_sub(640).min(h.saturating_sub(1280)),
-                w.min(1280),
-                h.min(1280),
-            )
-            .to_image();
-            drop(rgb16);
             if wide_p3
                 && let Some(target) = display_p3_preview_target()
                 && target.convert(&mut region).is_ok()
@@ -928,8 +942,7 @@ unsafe fn export_toml_impl(
                 return Err("mask source changed".into());
             }
         }
-        let mut rgb = source.render_rgb16(&edit, &assets)?;
-        drop(source);
+        let mut rgb = source.render_owned_rgb16(&edit, &assets)?;
         rgb = render::limit_delivery(
             rgb,
             (limit_edge > 0).then_some(limit_edge as u32),
