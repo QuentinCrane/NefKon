@@ -16,7 +16,7 @@ data class Photo(val uri: Uri, val name: String, val revision: String, val folde
     val tiff = ext == "tif" || ext == "tiff"
     val png = ext == "png"
     val extension = if (ext.isNotEmpty()) ".$ext" else ".jpg"
-    val bytes = revision.substringBefore('|').toLongOrNull() ?: 0
+    val bytes = SourceRevision.bytes(revision)
     val modifiedMs = SourceRevision.modified(revision)
 }
 
@@ -35,21 +35,7 @@ data class Mark(
  * Recipe editing uses copy-on-write. Unmodifiable lists prevent accidental casts
  * from changing another photo's defaults, including the nested curve lists.
  */
-internal fun shelfDefaultRecipe(): Recipe {
-    fun <T> readOnly(values: List<T>): List<T> = java.util.Collections.unmodifiableList(ArrayList(values))
-    val r = Recipe()
-    return r.copy(
-        lch = readOnly(r.lch),
-        perspective = readOnly(r.perspective),
-        levels = readOnly(r.levels),
-        toneEnds = readOnly(r.toneEnds),
-        curves = readOnly(r.curves.map { readOnly(it) }),
-        freeCurves = readOnly(r.freeCurves.map { it.copy(nodes = readOnly(it.nodes)) }),
-        crop = readOnly(r.crop),
-        local = readOnly(r.local),
-        patches = readOnly(r.patches)
-    )
-}
+internal fun shelfDefaultRecipe(): Recipe = immutableShelfRecipe(Recipe())
 
 data class ExportOptions(
     val format: Int = 0,       // 0=JPEG, 1=TIFF16 LZW, 2=TIFF8 LZW, 3=TIFF16 raw, 4=TIFF8 raw
@@ -355,7 +341,8 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
         checkActive()
         val items = mutableListOf<Photo>()
         val marks = mutableMapOf<String, Mark>()
-        val defaultRecipe = shelfDefaultRecipe()
+        val recipes = ShelfRecipeCache()
+        val defaultRecipe = recipes.defaultRecipe
         val selection = shelfSelection(tree, keys)
         readableDatabase.rawQuery(
             """SELECT uri,name,revision,folder,stars,label,protected,favorite,recipe,hash,xmp FROM photos
@@ -372,8 +359,8 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
                 if (tree == null && !offline) continue
                 items += p
                 val rawRecipe = c.getString(8)
-                val parsed = rawRecipe?.let { runCatching { Recipe.parse(it) }.getOrNull() } ?: defaultRecipe
-                val hasXmp = !c.isNull(10) && c.getString(10).split('\u001f').any { it.isNotEmpty() }
+                val parsed = recipes.parse(rawRecipe)
+                val hasXmp = hasShelfXmp(c.getString(10))
                 marks[p.key] = Mark(
                     stars = c.getInt(4),
                     label = c.getInt(5),
