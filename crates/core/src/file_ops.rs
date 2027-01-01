@@ -90,7 +90,12 @@ fn vacant(target: &Path) -> Result<()> {
 /// Read and validate the complete immutable per-photo asset inventory. Named
 /// versions and undo snapshots can refer to assets outside the active recipe;
 /// never garbage collect them as a side effect of a move or copy.
-fn mask_inventory(source: &Path) -> Result<Vec<PathBuf>> {
+struct MaskInventory {
+    files: Vec<PathBuf>,
+    source_sha: Option<mask_assets::MaskAssetId>,
+}
+
+fn mask_inventory(source: &Path) -> Result<MaskInventory> {
     let mut referenced = std::collections::HashSet::new();
     let mut collect = |edit: crate::catalog::Edits| {
         referenced.extend(mask_assets::referenced_ids(&edit));
@@ -104,7 +109,10 @@ fn mask_inventory(source: &Path) -> Result<Vec<PathBuf>> {
     let dir = mask_assets::asset_dir(source)?;
     match fs::symlink_metadata(&dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && referenced.is_empty() => {
-            return Ok(vec![]);
+            return Ok(MaskInventory {
+                files: vec![],
+                source_sha: None,
+            });
         }
         Err(e) => return Err(e.into()),
         Ok(_) => {}
@@ -133,7 +141,10 @@ fn mask_inventory(source: &Path) -> Result<Vec<PathBuf>> {
     if !referenced.is_empty() {
         return Err("referenced AI mask is missing; preserve original photo".into());
     }
-    Ok(files)
+    Ok(MaskInventory {
+        source_sha: (!files.is_empty()).then_some(hash),
+        files,
+    })
 }
 
 fn check_record_directory(dir: &Path, parent: &Path) -> Result<()> {
@@ -151,7 +162,16 @@ fn check_record_directory(dir: &Path, parent: &Path) -> Result<()> {
     Ok(())
 }
 
+struct PhotoPlan {
+    pairs: Vec<(PathBuf, PathBuf)>,
+    mask_source_sha: Option<mask_assets::MaskAssetId>,
+}
+
 fn files(source: &Path, target: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
+    Ok(photo_plan(source, target)?.pairs)
+}
+
+fn photo_plan(source: &Path, target: &Path) -> Result<PhotoPlan> {
     if !fs::symlink_metadata(source)?.is_file() {
         return Err("source must be regular photo file".into());
     }
@@ -199,14 +219,18 @@ fn files(source: &Path, target: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
         }
     }
     let target_masks = mask_assets::asset_dir(target)?;
-    for from in mask_inventory(source)? {
+    let inventory = mask_inventory(source)?;
+    for from in inventory.files {
         let name = from.file_name().ok_or("invalid mask name")?;
         pairs.push((from.clone(), target_masks.join(name)));
     }
     if pairs.iter().any(|(_, t)| t.exists()) {
         return Err("target photo or independent record already exists".into());
     }
-    Ok(pairs)
+    Ok(PhotoPlan {
+        pairs,
+        mask_source_sha: inventory.source_sha,
+    })
 }
 pub fn copy_photo(source: &Path, dest: &Path) -> Result<PathBuf> {
     if !dest.is_dir() {
@@ -255,32 +279,29 @@ fn copy_to(
     target: PathBuf,
     snapshot: Option<(PathBuf, Vec<u8>)>,
 ) -> Result<PathBuf> {
-    let mut pairs = files(source, &target)?;
+    let plan = photo_plan(source, &target)?;
+    copy_planned(source, root, target, snapshot, plan)
+}
+
+fn copy_planned(
+    source: &Path,
+    root: &Path,
+    target: PathBuf,
+    snapshot: Option<(PathBuf, Vec<u8>)>,
+    plan: PhotoPlan,
+) -> Result<PathBuf> {
+    let PhotoPlan {
+        mut pairs,
+        mask_source_sha: expected,
+    } = plan;
     if let Some((path, _)) = &snapshot {
         pairs.retain(|(_, dst)| dst != path);
         pairs.push((recipe::path_for(source)?, path.clone()));
     }
-    // Hash-bind an asset-bearing copy to the exact staged original bytes.
-    let source_masks = mask_assets::asset_dir(source)?;
+    // Inventory already verified every asset against this exact original SHA.
+    // Recheck paths upon opening and hash each complete staged file, instead
+    // of reading all source contents twice before staging.
     let target_masks = mask_assets::asset_dir(&target)?;
-    let expected = if pairs
-        .iter()
-        .any(|(s, _)| s.parent() == Some(source_masks.as_path()))
-    {
-        let hash = mask_assets::sha256_file(source)?;
-        for (from, _) in &pairs {
-            if from.parent() == Some(source_masks.as_path()) {
-                let id = mask_assets::id_from_filename(
-                    from.file_name().ok_or("missing mask file name")?,
-                )
-                .ok_or("invalid mask file name")?;
-                mask_assets::verify_asset(source, id, hash)?;
-            }
-        }
-        Some(hash)
-    } else {
-        None
-    };
     // Stage every file first. A failed read or invalid directory cannot publish a
     // partially copied photo. Commit the photo last so browsers see its records.
     let target_mask_ids = pairs
@@ -326,7 +347,18 @@ fn copy_to(
             && *path == t
         {
             file.write_all(bytes)?;
+        } else if t.parent() == Some(target_masks.as_path()) {
+            let id =
+                mask_assets::id_from_filename(t.file_name().ok_or("missing target mask name")?)
+                    .ok_or("invalid target mask filename")?;
+            std::io::copy(
+                &mut mask_assets::open_inventory_asset(source, id)?,
+                &mut file,
+            )?;
         } else {
+            if s == source && !fs::symlink_metadata(&s)?.is_file() {
+                return Err("source changed or is no longer a regular photo file".into());
+            }
             std::io::copy(&mut File::open(&s)?, &mut file)?;
         }
         file.flush()?;
@@ -849,6 +881,73 @@ mod tests {
         assert!(rename_photo(&source, "Copy.NEF").is_err());
         assert!(orphan.is_dir());
         assert_eq!(mask_assets::sha256_file(&asset)?, id);
+        Ok(())
+    }
+
+    #[test]
+    fn planned_copy_rejects_original_and_asset_changes_before_stage() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path().canonicalize()?;
+        let source_dir = new_folder(&root, "source")?;
+        let destination = new_folder(&root, "destination")?;
+        let source = source_dir.join("Photo.NEF");
+        let original = b"camera bytes";
+        fs::write(&source, original)?;
+        let (edit, id) = fixture_mask(&source, "subject", [0, 64, 128, 255])?;
+        recipe::save(&source, &Default::default(), edit)?;
+        let asset = mask_assets::asset_path(&source, id)?;
+        let unchanged_asset = fs::read(&asset)?;
+        let unchanged_recipe = fs::read(recipe::path_for(&source)?)?;
+
+        let first = destination.join("First.NEF");
+        let plan = photo_plan(&source, &first)?;
+        assert_eq!(
+            plan.mask_source_sha,
+            Some(mask_assets::sha256_file(&source)?)
+        );
+        fs::write(&source, b"Camera bytes")?; // same length, different bytes
+        assert!(
+            copy_planned(&source, &destination, first.clone(), None, plan)
+                .unwrap_err()
+                .to_string()
+                .contains("staged photo or mask changed")
+        );
+        assert!(!first.exists());
+        assert!(!recipe::path_for(&first)?.exists());
+        assert_eq!(fs::read(&source)?, b"Camera bytes");
+        fs::write(&source, original)?;
+
+        let second = destination.join("Second.NEF");
+        let plan = photo_plan(&source, &second)?;
+        let mut invalid = unchanged_asset.clone();
+        *invalid.last_mut().unwrap() ^= 1;
+        fs::write(&asset, &invalid)?;
+        assert!(
+            copy_planned(&source, &destination, second.clone(), None, plan)
+                .unwrap_err()
+                .to_string()
+                .contains("staged photo or mask changed")
+        );
+        assert!(!second.exists());
+        assert!(!recipe::path_for(&second)?.exists());
+        assert!(!mask_assets::asset_path(&second, id)?.exists());
+        assert_eq!(fs::read(&source)?, original);
+        assert_eq!(fs::read(&asset)?, invalid);
+        assert_eq!(fs::read(recipe::path_for(&source)?)?, unchanged_recipe);
+
+        fs::write(&asset, &unchanged_asset)?;
+        let third = destination.join("Third.NEF");
+        let plan = photo_plan(&source, &third)?;
+        assert_eq!(
+            copy_planned(&source, &destination, third.clone(), None, plan)?,
+            third
+        );
+        assert_eq!(fs::read(&third)?, original);
+        assert_eq!(fs::read(recipe::path_for(&third)?)?, unchanged_recipe);
+        assert_eq!(
+            fs::read(mask_assets::asset_path(&third, id)?)?,
+            unchanged_asset
+        );
         Ok(())
     }
 
