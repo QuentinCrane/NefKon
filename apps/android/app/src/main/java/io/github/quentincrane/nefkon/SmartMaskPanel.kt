@@ -144,11 +144,13 @@ private fun overlay(source: Bitmap, mask: MobileMaskCandidate, invert: Boolean):
 @Composable
 internal fun SmartMaskPanel(p: Photo, lib: Library, edit: Recipe, change: (Recipe, String?) -> Unit) {
     var dialog by remember(p.key) { mutableStateOf(false) }
+    var manual by remember(p.key) { mutableStateOf<ManualMaskRequest?>(null) }
     var selected by remember(p.key) { mutableIntStateOf(0) }
     val active = edit.maskStack.layers.withIndex().filter { it.value.active }
     val enabled = !edit.bypass && edit.isGroupEnabled(GROUP_LOCAL)
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        DeskButton("智能蒙版", active = dialog, enabled = !edit.bypass && active.size < 4) { dialog = true }
+        DeskButton("智能蒙版", active = dialog, enabled = !edit.bypass && active.size < 4 && edit.maskStack.components.size < 32) { dialog = true }
+        DeskButton("手动蒙版", active = manual!=null, enabled = !edit.bypass && active.size<4 && edit.maskStack.components.size<32) { manual=ManualMaskRequest() }
         Text("${active.size}/4 层", Modifier.weight(1f), fontSize = 12.sp, color = muted)
     }
     if (active.isNotEmpty()) {
@@ -159,6 +161,19 @@ internal fun SmartMaskPanel(p: Photo, lib: Library, edit: Recipe, change: (Recip
         val layer = edit.maskStack.layers[index]
         val raster = edit.maskStack.components.any { it.layer == index && it.rasterId != null }
         Text(if (raster) "照片专属区域 · 跨图粘贴时保留各自蒙版" else "已保存的局部蒙版", color = muted, fontSize = 11.sp)
+        val components = edit.maskStack.components.withIndex().filter { it.value.layer==index }
+        Text("蒙版组件 · ${components.size}", color=muted, fontSize=12.sp)
+        components.forEach { (componentIndex, component) ->
+            val geometry = ManualMaskGeometry.from(component)
+            val kind = geometry?.kind?.title ?: if(component.rasterId!=null) "智能蒙版" else "导入组件"
+            val operation = MaskCombine.entries.firstOrNull { it.wire==component.operation }?.title ?: component.operation
+            Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.spacedBy(4.dp), verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
+                Text("$operation · $kind", Modifier.weight(1f),color=muted,fontSize=12.sp)
+                if(geometry!=null) DeskButton("编辑",enabled=enabled && !layer.disabled) { manual=ManualMaskRequest(index,componentIndex) }
+                DeskButton("移除",enabled=enabled && !layer.disabled) { change(edit.copy(maskStack=edit.maskStack.removeComponent(componentIndex)),null) }
+            }
+        }
+        DeskButton("添加组合组件",enabled=enabled && !layer.disabled && edit.maskStack.components.size<32) { manual=ManualMaskRequest(index) }
         fun set(next: DesktopMaskLayer, key: String? = null) = change(edit.copy(maskStack = edit.maskStack.updateLayer(index, next)), key)
         CheckRow("启用选中蒙版", !layer.disabled, enabled) { set(layer.copy(disabled = !it)) }
         CheckRow("反选蒙版", layer.invert, enabled && !layer.disabled) { set(layer.copy(invert = it)) }
@@ -171,6 +186,20 @@ internal fun SmartMaskPanel(p: Photo, lib: Library, edit: Recipe, change: (Recip
         DeskButton("删除选中蒙版") { change(edit.copy(maskStack = edit.maskStack.removeLayer(index)), null) }
     }
     HorizontalDivider(color = rule, modifier = Modifier.padding(vertical = 5.dp))
+    manual?.let { request ->
+        ManualMaskDialog(p,lib,request,request.component?.let(edit.maskStack.components::getOrNull),onConfirmed={ geometry, combine ->
+            val next = if(request.component!=null) {
+                selected=request.layer ?: selected
+                edit.maskStack.editManual(request.component,geometry,combine)
+            } else {
+                val (layer,stack)=edit.maskStack.addManual(geometry,request.layer,combine)
+                selected=layer
+                stack
+            }
+            change(edit.copy(maskStack=next).setGroupEnabled(GROUP_LOCAL,true),null)
+            manual=null
+        },onDismiss={ manual=null })
+    }
     if (dialog) key(p.key) {
         SmartMaskDialog(p, lib, edit, change, onCreated = { selected = it; dialog = false }, onDismiss = { dialog = false })
     }
@@ -291,7 +320,7 @@ private fun SmartMaskDialog(p: Photo, lib: Library, edit: Recipe, change: (Recip
                     latestChange(updated, null)
                     onCreated(index)
                 }
-            }, enabled = !busy && choice != null && latestEdit.maskStack.layers.any { !it.active }) { Text("添加蒙版") }
+            }, enabled = !busy && choice != null && latestEdit.maskStack.layers.any { !it.active } && latestEdit.maskStack.components.size<32) { Text("添加蒙版") }
         },
         dismissButton = {
             TextButton(onClick = { if (busy) job?.cancel() else onDismiss() }) { Text(if (busy) "取消任务" else "关闭") }
