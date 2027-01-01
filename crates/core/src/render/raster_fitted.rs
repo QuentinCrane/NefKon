@@ -18,6 +18,55 @@ fn spans(input: usize, output: usize) -> Option<Vec<std::ops::Range<usize>>> {
         .collect()
 }
 
+/// The crop is authored in the image after its quarter-turn orientation.
+pub fn turned_crop_pixel_rect(w: u32, h: u32, turns: u8, crop: [f32; 4]) -> Option<[u32; 4]> {
+    match turns {
+        0 | 2 => crop_pixel_rect(w, h, crop),
+        1 | 3 => crop_pixel_rect(h, w, crop),
+        _ => None,
+    }
+}
+
+/// Shared exact image::thumbnail box boundaries mapped back to contiguous
+/// physical rows in the original source. Reversing the source traversal or
+/// exchanging axes changes neither the per-pixel transfer nor the integer sum.
+pub struct RasterBoxPlan {
+    pub columns: Vec<std::ops::Range<usize>>,
+    pub rows: Vec<std::ops::Range<usize>>,
+    pub transpose: bool,
+}
+impl RasterBoxPlan {
+    pub fn new(
+        [sw, sh]: [usize; 2],
+        turns: u8,
+        [x0, y0, w, h]: [usize; 4],
+        [dw, dh]: [usize; 2],
+    ) -> Option<Self> {
+        if turns > 3 || sw.min(sh) == 0 || w.min(h) == 0 || dw.min(dh) == 0 {
+            return None;
+        }
+        let transpose = !turns.is_multiple_of(2);
+        let [ow, oh] = if transpose { [sh, sw] } else { [sw, sh] };
+        if x0.checked_add(w)? > ow || y0.checked_add(h)? > oh {
+            return None;
+        }
+        let mut columns = spans(w, dw)?;
+        let mut rows = spans(h, dh)?;
+        if columns.iter().map(|r| r.len()).max()?.checked_mul(rows.iter().map(|r| r.len()).max()?)? > 65535 {
+            return None;
+        }
+        for r in &mut columns {
+            let (a, b) = (r.start + x0, r.end + x0);
+            *r = if matches!(turns, 1 | 2) { ow-b..ow-a } else { a..b };
+        }
+        for r in &mut rows {
+            let (a, b) = (r.start + y0, r.end + y0);
+            *r = if matches!(turns, 2 | 3) { oh-b..oh-a } else { a..b };
+        }
+        Some(Self { columns, rows, transpose })
+    }
+}
+
 /// Project away authored values that the raster renderer demonstrably does
 /// not use while their corresponding tool is inactive. This is only a
 /// transient eligibility view: never mutate the recipe or undo history.
@@ -84,6 +133,7 @@ pub fn fitted_raster_display(
         free_curves: e.free_curves,
         smooth_curves: e.smooth_curves,
         crop: e.crop,
+        turns: e.turns,
         ..Edits::default()
     };
     if e != allowed || (neutral_tone(&e) && e.lch == [0.; 3]) || cancelled() {
@@ -95,13 +145,13 @@ pub fn fitted_raster_display(
     let sw = source.width() as usize;
     let sh = source.height() as usize;
     if sw.min(sh) == 0
-        || (e.crop == [0.; 4] && sw.max(sh) <= max_edge as usize)
+        || (e.crop == [0.; 4] && e.turns == 0 && sw.max(sh) <= max_edge as usize)
         || max_edge == 0
         || source.color_space() != image::metadata::Cicp::SRGB
     {
         return None;
     }
-    let rect = crop_pixel_rect(source.width(), source.height(), e.crop)?.map(|n| n as usize);
+    let rect = turned_crop_pixel_rect(source.width(), source.height(), e.turns, e.crop)?.map(|n| n as usize);
     let [_, _, w, h] = rect;
     // The ordinary renderer chooses its exact transfer lookup using the
     // entire source size, even when only a small rectangle is retained.
@@ -143,6 +193,7 @@ pub fn fitted_raster_display(
         DynamicImage::ImageRgb8(source) => sample_boxes(
             source.as_raw().as_chunks::<3>().0,
             [sw, sh],
+            e.turns,
             rect,
             dimensions,
             cancelled,
@@ -151,6 +202,7 @@ pub fn fitted_raster_display(
         DynamicImage::ImageRgb16(source) => sample_boxes(
             source.as_raw().as_chunks::<3>().0,
             [sw, sh],
+            e.turns,
             rect,
             dimensions,
             cancelled,
@@ -163,24 +215,18 @@ pub fn fitted_raster_display(
 fn sample_boxes<T: Copy + Sync>(
     source: &[[T; 3]],
     [sw, sh]: [usize; 2],
-    [x0, y0, w, h]: [usize; 4],
+    turns: u8,
+    rect: [usize; 4],
     [dw, dh]: [usize; 2],
     cancelled: &(dyn Fn() -> bool + Sync),
     transform: impl Fn([T; 3]) -> [u16; 3] + Sync,
 ) -> Option<DisplayPreview> {
     let len = dw.checked_mul(dh)?;
-    if len > u32::MAX as usize
-        || source.len() != sw.checked_mul(sh)?
-        || x0.checked_add(w)? > sw
-        || y0.checked_add(h)? > sh
-    {
+    if len > u32::MAX as usize || source.len() != sw.checked_mul(sh)? {
         return None;
     }
-    let xs = spans(w, dw)?;
-    let ys = spans(h, dh)?;
-    if xs.iter().map(|r| r.len()).max()? * ys.iter().map(|r| r.len()).max()? > 65535 {
-        return None;
-    }
+    let RasterBoxPlan { columns: xs, rows: ys, transpose } =
+        RasterBoxPlan::new([sw, sh], turns, rect, [dw, dh])?;
     let mut pixels = Vec::new();
     pixels.try_reserve_exact(len).ok()?;
     pixels.resize(len, [0u8; 3]);
@@ -196,9 +242,10 @@ fn sample_boxes<T: Copy + Sync>(
                 for (dst, x) in row.iter_mut().zip(&xs) {
                     let n = (x.len() * y.len()) as u32;
                     let mut sum = [n / 2; 3];
-                    for sy in y.clone() {
-                        let offset = (sy + y0) * sw + x0 + x.start;
-                        for &pixel in &source[offset..offset + x.len()] {
+                    let (sx, sy) = if transpose { (&y, x) } else { (x, &y) };
+                    for row_y in sy.clone() {
+                        let offset = row_y * sw + sx.start;
+                        for &pixel in &source[offset..offset + sx.len()] {
                             let p = transform(pixel);
                             for i in 0..3 {
                                 sum[i] += u32::from(p[i]);
@@ -436,6 +483,37 @@ mod tests {
     }
 
     #[test]
+    fn turned_and_cropped_fitted_boxes_match_full_render_and_histogram() {
+        for (w, h, edge) in [(1045, 1027, 512), (449, 633, 256), (801, 16, 125), (17, 31, 128)] {
+            let source = DynamicImage::ImageRgb16(Rgb16::from_fn(w, h, |x, y| {
+                image::Rgb([(x*1181+y*331) as u16,(x*511+y*565) as u16,(x*y*333) as u16])
+            }));
+            let eight = DynamicImage::ImageRgb8(source.to_rgb8());
+            for img in [&source,&eight] {
+                for turns in 1..=3 {
+                    for crop in [[0.;4],[0.13,0.27,0.09,0.06],[0.47,0.46,0.47,0.46]] {
+                        let edit = Edits { turns, crop, ..edits()[0] };
+                        let a = reference(img,&edit,edge);
+                        let b = fitted_raster_display(img,&edit,edge,&|| false).unwrap();
+                        assert!((a.0,a.1)==(b.0,b.1) && a.2==b.2 && a.3==b.3,
+                            "turned crop mismatch {w}x{h} turn {turns} crop {crop:?} {:?}",img.color());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raster_box_plan_rejects_invalid_turns_bounds_and_empty_regions() {
+        assert!(RasterBoxPlan::new([9,5],4,[0,0,9,5],[4,4]).is_none());
+        assert!(RasterBoxPlan::new([9,5],1,[0,0,9,5],[4,4]).is_none());
+        assert!(RasterBoxPlan::new([9,5],1,[0,0,5,9],[4,0]).is_none());
+        assert!(RasterBoxPlan::new([9,5],1,[0,0,5,0],[4,4]).is_none());
+        assert!(RasterBoxPlan::new([300,300],0,[0,0,300,300],[1,1]).is_none());
+        assert!(RasterBoxPlan::new([9,5],1,[0,0,5,9],[4,4]).is_some());
+    }
+
+    #[test]
     fn fitted_complex_raster_rejects_spatial_geometry_full_and_cancelled() {
         let source = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
             800,
@@ -446,7 +524,7 @@ mod tests {
         assert!(fitted_raster_display(&source, &edit, 200, &|| true).is_none());
         assert!(fitted_raster_display(&source, &edit, 800, &|| false).is_none());
         for edit in [
-            Edits { turns: 1, ..edit },
+            Edits { turns: 1, distortion: 0.04, ..edit },
             Edits {
                 crop: [0.1, 0., 0., 0.],
                 straighten: 1.2,

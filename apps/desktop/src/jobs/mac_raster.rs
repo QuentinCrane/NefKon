@@ -18,13 +18,13 @@ pub(super) fn preview(source: &DynamicImage, edits: &Edits, edge: u32) -> Option
     }
     edits.validate().ok()?;
     let authored = edits.effective().appearance();
-    if authored.crop == [0.; 4] && sw.max(sh) <= edge as usize {
+    if authored.crop == [0.; 4] && authored.turns == 0 && sw.max(sh) <= edge as usize {
         return None;
     }
     let e = render::raster_preview_active_fields(authored);
     // Only operations that transform each channel independently are eligible.
-    // The final axis-aligned crop can be represented by its exact source region;
-    // earlier spatial or cross-channel operations still use the normal path.
+    // A quarter-turn and final crop map back to exact original pixel boxes;
+    // earlier spatial and cross-channel operations still use the normal path.
     let independent = Edits {
         ev: e.ev,
         warmth: e.warmth,
@@ -38,12 +38,13 @@ pub(super) fn preview(source: &DynamicImage, edits: &Edits, edge: u32) -> Option
         free_curves: e.free_curves,
         smooth_curves: e.smooth_curves,
         crop: e.crop,
+        turns: e.turns,
         ..Edits::default()
     };
     if independent != e {
         return None;
     }
-    let rect = render::crop_pixel_rect(source.width(), source.height(), e.crop)?.map(|n| n as usize);
+    let rect = render::turned_crop_pixel_rect(source.width(), source.height(), e.turns, e.crop)?.map(|n| n as usize);
     let [_, _, w, h] = rect;
     let scale = (f64::from(edge) / w.max(h) as f64).min(1.);
     let dim = |n: usize| ((n as f64 * scale).round() as usize).max(1);
@@ -52,30 +53,18 @@ pub(super) fn preview(source: &DynamicImage, edits: &Edits, edge: u32) -> Option
     // 1-row transfer ramp used to generate the channel lookup table.
     let mut lookup_edit = authored;
     lookup_edit.crop = [0.; 4];
+    lookup_edit.turns = 0;
     match source {
-        DynamicImage::ImageRgb8(p) => downsample::<u8>(p.as_raw(), [sw, sh], rect, size, &lookup_edit, 256),
-        DynamicImage::ImageRgb16(p) => downsample::<u16>(p.as_raw(), [sw, sh], rect, size, &lookup_edit, 65536),
+        DynamicImage::ImageRgb8(p) => downsample::<u8>(p.as_raw(), [sw, sh], e.turns, rect, size, &lookup_edit, 256),
+        DynamicImage::ImageRgb16(p) => downsample::<u16>(p.as_raw(), [sw, sh], e.turns, rect, size, &lookup_edit, 65536),
         _ => None,
     }
-}
-
-// Match image::DynamicImage::thumbnail's f32 box boundaries, including
-// fractional last columns. Fall back on a degenerate or oversized box.
-fn spans(input: usize, output: usize) -> Option<Vec<std::ops::Range<usize>>> {
-    let ratio = input as f32 / output as f32;
-    (0..output)
-        .map(|i| {
-            let base = i as f32 * ratio;
-            let start = (base.ceil() as usize).min(input - 1);
-            let end = ((base + ratio).ceil() as usize).min(input);
-            (start < end).then_some(start..end)
-        })
-        .collect()
 }
 
 fn downsample<T: Copy + Into<usize> + Sync>(
     src: &[T],
     source: [usize; 2],
+    turns: u8,
     rect: [usize; 4],
     [dw, dh]: [usize; 2],
     edit: &Edits,
@@ -89,7 +78,7 @@ fn downsample<T: Copy + Into<usize> + Sync>(
         .ok()?
         .into_rgb16();
     let lut = table.as_raw().as_chunks::<3>().0;
-    box_sample_region(src, source, rect, [dw, dh], |value, channel| {
+    box_sample_region(src, source, turns, rect, [dw, dh], |value, channel| {
         lut[value.into()][channel]
     })
 }
@@ -102,35 +91,31 @@ pub(super) fn box_sample<T: Copy + Sync>(
     size: [usize; 2],
     channel: impl Fn(T, usize) -> u16 + Sync,
 ) -> Option<ColorImage> {
-    box_sample_region(src, [w, h], [0, 0, w, h], size, channel)
+    box_sample_region(src, [w, h], 0, [0, 0, w, h], size, channel)
 }
 
 fn box_sample_region<T: Copy + Sync>(
     src: &[T],
     [sw, sh]: [usize; 2],
-    [x0, y0, w, h]: [usize; 4],
+    turns: u8,
+    rect: [usize; 4],
     [dw, dh]: [usize; 2],
     channel: impl Fn(T, usize) -> u16 + Sync,
 ) -> Option<ColorImage> {
-    if w.min(h)==0 || dw.min(dh)==0 || x0.checked_add(w)? > sw || y0.checked_add(h)? > sh
-        || src.len() < sw.checked_mul(sh)?.checked_mul(3)?
-    {
+    if src.len() < sw.checked_mul(sh)?.checked_mul(3)? {
         return None;
     }
-    let xs = spans(w, dw)?;
-    let ys = spans(h, dh)?;
-    // Keep channel sums and the rounding offset within u32.
-    if xs.iter().map(|r| r.len()).max()? * ys.iter().map(|r| r.len()).max()? > 65535 {
-        return None;
-    }
+    let render::RasterBoxPlan { columns: xs, rows: ys, transpose } =
+        render::RasterBoxPlan::new([sw, sh], turns, rect, [dw, dh])?;
     let mut out = ColorImage::filled([dw, dh], Color32::BLACK);
     out.pixels.par_chunks_mut(dw).zip(ys).for_each(|(row, y)| {
         for (dst, x) in row.iter_mut().zip(&xs) {
             let n = (x.len() * y.len()) as u32;
             let mut sum = [n / 2; 3];
-            for sy in y.clone() {
-                let start = 3 * (sw * (sy + y0) + x0 + x.start);
-                for p in src[start..start + 3 * x.len()].as_chunks::<3>().0 {
+            let (sx, sy) = if transpose { (&y, x) } else { (x, &y) };
+            for row_y in sy.clone() {
+                let start = 3 * (sw * row_y + sx.start);
+                for p in src[start..start + 3 * sx.len()].as_chunks::<3>().0 {
                     for c in 0..3 {
                         sum[c] += u32::from(channel(p[c], c));
                     }
@@ -193,6 +178,7 @@ fn matches_full_adjustment_and_box_filter_in_both_precisions() {
                     img,
                     &Edits {
                         turns: 1,
+                        straighten: 0.2,
                         ..Default::default()
                     },
                     edge
@@ -229,7 +215,29 @@ fn simple_crop_matches_full_render_in_rgb8_and_rgb16_without_upscaling() {
                     let wanted=if output.width().max(output.height())>edge {output.thumbnail(edge,edge)} else {output};
                     assert!(preview(src,&edit,edge).unwrap()==to_color(&wanted),
                         "crop mismatch {w}x{h} crop {crop:?} {:?}",src.color());
-                    assert!(preview(src,&Edits{turns:1,..edit},edge).is_none());
+                    assert!(preview(src,&Edits{turns:1,straighten:0.2,..edit},edge).is_none());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn simple_turned_crops_match_full_render_and_no_upscale() {
+    for (w,h,edge) in [(1045,1027,512),(449,633,256),(801,16,125),(17,31,128)] {
+        let source=DynamicImage::ImageRgb16(nefkon_core::Rgb16::from_fn(w,h,|x,y| image::Rgb([
+            (x*1181+y*331) as u16,(x*511+y*565) as u16,(x*y*333) as u16,
+        ])));
+        let eight=DynamicImage::ImageRgb8(source.to_rgb8());
+        for src in [&source,&eight] {
+            for turns in 1..=3 {
+                for crop in [[0.;4],[0.13,0.27,0.09,0.06],[0.47,0.46,0.47,0.46]] {
+                    for edit in [Edits{turns,crop,..Default::default()},Edits{turns,crop,ev:0.22,warmth:0.13,tone_ends:[-0.2,0.1],..Default::default()}] {
+                        let output=render::adjust_rgb(src.clone(),&edit).unwrap();
+                        let wanted=if output.width().max(output.height())>edge {output.thumbnail(edge,edge)} else {output};
+                        assert!(preview(src,&edit,edge).unwrap()==to_color(&wanted),
+                            "turned crop mismatch {w}x{h} turn {turns} crop {crop:?} {:?}",src.color());
+                    }
                 }
             }
         }
