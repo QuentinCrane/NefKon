@@ -14,6 +14,8 @@ mod spline;
 pub use spline::NaturalCurve;
 mod transfer;
 mod monochrome;
+mod raster_fitted;
+pub use raster_fitted::fitted_raster_display;
 pub use bayer::develop_owned_profiled;
 pub(crate) use bayer::{StreamingPreview, denoise_raw, develop_owned};
 use rawler::{
@@ -2242,6 +2244,41 @@ pub fn adjust_rgb_mask_view(
     Ok(passthrough.unwrap_or(result))
 }
 
+
+#[inline]
+fn finish_global_tone(
+    mut out: [u16; 3],
+    e: &Edits,
+    middle: f32,
+    tone_constants: ToneConstants,
+    tone_lookup: Option<&[f32]>,
+    tables: Option<&CurveTables>,
+    encode: impl Fn(f32) -> u16,
+) -> [u16; 3] {
+    if e.mid != 0. {
+        for v in &mut out {
+            let x = *v as f32 / 65535.;
+            let y = if x <= 0.5 {
+                x * 2. * middle
+            } else {
+                middle + (x - 0.5) * 2. * (1. - middle)
+            };
+            *v = (y * 65535.).round() as u16;
+        }
+    }
+    out = lch_adjust(
+        extra_tone_with_lookup(out, e, tone_constants, tone_lookup),
+        e.lch,
+        encode,
+    );
+    if let Some(t) = tables {
+        for i in 0..3 {
+            out[i] = t[i][out[i] as usize];
+        }
+    }
+    out
+}
+
 fn render_into(
     mut pixels: Rgb16,
     orientation: image::metadata::Orientation,
@@ -2338,27 +2375,11 @@ fn render_into(
                     out = portrait_to_vivid(out);
                 }
             }
-            if e.mid != 0. {
-                for v in &mut out {
-                    let x = *v as f32 / 65535.;
-                    let y = if x <= 0.5 {
-                        x * 2. * middle
-                    } else {
-                        middle + (x - 0.5) * 2. * (1. - middle)
-                    };
-                    *v = (y * 65535.).round() as u16;
-                }
-            }
-            out = lch_adjust(
-                extra_tone_with_lookup(out, e, tone_constants, tone_lookup.as_deref()),
-                e.lch,
-                encode,
+            out = finish_global_tone(
+                out, e, middle, tone_constants, tone_lookup.as_deref(),
+                tables.as_deref(), encode,
             );
-            if let Some(t) = &tables {
-                for i in 0..3 {
-                    out[i] = t[i][out[i] as usize];
-                }
-            }
+
             target.copy_from_slice(&out);
         }
         report(Progress::ColorBlock {

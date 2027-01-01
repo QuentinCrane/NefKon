@@ -303,7 +303,9 @@ fn compact_page_captions(ui: &Ui, width: f32) -> [Option<&'static str>; 4] {
     if fits(long) { long.map(Some) } else if fits(short) { short.map(Some) } else { [None; 4] }
 }
 fn compact_pages(ui: &mut Ui, page: &mut Page) {
-    let count = if ui.ctx().content_rect().height() < 310. {
+    // Use the dialog's remaining content height, not just the outer window.
+    // A compact desktop window loses additional height to its own title/footer.
+    let count = if ui.available_height() < 250. || ui.ctx().content_rect().height() < 310. {
         4
     } else {
         2
@@ -482,8 +484,20 @@ fn visual_choice(
     help: &str,
     selected: bool,
     preview: ChoicePreview,
+    compact_body: bool,
 ) -> bool {
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 90.), egui::Sense::click());
+    let preview_height = if compact_body { 26. } else { 46. };
+    let base_height: f32 = if compact_body { 62. } else { 90. };
+    let label_height = ui.painter().layout(
+        title.to_owned(),
+        egui::TextStyle::Button.resolve(ui.style()),
+        Color32::PLACEHOLDER,
+        (width - 8.).max(10.),
+    ).size().y;
+    // Keep the visual mini-preview, but guarantee the label has its own row
+    // even when long translated captions wrap in a narrow dialog.
+    let height = base_height.max(8. + preview_height + 6. + label_height + 6.);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), egui::Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, title)
     });
@@ -510,7 +524,7 @@ fn visual_choice(
     );
     let image = egui::Rect::from_min_size(
         rect.min + vec2(8., 8.),
-        vec2((rect.width() - 16.).max(10.), 46.),
+        vec2((rect.width() - 16.).max(10.), preview_height),
     );
     let p = p.with_clip_rect(image);
     let at = |x: f32, y: f32, w: f32, h: f32| {
@@ -621,6 +635,7 @@ fn visual_choice(
 fn grid_choices<T: Copy>(
     ui: &mut Ui,
     choices: &[(T, &'static str, &'static str, ChoicePreview)],
+    compact_body: bool,
     active: impl Fn(T) -> bool,
 ) -> Option<T> {
     let columns = if ui.available_width() >= 320. || choices.len() <= 2 {
@@ -636,7 +651,7 @@ fn grid_choices<T: Copy>(
     for row in choices.chunks(columns) {
         ui.horizontal(|ui| {
             for &(choice, title, help, preview) in row {
-                if visual_choice(ui, width, title, help, active(choice), preview) {
+                if visual_choice(ui, width, title, help, active(choice), preview, compact_body) {
                     picked = Some(choice);
                 }
             }
@@ -1101,7 +1116,8 @@ impl Workspace {
             motion::probe(ui.ctx(), "settings-page", transition);
             ui.multiply_opacity(0.64 + 0.36 * transition);
             let start = ui.cursor().min.y;
-            let title_size = if cfg!(target_os = "macos") { 15. } else { 17. };
+            let compact_body = height < 210.;
+            let title_size = if cfg!(target_os = "macos") || compact_body { 15. } else { 17. };
             // Preference typography remains stable while the live workspace theme changes.
             let body_size = if cfg!(target_os = "macos") { 12.5 } else { 13. };
             for style in [egui::TextStyle::Body, egui::TextStyle::Button] {
@@ -1111,7 +1127,8 @@ impl Workspace {
             }
             let mut searching = search_open(ui.ctx());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(page.label()).size(title_size).strong());
+                ui.label(RichText::new(page.label()).size(title_size).strong())
+                    .on_hover_text(page.subtitle());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let clicked = ui
                         .small_button(if searching {
@@ -1133,10 +1150,10 @@ impl Workspace {
                     }
                 });
             });
-            if height >= 90. && !searching {
+            if !compact_body && !searching {
                 ui.weak(page.subtitle());
             }
-            ui.add_space(5.);
+            ui.add_space(if compact_body { 2. } else { 5. });
             let remaining = (height - (ui.cursor().min.y - start) - 5.).max(8.);
             let _output = egui::ScrollArea::vertical()
                 .id_salt(("settings-scroll", *page, searching))
@@ -1149,7 +1166,7 @@ impl Workspace {
                         return;
                     }
                     match *page {
-                        Page::Appearance => self.settings_appearance(ui),
+                        Page::Appearance => self.settings_appearance(ui, compact_body),
                         Page::Workspace => self.settings_workspace(ui),
                         Page::Viewer => self.settings_viewer(ui),
                         Page::Workflow => self.settings_workflow(ui),
@@ -1169,9 +1186,11 @@ impl Workspace {
         });
     }
 
-    fn settings_appearance(&mut self, ui: &mut Ui) {
+    fn settings_appearance(&mut self, ui: &mut Ui, compact_body: bool) {
         group(ui, Icon::Display, "界面外观", |ui| {
-            small_hint(ui, "影响界面配色、控件与视觉密度 · 立即保存");
+            if !compact_body {
+                small_hint(ui, "影响界面配色、控件与视觉密度 · 立即保存");
+            }
             let options = [
                 (
                     Appearance::Studio,
@@ -1193,15 +1212,17 @@ impl Workspace {
                 ),
             ];
             let current = components::mode(ui.ctx());
-            if let Some(choice) = grid_choices(ui, &options, |v| v == current) {
+            if let Some(choice) = grid_choices(ui, &options, compact_body, |v| v == current) {
                 self.set_workspace_appearance(ui.ctx(), choice);
             }
         });
         group(ui, Icon::Options, "调整工具组织", |ui| {
-            small_hint(
-                ui,
-                "选择长期使用的编辑布局 · 照片、配方和显影引擎不变 · 立即保存",
-            );
+            if !compact_body {
+                small_hint(
+                    ui,
+                    "选择长期使用的编辑布局 · 照片、配方和显影引擎不变 · 立即保存",
+                );
+            }
             let options = [
                 (
                     AdjustmentLayout::Workshop,
@@ -1216,7 +1237,7 @@ impl Workspace {
                     ChoicePreview::Layout(AdjustmentLayout::Lightroom),
                 ),
             ];
-            if let Some(choice) = grid_choices(ui, &options, |v| v == self.adjustment_layout) {
+            if let Some(choice) = grid_choices(ui, &options, compact_body, |v| v == self.adjustment_layout) {
                 self.set_adjustment_layout(choice);
             }
         });
@@ -2193,6 +2214,58 @@ mod tests {
                     ctx.content_rect()
                 );
             }
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod compact_content_regression {
+    use super::*;
+
+    #[test]
+    fn compact_settings_first_visual_choices_visible_and_navigation_single_row() {
+        for size in [vec2(512., 320.), vec2(512., 288.)] {
+            let ctx = Context::default();
+            let dir = tempfile::tempdir().unwrap();
+            let mut ws = Workspace::new(&ctx, dir.path().to_owned(), Mode::Independent, None);
+            ws.preference_dialog = true;
+            motion::set_reduced_motion(&ctx, true);
+            for n in 0..3 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        time: Some(n as f64 / 10.),
+                        ..Default::default()
+                    },
+                    |ctx| ws.preferences_ui(ctx),
+                );
+            }
+            ctx.data(|d| {
+                let nav = Page::ALL.map(|p| {
+                    d.get_temp::<egui::Rect>(egui::Id::new(("settings.nav.bounds", p)))
+                        .unwrap()
+                });
+                assert!(
+                    nav.iter()
+                        .all(|rect| (rect.top() - nav[0].top()).abs() < 1.),
+                    "{size:?}: compact navigation split across rows {nav:?}"
+                );
+                let (body, _, _) = d
+                    .get_temp::<(egui::Rect, Vec2, Vec2)>(egui::Id::new("settings.body.bounds"))
+                    .unwrap();
+                let card = d
+                    .get_temp::<egui::Rect>(egui::Id::new(("settings.choice.bounds", "NefKon")))
+                    .unwrap();
+                assert!(
+                    card.top() >= body.top() - 1. && card.bottom() <= body.bottom() + 1.,
+                    "{size:?}: initial appearance card clipped {card:?} vs {body:?}"
+                );
+                let footer = d
+                    .get_temp::<egui::Rect>(egui::Id::new("settings.footer.bounds"))
+                    .unwrap();
+                assert!(body.bottom() <= footer.top() + 1.);
+            });
         }
     }
 }
