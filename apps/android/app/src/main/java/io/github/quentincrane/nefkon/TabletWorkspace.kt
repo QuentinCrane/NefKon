@@ -444,7 +444,7 @@ internal fun StudioWorkspace(
         if(maskOverlayLayer!=null && !layerAvailable) maskOverlayLayer=null
     }
     val wantedMaskOverlay=remember(layerAvailable,image,renderedSourceHash,maskOverlayLayer,p,edit,developMode,renderedEdge,previewColorSpace) {
-        if(layerAvailable && p!=null) {
+        if(layerAvailable) {
             val bmp=image; val sha=renderedSourceHash; val layer=maskOverlayLayer
             if(bmp!=null && sha!=null && layer!=null)
                 MaskLayerOverlayKey.of(p.key,sha,edit,developMode,renderedEdge,previewColorSpace,layer,bmp.width,bmp.height)
@@ -1258,7 +1258,7 @@ internal fun StudioWorkspace(
                                 }
                             }
                             if(maskOverlayLayer!=null && maskOverlayAllowed) {
-                                Row(Modifier.align(Alignment.BottomEnd).padding(8.dp).clip(controlShape).background(ink.copy(alpha=.85f)).padding(start=9.dp),verticalAlignment=Alignment.CenterVertically) {
+                                Row(Modifier.align(Alignment.BottomStart).padding(8.dp).clip(controlShape).background(ink.copy(alpha=.85f)).padding(start=9.dp),verticalAlignment=Alignment.CenterVertically) {
                                     Text(when {
                                         maskOverlayError -> "蒙版覆盖暂不可用"
                                         shownMaskOverlay==null -> "载入蒙版…"

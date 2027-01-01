@@ -22,7 +22,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import kotlinx.coroutines.*
 import kotlin.math.abs
-import kotlin.math.sqrt
 
 internal val deskBar = Color(0xff25272a)
 internal val deskPanel = Color(0xff202225)
@@ -155,32 +154,14 @@ internal fun DeskMenu(title: String, names: List<String>, current: Int, field: B
     }
 }
 
-// Sample the same preview the user is viewing. No extra file read or full RAW decode.
-private fun distribution(image: Bitmap): Array<FloatArray> {
-    val channels = Array(3) { FloatArray(128) }
-    val row = IntArray(image.width)
-    val step = (maxOf(image.width, image.height) / 320).coerceAtLeast(1)
-    for (y in 0 until image.height step step) {
-        image.getPixels(row, 0, image.width, 0, y, image.width, 1)
-        for (x in row.indices step step) {
-            val pixel = row[x]
-            channels[0][(pixel ushr 17) and 127]++
-            channels[1][(pixel ushr 9) and 127]++
-            channels[2][(pixel ushr 1) and 127]++
-        }
-    }
-    val peak = channels.maxOf { it.max() }.coerceAtLeast(1f)
-    channels.forEach { values -> for (i in values.indices) values[i] = sqrt(values[i] / peak) }
-    return channels
-}
-
 @Composable
 internal fun Histogram(image: Bitmap?, compact: Boolean = false, overlay: Boolean = false) {
-    var bins by remember { mutableStateOf<Array<FloatArray>?>(null) }
+    val generation=BitmapPreviewStatistics.generation(image)
+    var bins by remember(image,generation) { mutableStateOf(image?.let{BitmapPreviewStatistics.cachedRgb(it,generation)}) }
     var channel by rememberSaveable { mutableIntStateOf(0) }
     val names = listOf("RGB", "红色", "绿色", "蓝色")
-    LaunchedEffect(image) {
-        bins = image?.let { withContext(Dispatchers.Default) { distribution(it) } }
+    LaunchedEffect(image,generation) {
+        if(bins==null)bins=image?.let{BitmapPreviewStatistics.rgb(it,generation)}
     }
     if (!compact && !overlay) Row(Modifier.fillMaxWidth().padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
         Text("直方图", Modifier.weight(1f), fontSize = 14.sp)
