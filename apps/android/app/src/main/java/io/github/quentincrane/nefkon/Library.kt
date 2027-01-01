@@ -177,6 +177,12 @@ class Library(app: Application) : AndroidViewModel(app) {
     private val proofStatus = LruCache<String, DevelopStatus>(64)
     private val infoCache = object : LruCache<String, ShootingInfo>(256) {}
     private var visualCacheHidden = false
+    private val visualGate=VisualDemandGate(cache)
+    internal val visualDemand=visualGate.state
+    internal fun acceptsVisual(demand:VisualDemand)=visualGate.accepts(demand)
+    internal fun requireVisual(demand:VisualDemand)=visualGate.requireCurrent(demand)
+    internal fun visualRequest(demand:VisualDemand)=visualGate.request(demand,studio::cancelActiveRender)
+    internal fun visualAutoRequest(demand:VisualDemand)=visualGate.request(demand,studio::reserveAutoTone)
     private var nativeTrim: Job? = null
     private var pendingRestoreSession: SessionSnapshot? = SessionRecovery.load(prefs)
 
@@ -189,7 +195,24 @@ class Library(app: Application) : AndroidViewModel(app) {
     fun resumeVisualCache() {
         nativeTrim?.cancel()
         nativeTrim = null
-        synchronized(cache) { visualCacheHidden = false }
+        synchronized(cache) {
+            visualCacheHidden = false
+            visualGate.transition(true)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    fun suspendVisualCache(){
+        synchronized(cache){
+            if(!visualGate.transition(false))return
+            visualCacheHidden=true
+            // Native export has an independent path; these cancel only visual
+            // and editor analysis work, never persisted drafts or export queue.
+            studio.cancelActiveRender()
+            studio.cancelMaskOverlay()
+            runCatching{studio.cancelAutoTone()}
+        }
+        trimVisualCache(android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
     }
 
     fun flushSessionToDisk() {
@@ -781,6 +804,8 @@ class Library(app: Application) : AndroidViewModel(app) {
     /** Best-effort background embedded previews only while the same demand is live. */
     fun prefetchAround(sequence: List<Photo>, current: Photo,index:Int) {
         cancelNeighborPrefetch()
+        val visual=visualDemand.value
+        if(!visual.visible)return
         val count=renderBudget.value.prefetchNeighbors
         if(index !in sequence.indices || sequence[index].key!=current.key)return
         val targets=NeighborPrefetchPolicy.targets(sequence,index,count)
@@ -789,7 +814,7 @@ class Library(app: Application) : AndroidViewModel(app) {
         fun wanted(ordinal:Int):Boolean {
             val album=state.value
             val visible=synchronized(cache){!visualCacheHidden}
-            return liveDraftKey.value!=current.key && demand.allows(album.generation,album.selected?.key,album.base?.key,
+            return acceptsVisual(visual) && liveDraftKey.value!=current.key && demand.allows(album.generation,album.selected?.key,album.base?.key,
                 renderBudget.value.prefetchNeighbors,ordinal,visible)
         }
         prefetchJob=viewModelScope.launch(Dispatchers.IO) {
@@ -799,7 +824,7 @@ class Library(app: Application) : AndroidViewModel(app) {
                 if(!wanted(ordinal))break
                 val spec=VisualPreviewSpec.of(1,renderBudget.value.detailZoomLimit)
                 if(cache[spec.cacheKey(nextPhoto.key)]==null)
-                    load(nextPhoto,spec,demand.generation){wanted(ordinal)}
+                    load(nextPhoto,spec,demand.generation,visual){wanted(ordinal)}
             }
         }
     }
@@ -841,32 +866,38 @@ class Library(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    suspend fun inspect(p: Photo, recipe: Recipe? = null): ShootingInfo? {
+    internal suspend fun inspect(p: Photo, recipe: Recipe? = null,demand:VisualDemand=visualDemand.value): ShootingInfo? {
+        requireVisual(demand)
         val key = "${p.key}:${recipe?.turns ?: 0}:${recipe?.straighten ?: 0f}:${recipe?.crop ?: ""}:${recipe?.distortion ?: 0f}:${recipe?.perspective ?: ""}"
         infoCache[key]?.let { return it }
-        return studio.inspect(p, recipe)?.also { infoCache.put(key, it) }
+        return studio.inspect(p, recipe){requireVisual(demand)}?.also { synchronized(cache){requireVisual(demand);infoCache.put(key, it)} }
     }
 
     suspend fun proof(p: Photo, recipe: Recipe, mode: DevelopMode = developMode.value): Bitmap =
         proofFrame(p, recipe, mode).bitmap
 
-    suspend fun proofFrame(
+    internal suspend fun proofFrame(
         p: Photo,
         recipe: Recipe,
         mode: DevelopMode = developMode.value,
-        colorSpaceWire: Int = 0
+        colorSpaceWire: Int = 0,
+        demand:VisualDemand=visualDemand.value
     ): DevelopedFrame {
+        requireVisual(demand)
         val generation = state.value.generation
         val budget = renderBudget.value
         val (sourceHash, recipeDigest) = withContext(storage) { db.hash(p) to proofRecipeDigest(recipe) }
         val suffix = ":e${budget.previewEdge}:c$colorSpaceWire"
         val key = proofKeyFromDigest(p.key, recipeDigest, mode, generation, sourceHash) + suffix
+        requireVisual(demand)
         if(state.value.generation!=generation)throw CancellationException("album changed")
         val bitmap = cache[key]
         val status = proofStatus[key]
         if (sourceHash.isNotEmpty() && bitmap != null && status != null) return DevelopedFrame(bitmap, status, sourceHash)
         return proofGate.withLock {
+            requireVisual(demand)
             val currentHash = withContext(storage) { db.hash(p) }
+            requireVisual(demand)
             if(state.value.generation!=generation)throw CancellationException("album changed")
             val currentKey = proofKeyFromDigest(p.key, recipeDigest, mode, generation, currentHash) + suffix
             val ready = cache[currentKey]; val available = proofStatus[currentKey]
@@ -877,14 +908,14 @@ class Library(app: Application) : AndroidViewModel(app) {
                 p, recipe, mode = mode,
                 maxEdge = budget.previewEdge,
                 colorSpaceWire = colorSpaceWire,
-                lruSlots = budget.nativeLruSlots
+                lruSlots = budget.nativeLruSlots,request=visualRequest(demand)
             ).also {
-                if(state.value.generation!=generation){
+                if(state.value.generation!=generation || !acceptsVisual(demand)){
                     if(!it.bitmap.isRecycled)it.bitmap.recycle()
                     throw CancellationException("album changed")
                 }
                 val resolvedKey=proofKeyFromDigest(p.key,recipeDigest,mode,generation,it.sourceHash)+suffix
-                if(!putVisual(resolvedKey,it.bitmap,it.status,generation)){
+                if(!putVisual(resolvedKey,it.bitmap,it.status,generation){acceptsVisual(demand)}){
                     if(!it.bitmap.isRecycled)it.bitmap.recycle()
                     throw CancellationException("album changed before preview publication")
                 }
@@ -1319,13 +1350,14 @@ class Library(app: Application) : AndroidViewModel(app) {
             else Bitmap.createBitmap(buffer,0,0,width,height)
         }
 
-    suspend fun load(p:Photo,mode:Int):Bitmap?=load(p,VisualPreviewSpec.of(mode,renderBudget.value.detailZoomLimit))
+    internal suspend fun load(p:Photo,mode:Int,demand:VisualDemand=visualDemand.value):Bitmap?=
+        load(p,VisualPreviewSpec.of(mode,renderBudget.value.detailZoomLimit),demand=demand)
 
     internal suspend fun load(p:Photo,spec:VisualPreviewSpec,
-        generation:Long=state.value.generation,stillWanted:()->Boolean={true}):Bitmap?=withContext(Dispatchers.IO) {
+        generation:Long=state.value.generation,demand:VisualDemand=visualDemand.value,stillWanted:()->Boolean={true}):Bitmap?=withContext(Dispatchers.IO) {
         val mode=spec.mode
         val key=spec.cacheKey(p.key)
-        fun valid()=state.value.generation==generation && stillWanted() && spec.allowedBy(renderBudget.value.detailZoomLimit)
+        fun valid()=acceptsVisual(demand) && state.value.generation==generation && stillWanted() && spec.allowedBy(renderBudget.value.detailZoomLimit)
         if(!valid())return@withContext null
         cache[key]?.let { return@withContext it }
         (if (mode == 0) thumbnails else previews).withPermit {
@@ -1333,6 +1365,8 @@ class Library(app: Application) : AndroidViewModel(app) {
             cache[key]?.let { return@withPermit it }
             try {
                 val uri = studio.source(p)
+                if(!valid())return@withPermit null
+                ensureActive()
                 val limit=spec.limit
                 val image = if (p.raw || p.tiff) {
                     decodeVisualBuffer(limit) {buffer ->
@@ -1353,6 +1387,7 @@ class Library(app: Application) : AndroidViewModel(app) {
                     } catch(e:CancellationException){throw e}
                     catch(_:Exception){
                         ensureActive()
+                        if(!valid())return@withPermit null
                         decodeVisualBuffer(limit){buffer ->
                             resolver.openFileDescriptor(uri,"r")?.use{Native.decode(it.fd,buffer,3)}?:0
                         }
@@ -1360,7 +1395,7 @@ class Library(app: Application) : AndroidViewModel(app) {
                 }?:return@withPermit null
                 checkExclusiveResult(image,{ensureActive()},{it.recycle()})
                 publishExclusiveVisual(image,{it.recycle()}){
-                    valid() && putVisual(key,it,generation=generation,wanted=stillWanted)
+                    valid() && putVisual(key,it,generation=generation,wanted={acceptsVisual(demand)&&stillWanted()})
                 }
             } catch(e:CancellationException){throw e}
             catch(_:OutOfMemoryError){null}

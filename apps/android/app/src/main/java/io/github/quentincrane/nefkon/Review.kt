@@ -87,15 +87,18 @@ internal fun CanvasPhoto(
     val visible = inspect ?: view
 
     val developMode by lib.developMode.collectAsState()
+    val demand=lib.visualDemand.collectAsState().value
     var loadedProof by remember(p.key, recipe, developMode, colorSpaceWire) { mutableStateOf<Bitmap?>(null) }
     var loadedStatus by remember(p.key, recipe, developMode, colorSpaceWire) { mutableStateOf<DevelopStatus?>(null) }
     var proofError by remember(p.key, recipe, developMode, colorSpaceWire) { mutableStateOf(false) }
+    LaunchedEffect(demand.visible){if(!demand.visible){loadedProof=null;loadedStatus=null}}
     if (bitmap == null && recipe != null) {
-        LaunchedEffect(p.key, recipe, developMode, colorSpaceWire) {
+        LaunchedEffect(p.key, recipe, developMode, colorSpaceWire,demand) {
+            if(!demand.visible){loadedProof=null;loadedStatus=null;return@LaunchedEffect}
             proofError = false
             try {
-                val frame = lib.proofFrame(p, recipe, developMode, colorSpaceWire)
-                ensureActive()
+                val frame = lib.proofFrame(p, recipe, developMode, colorSpaceWire,demand)
+                ensureActive();lib.requireVisual(demand)
                 loadedProof = frame.bitmap
                 loadedStatus = frame.status
             } catch (e: CancellationException) {
@@ -110,15 +113,17 @@ internal fun CanvasPhoto(
 
     val clippingGeneration=BitmapPreviewStatistics.generation(activeBitmap)
     var clipOverlay by remember(activeBitmap,clippingGeneration,showClipping) { mutableStateOf<ClippingOverlayData?>(null) }
-    LaunchedEffect(activeBitmap,clippingGeneration,showClipping) {
+    OnVisualStop{loadedProof=null;loadedStatus=null;clipOverlay=null}
+    LaunchedEffect(activeBitmap,clippingGeneration,showClipping,demand) {
+        if(!demand.visible){clipOverlay=null;return@LaunchedEffect}
         if(!showClipping || activeBitmap==null || clippingGeneration<0)return@LaunchedEffect
         var unpublished:ClippingOverlayData?=null
         try {
             val built=withContext(Dispatchers.Default) {
                 val context=currentCoroutineContext()
-                buildClippingOverlay(activeBitmap){context.ensureActive()}.also{unpublished=it}
+                buildClippingOverlay(activeBitmap){context.ensureActive();lib.requireVisual(demand)}.also{unpublished=it}
             }
-            ensureActive()
+            ensureActive();lib.requireVisual(demand)
             if(BitmapPreviewStatistics.generation(activeBitmap)!=clippingGeneration)return@LaunchedEffect
             clipOverlay=built;unpublished=null
         } catch(e:CancellationException){throw e}

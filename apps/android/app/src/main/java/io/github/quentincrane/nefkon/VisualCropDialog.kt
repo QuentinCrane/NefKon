@@ -58,10 +58,13 @@ private fun VisualCropDialog(p:Photo,lib:Library,expected:Recipe,mode:DevelopMod
     var failure by remember{mutableStateOf(false)}
     var retry by remember{mutableIntStateOf(0)}
     var stale by remember{mutableStateOf(false)}
-    LaunchedEffect(p.key,expected,mode,colorSpaceWire,retry){
+    val demand=lib.visualDemand.collectAsState().value
+    OnVisualStop{frame=null}
+    LaunchedEffect(p.key,expected,mode,colorSpaceWire,retry,demand){
+        if(!demand.visible){frame=null;return@LaunchedEffect}
         failure=false
-        try{frame=lib.proofFrame(p,expected.copy(crop=listOf(0f,0f,0f,0f)),mode,colorSpaceWire)}
-        catch(e:CancellationException){kotlin.coroutines.coroutineContext.ensureActive();failure=true}
+        try{val result=lib.proofFrame(p,expected.copy(crop=listOf(0f,0f,0f,0f)),mode,colorSpaceWire,demand);lib.requireVisual(demand);frame=result}
+        catch(e:CancellationException){kotlin.coroutines.coroutineContext.ensureActive();if(lib.acceptsVisual(demand))failure=true}
         catch(_:Exception){failure=true}
     }
     val img=frame?.bitmap
@@ -80,7 +83,7 @@ private fun VisualCropDialog(p:Photo,lib:Library,expected:Recipe,mode:DevelopMod
         val ratios=listOf("自由" to null,"1:1" to 1f,"4:3" to 4f/3f,"3:2" to 1.5f,"16:9" to 16f/9f,"9:16" to 9f/16f)
         ratios.chunked(3).forEach{row->Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(4.dp)){
             row.forEach{(name,value)->
-                DeskButton(name,Modifier.weight(1f),active=aspect==value,enabled=fullAspect!=null && (value==null || VisualCrop.centered(value/(fullAspect?:1f))!=null)){aspect=value; if(value!=null)VisualCrop.centered(value/(fullAspect?:1f))?.let{box=it}}
+                DeskButton(name,Modifier.weight(1f),active=aspect==value,enabled=fullAspect!=null && (value==null || VisualCrop.centered(value/fullAspect)!=null)){aspect=value; if(value!=null)VisualCrop.centered(value/(fullAspect?:1f))?.let{box=it}}
             }
         }}
         Text(if(aspect==null)"拖动边角调整，拖动中央移动" else "拖动四角调整，拖动中央移动",fontSize=12.sp,color=muted)

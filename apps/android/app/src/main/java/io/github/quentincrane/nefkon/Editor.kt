@@ -34,6 +34,8 @@ internal fun BoxScope.DetailCanvas(
     var beforeError by remember(p.key) { mutableStateOf(false) }
     var retry by remember(p.key) { mutableIntStateOf(0) }
     val mode by lib.developMode.collectAsState()
+    val demand=lib.visualDemand.collectAsState().value
+    OnVisualStop{current=null;before=null}
     val baseline=remember(edit) { detailBaselineRecipe(edit) }
     val point=focus
     val pan=remember(p.key,point){mutableStateOf(DetailPan())}
@@ -41,22 +43,24 @@ internal fun BoxScope.DetailCanvas(
     val beforeKey=point?.let { DetailFrameKey(p.key,it,baseline,mode,colorSpaceWire) }
     // Foreground key deliberately excludes compare: toggling panes while a
     // current full RAW crop is pending does not cancel/restart that render.
-    LaunchedEffect(p.key,currentKey,retry) {
+    LaunchedEffect(p.key,currentKey,retry,demand) {
+        if(!demand.visible){current=null;return@LaunchedEffect}
         currentError=false
         if(currentKey==null){current=null;return@LaunchedEffect}
         current=currentDetailCandidate(current,before,currentKey)
         if(current!=null)return@LaunchedEffect
         val unpublished=UnpublishedResource<Bitmap>{if(!it.isRecycled)it.recycle()}
         try {
-            val bmp=lib.studio.preview(p,edit,currentKey.point,mode,colorSpaceWire=colorSpaceWire)
-            unpublished.hold(bmp);ensureActive();current=DetailFrame(currentKey,bmp);unpublished.published()
-        }catch(e:CancellationException){ensureActive();currentError=true}
+            val bmp=lib.studio.previewFrame(p,edit,currentKey.point,mode,colorSpaceWire=colorSpaceWire,request=lib.visualRequest(demand)).bitmap
+            unpublished.hold(bmp);ensureActive();lib.requireVisual(demand);current=DetailFrame(currentKey,bmp);unpublished.published()
+        }catch(e:CancellationException){ensureActive();if(lib.acceptsVisual(demand))currentError=true}
         catch(_:Exception){currentError=true}
         finally{unpublished.close()}
     }
     // Start the independent baseline only when the exact foreground key is
     // ready. Both still use the serial Studio/native generation contract.
-    LaunchedEffect(p.key,currentKey,beforeKey,compare,current?.key,retry){
+    LaunchedEffect(p.key,currentKey,beforeKey,compare,current?.key,retry,demand){
+        if(!demand.visible){before=null;return@LaunchedEffect}
         beforeError=false
         before=matchingDetailFrame(before,beforeKey)
         if(currentKey==beforeKey){before=null;return@LaunchedEffect}
@@ -64,9 +68,9 @@ internal fun BoxScope.DetailCanvas(
         val key=checkNotNull(beforeKey)
         val unpublished=UnpublishedResource<Bitmap>{if(!it.isRecycled)it.recycle()}
         try{
-            val bmp=lib.studio.preview(p,baseline,key.point,mode,colorSpaceWire=colorSpaceWire)
-            unpublished.hold(bmp);ensureActive();before=DetailFrame(key,bmp);unpublished.published()
-        }catch(e:CancellationException){ensureActive();beforeError=true}
+            val bmp=lib.studio.previewFrame(p,baseline,key.point,mode,colorSpaceWire=colorSpaceWire,request=lib.visualRequest(demand)).bitmap
+            unpublished.hold(bmp);ensureActive();lib.requireVisual(demand);before=DetailFrame(key,bmp);unpublished.published()
+        }catch(e:CancellationException){ensureActive();if(lib.acceptsVisual(demand))beforeError=true}
         catch(_:Exception){beforeError=true}
         finally{unpublished.close()}
     }

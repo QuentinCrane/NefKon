@@ -241,10 +241,11 @@ internal fun SmartMaskPanel(p: Photo, lib: Library, edit: Recipe, change: (Recip
 private fun SmartMaskDialog(p: Photo, lib: Library, edit: Recipe, change: (Recipe, String?) -> Unit, onCreated: (Int) -> Unit, onDismiss: () -> Unit) {
     val uiContext = LocalContext.current
     val context = uiContext.applicationContext
-    val lifecycleOwner = uiContext as? LifecycleOwner
+    val lifecycleOwner = uiContext.visualLifecycleOwner()
     val clipboard = context.getSystemService(ClipboardManager::class.java)
     val scope = rememberCoroutineScope()
     val activeAlbum by lib.state.collectAsState()
+    val demand=lib.visualDemand.collectAsState().value
     val latestEdit by rememberUpdatedState(edit)
     val latestChange by rememberUpdatedState(change)
     var hasModel by remember { mutableStateOf(SmartMaskModels.available(context)) }
@@ -308,10 +309,11 @@ private fun SmartMaskDialog(p: Photo, lib: Library, edit: Recipe, change: (Recip
             job?.cancel();source?.close()
         }
     }
-    LaunchedEffect(source,choice) {
+    LaunchedEffect(source,choice,demand) {
         // A displayed overlay is allowed to retire with Compose/GPU ownership;
         // only an unpublished bitmap is recycled immediately on cancellation.
         preview=null;previewError=false
+        if(!demand.visible)return@LaunchedEffect
         val s=source ?: return@LaunchedEffect
         val c=choice ?: return@LaunchedEffect
         val lease=s.acquire() ?: run{previewError=true;return@LaunchedEffect}
@@ -321,9 +323,9 @@ private fun SmartMaskDialog(p: Photo, lib: Library, edit: Recipe, change: (Recip
             val out=withContext(Dispatchers.Default) {
                 val context=currentCoroutineContext()
                 val mask=if(c.members.size==1)c.members.single() else combineSmartMaskChoice(c)
-                overlay(lease.value,mask,c.invert) { context.ensureActive() }.also { unpublished=it }
+                overlay(lease.value,mask,c.invert) { context.ensureActive();lib.requireVisual(demand) }.also { unpublished=it }
             }
-            ensureActive();preview=out;unpublished=null
+            ensureActive();lib.requireVisual(demand);preview=out;unpublished=null
         } catch(e:CancellationException){throw e}
         catch(_:OutOfMemoryError){previewError=true}
         catch(_:Exception){previewError=true}
@@ -385,11 +387,12 @@ private fun SmartMaskDialog(p: Photo, lib: Library, edit: Recipe, change: (Recip
                     DeskButton(if(completed)"再次识别" else "识别照片",active=hasModel,enabled=hasModel && !busy){
                         start {
                             status="正在识别";clearResults()
-                            val input=lib.studio.smartMaskSource(p,verifyOriginal=true)
+                            lib.requireVisual(demand)
+                            val input=lib.studio.smartMaskSource(p,verifyOriginal=true,request=lib.visualRequest(demand))
                             var transferred=false
                             try {
                                 val found=SmartMaskInference.recognize(SmartMaskModels.file(context),input)
-                                currentCoroutineContext().ensureActive()
+                                currentCoroutineContext().ensureActive();lib.requireVisual(demand)
                                 source=input;transferred=true;results=found.candidates;completed=true
                                 val suffix=if(found.cached)" · 已复用" else ""
                                 status=if(results.isEmpty())"没有识别结果$suffix" else "识别 ${results.size} 个区域$suffix"

@@ -42,10 +42,16 @@ internal fun ManualMaskDialog(
     val bitmap=sourceFrame?.bitmap
     var error by remember(p.key) { mutableStateOf(false) }
     val geometryActive=draft.kind!=ManualMaskKind.ColorRange && draft.kind!=ManualMaskKind.Luminance
-    LaunchedEffect(p.key,geometryActive) {
+    val demand=lib.visualDemand.collectAsState().value
+    LaunchedEffect(p.key,geometryActive,demand) {
+        if(!demand.visible){sourceFrame=null;return@LaunchedEffect}
         if(geometryActive && bitmap==null) {
             error=false
-            try { sourceFrame=lib.studio.smartMaskSource(p) }
+            try {
+                val result=lib.studio.smartMaskSource(p,request=lib.visualRequest(demand))
+                if(!lib.acceptsVisual(demand)){result.close();lib.requireVisual(demand)}
+                sourceFrame=result
+            }
             catch (e: CancellationException) { throw e }
             catch (_: Exception) { error = true }
         }
@@ -56,10 +62,15 @@ internal fun ManualMaskDialog(
     val mode by lib.developMode.collectAsState()
     var colorFrame by remember(p.key,edit,mode) { mutableStateOf<MaskColorFrame?>(null) }
     var colorError by remember(p.key,edit,mode) { mutableStateOf(false) }
-    LaunchedEffect(p.key,edit,mode,draft.kind==ManualMaskKind.ColorRange) {
+    OnVisualStop{sourceFrame=null;colorFrame=null}
+    LaunchedEffect(p.key,edit,mode,draft.kind==ManualMaskKind.ColorRange,demand) {
+        if(!demand.visible){colorFrame=null;return@LaunchedEffect}
         if(draft.kind==ManualMaskKind.ColorRange && colorFrame==null) {
             colorError=false
-            try { colorFrame=lib.studio.maskColorFrame(p,edit,mode) }
+            try {
+                val result=lib.studio.maskColorFrame(p,edit,mode,lib.visualRequest(demand))
+                lib.requireVisual(demand);colorFrame=result
+            }
             catch(e: CancellationException) { throw e }
             catch(_:Exception) { colorError=true }
         }

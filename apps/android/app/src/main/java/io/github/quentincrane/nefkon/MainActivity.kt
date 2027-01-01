@@ -53,11 +53,16 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        if (libraryDelegate.isInitialized()) library.resumeVisualCache()
+        // A recreated Activity may reuse a stopped ViewModel. Resume it even
+        // before this Activity has first read its lazy delegate.
+        library.resumeVisualCache()
     }
 
     override fun onStop() {
-        if (libraryDelegate.isInitialized()) library.flushSessionToDisk()
+        if (libraryDelegate.isInitialized()) {
+            library.suspendVisualCache()
+            library.flushSessionToDisk()
+        }
         lifecycleScope.launch { runCatching { SmartMaskInference.release() } }
         super.onStop()
     }
@@ -497,10 +502,17 @@ fun Picture(lib: Library, p: Photo, mode: Int, modifier: Modifier = Modifier, ga
     val requested=GalleryPreviewPolicy.requested(mode,galleryScrolling==true,loadedSpec?.mode)
     val detailLimit=if(requested==2)lib.renderBudget.collectAsState().value.detailZoomLimit else 0
     val spec=VisualPreviewSpec.of(requested,detailLimit)
-    LaunchedEffect(p.key,spec) {
+    val demand=lib.visualDemand.collectAsState().value
+    if(spec.limit>512 || (loadedSpec?.limit?:0)>512)OnVisualStop{if((loadedSpec?.limit?:0)>512){image=null;loadedSpec=null}}
+    LaunchedEffect(p.key,spec,demand) {
+        if(!demand.visible){
+            if((loadedSpec?.limit ?: 0)>512){image=null;loadedSpec=null}
+            return@LaunchedEffect
+        }
         error=false
         if(image!=null && loadedSpec==spec)return@LaunchedEffect
-        val result=lib.load(p,spec)
+        val result=lib.load(p,spec,demand=demand)
+        lib.requireVisual(demand)
         if(!spec.allowedBy(lib.renderBudget.value.detailZoomLimit))return@LaunchedEffect
         if(result==null){
             // Keep an already loaded smaller preview if a quality upgrade fails.

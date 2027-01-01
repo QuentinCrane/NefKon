@@ -10,6 +10,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 // Compound multi-criteria filter matching crates/core/src/catalog.rs::Filter + favorite.
@@ -252,16 +253,18 @@ internal fun BurstDialog(
     val canUndo by lib.canUndoGroupTweak.collectAsState()
     val canRedo by lib.canRedoGroupTweak.collectAsState()
 
-    LaunchedEffect(rawPhotos) {
+    val demand=lib.visualDemand.collectAsState().value
+    LaunchedEffect(rawPhotos,demand) {
+        if(!demand.visible || !loading && shots.map{it.photo}==rawPhotos)return@LaunchedEffect
         loading = true
-        shots = withContext(Dispatchers.IO) {
+        val collected = withContext(Dispatchers.IO) {
             rawPhotos.map { p ->
-                val meta = lib.inspect(p)
+                ensureActive();val meta = lib.inspect(p,demand=demand)
                 val cam = listOf(meta?.make.orEmpty(), meta?.model.orEmpty()).filter { it.isNotEmpty() }.joinToString(" ")
                 BurstShot(p, cam, meta?.captureTicksMs())
             }
         }
-        loading = false
+        lib.requireVisual(demand);shots=collected;loading = false
     }
 
     val groups = remember(manual, manualSelection, shots, gap) {

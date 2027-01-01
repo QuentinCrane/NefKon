@@ -231,6 +231,7 @@ private fun CompareCanvas(
     colorSpaceWire: Int
 ) {
     var peek by remember(base) { mutableStateOf(false) }
+    val visualDemand=lib.visualDemand.collectAsState().value
     val developMode by lib.developMode.collectAsState()
     val tiles = remember(sequence, p, base, quad) {
         val candidates = sequence.filter { it != base }
@@ -246,8 +247,9 @@ private fun CompareCanvas(
                     var independent by remember(item, linked) { mutableStateOf(view) }
                     var tileInfo by remember(item.key, showShootingCard, showFocusBox) { mutableStateOf<ShootingInfo?>(null) }
                     if (showShootingCard || showFocusBox) {
-                        LaunchedEffect(item.key, a.mark(item).recipe) {
-                            tileInfo = lib.inspect(item, a.mark(item).recipe)
+                        LaunchedEffect(item.key, a.mark(item).recipe,visualDemand) {
+                            if(!visualDemand.visible)return@LaunchedEffect
+                            tileInfo = lib.inspect(item, a.mark(item).recipe,visualDemand)
                         }
                     }
                     Column(
@@ -412,6 +414,7 @@ internal fun StudioWorkspace(
     val showCanvasHistogram by lib.showCanvasHistogram.collectAsState()
     val showClipping by lib.showClippingWarning.collectAsState()
     val renderBudget by lib.renderBudget.collectAsState()
+    val visualDemand=lib.visualDemand.collectAsState().value
     val progress by lib.progress.collectAsState()
 
     val scope = rememberCoroutineScope()
@@ -456,9 +459,9 @@ internal fun StudioWorkspace(
         } else null
     }
     val readyMaskOverlay=wantedMaskOverlay?.takeIf { ready && rendered==edit && renderedMode==developMode && renderedColor==previewColorSpace }
-    LaunchedEffect(wantedMaskOverlay,readyMaskOverlay,maskOverlayRetry) {
+    LaunchedEffect(wantedMaskOverlay,readyMaskOverlay,maskOverlayRetry,visualDemand) {
         if(overlayTaskToken!=0L){lib.studio.cancelMaskOverlay();overlayTaskToken=0L}
-        if(wantedMaskOverlay==null){maskOverlay=null;maskOverlayError=false;return@LaunchedEffect}
+        if(!lib.acceptsVisual(visualDemand) || wantedMaskOverlay==null){maskOverlay=null;maskOverlayError=false;return@LaunchedEffect}
         if(maskOverlay?.first!=wantedMaskOverlay){maskOverlay=null;maskOverlayError=false}
         if(readyMaskOverlay==null || maskOverlay?.first==wantedMaskOverlay)return@LaunchedEffect
         val photo=p ?: return@LaunchedEffect
@@ -469,7 +472,7 @@ internal fun StudioWorkspace(
         try {
             val result=lib.studio.maskLayerOverlay(photo,wantedMaskOverlay,token,renderBudget.nativeLruSlots)
             unpublished.hold(result)
-            ensureActive()
+            ensureActive();lib.requireVisual(visualDemand)
             maskOverlay=wantedMaskOverlay to result;unpublished.published()
         } catch(e:CancellationException){throw e}
         catch(_:Exception){maskOverlayError=true}
@@ -488,7 +491,7 @@ internal fun StudioWorkspace(
             if(overlayTaskToken!=0L)lib.studio.cancelMaskOverlay()
             overlayTaskToken=0L;maskOverlayLayer=null;maskOverlay=null;maskOverlayError=false
         }
-        val owner=overlayContext as? LifecycleOwner
+        val owner=overlayContext.visualLifecycleOwner()
         val observer=LifecycleEventObserver { _, event -> if(event==Lifecycle.Event.ON_STOP)release() }
         val callbacks=object:android.content.ComponentCallbacks2 {
             override fun onConfigurationChanged(newConfig:android.content.res.Configuration)=Unit
@@ -508,7 +511,7 @@ internal fun StudioWorkspace(
 
     // Never let speculative neighbor I/O compete with a pending foreground
     // frame, active edits, detail inspection or an isolated comparison.
-    val neighborEligible=NeighborPrefetchPolicy.eligible(ready && renderedMode==developMode && renderedColor==previewColorSpace && renderedEdge==renderBudget.previewEdge,dirty,p!=null && base==null &&
+    val neighborEligible=visualDemand.visible && NeighborPrefetchPolicy.eligible(ready && renderedMode==developMode && renderedColor==previewColorSpace && renderedEdge==renderBudget.previewEdge,dirty,p!=null && base==null &&
         !beforeAfter && !original && pinnedSnapshot==null && comparedVersionRecipe==null && maskOverlayLayer==null && canvasTool==CanvasTool.None,detail,renderBudget.prefetchNeighbors)
     LaunchedEffect(p?.key,base?.key,a.generation,sequence,index,neighborEligible,renderBudget.prefetchNeighbors) {
         if(neighborEligible && p!=null) lib.prefetchAround(sequence,p,index)
@@ -516,9 +519,11 @@ internal fun StudioWorkspace(
     }
     DisposableEffect(lib){onDispose{lib.cancelNeighborPrefetch()}}
 
-    LaunchedEffect(focus, edit.turns, edit.straighten, edit.crop, edit.distortion, edit.perspective) {
+    LaunchedEffect(focus, edit.turns, edit.straighten, edit.crop, edit.distortion, edit.perspective,visualDemand) {
+        if(!visualDemand.visible)return@LaunchedEffect
         if (info != null) delay(65)
-        val latest = focus?.let { lib.inspect(it, edit) }
+        val latest = focus?.let { lib.inspect(it, edit,visualDemand) }
+        lib.requireVisual(visualDemand)
         ensureActive()
         info = latest
     }
@@ -528,18 +533,25 @@ internal fun StudioWorkspace(
     val latestProof by rememberUpdatedState(proof)
     val latestDirty by rememberUpdatedState(dirty)
     val latestPreviewBudget by rememberUpdatedState(renderBudget)
-    LaunchedEffect(focus, p == null, retry, developMode, previewColorSpace, renderBudget.previewEdge) {
-        ready = false
-        failure = ""
+    var previousVisualEpoch by remember{mutableLongStateOf(visualDemand.epoch)}
+    LaunchedEffect(focus, p == null, retry, developMode, previewColorSpace, renderBudget.previewEdge,visualDemand) {
+        if(!visualDemand.visible)return@LaunchedEffect
+        val resumed=previousVisualEpoch!=visualDemand.epoch
+        previousVisualEpoch=visualDemand.epoch
+        val retain=resumed && ready && image!=null && rendered==latestProof && renderedMode==developMode &&
+            renderedColor==previewColorSpace && renderedEdge==renderBudget.previewEdge
+        if(!retain){ready=false;failure=""}
         val selected = focus ?: return@LaunchedEffect
         val pace = PreviewPacer()
-        var completed = false
-        var lastRecipe: Recipe? = null
+        var completed = retain
+        var lastRecipe: Recipe? = if(retain) rendered else null
         snapshotFlow { latestProof }.conflate().collect {
+            if(!lib.acceptsVisual(visualDemand))return@collect
             val incoming=latestProof
             val heavy=incoming?.rawDenoise?.let { it!=rendered?.rawDenoise && it>0 }==true
             val wait=pace.waitMs(android.os.SystemClock.elapsedRealtime(),if(heavy) 110L else latestPreviewBudget.debounceMs)
             if(wait>0) delay(wait)
+            if(!lib.acceptsVisual(visualDemand))return@collect
             val requested=latestProof
             val requestedBudget=latestPreviewBudget
             if(completed && lastRecipe==requested) {
@@ -558,12 +570,12 @@ internal fun StudioWorkspace(
                         requested==null || p==null -> null
                         direct -> lib.studio.previewFrame(selected,requested,mode=developMode,
                             maxEdge=requestedBudget.previewEdge,colorSpaceWire=previewColorSpace,
-                            lruSlots=requestedBudget.nativeLruSlots)
-                        else -> lib.proofFrame(selected,requested,developMode,previewColorSpace)
+                            lruSlots=requestedBudget.nativeLruSlots,request=lib.visualRequest(visualDemand))
+                        else -> lib.proofFrame(selected,requested,developMode,previewColorSpace,visualDemand)
                     }
                     if(direct)frame?.bitmap?.let(unpublished::hold)
-                    val result=frame?.bitmap ?: lib.load(selected,if(p==null) 0 else 1)
-                    ensureActive()
+                    val result=frame?.bitmap ?: lib.load(selected,if(p==null) 0 else 1,visualDemand)
+                    ensureActive();lib.requireVisual(visualDemand)
                     image=checkNotNull(result) { "缺少预览，请检查原片" }
                     unpublished.published()
                     rendered=requested
@@ -581,13 +593,14 @@ internal fun StudioWorkspace(
                     break
                 } catch(e: CancellationException) {
                     ensureActive() // real context/selection cancellation must exit
+                    if(!lib.acceptsVisual(visualDemand))break
                     if(latestProof!=requested) break // pending latest draft follows
                     if(attempts++==0) { delay(12);continue }
                     failure="预览已中断，请重试"
                     break
                 } catch(e: Exception) {
                     // Never roll back a newer edit because an older frame failed.
-                    if(latestProof==requested) {
+                    if(lib.acceptsVisual(visualDemand) && latestProof==requested) {
                         if(denoiseTx.inProgress) {
                             val rollback=denoiseTx.cancel(denoiseTxSeq)
                             denoiseBusy=false
@@ -615,7 +628,7 @@ internal fun StudioWorkspace(
         if(autoTicket?.kind==EditorAnalysisKind.Tone)lib.studio.cancelAutoTone()
         autoJob?.cancel();autoJob=null;autoTicket=null
     }
-    val autoOwner=LocalContext.current as? LifecycleOwner
+    val autoOwner=LocalContext.current.visualLifecycleOwner()
     DisposableEffect(p?.key,p?.revision,base?.key,developMode,beforeAfter,comparedVersionRecipe,pinnedSnapshot,original,autoOwner){
         val observer=LifecycleEventObserver{_,event -> if(event==Lifecycle.Event.ON_STOP)cancelEditorAnalysis()}
         autoOwner?.lifecycle?.addObserver(observer)
@@ -665,27 +678,28 @@ internal fun StudioWorkspace(
         }
     }
 
-    val canAnalyze=p!=null && base==null && !saving && !denoiseBusy && !original &&
+    val canAnalyze=visualDemand.visible && p!=null && base==null && !saving && !denoiseBusy && !original &&
         !beforeAfter && comparedVersionRecipe==null && pinnedSnapshot==null
     val canAuto=canAnalyze && AutoToneMerge.allowed(edit)
     val canAutoWb=canAnalyze && p.raw && AutoWhiteBalance.allowed(edit)
     fun startEditorAnalysis(kind:EditorAnalysisKind) {
         if(autoTicket?.kind==kind){cancelEditorAnalysis();return}
         val photo=p?:return
-        if(!(if(kind==EditorAnalysisKind.Tone)canAuto else canAutoWb))return
+        if(!lib.acceptsVisual(visualDemand) || !(if(kind==EditorAnalysisKind.Tone)canAuto else canAutoWb))return
         cancelEditorAnalysis()
         val serial=++autoSerial
         val ticket=EditorAnalysisRequest(serial,kind,AutoToneTicket(photo.key,photo.revision,developMode,edit))
         autoTicket=ticket
         autoJob=scope.launch {
             try {
+                ensureActive();lib.requireVisual(visualDemand)
                 val proposed=when(kind){
                     EditorAnalysisKind.Tone -> lib.studio.recommendAutoTone(photo,edit,developMode,
-                        renderBudget.previewEdge,renderBudget.nativeLruSlots)
-                    EditorAnalysisKind.WhiteBalance -> lib.studio.estimateAwb(photo,developMode)
+                        renderBudget.previewEdge,renderBudget.nativeLruSlots,lib.visualAutoRequest(visualDemand))
+                    EditorAnalysisKind.WhiteBalance -> lib.studio.estimateAwb(photo,developMode){lib.requireVisual(visualDemand)}
                         ?.let{AutoWhiteBalance.merge(edit,it)}
                 }
-                ensureActive()
+                ensureActive();lib.requireVisual(visualDemand)
                 val album=lib.state.value
                 val active=album.selected
                 val saved=active?.let{album.mark(it).recipe}?:Recipe()

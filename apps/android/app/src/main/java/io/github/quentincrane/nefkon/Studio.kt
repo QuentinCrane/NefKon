@@ -256,16 +256,18 @@ class Studio(private val app: Application, private val db: Archive) {
         }
     }
 
-    suspend fun inspect(p: Photo, recipe: Recipe? = null): ShootingInfo? = withContext(Dispatchers.IO) {
+    suspend fun inspect(p: Photo, recipe: Recipe? = null,check:()->Unit={}): ShootingInfo? = withContext(Dispatchers.IO) {
+        ensureActive();check()
         runCatching {
             val uri = source(p)
+            ensureActive();check()
             val recipeBytes = recipe?.toToml()?.toByteArray(Charsets.UTF_8)
             resolver.openFileDescriptor(uri, "r")?.use { pfd ->
                 Native.inspect(pfd.fd, if (p.tiff) 1 else 0, recipeBytes)
                     ?.toString(Charsets.UTF_8)
                     ?.let(ShootingInfo::parseJson)
-            }
-        }.getOrNull()
+            }.also{ensureActive();check()}
+        }.getOrElse{if(it is CancellationException)throw it;null}
     }
 
     fun parseXmpXml(bytes: ByteArray): List<String>? {
@@ -309,23 +311,26 @@ class Studio(private val app: Application, private val db: Archive) {
         colorSpaceWire: Int = 0
     ): Bitmap = previewFrame(p, edit, point, mode, maxEdge, colorSpaceWire).bitmap
 
-    suspend fun previewFrame(
+    internal suspend fun previewFrame(
         p: Photo,
         edit: Recipe,
         point: Int? = null,
         mode: DevelopMode = DevelopMode.Independent,
         maxEdge: Int = 1280,
         colorSpaceWire: Int = 0,
-        lruSlots: Int = if (lowRam) 1 else 2
+        lruSlots: Int = if (lowRam) 1 else 2,
+        request:VisualRenderRequest?=null
     ): DevelopedFrame {
         val unpublished=UnpublishedResource<Bitmap>{if(!it.isRecycled)it.recycle()}
         try {
             val result=withContext(Dispatchers.IO) {
                 // Supersede any older queued native render immediately.
-                val token = cancelActiveRender()
+                ensureActive();request?.ensureCurrent()
+                val token = request?.begin() ?: cancelActiveRender()
                 gate.withLock {
-                    ensureActive()
+                    ensureActive();request?.ensureCurrent()
                     val (file, hash) = stage(p)
+                    request?.ensureCurrent()
                     val recipeBytes = edit.toToml().toByteArray(Charsets.UTF_8)
                     val clampedEdge = maxEdge.coerceIn(512, 1280)
                     val targetSpace = if (colorSpaceWire == 1) {
@@ -362,7 +367,7 @@ class Studio(private val app: Application, private val db: Archive) {
                             }
                             var result = renderOnce()
                             if (result.needsResize) {
-                                ensureActive()
+                                ensureActive();request?.ensureCurrent()
                                 buffer.recycle()
                                 buffer = Bitmap.createBitmap(result.width, result.height, Bitmap.Config.ARGB_8888, false, targetSpace)
                                 result = renderOnce()
@@ -370,7 +375,7 @@ class Studio(private val app: Application, private val db: Archive) {
                             }
                             result
                         }
-                        ensureActive()
+                        ensureActive();request?.ensureCurrent()
                         val frame = Bitmap.createBitmap(buffer, 0, 0, report.width, report.height)
                             .also { if (it !== buffer) buffer.recycle() }
                         unpublished.hold(frame)
@@ -382,7 +387,7 @@ class Studio(private val app: Application, private val db: Archive) {
                     }
                 }
             }
-            unpublished.published()
+            request?.ensureCurrent();unpublished.published()
             return result
         }finally{unpublished.close()}
     }
@@ -413,32 +418,40 @@ class Studio(private val app: Application, private val db: Archive) {
         } catch(t:Throwable) { produced?.recycle();throw t }
     }
 
-    internal suspend fun maskColorFrame(p:Photo,edit:Recipe,mode:DevelopMode):MaskColorFrame = withContext(Dispatchers.IO) {
-        val token=cancelActiveRender()
+    internal suspend fun maskColorFrame(p:Photo,edit:Recipe,mode:DevelopMode,request:VisualRenderRequest?=null):MaskColorFrame = withContext(Dispatchers.IO) {
+        ensureActive();request?.ensureCurrent()
+        val token=request?.begin() ?: cancelActiveRender()
         gate.withLock {
-            ensureActive()
+            ensureActive();request?.ensureCurrent()
             val (file,hash)=stage(p)
+            request?.ensureCurrent()
             val bytes=ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY).use {
-                Native.maskBaseRgb16(it.fd,sourceDigest(hash),edit.toToml().toByteArray(Charsets.UTF_8),mode.wire,token,if(lowRam) 1 else 2,
-                    db.maskDirectory(hash).absolutePath.toByteArray(Charsets.UTF_8))
+                scopedNativeRun(token,{Native.cancelDevelopIf(it)}){Native.maskBaseRgb16(it.fd,sourceDigest(hash),edit.toToml().toByteArray(Charsets.UTF_8),mode.wire,token,if(lowRam) 1 else 2,
+                    db.maskDirectory(hash).absolutePath.toByteArray(Charsets.UTF_8))}
             }
-            ensureActive()
+            ensureActive();request?.ensureCurrent()
             checkNotNull(bytes?.let { MaskColorFrame.parse(it) }) { "颜色范围取样暂不可用" }
         }
     }
 
-    internal suspend fun smartMaskSource(p:Photo,verifyOriginal:Boolean=false):SmartMaskSource {
+    internal suspend fun smartMaskSource(p:Photo,verifyOriginal:Boolean=false,request:VisualRenderRequest?=null):SmartMaskSource{
         // Keep ownership through the IO->main handoff, including cancellation
         // after this worker finishes but before the caller receives the frame.
         var produced: SmartMaskSource? = null
         try {
             return withContext(Dispatchers.IO) {
-                if(verifyOriginal) gate.withLock { stage(p,verify=true,syncVerified=false) }
-                val frame=previewFrame(p,Recipe(),mode=DevelopMode.CameraMatched,maxEdge=768)
+                ensureActive();request?.ensureCurrent()
+                if(verifyOriginal) gate.withLock {
+                    ensureActive();request?.ensureCurrent()
+                    stage(p,verify=true,syncVerified=false)
+                }
+                val frame=previewFrame(p,Recipe(),mode=DevelopMode.CameraMatched,maxEdge=768,request=request)
                 val bitmap=frame.bitmap
                 try {
                     val dims=gate.withLock {
+                        request?.ensureCurrent()
                         val (file,hash)=stage(p)
+                        request?.ensureCurrent()
                         check(hash==frame.sourceHash) { "Mask source changed" }
                         ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY).use { Native.smartMaskDimensions(it.fd,sourceDigest(hash)) }
                     }
@@ -448,7 +461,7 @@ class Studio(private val app: Application, private val db: Archive) {
                     val swap=error(h,w)<error(w,h)
                     val fw=if(swap)h else w;val fh=if(swap)w else h
                     check(error(fw,fh)<=2L*maxOf(fw,fh)) { "Mask frame geometry differs from original" }
-                    ensureActive()
+                    ensureActive();request?.ensureCurrent()
                     SmartMaskSource(bitmap,frame.sourceHash,fw,fh).also { produced=it }
                 }catch(t:Throwable){ bitmap.recycle();throw t }
             }
@@ -466,22 +479,25 @@ class Studio(private val app: Application, private val db: Archive) {
         }
     }
 
-    fun cancelAutoTone(){Native.cancelAutoTone()}
+    internal fun reserveAutoTone():Long=Native.cancelAutoTone()
+    fun cancelAutoTone(){reserveAutoTone()}
 
-    internal suspend fun recommendAutoTone(p:Photo,edit:Recipe,mode:DevelopMode,maxEdge:Int,cacheSlots:Int):Recipe?=
+    internal suspend fun recommendAutoTone(p:Photo,edit:Recipe,mode:DevelopMode,maxEdge:Int,cacheSlots:Int,request:VisualRenderRequest?=null):Recipe?=
         withContext(Dispatchers.IO) {
             check(AutoToneMerge.allowed(edit))
-            val token=Native.cancelAutoTone()
+            ensureActive();request?.ensureCurrent()
+            val token=request?.begin() ?: reserveAutoTone()
             gate.withLock {
-                ensureActive()
+                ensureActive();request?.ensureCurrent()
                 val (file,hash)=stage(p,verify=true)
+                request?.ensureCurrent()
                 val bytes=edit.toToml().toByteArray(Charsets.UTF_8)
                 val normalized=Native.normalizeRecipe(bytes)?:return@withLock null
                 val before=Recipe.parseDocument(normalized.toString(Charsets.UTF_8)).recipe
                 val proposed=ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY).use {
                     Native.recommendAutoTone(it.fd,sourceDigest(hash),bytes,mode.wire,token,cacheSlots,maxEdge)
                 }?:return@withLock null
-                ensureActive()
+                ensureActive();request?.ensureCurrent()
                 val after=Recipe.parseDocument(proposed.toString(Charsets.UTF_8)).recipe
                 AutoToneMerge.merge(edit,before,after)
             }
@@ -529,15 +545,15 @@ class Studio(private val app: Application, private val db: Archive) {
         }
     }
 
-    suspend fun estimateAwb(p: Photo, mode: DevelopMode = DevelopMode.Independent): AwbResult? = withContext(Dispatchers.IO) {
+    suspend fun estimateAwb(p: Photo, mode: DevelopMode = DevelopMode.Independent,checkCurrent:()->Unit={}): AwbResult? = withContext(Dispatchers.IO) {
         gate.withLock {
-            ensureActive()
+            ensureActive();checkCurrent()
             val (file, hash) = stage(p,verify=true)
-            ensureActive()
+            ensureActive();checkCurrent()
             val raw = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use {
                 Native.estimateAwb(it.fd, sourceDigest(hash), mode.wire)
             }?.toString(Charsets.UTF_8) ?: return@withLock null
-            ensureActive()
+            ensureActive();checkCurrent()
             val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@withLock null
             AwbResult(
                 kelvin = obj.optInt("kelvin", 0),
