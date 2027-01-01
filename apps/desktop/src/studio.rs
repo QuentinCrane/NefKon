@@ -265,6 +265,7 @@ impl Workspace {
     fn short_context_bar(&mut self, ctx: &Context, ui: &mut Ui) {
         let width = ui.available_width();
         let inline_zoom = width >= 330.;
+        let popup_height = (ctx.content_rect().height() - 30.).max(24.);
         let mode = self.current_view();
         let caption = if self.reference.is_some() { "参考" } else { match mode {
             ViewMode::Grid => "网格", ViewMode::List => "列表", ViewMode::Single => "单图",
@@ -276,6 +277,10 @@ impl Workspace {
                 .on_hover_text("切换查看模式");
             egui::Popup::menu(&picker).show(|ui| {
                 motion::popup_entry(ui);
+                egui::ScrollArea::vertical()
+                    .id_salt("short-view-mode-menu")
+                    .max_height(popup_height)
+                    .show(ui, |ui| {
                 for (mode, name) in [
                     (ViewMode::Grid, "缩略图网格"), (ViewMode::List, "缩略图列表"),
                     (ViewMode::Single, "单图"), (ViewMode::Two, "双图选片"),
@@ -286,6 +291,7 @@ impl Workspace {
                         ui.close();
                     }
                 }
+                    });
             });
             let more = Icon::More.named_button(
                 ui, "更多", "查看选项与筛选", self.filter_open || self.filter.active(), width >= 380.
@@ -293,6 +299,10 @@ impl Workspace {
             egui::Popup::menu(&more).show(|ui| {
                 motion::popup_entry(ui);
                 ui.set_min_width(220_f32.min(width));
+                egui::ScrollArea::vertical()
+                    .id_salt("short-view-options-menu")
+                    .max_height(popup_height)
+                    .show(ui, |ui| {
                 if !self.grid {
                     let enabled = (self.canvas.is_some() && self.preview_state == PreviewState::Ready)
                         || self.reference.is_some();
@@ -321,6 +331,7 @@ impl Workspace {
                     ui.separator();
                     ui.horizontal(|ui| self.zoom_row(ui, false));
                 }
+                    });
             });
             if inline_zoom {
                 self.zoom_row(ui, false);
@@ -335,19 +346,22 @@ impl Workspace {
     pub(super) fn context_bar(&mut self, ctx: &Context, ui: &mut Ui) {
         flat_controls(ui);
         let width = ui.available_width();
-        // A high-DPI half-height window should spend one row, not two, on
-        // navigation and zoom. Larger windows keep the direct tool buttons.
-        if width < 580. && ctx.content_rect().height() < 360. {
-            self.short_context_bar(ctx, ui);
-            return;
-        }
         let comparison = self.compare_view.is_some();
         // AppKit's true fullscreen hides the native toolbar behind the screen edge.
         // Keep all primary workspace navigation accessible in the content.
         let mac_os_fullscreen = cfg!(target_os = "macos")
             && ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-        let modes: &[ViewMode] = if !self.show_toolbar || mac_os_fullscreen
-            || ctx.content_rect().width() < if cfg!(target_os = "macos") { 700. } else { 580. } {
+        let all_modes = !self.show_toolbar || mac_os_fullscreen
+            || ctx.content_rect().width() < if cfg!(target_os = "macos") { 700. } else { 580. };
+        // Condense only when the existing mode/compare controls need the space.
+        // Preserve the direct one-row viewer tools at ordinary single-photo sizes.
+        if width < 580. && ctx.content_rect().height() < 360.
+            && (all_modes || comparison || self.reference.is_some() || self.grid)
+        {
+            self.short_context_bar(ctx, ui);
+            return;
+        }
+        let modes: &[ViewMode] = if all_modes {
             &[
                 ViewMode::Grid,
                 ViewMode::List,
