@@ -124,9 +124,9 @@ try{
   Invoke-Control '结束工具 (Esc)';Invoke-Control '撤销';Count 2;Invoke-Control '重做';Count 3
   Write-Result 'PASS actual linear drag, no save while held, one undo/redo.'
 
-  Open-Masks;Invoke-Control '添加';Invoke-Control '画笔';Start-Sleep -Milliseconds 350
   $box=(Find-Control '照片画布，点击切换原尺寸').Current.BoundingRectangle
   if($box.Width-lt200-or$box.Height-lt150){throw 'Canvas too small for freehand'}
+  Open-Masks;Invoke-Control '添加';Invoke-Control '画笔';Start-Sleep -Milliseconds 350
   $vertices=@(@(.33,.43),@(.43,.59),@(.55,.40),@(.65,.55))
   $h=[NefKonTrialWindow]::Find($proc)
   if(![MaskInput]::SetForegroundWindow($h)){throw 'Cannot focus isolated freehand window'}
@@ -150,6 +150,9 @@ try{
   Invoke-Control '重做';Count 4
   if((RecipeState).stroke_pool-ne$pool){throw 'Redo did not restore exact freehand point pool'}
   Write-Result "PASS actual curved freehand physical gesture, one component with $($stroke.count) points, one undo/redo, no intermediate write."
+  Open-Masks;Invoke-Control '蒙版 2';Set-Range 'mask-adjust-ev' 0.75
+  Await {[Math]::Abs([double](RecipeState).layers[1].adjustments.ev-0.75)-lt.01} 'Freehand layer EV did not persist'
+  Write-Result 'PASS adjusted actual freehand layer before full-size export.'
  }else{
   Open-Masks;Invoke-Control '新建蒙版';Invoke-Control '线性渐变';Invoke-Control '添加默认形状';Count 3
   Invoke-Control '径向渐变';Invoke-Control '添加默认形状';Count 4
