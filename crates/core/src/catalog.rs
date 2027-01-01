@@ -336,6 +336,112 @@ impl PasteFields {
         target
     }
 }
+
+/// Keep RAW authoring attached to its original input domain when transferring edits.
+/// Unknown source provenance retains historical preset behavior on RAW targets.
+/// Legacy recipes are not migrated: only newly transferred values are filtered.
+pub fn preserve_raw_authoring(
+    before: &Edits,
+    after: &mut Edits,
+    source_raw: Option<bool>,
+    target_raw: bool,
+) -> bool {
+    if target_raw && source_raw != Some(false) {
+        return false;
+    }
+    let mut changed = false;
+    macro_rules! keep {
+        ($($field:ident),+ $(,)?) => {
+            $(
+                changed |= after.$field != before.$field;
+                after.$field = before.$field;
+            )+
+        };
+    }
+    keep!(
+        wb_preset,
+        wb_kelvin,
+        native_wb,
+        native_kelvin,
+        native_tint,
+        native_picture,
+        native_process,
+        native_pc_contrast,
+        native_pc_saturation,
+        native_pc_brightness,
+        native_pc_hue,
+        native_pc_sharpness,
+        native_pc_clarity,
+        native_pc_mid_sharp,
+        native_flex_tone,
+        native_flex_mixer,
+        native_flex_grading,
+        native_flex_shared,
+        native_adl,
+        native_dehaze,
+        native_portrait,
+        native_nr,
+        native_grain,
+        raw_denoise,
+        ai_denoise,
+        ai_model,
+        ai_detail,
+        ai_last_amount,
+        dynamic_tone_explicit,
+    );
+    changed
+}
+
+#[test]
+fn transferring_adjustments_respects_raw_input_domain() {
+    let target = Edits {
+        native_wb: 4,
+        native_kelvin: 6500,
+        native_adl: 3,
+        ai_denoise: 20,
+        dynamic_tone_explicit: true,
+        rating: 4,
+        ..Default::default()
+    };
+    let source = Edits {
+        native_picture: 3,
+        native_adl: 4,
+        native_kelvin: 3700,
+        wb_kelvin: 4200,
+        ai_denoise: 50,
+        ev: 1.0,
+        warmth: 0.2,
+        dynamic_tone: 0.5,
+        monochrome: true,
+        ..Default::default()
+    };
+    for target_raw in [false, true] {
+        for source_raw in [None, Some(false), Some(true)] {
+            let transferred = PasteFields::all().apply(target, source);
+            let mut accepted = transferred;
+            let preserve = !target_raw || source_raw == Some(false);
+            assert_eq!(preserve_raw_authoring(&target, &mut accepted, source_raw, target_raw), preserve);
+            assert_eq!(accepted.ev, source.ev);
+            assert_eq!(accepted.warmth, source.warmth);
+            assert_eq!(accepted.dynamic_tone, source.dynamic_tone);
+            assert!(accepted.monochrome);
+            assert_eq!(accepted.rating, target.rating);
+            if preserve {
+                assert_eq!(accepted.native_wb, target.native_wb);
+                assert_eq!(accepted.native_kelvin, target.native_kelvin);
+                assert_eq!(accepted.native_picture, target.native_picture);
+                assert_eq!(accepted.native_adl, target.native_adl);
+                assert_eq!(accepted.ai_denoise, target.ai_denoise);
+                assert_eq!(accepted.wb_kelvin, target.wb_kelvin);
+                assert!(accepted.dynamic_tone_explicit);
+            } else {
+                assert_eq!(accepted, transferred);
+            }
+        }
+    }
+    assert!(!preserve_raw_authoring(&target, &mut target.clone(), Some(false), false));
+}
+
 #[test]
 fn partial_paste_copies_group_switches_without_overwriting_review_or_crop() {
     let source = Edits {

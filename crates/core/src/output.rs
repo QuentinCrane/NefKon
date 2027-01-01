@@ -114,8 +114,8 @@ fn publish(path: &Path, write: impl FnOnce(&mut std::fs::File) -> Result<()>) ->
     Ok(())
 }
 
-// Count downstream of buffering. JPEG writes many small chunks, and JPEG
-// with XMP is encoded into memory before the packet is inserted.
+// Count downstream of buffering. JPEG writes many small chunks; the XMP
+// inserter preserves these encoder-byte counts while streaming its packet.
 struct Meter<'a, W> {
     inner: W,
     bytes: u64,
@@ -202,6 +202,35 @@ pub fn encode_to(
     )
 }
 
+/// Actual JPEG encoding shared by the ordinary and XMP-stream branches.
+/// Keeping the meter before insertion preserves encoder-byte progress counts.
+fn encode_jpeg_pixels(
+    target: &mut dyn Write,
+    img: &image::RgbImage,
+    profile: Option<Vec<u8>>,
+    quality: u8,
+    metadata: Option<&Photo>,
+    report: &dyn Fn(Progress),
+) -> Result<()> {
+    let mut file = BufWriter::new(Meter {
+        inner: target,
+        bytes: 0,
+        reported: 0,
+        report,
+    });
+    let mut enc = JpegEncoder::new_with_quality(&mut file, quality);
+    if let Some(icc) = profile {
+        enc.set_icc_profile(icc)?;
+    }
+    if let Some(meta) = metadata {
+        enc.set_exif_metadata(exif_packet(meta, img.width(), img.height())?)?;
+    }
+    enc.encode_image(img)?;
+    file.flush()?;
+    file.get_mut().report_progress();
+    Ok(())
+}
+
 fn encode(
     sink: impl Write + Seek,
     ext: &str,
@@ -213,31 +242,15 @@ fn encode(
 ) -> Result<()> {
     if matches!(ext, "jpg" | "jpeg") {
         let img = DynamicImage::ImageRgb16(rgb).into_rgb8();
-        let jpeg = |target: &mut dyn Write| -> Result<()> {
-            let mut file = BufWriter::new(Meter {
-                inner: target,
-                bytes: 0,
-                reported: 0,
-                report,
-            });
-            let mut enc = JpegEncoder::new_with_quality(&mut file, opts.jpeg_quality);
-            if let Some(icc) = profile {
-                enc.set_icc_profile(icc)?;
-            }
-            if let Some(meta) = metadata {
-                enc.set_exif_metadata(exif_packet(meta, img.width(), img.height())?)?;
-            }
-            enc.encode_image(&img)?;
-            file.flush()?;
-            file.get_mut().report_progress();
-            Ok(())
+        let jpeg = |target: &mut dyn Write| {
+            encode_jpeg_pixels(target, &img, profile, opts.jpeg_quality, metadata, report)
         };
         let mut file = sink;
         if let Some(packet) = xmp {
-            let mut encoded = Vec::new();
-            jpeg(&mut encoded)?;
+            let mut writer = crate::xmp::delivery::JpegXmpWriter::new(&mut file, packet)?;
+            jpeg(&mut writer)?;
             report(Progress::Saving);
-            crate::xmp::delivery::write_jpeg(&mut file, &encoded, packet)?;
+            writer.finish()?;
         } else {
             jpeg(&mut file)?;
             report(Progress::Saving);
@@ -743,6 +756,60 @@ mod tests {
             };
             assert_eq!(got_icc.as_ref(), Some(&large_icc), "{name}");
         }
+    }
+
+    #[test]
+    fn streamed_jpeg_encoder_is_byte_identical_to_full_buffer_oracle() {
+        let pixels=Rgb16::from_fn(149,197,|x,y|image::Rgb([(x*650+y*12) as u16,(y*900+x*27) as u16,((x^y)*513) as u16]));
+
+        let image=DynamicImage::ImageRgb16(pixels.clone()).into_rgb8();
+        let meta=Photo {make:"NIKON".into(), model:"Z 30".into(), iso:Some(640), aperture:Some(2.8), ..Default::default()};
+        let profile:Vec<u8>=(0..72000).map(|i|((i*37)%251) as u8).collect();
+        let packet=b"<x:xmpmeta xmlns:x='adobe:ns:meta/'/>";
+        for quality in [1,92,100] {
+            let mut encoded=Vec::new();
+            encode_jpeg_pixels(&mut encoded,&image,Some(profile.clone()),quality,Some(&meta),&|_|{}).unwrap();
+            let mut expected=Vec::new();
+            crate::xmp::delivery::write_jpeg(&mut expected,&encoded,packet).unwrap();
+            let mut actual=Cursor::new(Vec::new());
+            encode(&mut actual,"jpg",pixels.clone(),Some(profile.clone()),Options{jpeg_quality:quality,..Default::default()},(Some(&meta),Some(packet)),&|_|{}).unwrap();
+            assert!(actual.into_inner()==expected,"JPEG bytes differ at quality {quality}");
+        }
+    }
+
+    #[test]
+    #[ignore = "real local JPEG, isolated output, actual XMP encoder memory/timing diagnostic"]
+    fn benchmark_jpeg_xmp_stream_real() -> Result<()> {
+        use std::{path::PathBuf,time::Instant};
+        let path=PathBuf::from(std::env::var_os("NEFKON_JPEG_XMP_BENCH_INPUT").ok_or("missing JPEG sample")?);
+        let output=PathBuf::from(std::env::var_os("NEFKON_JPEG_XMP_BENCH_OUT").ok_or("missing isolated output")?);
+        let mode=std::env::var("NEFKON_JPEG_XMP_BENCH_MODE")?;
+        let img=crate::decode::raster(&path,None)?.0.into_rgb8();
+        let profile=crate::color::srgb_icc()?;
+        let meta=Photo{make:"NIKON CORPORATION".into(),model:"NIKON Z 30".into(),iso:Some(640),shutter:Some(1./125.),aperture:Some(5.6),..Default::default()};
+        let mut values=crate::xmp::Packet::empty().values;
+        values[0]="NefKon exact XMP stream".into();values[3]="Real export & unicode metadata".into();
+        let body=crate::xmp::Packet::empty().render(&values)?;
+        let packet=format!("<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n{body}\n<?xpacket end=\"w\"?>").into_bytes();
+        let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&output)?;
+        let start=Instant::now();
+        let staged=if mode=="old"{
+            let mut encoded=Vec::new();
+            encode_jpeg_pixels(&mut encoded,&img,Some(profile),100,Some(&meta),&|_|{})?;
+            crate::xmp::delivery::write_jpeg(&mut file,&encoded,&packet)?;
+            encoded.capacity()
+        }else if mode=="new"{
+            let mut out=crate::xmp::delivery::JpegXmpWriter::new(&mut file,&packet)?;
+            encode_jpeg_pixels(&mut out,&img,Some(profile),100,Some(&meta),&|_|{})?;
+            out.finish()?;
+            4
+        }else{return Err("invalid benchmark mode".into())};
+        file.sync_all()?;
+        let elapsed=start.elapsed().as_secs_f64()*1000.;
+        let len=file.metadata()?.len();drop(file);
+        let sha=crate::mask_assets::sha256_file(&output)?;
+        println!("JPEG_XMP mode={mode} size={}x{} ms={elapsed:.3} bytes={len} staging_capacity={staged} sha={:02x?}",img.width(),img.height(),sha);
+        Ok(())
     }
 
     #[test]
