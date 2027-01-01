@@ -734,6 +734,8 @@ mod tests {
             None,
         );
         ws.reference_layout = true;
+        // Exercise a non-default zoom on every platform, including macOS.
+        ws.ui_scale = 125;
         ws.files.push(path.clone());
         ws.selected = Some(path.clone());
         ws.refresh();
