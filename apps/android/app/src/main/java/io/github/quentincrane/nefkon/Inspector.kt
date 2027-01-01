@@ -220,6 +220,15 @@ internal fun FloatParam(
     val clamped = value.coerceIn(range.start, range.endInclusive)
     val modified = abs(clamped - resetValue) > step * 0.1f
     val text = "${formatDecimal(clamped, decimals)}$suffix"
+    var editorBase by remember(label,range,step){mutableStateOf<Float?>(null)}
+    val editValue=Modifier.combinedClickable(enabled=enabled,role=Role.Button,
+        onClickLabel="输入$label",onLongClickLabel="复位$label",
+        onLongClick={onChange(resetValue)},onClick={editorBase=clamped})
+        .semantics{contentDescription="$label 数值 $text"}
+    if(editorBase!=null){
+        LaunchedEffect(clamped,enabled){if(!enabled || editorBase!=clamped)editorBase=null}
+        if(enabled && editorBase==clamped)ParameterEditorDialog(label,clamped,range,step,decimals,suffix,resetValue,{editorBase=null},onChange)
+    }
     val number: @Composable () -> Unit = {
         Box(
             Modifier.width(72.dp).heightIn(min = 24.dp).background(deskDark, controlShape)
@@ -238,13 +247,12 @@ internal fun FloatParam(
     }
     fun nudge(dir: Int) {
         if (!enabled) return
-        onChange(roundStep((clamped + dir * step).coerceIn(range.start, range.endInclusive), step))
+        onChange(ParameterInput.quantize(clamped+dir*step,range,step))
     }
     if (compactHeight != null) {
         Row(Modifier.fillMaxWidth().heightIn(min = compactHeight), verticalAlignment = Alignment.CenterVertically) {
             Column(
-                Modifier.width(78.dp).heightIn(min = 48.dp).clip(controlShape)
-                    .clickable(enabled = enabled, onClickLabel = "归零") { onChange(resetValue) },
+                Modifier.width(78.dp).heightIn(min = 48.dp).clip(controlShape).then(editValue),
                 verticalArrangement = Arrangement.Center
             ) {
                 Text(
@@ -272,8 +280,7 @@ internal fun FloatParam(
                     maxLines=if(narrow)2 else 1,fontSize=13.sp,overflow=TextOverflow.Ellipsis,
                     color=if(!enabled)Color(0xff747679) else if(modified)Color.White else muted)
                 if(!narrow)DeskButton("减小$label",icon=StudioIcon.Minus,enabled=enabled){nudge(-1)}
-                Box(Modifier.width(72.dp).height(48.dp).clip(controlShape)
-                    .clickable(enabled=enabled,onClickLabel="复位"){onChange(resetValue)},
+                Box(Modifier.width(72.dp).height(48.dp).clip(controlShape).then(editValue),
                     contentAlignment=Alignment.Center){number()}
                 if(!narrow) {
                     DeskButton("增大$label",icon=StudioIcon.Plus,enabled=enabled){nudge(1)}
@@ -311,7 +318,7 @@ private fun StyledSlider(
         enabled = enabled,
         interactionSource = input,
         onValueChange = { frac ->
-            val v = roundStep((range.start + span * frac).coerceIn(range.start, range.endInclusive), step)
+            val v=ParameterInput.quantize(range.start+span*frac,range,step)
             onChange(v)
         },
         onValueChangeFinished = {},
