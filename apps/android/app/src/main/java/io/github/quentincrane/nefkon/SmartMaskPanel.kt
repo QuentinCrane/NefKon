@@ -8,6 +8,13 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -224,6 +231,7 @@ private fun SmartMaskDialog(p: Photo, lib: Library, edit: Recipe, change: (Recip
     val lifecycleOwner = uiContext as? LifecycleOwner
     val clipboard = context.getSystemService(ClipboardManager::class.java)
     val scope = rememberCoroutineScope()
+    val activeAlbum by lib.state.collectAsState()
     val latestEdit by rememberUpdatedState(edit)
     val latestChange by rememberUpdatedState(change)
     var hasModel by remember { mutableStateOf(SmartMaskModels.available(context)) }
@@ -233,7 +241,9 @@ private fun SmartMaskDialog(p: Photo, lib: Library, edit: Recipe, change: (Recip
     var source by remember { mutableStateOf<SmartMaskSource?>(null) }
     var results by remember { mutableStateOf<List<MobileMaskCandidate>>(emptyList()) }
     var choice by remember { mutableStateOf<SmartMaskChoice?>(null) }
-    var preview by remember { mutableStateOf<Bitmap?>(null) }
+    var preview by remember(source,choice){mutableStateOf<Bitmap?>(null)}
+    var previewPending by remember(source,choice){mutableStateOf(false)}
+    var previewError by remember(source,choice){mutableStateOf(false)}
     var completed by remember { mutableStateOf(false) }
     val groups = remember(results) { smartMaskChoices(results) }
     fun clearResults() {
@@ -242,13 +252,14 @@ private fun SmartMaskDialog(p: Photo, lib: Library, edit: Recipe, change: (Recip
     fun start(action: suspend () -> Unit) {
         if (busy) return
         busy = true; status = ""
-        job = scope.launch {
+        val launched=scope.launch(start=CoroutineStart.LAZY) {
             try { action() }
             catch (e: CancellationException) { status = "已取消"; throw e }
             catch (e: Exception) { status = e.message ?: "操作未完成" }
             catch (oom: OutOfMemoryError) { status = "内存不足，已停止识别"; SmartMaskInference.release() }
-            finally { busy = false }
+            finally { busy=false;job=null }
         }
+        job=launched;launched.start()
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) start {
@@ -287,10 +298,11 @@ private fun SmartMaskDialog(p: Photo, lib: Library, edit: Recipe, change: (Recip
     LaunchedEffect(source,choice) {
         // A displayed overlay is allowed to retire with Compose/GPU ownership;
         // only an unpublished bitmap is recycled immediately on cancellation.
-        preview=null
+        preview=null;previewError=false
         val s=source ?: return@LaunchedEffect
         val c=choice ?: return@LaunchedEffect
-        val lease=s.acquire() ?: return@LaunchedEffect
+        val lease=s.acquire() ?: run{previewError=true;return@LaunchedEffect}
+        previewPending=true
         var unpublished:Bitmap?=null
         try {
             val out=withContext(Dispatchers.Default) {
@@ -299,76 +311,94 @@ private fun SmartMaskDialog(p: Photo, lib: Library, edit: Recipe, change: (Recip
                 overlay(lease.value,mask,c.invert) { context.ensureActive() }.also { unpublished=it }
             }
             ensureActive();preview=out;unpublished=null
-        } finally { unpublished?.recycle();lease.close() }
+        } catch(e:CancellationException){throw e}
+        catch(_:OutOfMemoryError){previewError=true}
+        catch(_:Exception){previewError=true}
+        finally { previewPending=false;unpublished?.recycle();lease.close() }
     }
-    AlertDialog(
-        onDismissRequest = { job?.cancel(); onDismiss() }, shape = menuShape,
-        title = { Text("智能蒙版") },
-        text = {
-            Column(Modifier.fillMaxWidth().heightIn(max = 460.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (!hasModel) {
-                    Text("首次使用：选择兼容的 DETR ONNX 模型（172 MB），识别在设备上离线进行。", fontSize = 13.sp)
-                    DeskButton("复制模型下载地址") {
-                        clipboard?.setPrimaryClip(ClipData.newPlainText("NefKon DETR ONNX", "https://huggingface.co/Xenova/detr-resnet-50-panoptic/resolve/ea24b2d4e0bfae31f0a1299ba3fb892a2df064de/onnx/model.onnx"))
-                        status = "已复制下载地址"
+    fun currentAuthor():Recipe? {
+        val album=lib.state.value
+        if(album.selected?.key!=p.key || album.base!=null)return null
+        val saved=album.mark(p).recipe
+        val current=if(lib.liveDraftKey.value==p.key)lib.liveDraft.value?:saved else saved
+        return current.takeIf{SmartMaskApplyPolicy.allowed(p.key,album.selected.key,false,it)}
+    }
+    val hasResults=completed && results.isNotEmpty()
+    SmartMaskPickerScaffold(
+        hasResults=hasResults,busy=busy,
+        canApply=!busy && choice!=null && SmartMaskApplyPolicy.allowed(p.key,activeAlbum.selected?.key,activeAlbum.base!=null,latestEdit),
+        onDismiss={job?.cancel();onDismiss()},
+        onCancel={if(busy)job?.cancel() else onDismiss()},
+        onApply={
+            val input=source
+            val pick=choice
+            if(input!=null && pick!=null)start {
+                check(currentAuthor()!=null){"当前照片或蒙版容量已变化"}
+                val merged=withContext(Dispatchers.Default){combineSmartMaskChoice(pick)}
+                val id=lib.studio.saveSmartMask(p,input,merged,pick.title)
+                currentCoroutineContext().ensureActive()
+                val current=checkNotNull(currentAuthor()){"当前照片或蒙版容量已变化"}
+                val index=current.maskStack.layers.indexOfFirst{!it.active}
+                val updated=current.copy(maskStack=current.maskStack.addRaster(id,invert=pick.invert)).setGroupEnabled(GROUP_LOCAL,true)
+                latestChange(updated,null)
+                onCreated(index)
+            }
+        },
+        preview={
+            val selected=choice
+            val bmp=preview
+            if(bmp!=null && selected!=null)Column(Modifier.fillMaxSize(),verticalArrangement=Arrangement.spacedBy(4.dp)){
+                Text(selected.title,color=deskOrange,fontSize=12.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
+                Image(bmp.asImageBitmap(),"选中区域的红色覆盖预览",Modifier.weight(1f).fillMaxWidth(),contentScale=ContentScale.Fit)
+            } else Column(Modifier.fillMaxSize(),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.Center){
+                if(previewPending)CircularProgressIndicator(Modifier.size(22.dp),strokeWidth=2.dp)
+                else StudioGlyph(StudioIcon.Mask,muted)
+                Spacer(Modifier.height(6.dp))
+                Text(when{previewError->"选区预览暂不可用";selected!=null->"更新选区";else->"点击结果预览"},color=muted,fontSize=12.sp)
+            }
+        }
+    ) {
+        item("model-status"){
+            Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(4.dp)){
+                if(!hasModel){
+                    Text("首次使用，选择对应的 DETR ONNX 模型（172 MB）。",fontSize=13.sp)
+                    DeskButton("复制模型下载地址"){
+                        clipboard?.setPrimaryClip(ClipData.newPlainText("NefKon DETR ONNX","https://huggingface.co/Xenova/detr-resnet-50-panoptic/resolve/ea24b2d4e0bfae31f0a1299ba3fb892a2df064de/onnx/model.onnx"))
+                        status="已复制下载地址"
                     }
                 }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    DeskButton(if (hasModel) "更换模型" else "选择模型", enabled = !busy) { picker.launch(arrayOf("application/octet-stream", "*/*")) }
-                    DeskButton(if (completed) "再次识别" else "识别照片", active = hasModel, enabled = hasModel && !busy) {
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)){
+                    DeskButton(if(hasModel)"更换模型" else "选择模型",enabled=!busy){picker.launch(arrayOf("application/octet-stream","*/*"))}
+                    DeskButton(if(completed)"再次识别" else "识别照片",active=hasModel,enabled=hasModel && !busy){
                         start {
-                            status = "正在识别…"; clearResults()
-                            val input = lib.studio.smartMaskSource(p,verifyOriginal=true)
+                            status="正在识别";clearResults()
+                            val input=lib.studio.smartMaskSource(p,verifyOriginal=true)
                             var transferred=false
                             try {
                                 val found=SmartMaskInference.recognize(SmartMaskModels.file(context),input)
                                 currentCoroutineContext().ensureActive()
                                 source=input;transferred=true;results=found.candidates;completed=true
                                 val suffix=if(found.cached)" · 已复用" else ""
-                                status=if(results.isEmpty())"没有识别到区域$suffix" else "识别到 ${results.size} 个区域$suffix"
-                            } finally { if(!transferred)input.close() }
+                                status=if(results.isEmpty())"没有识别结果$suffix" else "识别 ${results.size} 个区域$suffix"
+                            } finally{if(!transferred)input.close()}
                         }
                     }
                 }
-                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                if (status.isNotEmpty()) Text(status, color = muted, fontSize = 12.sp)
-                if (completed && results.isNotEmpty()) {
-                    val missing = buildList {
-                        if (results.none { it.categoryId == 1 }) add("人物")
-                        if (results.none { it.categoryId == 187 }) add("天空")
-                        if (results.none { it.isThing && it.categoryId != 1 }) add("独立对象")
-                    }
-                    if (missing.isNotEmpty()) Text("未检出：${missing.joinToString("、")}", color = muted, fontSize = 12.sp)
-                    preview?.let { bmp -> Image(bmp.asImageBitmap(), "选中区域的红色覆盖预览", Modifier.fillMaxWidth().heightIn(max = 150.dp), contentScale = ContentScale.Fit) }
-                    for ((heading, entries) in groups) {
-                        Text(heading, color = muted, fontSize = 12.sp)
-                        for (item in entries) Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(selected = choice === item, enabled = !busy, role = Role.RadioButton) { choice = item }, verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                            RadioButton(selected = choice === item, onClick = null, enabled = !busy)
-                            Text(item.title, Modifier.weight(1f), fontSize = 13.sp)
-                        }
-                    }
+                if(busy)LinearProgressIndicator(Modifier.fillMaxWidth())
+                if(status.isNotEmpty())Text(status,color=muted,fontSize=12.sp)
+            }
+        }
+        if(hasResults)groups.forEachIndexed{groupIndex,(heading,entries)->
+            item("group-$groupIndex"){Text(heading,Modifier.padding(top=8.dp),color=muted,fontSize=12.sp)}
+            itemsIndexed(entries,key={index,_->"choice-$groupIndex-$index"}){_,item ->
+                Row(Modifier.fillMaxWidth().heightIn(min=48.dp).clip(controlShape)
+                    .background(if(choice===item)studioSelected else Color.Transparent)
+                    .selectable(selected=choice===item,enabled=!busy,role=Role.RadioButton){choice=item}
+                    .padding(end=8.dp),verticalAlignment=Alignment.CenterVertically){
+                    RadioButton(selected=choice===item,onClick=null,enabled=!busy)
+                    Text(item.title,Modifier.weight(1f),fontSize=13.sp)
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                val input = source ?: return@TextButton
-                val pick = choice ?: return@TextButton
-                start {
-                    val merged = withContext(Dispatchers.Default) { combineSmartMaskChoice(pick) }
-                    val id = lib.studio.saveSmartMask(p, input, merged, pick.title)
-                    currentCoroutineContext().ensureActive()
-                    val current = latestEdit
-                    val index = current.maskStack.layers.indexOfFirst { !it.active }
-                    check(index >= 0) { "蒙版层已满" }
-                    val updated = current.copy(maskStack = current.maskStack.addRaster(id, invert = pick.invert)).setGroupEnabled(GROUP_LOCAL, true)
-                    latestChange(updated, null)
-                    onCreated(index)
-                }
-            }, enabled = !busy && choice != null && latestEdit.maskStack.layers.any { !it.active } && latestEdit.maskStack.components.size<32) { Text("添加蒙版") }
-        },
-        dismissButton = {
-            TextButton(onClick = { if (busy) job?.cancel() else onDismiss() }) { Text(if (busy) "取消任务" else "关闭") }
         }
-    )
+    }
 }
