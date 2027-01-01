@@ -596,23 +596,24 @@ internal fun StudioWorkspace(
     }
 
     var autoJob by remember { mutableStateOf<Job?>(null) }
-    var autoTicket by remember { mutableStateOf<AutoToneTicket?>(null) }
+    var autoTicket by remember { mutableStateOf<EditorAnalysisRequest?>(null) }
     var autoSerial by remember { mutableLongStateOf(0L) }
-    val autoBusy=autoTicket!=null
-    fun cancelAutoTone() {
+    val autoBusy=autoTicket?.kind==EditorAnalysisKind.Tone
+    val autoWbBusy=autoTicket?.kind==EditorAnalysisKind.WhiteBalance
+    fun cancelEditorAnalysis() {
         if(autoTicket==null)return
         autoSerial++
-        lib.studio.cancelAutoTone()
+        if(autoTicket?.kind==EditorAnalysisKind.Tone)lib.studio.cancelAutoTone()
         autoJob?.cancel();autoJob=null;autoTicket=null
     }
     val autoOwner=LocalContext.current as? LifecycleOwner
-    DisposableEffect(p?.key,p?.revision,base?.key,developMode,autoOwner){
-        val observer=LifecycleEventObserver{_,event -> if(event==Lifecycle.Event.ON_STOP)cancelAutoTone()}
+    DisposableEffect(p?.key,p?.revision,base?.key,developMode,beforeAfter,comparedVersionRecipe,pinnedSnapshot,original,autoOwner){
+        val observer=LifecycleEventObserver{_,event -> if(event==Lifecycle.Event.ON_STOP)cancelEditorAnalysis()}
         autoOwner?.lifecycle?.addObserver(observer)
-        onDispose{autoOwner?.lifecycle?.removeObserver(observer);cancelAutoTone()}
+        onDispose{autoOwner?.lifecycle?.removeObserver(observer);cancelEditorAnalysis()}
     }
     fun navigate(action: () -> Unit) {
-        cancelAutoTone()
+        cancelEditorAnalysis()
         if (saving) return
         if (dirty) {
             original = false
@@ -621,7 +622,7 @@ internal fun StudioWorkspace(
     }
 
     fun save(after: (() -> Unit)? = null) {
-        cancelAutoTone()
+        cancelEditorAnalysis()
         if (p == null || !ready || rendered != edit || renderedMode != developMode || original || saving) return
         saving = true
         scope.launch {
@@ -640,7 +641,7 @@ internal fun StudioWorkspace(
     val canSave = ready && rendered == edit && renderedMode == developMode && !original && !saving
     val change: (Recipe, String?) -> Unit = { recipe, coalesceKey ->
         if (!saving && p != null) {
-            cancelAutoTone()
+            cancelEditorAnalysis()
             original = false
             comparedVersionRecipe = null
             if (recipe.rawDenoise != edit.rawDenoise && denoiseTx.inProgress) lib.studio.cancelActiveRender()
@@ -655,37 +656,49 @@ internal fun StudioWorkspace(
         }
     }
 
-    val canAuto=p!=null && base==null && !saving && !denoiseBusy && AutoToneMerge.allowed(edit) &&
+    val canAnalyze=p!=null && base==null && !saving && !denoiseBusy && !original &&
         !beforeAfter && comparedVersionRecipe==null && pinnedSnapshot==null
-    val autoTone:()->Unit = {
-        if(autoTicket!=null) cancelAutoTone()
-        else if(canAuto) {
-            val photo=p
-            val ticket=AutoToneTicket(photo.key,photo.revision,developMode,edit)
-            val serial=++autoSerial
-            autoTicket=ticket
-            autoJob=scope.launch {
-                try {
-                    val proposed=lib.studio.recommendAutoTone(photo,edit,developMode,
+    val canAuto=canAnalyze && AutoToneMerge.allowed(edit)
+    val canAutoWb=canAnalyze && p.raw && AutoWhiteBalance.allowed(edit)
+    fun startEditorAnalysis(kind:EditorAnalysisKind) {
+        if(autoTicket?.kind==kind){cancelEditorAnalysis();return}
+        val photo=p?:return
+        if(!(if(kind==EditorAnalysisKind.Tone)canAuto else canAutoWb))return
+        cancelEditorAnalysis()
+        val serial=++autoSerial
+        val ticket=EditorAnalysisRequest(serial,kind,AutoToneTicket(photo.key,photo.revision,developMode,edit))
+        autoTicket=ticket
+        autoJob=scope.launch {
+            try {
+                val proposed=when(kind){
+                    EditorAnalysisKind.Tone -> lib.studio.recommendAutoTone(photo,edit,developMode,
                         renderBudget.previewEdge,renderBudget.nativeLruSlots)
-                    ensureActive()
-                    val album=lib.state.value
-                    val active=album.selected
-                    val saved=active?.let{album.mark(it).recipe}?:Recipe()
-                    val current=if(lib.liveDraftKey.value==active?.key)lib.liveDraft.value?:saved else saved
-                    if(serial==autoSerial && autoTicket==ticket &&
-                        ticket.matches(active?.key,active?.revision,lib.developMode.value,current,album.base==null && !saving)) {
-                        autoTicket=null;autoJob=null
-                        if(proposed!=null) {
-                            if(proposed!=current)change(proposed,null)
-                        } else lib.notice("未能完成自动调整")
-                    }
-                } catch(e:CancellationException){throw e}
-                catch(e:Exception){if(serial==autoSerial)lib.notice("自动调整未完成")}
-                finally{if(serial==autoSerial){autoTicket=null;autoJob=null}}
-            }
+                    EditorAnalysisKind.WhiteBalance -> lib.studio.estimateAwb(photo,developMode)
+                        ?.let{AutoWhiteBalance.merge(edit,it)}
+                }
+                ensureActive()
+                val album=lib.state.value
+                val active=album.selected
+                val saved=active?.let{album.mark(it).recipe}?:Recipe()
+                val current=if(lib.liveDraftKey.value==active?.key)lib.liveDraft.value?:saved else saved
+                val editing=album.base==null && !saving && !original && !beforeAfter &&
+                    comparedVersionRecipe==null && pinnedSnapshot==null && !denoiseBusy
+                if(ticket.canCommit(autoTicket,autoSerial,active?.key,active?.revision,lib.developMode.value,current,editing)) {
+                    autoTicket=null;autoJob=null
+                    if(proposed!=null) {
+                        if(proposed!=current){
+                            if(kind==EditorAnalysisKind.WhiteBalance)lib.recordToolUse(ToolBlock.Basic)
+                            change(proposed,null)
+                        }
+                    } else lib.notice(if(kind==EditorAnalysisKind.Tone)"未能完成自动调色" else "未能估算白平衡")
+                }
+            } catch(e:CancellationException){throw e}
+            catch(e:Exception){if(serial==autoSerial)lib.notice(if(kind==EditorAnalysisKind.Tone)"自动调色未完成" else "自动白平衡未完成")}
+            finally{if(serial==autoSerial){autoTicket=null;autoJob=null}}
         }
     }
+    val autoTone:()->Unit = { startEditorAnalysis(EditorAnalysisKind.Tone) }
+    val autoWb:()->Unit = { startEditorAnalysis(EditorAnalysisKind.WhiteBalance) }
     val toggleMonochrome:()->Unit={
         if(p!=null && base==null && !saving && !edit.bypass && edit.isGroupEnabled(GROUP_STYLE)) {
             change(edit.copy(monochrome=!edit.monochrome),null)
@@ -704,7 +717,7 @@ internal fun StudioWorkspace(
     val canUndoAction = !saving && ((p != null && draftCanUndo) || (!dirty && undo > 0))
     val canRedoAction = !saving && ((p != null && draftCanRedo) || (!dirty && redo > 0))
     fun performUndo() {
-        cancelAutoTone()
+        cancelEditorAnalysis()
         if (saving) return
         if (p != null && draftCanUndo) {
             original = false
@@ -714,7 +727,7 @@ internal fun StudioWorkspace(
         }
     }
     fun performRedo() {
-        cancelAutoTone()
+        cancelEditorAnalysis()
         if (saving) return
         if (p != null && draftCanRedo) {
             original = false
@@ -799,7 +812,7 @@ internal fun StudioWorkspace(
     }
     fun back() {
         when {
-            autoTicket!=null -> cancelAutoTone()
+            autoTicket!=null -> cancelEditorAnalysis()
             canvasTool != CanvasTool.None -> { canvasTool = CanvasTool.None; pendingCloneSource = null }
             detail -> detail = false
             hidden -> hidden = false
@@ -896,6 +909,7 @@ internal fun StudioWorkspace(
                     p = p, mark = mark, image = image, info = info, lib = lib, edit = edit,
                     group=phoneGroup,pick={phoneGroup=it},viewTab=phoneInspectorTab,onViewTab={phoneInspectorTab=it},
                     closePanel={phoneTools=false;phoneInspectorTab=0;canvasTool=CanvasTool.None},change=change,
+                    onAutoWb=autoWb,autoWbBusy=autoWbBusy,canAutoWb=canAutoWb,
                     canvasTool = canvasTool, onCanvasTool = { canvasTool = it },
                     activeLocal = activeLocal, onSelectLocal = { activeLocal = it },
                     activePatch = activePatch, onSelectPatch = { activePatch = it },
@@ -914,6 +928,7 @@ internal fun StudioWorkspace(
                     editing = p != null && base == null,
                     openPhoto = { focus?.let { lib.compare(null, it) } },
                     change = change,
+                    onAutoWb=autoWb,autoWbBusy=autoWbBusy,canAutoWb=canAutoWb,
                     previousRecipe = previousRecipe,
                     clipboard = clipboard,
                     copy = { clipboard = edit; lib.notice(if (edit.maskStack.rasterIds.isEmpty()) "已复制全部调整" else "已复制可复用调整，智能蒙版仅用于本照片") },

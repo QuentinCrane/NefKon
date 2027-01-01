@@ -13,7 +13,6 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
-import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 internal val phoneGroups = listOf("光影", "色彩", "曲线", "LCh", "人像", "细节", "局部", "裁切", "镜头", "版本")
@@ -41,6 +40,9 @@ internal fun PhoneInspector(
     onViewTab:(Int)->Unit,
     closePanel:()->Unit,
     change: (Recipe, String?) -> Unit,
+    onAutoWb:()->Unit,
+    autoWbBusy:Boolean,
+    canAutoWb:Boolean,
     canvasTool: CanvasTool,
     onCanvasTool: (CanvasTool) -> Unit,
     activeLocal: Int,
@@ -62,7 +64,6 @@ internal fun PhoneInspector(
     var histogramExpanded by rememberSaveable { mutableStateOf(false) }
     var headerMenu by remember { mutableStateOf(false) }
     val developMode by lib.developMode.collectAsState()
-    val scope = rememberCoroutineScope()
     val active = !edit.bypass
 
     BoxWithConstraints(Modifier.fillMaxSize().background(deskPanel)) {
@@ -150,13 +151,8 @@ internal fun PhoneInspector(
                                 }
                                 "色彩" -> {
                                     if (!edit.isGroupEnabled(GROUP_WB)) DeskButton(if(p.raw) "启用白平衡" else "启用后期色彩", enabled=active) { change(edit.setGroupEnabled(GROUP_WB,true),null) }
-                                    WhiteBalanceControls(edit, active && edit.isGroupEnabled(GROUP_WB), p.raw, canvasTool, onCanvasTool, {
-                                        scope.launch {
-                                            val est = lib.studio.estimateAwb(p, lib.developMode.value)
-                                            if (est != null) change(edit.copy(wbPreset = 1, wbKelvin = est.kelvin, warmth = est.warmth, tint = est.tint), null)
-                                            else lib.notice("没有足够中性样本供独立白平衡估计")
-                                        }
-                                    }, change)
+                                    WhiteBalanceControls(edit,active && edit.isGroupEnabled(GROUP_WB),p.raw,canvasTool,onCanvasTool,
+                                        onAutoWb,autoWbBusy,canAutoWb,change)
                                     MonochromeMixPanel(edit,active && edit.isGroupEnabled(GROUP_STYLE),rowHeight,change)
                                     if(!edit.monochrome) {
                                     FloatParam("饱和度", edit.saturation * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(saturation = it / 100f), "saturation") }

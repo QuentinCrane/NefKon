@@ -399,6 +399,9 @@ internal fun Inspector(
     editing: Boolean,
     openPhoto: () -> Unit,
     change: (Recipe, String?) -> Unit,
+    onAutoWb:()->Unit,
+    autoWbBusy:Boolean,
+    canAutoWb:Boolean,
     previousRecipe: Recipe?,
     clipboard: Recipe?,
     copy: () -> Unit,
@@ -431,7 +434,6 @@ internal fun Inspector(
     val toolOrder by lib.toolOrder.collectAsState()
     val habitsEnabled by lib.toolHabitsEnabled.collectAsState()
     val recommended by lib.recommendedTools.collectAsState()
-    val scope = rememberCoroutineScope()
 
     val header: @Composable () -> Unit = {
         Histogram(image)
@@ -595,24 +597,7 @@ internal fun Inspector(
                                 onCancelDenoise = onCancelDenoise,
                                 onBatchApplyPreset = onBatchApplyPreset,
                                 onCompareRecipe = onCompareRecipe,
-                                onAutoWb = {
-                                    scope.launch {
-                                        val est = lib.studio.estimateAwb(p, lib.developMode.value)
-                                        if (est != null) {
-                                            updateBlock(
-                                                edit.copy(
-                                                    wbPreset = 1,
-                                                    wbKelvin = est.kelvin,
-                                                    warmth = est.warmth,
-                                                    tint = est.tint
-                                                ),
-                                                null
-                                            )
-                                        } else {
-                                            lib.notice("没有足够中性样本供独立白平衡估计")
-                                        }
-                                    }
-                                },
+                                onAutoWb=onAutoWb,autoWbBusy=autoWbBusy,canAutoWb=canAutoWb,
                             )
                         }
                     }
@@ -698,15 +683,14 @@ internal fun ToolBlockBody(
     onCancelDenoise: (() -> Unit)?,
     onBatchApplyPreset: ((AdjustmentPreset) -> Unit)?,
     onCompareRecipe: ((Recipe) -> Unit)?,
-    onAutoWb: () -> Unit
+    onAutoWb: () -> Unit,
+    autoWbBusy:Boolean,
+    canAutoWb:Boolean
 ) {
     val active = !edit.bypass
     val capability = PhotoEditCapability.of(p.raw)
     when (block) {
         ToolBlock.Basic -> {
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (capability.rawControls) DeskButton("自动白平衡", active = false, enabled = active, click = onAutoWb)
-            }
             if (compact) {
                 val styleEnabled = active && edit.isGroupEnabled(GROUP_STYLE)
                 val wbEnabled = active && edit.isGroupEnabled(GROUP_WB)
@@ -717,7 +701,7 @@ internal fun ToolBlockBody(
                 Text("色彩风格", fontSize = 12.sp, color = muted)
                 DeskMenu(looks[edit.style], looks, edit.style, field = true) { change(edit.copy(style = it), null) }
                 HorizontalDivider(color = rule, modifier = Modifier.padding(vertical = 4.dp))
-                WhiteBalanceControls(edit, wbEnabled, p.raw, canvasTool, onCanvasTool, onAutoWb) { r, k -> change(r, k) }
+                WhiteBalanceControls(edit, wbEnabled, p.raw, canvasTool, onCanvasTool, onAutoWb, autoWbBusy, canAutoWb) { r, k -> change(r, k) }
                 HorizontalDivider(color = rule, modifier = Modifier.padding(vertical = 4.dp))
                 FloatParam(capability.exposureLabel, edit.ev, -5f..5f, 0.01f, 2, capability.exposureUnit, enabled = evEnabled) { change(capability.setExposure(edit, it), "ev") }
                 FloatParam("对比度", edit.contrast * 100f, -100f..100f, 1f, 0, "%", enabled = styleEnabled) { change(edit.copy(contrast = it / 100f), "contrast") }
@@ -749,7 +733,7 @@ internal fun ToolBlockBody(
                 CheckRow("启用白平衡", edit.isGroupEnabled(GROUP_WB), active) {
                     change(edit.setGroupEnabled(GROUP_WB, it), null)
                 }
-                WhiteBalanceControls(edit, active && edit.isGroupEnabled(GROUP_WB), p.raw, canvasTool, onCanvasTool, onAutoWb) { r, k -> change(r, k) }
+                WhiteBalanceControls(edit, active && edit.isGroupEnabled(GROUP_WB), p.raw, canvasTool, onCanvasTool, onAutoWb, autoWbBusy, canAutoWb) { r, k -> change(r, k) }
             }
         }
         ToolBlock.Picture -> {
@@ -905,6 +889,8 @@ internal fun WhiteBalanceControls(
     canvasTool: CanvasTool,
     onCanvasTool: (CanvasTool) -> Unit,
     onAutoWb: () -> Unit,
+    autoWbBusy:Boolean,
+    canAutoWb:Boolean,
     change: (Recipe, String?) -> Unit
 ) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -926,6 +912,8 @@ internal fun WhiteBalanceControls(
             }
         }
     }
+    if(raw) DeskButton(if(autoWbBusy)"取消计算" else "自动白平衡",
+        icon=StudioIcon.Effects,showLabel=true,active=autoWbBusy,enabled=autoWbBusy || canAutoWb,click=onAutoWb)
     if (raw && edit.wbKelvin > 0) {
         FloatParam("色温 K", edit.wbKelvin.toFloat(), 2500f..10000f, 50f, 0, "K", enabled = enabled, resetValue = 5500f) {
             change(edit.copy(wbKelvin = it.toInt().coerceIn(2500, 10000)), "wb_kelvin")

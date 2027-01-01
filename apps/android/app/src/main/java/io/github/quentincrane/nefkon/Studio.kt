@@ -487,15 +487,17 @@ class Studio(private val app: Application, private val db: Archive) {
     suspend fun estimateAwb(p: Photo, mode: DevelopMode = DevelopMode.Independent): AwbResult? = withContext(Dispatchers.IO) {
         gate.withLock {
             ensureActive()
-            val (file, hash) = stage(p)
+            val (file, hash) = stage(p,verify=true)
+            ensureActive()
             val raw = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use {
                 Native.estimateAwb(it.fd, sourceDigest(hash), mode.wire)
             }?.toString(Charsets.UTF_8) ?: return@withLock null
+            ensureActive()
             val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@withLock null
             AwbResult(
                 kelvin = obj.optInt("kelvin", 0),
-                warmth = obj.optDouble("warmth", 0.0).toFloat(),
-                tint = obj.optDouble("tint", 0.0).toFloat()
+                warmth = obj.optDouble("warmth", Double.NaN).toFloat(),
+                tint = obj.optDouble("tint", Double.NaN).toFloat()
             )
         }
     }
