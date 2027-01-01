@@ -611,3 +611,35 @@ fn native_raw_controls_persist_without_changing_legacy_recipe_or_original() {
     assert!(!crate::native_raw::active(&old));
     assert_eq!(fs::read(&photo).unwrap(), b"original");
 }
+
+#[test]
+fn new_monochrome_and_dynamic_fields_preserve_legacy_recipe_bytes_when_default() {
+    let old = Edits {
+        style: 3,
+        native_adl: 3,
+        dynamic_tone: 0.5,
+        ..Default::default()
+    };
+    let text = String::from_utf8(encode_toml(old).unwrap()).unwrap();
+    assert!(
+        !text.contains("monochrome =")
+            && !text.contains("bw_mix =")
+            && !text.contains("dynamic_tone_explicit =")
+    );
+    assert_eq!(decode_toml(text.as_bytes()).unwrap(), old);
+    let mut new = Edits {
+        monochrome: true,
+        dynamic_tone_explicit: true,
+        ..old
+    };
+    new.bw_mix[2] = -0.3;
+    let encoded = encode_toml(new).unwrap();
+    assert_eq!(decode_toml(&encoded).unwrap(), new);
+    new.monochrome = false;
+    assert_eq!(
+        decode_toml(&encode_toml(new).unwrap()).unwrap().bw_mix[2],
+        -0.3
+    );
+    new.bw_mix[1] = f32::NAN;
+    assert!(new.validate().is_err());
+}

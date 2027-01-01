@@ -152,9 +152,19 @@ pub(crate) fn approximate(mut e: Edits) -> Edits {
     if e.native_picture != 0 && e.style == 0 {
         e.style = PICTURE.get(e.native_picture as usize).map_or(0, |x| x.2);
     }
-    if e.native_adl != 0 && e.dynamic_tone == 0. {
-        e.dynamic_tone = ADL.get(e.native_adl as usize).map_or(0., |x| x.2);
+    if e.native_adl != 0 {
+        let native = ADL.get(e.native_adl as usize).map_or(0., |x| x.2);
+        if e.dynamic_tone_explicit {
+            // Two authored stages share a bounded independent approximation.
+            // Retain the native baseline and use only its remaining headroom.
+            e.dynamic_tone = native + (1. - native) * e.dynamic_tone;
+        } else if e.dynamic_tone == 0. {
+            // Exact historic interpretation for recipes authored before the
+            // independent/native controls were disambiguated.
+            e.dynamic_tone = native;
+        }
     }
+    e.dynamic_tone_explicit = false;
     if let Some(v) = e.native_tint
         && e.tint == 0.
     {
@@ -274,5 +284,59 @@ mod tests {
             native_picture: 255,
             ..Default::default()
         }));
+    }
+    #[test]
+    fn separate_dynamic_balance_keeps_native_adl_and_legacy_output() {
+        let legacy = Edits {
+            native_adl: 3,
+            dynamic_tone: 0.5,
+            ..Default::default()
+        };
+        let old_default = Edits {
+            dynamic_tone: 0.,
+            ..legacy
+        };
+        assert_eq!(approximate(legacy).dynamic_tone, 0.5);
+        assert_eq!(approximate(old_default).dynamic_tone, 0.5);
+        let explicit = Edits {
+            dynamic_tone_explicit: true,
+            ..legacy
+        };
+        assert_eq!(approximate(explicit).dynamic_tone, 0.75);
+        assert!(!approximate(explicit).dynamic_tone_explicit);
+        assert_eq!(
+            approximate(Edits {
+                dynamic_tone: 0.,
+                ..explicit
+            })
+            .dynamic_tone,
+            0.5
+        );
+        assert_eq!(
+            approximate(Edits {
+                native_adl: 1,
+                ..explicit
+            })
+            .dynamic_tone,
+            0.5
+        );
+        assert_eq!(
+            approximate(Edits {
+                native_adl: 5,
+                dynamic_tone: 1.,
+                ..explicit
+            })
+            .dynamic_tone,
+            1.
+        );
+        let input = image::DynamicImage::ImageRgb16(image::ImageBuffer::from_fn(128, 8, |x, _| {
+            image::Rgb([x as u16 * 500, x as u16 * 480, x as u16 * 490])
+        }));
+        let first = crate::render::adjust_rgb(input.clone(), &old_default).unwrap();
+        let old = crate::render::adjust_rgb(input.clone(), &legacy).unwrap();
+        let new = crate::render::adjust_rgb(input, &explicit).unwrap();
+        assert_eq!(first, old);
+        assert_ne!(new, old);
+        assert_eq!(explicit.native_adl, 3);
     }
 }

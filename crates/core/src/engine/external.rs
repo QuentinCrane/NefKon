@@ -100,6 +100,8 @@ fn split_edits(e: &Edits) -> Result<(Edits, Edits)> {
     post.native_kelvin = Edits::default().native_kelvin;
     post.native_picture = Edits::default().native_picture;
     post.native_adl = Edits::default().native_adl;
+    // The native SDK already rendered ADL; independent balance is a separate post stage.
+    post.dynamic_tone_explicit = false;
     post.native_process = Edits::default().native_process;
     post.native_tint = Edits::default().native_tint;
     post.native_pc_contrast = Edits::default().native_pc_contrast;
