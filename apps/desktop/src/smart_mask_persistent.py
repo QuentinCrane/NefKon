@@ -16,23 +16,6 @@ SELECTED_SHA = "50400e26ea62ccd94c4bf363813db3010f2b61ec7d44cfaaa2cda4ca2f9908ab
 SELECTED_SIZE = 172283417
 
 
-def expand_queries(logits, masks, ids, threshold, h, w):
-    # Recover original DETR instance IDs before competition and persistence.
-    if (logits.shape != (1, 100, 251) or ids.dtype != np.int64 or ids.ndim != 1
-            or not 1 <= ids.size <= 100 or ids[0] != 0 or ids[-1] >= 100
-            or not np.all(ids[1:] > ids[:-1])
-            or masks.shape != (1, ids.size, (h+3)//4, (w+3)//4)):
-        raise RuntimeError("invalid selected query tensor")
-    probabilities = b.softmax(logits[0])
-    required = (probabilities.max(-1) > threshold) & (probabilities.argmax(-1) != 250)
-    required[ids] = False
-    if required.any():
-        raise RuntimeError("incomplete DETR mask selection")
-    full = np.zeros((1, 100, *masks.shape[2:]), dtype=masks.dtype)
-    full[:, ids] = masks
-    return full
-
-
 class Session:
  def __init__(self,model,backend,gpu_limit):
   self.selected=False;self.selected_signature=None
@@ -100,7 +83,7 @@ class Session:
     check();raise
    finally:run[0]=None
    infer_ms=(time.perf_counter()-t)*1000;check()
-   if self.selected:masks=expand_queries(logits,masks,indices[0],a.score_threshold,h,w)
+   query_ids=indices[0] if self.selected else None
    if self.session.get_providers()[0]!=self.requested:raise RuntimeError('provider changed during run')
    t=time.perf_counter()
    if cold:
@@ -109,7 +92,7 @@ class Session:
     if not self.nodes.get(self.requested,0):raise RuntimeError('requested provider ran no nodes')
     profile.unlink()
    profiling_ms=(time.perf_counter()-t)*1000
-   t=time.perf_counter();chosen,discarded=b.select_masks(logits,masks,w,h,a.score_threshold,check);post_ms=(time.perf_counter()-t)*1000
+   t=time.perf_counter();chosen,discarded=b.select_masks(logits,masks,w,h,a.score_threshold,check,query_ids=query_ids);post_ms=(time.perf_counter()-t)*1000
    t=time.perf_counter();items=[]
    for index,(item,alpha) in enumerate(chosen):
     check();assert alpha.shape==(h,w) and alpha.dtype==np.uint8

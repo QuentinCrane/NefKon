@@ -48,27 +48,42 @@ def read_rgb_png(path,short,long):
 def resize_probability(mask,w,h):
  return np.asarray(Image.fromarray(sigmoid(mask).astype(np.float32),mode='F').resize((w,h),Image.Resampling.BILINEAR),np.float32)
 
-def select_masks(logits,masks,w,h,threshold,check):
- if logits.shape!=(1,100,251) or masks.shape!=(1,100,(h+3)//4,(w+3)//4) or not (np.isfinite(logits).all() and np.isfinite(masks).all()):raise RuntimeError('invalid model outputs')
+def select_masks(logits,masks,w,h,threshold,check,query_ids=None):
+ row_count=100 if query_ids is None else query_ids.size
+ if logits.shape!=(1,100,251) or masks.shape!=(1,row_count,(h+3)//4,(w+3)//4) or not (np.isfinite(logits).all() and np.isfinite(masks).all()):raise RuntimeError('invalid model outputs')
  probabilities=softmax(logits[0]); labels=probabilities.argmax(-1); scores=probabilities.max(-1)
  candidates=[i for i,(c,s) in enumerate(zip(labels,scores)) if s>threshold and int(c) in CATEGORIES]
- # Stream score-weighted competition; no 100 x full-photo temporary buffer.
+ if query_ids is None: row_for=range(100)
+ else:
+  if (query_ids.dtype!=np.int64 or query_ids.ndim!=1 or not 1<=query_ids.size<=100
+      or query_ids[0]!=0 or query_ids[-1]>=100 or not np.all(query_ids[1:]>query_ids[:-1])):
+   raise RuntimeError('invalid selected query tensor')
+  row_for=np.full(100,-1,np.int16);row_for[query_ids]=np.arange(query_ids.size,dtype=np.int16)
+  required=(scores>threshold)&(labels!=250)
+  if np.any(row_for[required]<0):raise RuntimeError('incomplete DETR mask selection')
+ if not candidates:return [],[]
+ # Stream score-weighted competition with only one extra float32 canvas.
+ # The winning probability is retained at each pixel, not all candidate rasters.
  best=np.zeros((h,w),np.float32); winner=np.full((h,w),-1,np.int16)
+ winning_prob=np.zeros((h,w),np.float32);support_counts={}
  for i in candidates:
-  check(); prob=resize_probability(masks[0,i],w,h);weighted=prob*scores[i]
+  check(); prob=resize_probability(masks[0,row_for[i]],w,h);weighted=prob*scores[i]
+  support_counts[i]=int((weighted>=.5).sum())
   # Competing regions and weighted support ratio follow DETR panoptic; unsupported pixels are removed below.
-  better=weighted>best;best[better]=weighted[better];winner[better]=i
+  better=weighted>best;np.copyto(best,weighted,where=better);np.copyto(winner,np.int16(i),where=better);np.copyto(winning_prob,prob,where=better)
+ del best
  stuff={};objects=[];discarded=[]
  for i in candidates:
-  check(); c=int(labels[i]);prob=resize_probability(masks[0,i],w,h)
-  raw_region=winner==i;support=int((prob*scores[i]>=.5).sum());win=int(raw_region.sum())
-  region=raw_region&(prob>.5)
+  check(); c=int(labels[i])
+  raw_region=winner==i;support=support_counts[i];win=int(raw_region.sum())
+  region=raw_region&(winning_prob>.5)
   # HF reference overlap uses score-weighted probability support before clipping.
   # For photography, additionally clip the winning region by genuine mask probability.
   if not win or not support or win/support<=.8 or not region.any():
    discarded.append({'query':i,'category_id':c,'support':support,'won':win});continue
   # Soft confidence ramp, zero outside supported winner. Does not invent edge detail.
-  alpha=np.where(region,np.rint(np.clip((prob-.5)*2.,0.,1.)*255.),0.).astype(np.uint8)
+  alpha=np.zeros((h,w),np.uint8)
+  alpha[region]=np.rint(np.clip((winning_prob[region]-.5)*2.,0.,1.)*255.).astype(np.uint8)
   if not alpha.any():continue
   item={'category_id':c,'name':CATEGORIES[c],'isthing':c<=90,'instance_index':i if c<=90 else None,'confidence':float(scores[i]),'queries':[i]}
   if c<=90:objects.append((item,alpha))

@@ -854,6 +854,19 @@ impl Mode {
     }
 }
 impl Registry {
+    /// Independent analysis shares content-keyed camera calibration but never
+    /// retains the native full-resolution or AI denoise preview cache.
+    pub fn for_analysis(&self) -> Self {
+        Self {
+            primary: Arc::clone(&self.primary),
+            alternate: None,
+            #[cfg(target_os = "macos")]
+            core_image: self.core_image.clone(),
+            native: Arc::default(),
+            ai_preview: Arc::default(),
+            camera_match: Arc::clone(&self.camera_match),
+        }
+    }
     #[cfg(target_os = "macos")]
     pub fn with_core_image(mut self, provider: Arc<dyn Provider>) -> Self {
         self.core_image = Some(provider);
@@ -1003,6 +1016,15 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn analysis_registry_shares_calibration_without_retaining_image_or_ai_caches() {
+        let viewer = Registry::default();
+        let analysis = viewer.for_analysis();
+        assert!(Arc::ptr_eq(&viewer.camera_match, &analysis.camera_match));
+        assert!(!Arc::ptr_eq(&viewer.native, &analysis.native));
+        assert!(!Arc::ptr_eq(&viewer.ai_preview, &analysis.ai_preview));
+        assert!(analysis.alternate.is_none());
+    }
     #[test]
     fn ai_preview_source_digest_checks_actual_bytes() {
         let file = tempfile::NamedTempFile::new().unwrap();

@@ -503,7 +503,7 @@ fn macos_smart_mask_round_trip() -> nefkon_core::Result<()> {
         smart_mask::retire();
         let mut prior = None;
         for cold in [true, false] {
-            let result = infer(&path, source_mode, None, backend, &|| false)?;
+            let result = infer(&path, source_mode, None, backend, None, &|| false)?;
             assert_eq!(result.cold_session, cold);
             let found = result
                 .candidates
@@ -533,7 +533,7 @@ fn macos_smart_mask_round_trip() -> nefkon_core::Result<()> {
             }
         }
     }
-    assert!(infer(&path, source_mode, None, Backend::CoreMl, &|| true).is_err());
+    assert!(infer(&path, source_mode, None, Backend::CoreMl, None, &|| true).is_err());
     smart_mask::retire();
     edit.masks
         .push_component(
@@ -632,5 +632,85 @@ fn macos_smart_mask_round_trip() -> nefkon_core::Result<()> {
     }
     assert!(expected == out.pixels);
     assert_eq!(sha256_file(&path)?, hash);
+    Ok(())
+}
+
+/// Same bytes and provider for every request. Direct inference deliberately
+/// bypasses the UI's bounded result cache to measure the actual worker path.
+#[test]
+#[ignore = "requires a local RAW, configured smart-mask model and runtime"]
+fn smart_mask_stage_cost() -> nefkon_core::Result<()> {
+    use sha2::{Digest, Sha256};
+    use smart_mask::{Backend, infer, retire};
+    let photo = PathBuf::from(std::env::var_os("NEFKON_BENCH_NEF").ok_or("missing sample")?);
+    let backend = match std::env::var("NEFKON_BENCH_BACKEND").as_deref() {
+        Ok("coreml") => Backend::CoreMl,
+        Ok("cuda") => Backend::Cuda,
+        _ => Backend::Cpu,
+    };
+    let source = nefkon_core::mask_assets::sha256_file(&photo)?;
+    let mut fingerprint = None;
+    let idle = std::env::var_os("NEFKON_BENCH_IDLE").is_some();
+    let analysis = if std::env::var_os("NEFKON_BENCH_ANALYSIS_CACHE").is_some() {
+        let viewer = Registry::default();
+        let edit = Edits::default();
+        let _ = viewer
+            .select(Mode::CameraMatched, &photo, &edit)?
+            .prepare_for_view(&photo, Quality::Preview(768))?;
+        Some(viewer.for_analysis())
+    } else {
+        None
+    };
+    for round in 0..3 {
+        retire();
+        for n in 0..3 {
+            if idle && round == 2 && n == 2 {
+                std::thread::sleep(Duration::from_secs(16));
+            }
+            let v = infer(
+                &photo,
+                Mode::CameraMatched,
+                None,
+                backend,
+                analysis.as_ref(),
+                &|| false,
+            )?;
+            let mut h = Sha256::new();
+            for c in &v.candidates {
+                h.update(c.category_id.to_le_bytes());
+                h.update(c.instance_index.unwrap_or(u32::MAX).to_le_bytes());
+                h.update(c.confidence.to_bits().to_le_bytes());
+                h.update(c.coverage.to_bits().to_le_bytes());
+                h.update(&c.alpha);
+            }
+            let current: [u8; 32] = h.finalize().into();
+            assert!(!v.candidates.is_empty());
+            if let Some(previous) = fingerprint {
+                assert_eq!(current, previous, "same-file result drifted");
+            } else {
+                fingerprint = Some(current);
+            }
+            assert_eq!(v.cold_session, n == 0 || (idle && round == 2 && n == 2));
+            println!(
+                "MASK_STAGE backend={:?} round={} request={} cold={} host_ms={:.3} source_ms={:.3} worker_start_ms={:.3} load_ms={:.3} inference_ms={:.3} post_ms={:.3} worker_ms={:.3} rss={} count={} fingerprint={:02x?}",
+                backend,
+                round,
+                n,
+                v.cold_session,
+                v.host_elapsed_ms,
+                v.source_prepare_ms,
+                v.worker_start_ms,
+                v.load_ms,
+                v.inference_ms,
+                v.post_ms,
+                v.elapsed_ms,
+                v.peak_rss_bytes_observed.unwrap_or_default(),
+                v.candidates.len(),
+                current
+            );
+        }
+    }
+    retire();
+    assert_eq!(nefkon_core::mask_assets::sha256_file(&photo)?, source);
     Ok(())
 }

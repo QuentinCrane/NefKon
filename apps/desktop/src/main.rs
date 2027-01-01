@@ -7255,6 +7255,7 @@ impl Workspace {
                     &mut self.status,
                     selection.as_deref(),
                     self.mode,
+                    &self.engines,
                 )
             });
             if raw && self.mode == Mode::AlternateRequired {

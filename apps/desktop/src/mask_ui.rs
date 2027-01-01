@@ -7,7 +7,7 @@ use crate::{
 use eframe::egui::{self, Color32, Pos2, Rect, Ui};
 use nefkon_core::{
     catalog::Edits,
-    engine::Mode,
+    engine::{Mode, Registry},
     masks::{MaskAdjustments, MaskOp, MaskShape, MaskStack},
 };
 
@@ -292,13 +292,14 @@ impl SmartState {
             self.backend,
         )
     }
-    fn launch(&mut self, key: SmartKey, ctx: &egui::Context) {
+    fn launch(&mut self, key: SmartKey, ctx: &egui::Context, engines: &Registry) {
         if self.cache.touch(&key) {
             self.message = "已使用当前照片的识别结果".into();
             return;
         }
         self.cancel();
         let worker_key = key.clone();
+        let analysis = engines.for_analysis();
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&stop);
         let ctx = ctx.clone();
@@ -309,6 +310,7 @@ impl SmartState {
                 worker_key.mode,
                 worker_key.model.as_deref(),
                 worker_key.backend,
+                Some(&analysis),
                 &|| cancel.load(Ordering::Acquire),
             )
             .map_err(|e| e.to_string());
@@ -630,7 +632,14 @@ impl State {
             *status = "蒙版组件已满，最多 32 个".into();
         }
     }
-    fn smart_panel(&mut self, ui: &mut Ui, edit: &mut Edits, photo: Option<&Path>, mode: Mode) {
+    fn smart_panel(
+        &mut self,
+        ui: &mut Ui,
+        edit: &mut Edits,
+        photo: Option<&Path>,
+        mode: Mode,
+        engines: &Registry,
+    ) {
         ui.separator();
         ui.label(egui::RichText::new("AI 对象识别").strong());
         let Some(photo) = photo else {
@@ -705,7 +714,7 @@ impl State {
                 .add_enabled(!busy, egui::Button::new("识别照片对象"))
                 .clicked()
             {
-                self.smart.launch(key.clone(), ui.ctx());
+                self.smart.launch(key.clone(), ui.ctx(), engines);
             }
             if busy && ui.button("取消识别 / 保存").clicked() {
                 self.smart.cancel();
@@ -862,6 +871,7 @@ impl State {
         status: &mut String,
         photo: Option<&Path>,
         mode: Mode,
+        engines: &Registry,
     ) {
         self.select_valid(&edit.masks);
         ui.label(egui::RichText::new("蒙版").strong());
@@ -898,7 +908,7 @@ impl State {
                 self.picking = false;
             }
         }
-        self.smart_panel(ui, edit, photo, mode);
+        self.smart_panel(ui, edit, photo, mode, engines);
         self.asset_labels.sync(photo, edit, ui.ctx());
         if !edit.masks.layers[self.selected].active {
             ui.weak("新建蒙版后在照片上拖动，或添加色彩 / 亮度范围。");

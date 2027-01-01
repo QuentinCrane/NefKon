@@ -185,13 +185,22 @@ fn orient_dimensions([w, h]: [u32; 2], preview: [u32; 2]) -> Result<[u32; 2]> {
 fn source_frame(
     photo: &Path,
     mode: Mode,
+    registry: Option<&Registry>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(image::RgbImage, [u32; 2])> {
     check(cancelled)?;
     if decode::is_raw(photo) {
-        let registry = Registry::default();
-        #[cfg(target_os = "macos")]
-        let registry = crate::apple_raw::registry(registry);
+        let fresh;
+        let registry = match registry {
+            Some(registry) => registry,
+            None => {
+                let independent = Registry::default();
+                #[cfg(target_os = "macos")]
+                let independent = crate::apple_raw::registry(independent);
+                fresh = independent;
+                &fresh
+            }
+        };
         let edits = Edits::default();
         let select = registry.select(mode, photo, &edits)?;
         let prepared = select.prepare(photo, Quality::Preview(EDGE))?;
@@ -922,7 +931,8 @@ pub fn infer(
     mode: Mode,
     model: Option<&Path>,
     backend: Backend,
-    cancelled: &dyn Fn() -> bool,
+    registry: Option<&Registry>,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Inference> {
     use std::sync::{TryLockError, atomic::Ordering};
     let host_start = Instant::now();
@@ -951,11 +961,18 @@ pub fn infer(
     )?;
     let (python, cfg) = runtime()?;
     let key = SessionKey::new(model, backend, python, cfg)?;
-    let prep = Instant::now();
-    let original_sha = mask_assets::sha256_file(photo)?;
-    let (rgb, dims) = source_frame(photo, mode, cancelled)?;
-    let frame = [rgb.width(), rgb.height()];
-    let before_worker = prep.elapsed().as_secs_f64() * 1000.;
+    let prepare_source = || -> Result<_> {
+        let prep = Instant::now();
+        let original_sha = mask_assets::sha256_file(photo)?;
+        let (rgb, dims) = source_frame(photo, mode, registry, cancelled)?;
+        check(cancelled)?;
+        Ok((
+            original_sha,
+            rgb,
+            dims,
+            prep.elapsed().as_secs_f64() * 1000.,
+        ))
+    };
     check(cancelled)?;
     start_reaper();
     let mut slot = SESSIONS
@@ -972,11 +989,38 @@ pub fn infer(
     {
         drop(slot.take());
     }
-    let start = Instant::now();
-    if slot.is_none() {
-        *slot = Some(PersistentChild::start(key, generation, cancelled)?);
-    }
-    let worker_start_ms = start.elapsed().as_secs_f64() * 1000.;
+    // Cold: overlap only model hash + Python process handshake with RAW
+    // preparation. ONNX model loading still starts after the source frame is
+    // ready, so full model weights do not compete with the RAW decode peak.
+    // The single inference slot and session lock retain exclusive ownership.
+    let ((original_sha, rgb, dims, before_worker), worker_start_ms) = if slot.is_none() {
+        let abort_start = std::sync::atomic::AtomicBool::new(false);
+        let (source, boot) = std::thread::scope(|scope| {
+            let abort = &abort_start;
+            let handle = scope.spawn(move || {
+                let start = Instant::now();
+                let result = PersistentChild::start(key, generation, &|| {
+                    cancelled() || abort.load(Ordering::Acquire)
+                });
+                (result, start.elapsed().as_secs_f64() * 1000.)
+            });
+            let source = prepare_source();
+            if source.is_err() {
+                abort_start.store(true, Ordering::Release);
+            }
+            (source, handle.join())
+        });
+        let (worker, elapsed) = boot.map_err(|_| "smart mask startup failed")?;
+        // If the source failed, drop/abort even an already-handshaken worker.
+        let source = source?;
+        let worker = worker?;
+        check(cancelled)?;
+        *slot = Some(worker);
+        (source, elapsed)
+    } else {
+        (prepare_source()?, 0.)
+    };
+    let frame = [rgb.width(), rgb.height()];
     let result = (|| -> Result<Inference> {
         let session = slot.as_mut().ok_or("smart mask session unavailable")?;
         let request = tempfile::Builder::new()
@@ -1191,6 +1235,45 @@ mod tests {
         assert_eq!(category_name(187), Some("sky-other-merged"));
         assert_eq!(category_name(12), None);
     }
+    #[test]
+    #[ignore = "requires a configured local model and runtime"]
+    fn cold_worker_start_cancel_and_bad_source_leave_no_session() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        retire();
+        let tmp = tempfile::tempdir()?;
+        let bad = tmp.path().join("broken.NEF");
+        fs::write(&bad, b"not a camera file")?;
+        assert!(
+            infer(&bad, Mode::CameraMatched, None, Backend::Cpu, None, &|| {
+                false
+            })
+            .is_err()
+        );
+        assert!(SESSIONS.lock().unwrap().is_none());
+        let photo =
+            PathBuf::from(std::env::var_os("NEFKON_BENCH_NEF").ok_or("missing RAW fixture")?);
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(10));
+                cancel.store(true, Ordering::Release);
+            });
+            assert!(
+                infer(
+                    &photo,
+                    Mode::CameraMatched,
+                    None,
+                    Backend::Cpu,
+                    None,
+                    &|| { cancel.load(Ordering::Acquire) }
+                )
+                .is_err()
+            );
+        });
+        assert!(SESSIONS.lock().unwrap().is_none());
+        Ok(())
+    }
+
     #[test]
     fn cancellation_and_wrong_original_do_not_write_assets() {
         let tmp = tempfile::tempdir().unwrap();
