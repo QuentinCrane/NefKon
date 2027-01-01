@@ -36,6 +36,12 @@ class SmartMaskBenchmarkInstrumentation : Instrumentation() {
     override fun onStart() {
         val bundle = Bundle()
         try {
+            if(args.getString("mode")=="settings") {
+                val result=SettingsDeviceProbe.run(this)
+                bundle.putString("report",result.toString())
+                finish(Activity.RESULT_OK,bundle)
+                return
+            }
             if(args.getString("mode")=="auto_tone") {
                 val result=AutoToneDeviceProbe.run(targetContext,args.getString("raw"))
                 bundle.putString("report",result.toString())

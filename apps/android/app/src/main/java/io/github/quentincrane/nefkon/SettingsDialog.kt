@@ -23,8 +23,6 @@ internal fun SettingsDialog(
     onDismiss: () -> Unit
 ) {
     var page by rememberSaveable { mutableIntStateOf(0) }
-    val pages = listOf("界面与动态", "工作区", "查看与色彩", "处理与导出", "快捷键")
-
     val layout by lib.adjustmentLayout.collectAsState()
     val reducedMotion by lib.reducedMotion.collectAsState()
     val toolHabits by lib.toolHabitsEnabled.collectAsState()
@@ -43,46 +41,23 @@ internal fun SettingsDialog(
     val budget by lib.renderBudget.collectAsState()
     var confirmReset by remember { mutableStateOf(false) }
 
-    AlertDialog(
-        shape = menuShape,
-        onDismissRequest = onDismiss,
-        title = { Text("设置") },
-        text = {
-            Column(Modifier.fillMaxWidth().heightIn(max = 460.dp)) {
-                Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    pages.forEachIndexed { idx, title ->
-                        DeskTab(title, active = page == idx) { page = idx }
-                    }
-                }
-                HorizontalDivider(color = rule, modifier = Modifier.padding(bottom = 8.dp))
-                Column(
-                    Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
+    SettingsScaffold(page,{next -> page=next},onDismiss) {
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal=14.dp,vertical=12.dp),
+            verticalArrangement=Arrangement.spacedBy(10.dp)) {
+            Text(SettingsPage.entries.getOrElse(page){SettingsPage.Appearance}.title,fontSize=17.sp,fontWeight=FontWeight.Medium)
                     when (page) {
                         0 -> {
                             Text("调整面板布局", fontSize = 13.sp, color = deskOrange)
-                            Row {
-                                DeskButton("尼康工坊", active = layout == AdjustmentLayout.Workshop) {
-                                    lib.setAdjustmentLayout(AdjustmentLayout.Workshop)
-                                }
-                                DeskButton("Lightroom", active = layout == AdjustmentLayout.Lightroom) {
-                                    lib.setAdjustmentLayout(AdjustmentLayout.Lightroom)
-                                }
-                            }
-                            Text(if(layout==AdjustmentLayout.Lightroom)"光线、颜色、效果、细节与蒙版。手机底部切换，横屏侧栏编辑。" else "光影、色彩、曲线与传统工坊工具。显影引擎不变。",fontSize=12.sp,color=muted)
+                            SettingsLayoutChoices(layout,lib::setAdjustmentLayout)
                             HorizontalDivider(color = rule)
                             Text("动态效果", fontSize = 13.sp, color = deskOrange)
-                            CheckRow("减少界面动态效果（系统关闭动画时自动生效）", reducedMotion) {
+                            SettingSwitch("减少界面动效", reducedMotion) {
                                 lib.setReducedMotion(it)
                             }
                             Text("动画仅用于面板与折叠视觉过渡，绝不阻塞修图、缩放或保存。", fontSize = 11.sp, color = muted)
                             HorizontalDivider(color = rule)
                             Text("工具习惯", fontSize = 13.sp, color = deskOrange)
-                            CheckRow("本地常用工具推荐（仅本机记录）", toolHabits) {
+                            SettingSwitch("常用工具推荐（仅本地）", toolHabits) {
                                 lib.setToolHabitsEnabled(it)
                             }
                             if (toolHabits) {
@@ -91,11 +66,11 @@ internal fun SettingsDialog(
                         }
                         1 -> {
                             Text("图库与文件", fontSize = 13.sp, color = deskOrange)
-                            CheckRow("合并同名 RAW + JPEG 对", pairRawJpeg) { lib.setPairRawJpeg(it) }
-                            CheckRow("默认使用列表视图", listView) { lib.setListView(it) }
+                            SettingSwitch("合并同名 RAW + JPEG", pairRawJpeg) { lib.setPairRawJpeg(it) }
+                            SettingSwitch("默认列表视图", listView) { lib.setListView(it) }
                             HorizontalDivider(color = rule)
                             Text("批量任务策略", fontSize = 13.sp, color = deskOrange)
-                            CheckRow("单张失败时继续处理其余照片", continueOnError) {
+                            SettingSwitch("批量失败时继续下一张", continueOnError) {
                                 lib.setContinueBatchOnError(it)
                             }
                             Text("所有失败项均保留在任务队列中，可随时查看原因并一键重试。", fontSize = 11.sp, color = muted)
@@ -107,18 +82,18 @@ internal fun SettingsDialog(
                                 Text("预览状态：${displayColor.statusLabel}", fontSize = 12.sp, color = deskOrange)
                                 Text("内部显影工作空间：16 位线性 sRGB · 导出支持 sRGB / Display P3 / Adobe RGB / 自选 ICC", fontSize = 11.sp, color = muted)
                             }
-                            CheckRow(
+                            SettingSwitch(
                                 "启用 Display P3 广色域预览",
                                 wideColor && displayColor.wideGamutHardware,
                                 enabled = displayColor.wideGamutHardware
                             ) { lib.setWideColorPreview(it) }
                             HorizontalDivider(color = rule)
                             Text("画面叠层", fontSize = 13.sp, color = deskOrange)
-                            CheckRow("显示高光/暗部溢出警示（红=高光 · 蓝=暗部）", showClip) { lib.setShowClippingWarning(it) }
-                            CheckRow("显示拍摄信息卡（EXIF / MakerNote）", showCard) { lib.setShowShootingCard(it) }
-                            CheckRow("显示 Nikon AFInfo2 对焦框", showFocus) { lib.setShowFocusBox(it) }
-                            CheckRow("显示 3×3 参考网格", showGrid) { lib.setShowGridLines(it) }
-                            CheckRow("显示图上实时直方图", showHist) { lib.setShowCanvasHistogram(it) }
+                            SettingSwitch("高光 / 阴影溢出提示", showClip) { lib.setShowClippingWarning(it) }
+                            SettingSwitch("拍摄信息", showCard) { lib.setShowShootingCard(it) }
+                            SettingSwitch("对焦框", showFocus) { lib.setShowFocusBox(it) }
+                            SettingSwitch("3×3 参考网格", showGrid) { lib.setShowGridLines(it) }
+                            SettingSwitch("画布直方图", showHist) { lib.setShowCanvasHistogram(it) }
                         }
                         3 -> {
                             Text("RAW 显影默认模式", fontSize = 13.sp, color = deskOrange)
@@ -143,15 +118,17 @@ internal fun SettingsDialog(
                                 Text(budget.summary, fontSize = 12.sp, color = Color.White)
                                 Text("原生缓存槽位：${budget.nativeLruSlots} · 邻图预读：${budget.prefetchNeighbors} 张", fontSize = 11.sp, color = muted)
                             }
-                            CheckRow("温控自适应（发热时降预览分辨率，导出全精度不变）", thermalGuard) {
+                            SettingSwitch("温控时降低预览负载", thermalGuard) {
                                 lib.setThermalGuardEnabled(it)
                             }
                             HorizontalDivider(color = rule)
                             if (confirmReset) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text("恢复默认界面与查看设置？（保留原片、配方与预设）", Modifier.weight(1f), fontSize = 12.sp, color = deskOrange)
-                                    TextButton({ lib.resetPreferences(); confirmReset = false; lib.notice("已恢复默认设置") }) { Text("确认") }
-                                    TextButton({ confirmReset = false }) { Text("取消") }
+                                Column(verticalArrangement=Arrangement.spacedBy(4.dp)) {
+                                    Text("恢复默认界面与查看设置？（保留原片、配方与预设）",fontSize=12.sp,color=deskOrange)
+                                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                                        TextButton({lib.resetPreferences();confirmReset=false;lib.notice("已恢复默认设置")}){Text("确认")}
+                                        TextButton({confirmReset=false}){Text("取消")}
+                                    }
                                 }
                             } else {
                                 OutlinedButton(
@@ -188,10 +165,8 @@ internal fun SettingsDialog(
                                 }
                             }
                         }
+                        5 -> SettingsModelPanel()
                     }
-                }
-            }
-        },
-        confirmButton = { TextButton(onDismiss) { Text("完成") } }
-    )
+        }
+    }
 }

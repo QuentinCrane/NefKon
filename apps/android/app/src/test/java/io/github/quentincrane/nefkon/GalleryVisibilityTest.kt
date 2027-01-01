@@ -29,4 +29,18 @@ class GalleryVisibilityTest {
         for(name in listOf(".",".thumb.NEF",".DS_Store",".cache",".hidden"))assertFalse(GalleryVisibility.automaticChild(name))
         for(name in listOf("a.NEF","photo.final.jpg","NefKon Edits","NefKon Masks","NefKon Versions"))assertTrue(GalleryVisibility.automaticChild(name))
     }
+    @Test fun hiddenAliasDoesNotConsumeVisibleDocumentIdentity() {
+        val seen=hashSetOf<String>()
+        val visible=listOf("id" to ".hidden.NEF","id" to "visible.NEF","id" to "duplicate.NEF")
+            .filter{(_,name)->GalleryVisibility.automaticChild(name)}
+            .filter{(id,_)->seen.add(id)}
+        assertEquals(listOf("id" to "visible.NEF"),visible)
+    }
+    @Test fun restoredAutomaticDirectoryUsesRelativePathOnly() {
+        assertTrue(GalleryVisibility.automaticPath("photo.NEF",""))
+        assertTrue(GalleryVisibility.automaticPath("photo.final.NEF","album/holiday/"))
+        assertFalse(GalleryVisibility.automaticPath(".thumb.NEF","album/"))
+        assertFalse(GalleryVisibility.automaticPath("photo.NEF","album/.cache/"))
+        assertFalse(GalleryVisibility.automaticPath("photo.NEF",".hidden/album/"))
+    }
 }

@@ -299,6 +299,8 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
         ).use { c ->
             while (c.moveToNext()) {
                 val p = c.photo()
+                // Cached automatic directory results may predate dotfile filtering. Keep offline/explicit shelf data intact.
+                if(tree!=null && !GalleryVisibility.automaticPath(p.name,p.folder))continue
                 val offline = studio.offline(p, c.getString(9))
                 if (tree == null && !offline) continue
                 items += p

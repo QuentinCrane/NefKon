@@ -605,8 +605,11 @@ internal fun StudioWorkspace(
         lib.studio.cancelAutoTone()
         autoJob?.cancel();autoJob=null;autoTicket=null
     }
-    DisposableEffect(p?.key,p?.revision,base?.key,developMode){
-        onDispose{cancelAutoTone()}
+    val autoOwner=LocalContext.current as? LifecycleOwner
+    DisposableEffect(p?.key,p?.revision,base?.key,developMode,autoOwner){
+        val observer=LifecycleEventObserver{_,event -> if(event==Lifecycle.Event.ON_STOP)cancelAutoTone()}
+        autoOwner?.lifecycle?.addObserver(observer)
+        onDispose{autoOwner?.lifecycle?.removeObserver(observer);cancelAutoTone()}
     }
     fun navigate(action: () -> Unit) {
         cancelAutoTone()

@@ -32,7 +32,7 @@ import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
 /** Only the pinned, compatible optional model is accepted; replacement never removes a working old model. */
-private object SmartMaskModels {
+internal object SmartMaskModels {
     private val lock = kotlinx.coroutines.sync.Mutex()
     fun file(context: Context) = File(context.filesDir, "ai-mask/model.onnx")
     fun available(context: Context) = file(context).let { it.isFile && it.length() == SmartMaskInference.MODEL_BYTES }
