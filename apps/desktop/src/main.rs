@@ -8997,7 +8997,7 @@ impl eframe::App for Workspace {
                             let r=chrome::hit(ui,label,vec2(26.,16.),false);
                             chrome::triangle(ui.painter(),r.rect.center(),true,self.show_toolbar,Color32::from_gray(180));
                             if r.on_hover_text(format!("{label}  ⌥⌘T")).clicked() {
-                                self.show_toolbar=!self.show_toolbar;
+                                self.show_toolbar = !self.show_toolbar;
                                 self.save_toolbar_state();
                                 ctx.request_repaint();
                             }
