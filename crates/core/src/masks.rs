@@ -8,6 +8,10 @@ use crate::{
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+mod stroke;
+pub use stroke::{StrokePoint, StrokePool, MAX_RAW_STROKE_POINTS, MAX_STROKE_POINTS, MAX_POOL_POINTS, quantize_stroke_point, simplify_stroke_points, stroke_point};
+use stroke::PreparedStroke;
+
 pub const MAX_LAYERS: usize = 4;
 pub const MAX_COMPONENTS: usize = 32;
 
@@ -35,6 +39,14 @@ pub enum MaskShape {
     Brush {
         start: [f32; 2],
         end: [f32; 2],
+        radius: f32,
+        feather: f32,
+        flow: f32,
+    },
+    /// One complete freehand gesture referencing a canonical packed point pool.
+    Stroke {
+        first: u16,
+        count: u16,
         radius: f32,
         feather: f32,
         flow: f32,
@@ -114,6 +126,12 @@ impl MaskShape {
                     && unit(feather)
                     && unit(flow)
             }
+            Self::Stroke { first, count, radius, feather, flow } => {
+                (1..=MAX_STROKE_POINTS).contains(&(count as usize))
+                    && usize::from(first) + usize::from(count) <= MAX_POOL_POINTS
+                    && (0.001..=0.5).contains(&radius)
+                    && unit(feather) && unit(flow)
+            }
             Self::Luminance { low, high, feather } => {
                 unit(low) && unit(high) && low <= high && unit(feather)
             }
@@ -192,6 +210,7 @@ impl MaskShape {
                     feathered(squared.sqrt(), feather) * flow
                 }
             }
+            Self::Stroke { .. } => 0.,
             Self::Luminance { low, high, feather } => {
                 let l = luminance(rgb);
                 if l >= low && l <= high {
@@ -304,6 +323,8 @@ pub struct MaskStack {
     pub layers: [MaskLayer; MAX_LAYERS],
     pub components: [MaskComponent; MAX_COMPONENTS],
     pub count: u8,
+    #[serde(default, skip_serializing_if = "StrokePool::is_empty")]
+    pub stroke_pool: StrokePool,
 }
 impl MaskStack {
     pub fn is_empty(&self) -> bool {
@@ -311,11 +332,20 @@ impl MaskStack {
     }
     pub fn valid(&self) -> bool {
         let n = self.count as usize;
+        let mut next = 0usize;
         n <= MAX_COMPONENTS
             && self.layers.iter().all(|l| l.adjustments.valid())
             && self.components[..n].iter().all(|c| {
-                self.layers.get(c.layer as usize).is_some_and(|l| l.active) && c.shape.valid()
+                if !self.layers.get(c.layer as usize).is_some_and(|l| l.active) || !c.shape.valid() {
+                    return false;
+                }
+                if let MaskShape::Stroke { first, count, .. } = c.shape {
+                    if first as usize != next { return false; }
+                    next += count as usize;
+                }
+                true
             })
+            && next == self.stroke_pool.len()
             && self.components[n..]
                 .iter()
                 .all(|c| *c == MaskComponent::default())
@@ -347,6 +377,7 @@ impl MaskStack {
     ) -> Option<usize> {
         if !self.layers.get(layer).is_some_and(|l| l.active)
             || !shape.valid()
+            || matches!(shape, MaskShape::Stroke { .. })
             || self.count as usize >= MAX_COMPONENTS
         {
             return None;
@@ -360,10 +391,52 @@ impl MaskStack {
         self.count += 1;
         Some(i)
     }
+    pub fn stroke_points(&self, first: u16, count: u16) -> Option<&[StrokePoint]> {
+        self.stroke_pool.slice(first, count)
+    }
+
+    pub fn push_stroke(
+        &mut self,
+        layer: usize,
+        operation: MaskOp,
+        points: &[StrokePoint],
+        radius: f32,
+        feather: f32,
+        flow: f32,
+    ) -> Option<usize> {
+        if !self.valid() || !self.layers.get(layer).is_some_and(|l| l.active)
+            || self.count as usize >= MAX_COMPONENTS
+            || !(1..=MAX_STROKE_POINTS).contains(&points.len())
+            || self.stroke_pool.len() + points.len() > MAX_POOL_POINTS
+        {
+            return None;
+        }
+        let shape = MaskShape::Stroke {
+            first: self.stroke_pool.len() as u16,
+            count: points.len() as u16,
+            radius,
+            feather,
+            flow,
+        };
+        if !shape.valid() { return None; }
+        self.stroke_pool.append(points)?;
+        let i = self.count as usize;
+        self.components[i] = MaskComponent { layer: layer as u8, operation, shape };
+        self.count += 1;
+        Some(i)
+    }
     pub fn remove_component(&mut self, index: usize) {
         let n = self.count as usize;
         if n > MAX_COMPONENTS || index >= n {
             return;
+        }
+        if let MaskShape::Stroke { first, count, .. } = self.components[index].shape {
+            self.stroke_pool.remove(first, count);
+            for c in &mut self.components[index + 1..n] {
+                if let MaskShape::Stroke { first: next, .. } = &mut c.shape {
+                    *next = next.saturating_sub(count);
+                }
+            }
         }
         self.components.copy_within(index + 1..n, index);
         self.components[n - 1] = MaskComponent::default();
@@ -437,10 +510,7 @@ impl MaskStack {
                 if matches!(c.shape, MaskShape::Raster { .. }) {
                     None
                 } else {
-                    Some(ResolvedComponent {
-                        component: c,
-                        raster: None,
-                    })
+                    resolve(c, self, None, aspect.max(1.), (1. / aspect).max(1.)).ok()
                 }
             })
             .collect::<Option<Vec<_>>>()?;
@@ -468,7 +538,7 @@ impl MaskStack {
         let components = self.components[..self.count as usize]
             .iter()
             .filter(|c| c.layer as usize == layer)
-            .map(|c| resolve(c, assets))
+            .map(|c| resolve(c, self, Some(assets), aspect.max(1.), (1. / aspect).max(1.)))
             .collect::<Result<Vec<_>>>()?;
         let needs_rgb = components_need_rgb(&components);
         Ok(Some(MaskSampler {
@@ -486,21 +556,40 @@ impl MaskStack {
             .map_or(0., |s| s.weight(point, rgb))
     }
 }
-#[derive(Clone, Copy)]
 struct ResolvedComponent<'a> {
     component: &'a MaskComponent,
     raster: Option<&'a MaskAsset>,
+    stroke: Option<Box<PreparedStroke>>,
 }
 fn resolve<'a>(
     component: &'a MaskComponent,
-    assets: &'a MaskAssets,
+    stack: &MaskStack,
+    assets: Option<&'a MaskAssets>,
+    sx: f32,
+    sy: f32,
 ) -> Result<ResolvedComponent<'a>> {
     let raster = if let MaskShape::Raster { content_sha256 } = component.shape {
-        Some(assets.require(&content_sha256)?)
+        Some(assets.ok_or("missing mask assets")?.require(&content_sha256)?)
     } else {
         None
     };
-    Ok(ResolvedComponent { component, raster })
+    let stroke = if let MaskShape::Stroke { first, count, radius, feather, flow } = component.shape {
+        let points = stack.stroke_points(first, count).filter(|p| !p.is_empty())
+            .ok_or("invalid freehand path")?;
+        Some(Box::new(PreparedStroke::new(points, radius, feather, flow, sx, sy)))
+    } else { None };
+    Ok(ResolvedComponent { component, raster, stroke })
+}
+impl ResolvedComponent<'_> {
+    fn bounds(&self, sx: f32, sy: f32) -> Option<[f32; 4]> {
+        if let Some(stroke) = &self.stroke { Some(stroke.bounds) }
+        else { self.component.shape.bounds(sx, sy) }
+    }
+    fn sample(&self, p: [f32; 2], base: [f32; 3], sx: f32, sy: f32) -> f32 {
+        if let Some(stroke) = &self.stroke { stroke.sample(p, sx, sy) }
+        else if let Some(raster) = self.raster { raster.alpha(p) }
+        else { self.component.shape.sample(p, base, sx, sy) }
+    }
 }
 
 fn components_need_rgb(components: &[ResolvedComponent<'_>]) -> bool {
@@ -526,7 +615,7 @@ impl MaskSampler<'_> {
     #[inline]
     fn weight_known(&self, point: [f32; 2], rgb: [f32; 3]) -> f32 {
         combine(
-            self.components.iter().copied(),
+            self.components.iter(),
             self.invert,
             point,
             rgb,
@@ -554,8 +643,8 @@ impl MaskSampler<'_> {
         (weight * 65535.).round() as u16
     }
 }
-fn combine<'a>(
-    components: impl Iterator<Item = ResolvedComponent<'a>>,
+fn combine<'a, 'b: 'a>(
+    components: impl Iterator<Item = &'a ResolvedComponent<'b>>,
     invert: bool,
     p: [f32; 2],
     base: [f32; 3],
@@ -566,9 +655,7 @@ fn combine<'a>(
     let mut any = false;
     for c in components {
         any = true;
-        let b = c
-            .raster
-            .map_or_else(|| c.component.shape.sample(p, base, sx, sy), |r| r.alpha(p));
+        let b = c.sample(p, base, sx, sy);
         alpha = match c.component.operation {
             MaskOp::Add => alpha.max(b),
             MaskOp::Subtract => alpha * (1. - b),
@@ -773,7 +860,7 @@ fn apply_resolved<const BOUNDED: bool>(
             let components: Vec<_> = stack.components[..stack.count as usize]
                 .iter()
                 .filter(|c| c.layer as usize == i)
-                .map(|c| resolve(c, assets))
+                .map(|c| resolve(c, stack, Some(assets), sx, sy))
                 .collect::<Result<Vec<_>>>()?;
             if components.is_empty() {
                 return Ok(None);
@@ -786,7 +873,7 @@ fn apply_resolved<const BOUNDED: bool>(
                     if c.component.operation != MaskOp::Add {
                         continue;
                     }
-                    if let Some(b) = c.component.shape.bounds(sx, sy) {
+                    if let Some(b) = c.bounds(sx, sy) {
                         bounds = [
                             f32::min(bounds[0], b[0]),
                             f32::min(bounds[1], b[1]),
@@ -851,7 +938,7 @@ fn apply_resolved<const BOUNDED: bool>(
                     continue;
                 }
                 let k = combine(
-                    p.components.iter().copied(),
+                    p.components.iter(),
                     p.layer.invert,
                     point,
                     base,
@@ -1061,7 +1148,7 @@ mod tests {
             "MaskStack bytes: {bytes}, Edits bytes: {}",
             std::mem::size_of::<Edits>()
         );
-        assert!(bytes <= 1400);
+        assert!(bytes <= 3456);
         let mut s = MaskStack::default();
         let i = s.add_layer().unwrap();
         s.layers[i].adjustments.ev = 1.;
