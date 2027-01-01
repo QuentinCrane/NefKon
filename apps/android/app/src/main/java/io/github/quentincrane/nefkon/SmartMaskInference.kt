@@ -252,10 +252,13 @@ internal object MaskPostprocess {
         for(x in 0 until w){val f=(x+.5)*mw/w-.5;val i=floor(f).toInt();x0[x]=i.coerceIn(0,mw-1);x1[x]=(i+1).coerceIn(0,mw-1);ax[x]=(f-i).toFloat()}
         for(y in 0 until h){val f=(y+.5)*mh/h-.5;val i=floor(f).toInt();y0[y]=i.coerceIn(0,mh-1)*mw;y1[y]=(i+1).coerceIn(0,mh-1)*mw;ay[y]=(f-i).toFloat()}
         fun prepare(q:Int){for(i in probabilities.indices)probabilities[i]=probability(masks.get(q*probabilities.size+i))}
-        fun sample(x:Int,y:Int):Float{
-            val a=probabilities[y0[y]+x0[x]]*(1-ax[x])+probabilities[y0[y]+x1[x]]*ax[x]
-            val b=probabilities[y1[y]+x0[x]]*(1-ax[x])+probabilities[y1[y]+x1[x]]*ax[x]
-            return a*(1-ay[y])+b*ay[y]
+        // The two model rows used by consecutive output y positions repeat.
+        // Retain just their horizontal interpolants (2*w floats), preserving
+        // the original Float multiply/add order, including clamped edge rows.
+        val horizontalA=FloatArray(w);val horizontalB=FloatArray(w)
+        val invAx=FloatArray(w){1-ax[it]}
+        fun horizontal(offset:Int,dst:FloatArray){
+            for(x in 0 until w)dst[x]=probabilities[offset+x0[x]]*invAx[x]+probabilities[offset+x1[x]]*ax[x]
         }
         // Each query's sigmoid + bilinear probability is computed once. Keep
         // the winning soft alpha (one byte per pixel) alongside its weighted
@@ -267,14 +270,29 @@ internal object MaskPostprocess {
         for(q in candidates){
             check();prepare(q)
             var count=0
-            for(y in 0 until h){if(y%32==0)check();for(x in 0 until w){
-                val i=y*w+x;val p=sample(x,y);val weighted=p*scores[q]
-                if(weighted>=.5f)count++
-                if(weighted>best[i]){
-                    best[i]=weighted;winner[i]=q.toByte()
-                    winningAlpha[i]=if(p>.5f)round(((p-.5f)*2f).coerceIn(0f,1f)*255f).toInt().toByte() else 0
+            var low=horizontalA;var high=horizontalB
+            var cachedLow=-1;var cachedHigh=-1
+            for(y in 0 until h){
+                if(y%32==0)check()
+                val lo=y0[y];val hi=y1[y]
+                if(cachedLow!=lo){
+                    if(cachedHigh==lo){
+                        val former=low;low=high;high=former
+                        val formerOffset=cachedLow;cachedLow=cachedHigh;cachedHigh=formerOffset
+                    }else{horizontal(lo,low);cachedLow=lo}
                 }
-            }}
+                if(hi!=cachedLow && hi!=cachedHigh){horizontal(hi,high);cachedHigh=hi}
+                val upper=if(hi==cachedLow)low else high
+                val fy=ay[y];val invFy=1-fy
+                for(x in 0 until w){
+                    val i=y*w+x;val p=low[x]*invFy+upper[x]*fy;val weighted=p*scores[q]
+                    if(weighted>=.5f)count++
+                    if(weighted>best[i]){
+                        best[i]=weighted;winner[i]=q.toByte()
+                        winningAlpha[i]=if(p>.5f)round(((p-.5f)*2f).coerceIn(0f,1f)*255f).toInt().toByte() else 0
+                    }
+                }
+            }
             support[q]=count
         }
         val won=IntArray(100);val nonzero=BooleanArray(100)

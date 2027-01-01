@@ -34,6 +34,14 @@ class SmartMaskCompetitionRegressionTest {
         }
         return sha.digest().joinToString(""){"%02x".format(it.toInt() and 255)}
     }
+    @Test fun horizontalRowReuseMatchesClampedEdgesAndOddDimensions() {
+        for((w,h,count) in listOf(1 to 17,17 to 1,5 to 3,683 to 512,512 to 683).map { (w,h)->Triple(w,h,3) }) {
+            val (logits,masks)=fixture(w,h,count)
+            val actual=MaskPostprocess.select(FloatBuffer.wrap(logits),FloatBuffer.wrap(masks),w,h)
+            val expected=ReferenceMaskPostprocess.select(FloatBuffer.wrap(logits),FloatBuffer.wrap(masks),w,h)
+            assertEquals("row interpolation $w x $h",digest(expected),digest(actual))
+        }
+    }
     @Test fun compactWinnerSupportsLastQueryAndEmptySentinel() {
         val logits=FloatArray(100*251){-18f}
         val masks=FloatArray(100){-12f}
