@@ -176,7 +176,39 @@ class Studio(private val app: Application, private val db: Archive) {
             temp.listFiles()?.filter { it.name.startsWith("input-") || it.name.startsWith("export-") }?.forEach { it.delete() }
             cleanedOrphans = true
         }
-        if (!verify) staged.get(p.key, hash)?.let { return it to hash } else staged.forget(p.key)
+        if(!verify)staged.get(p.key,hash)?.let{return it to hash}
+        else {
+            // The verified/synced path alone benefits from reusing an immutable
+            // private copy. Re-hash both files; no stale cached digest is trusted.
+            // The no-sync path retains the single-pass copy strategy.
+            if(syncVerified){
+                val reuse=try{staged.verifySynced(p.key,hash,p.bytes,
+                    hashCached={file->
+                        try{file.inputStream().use{digest(it,checkActive={context.ensureActive()})}}
+                        catch(e:CancellationException){throw e}
+                        catch(_:Exception){null}
+                    },
+                    hashSource={checkNotNull(resolver.openInputStream(p.uri)).use{
+                        digest(it,checkActive={context.ensureActive()})
+                    }})}
+                catch(e:CancellationException){throw e}
+                catch(e:Exception){staged.forget(p.key);throw e}
+                when(reuse){
+                    is VerifiedStage.Match->{
+                        try{ensureSourceIdentity(p,hash,reuse.digest)}
+                        catch(e:Exception){staged.forget(p.key);throw e}
+                        context.ensureActive()
+                        return reuse.file to reuse.digest
+                    }
+                    is VerifiedStage.SourceMismatch->{
+                        staged.forget(p.key)
+                        ensureSourceIdentity(p,hash,reuse.actual)
+                    }
+                    VerifiedStage.Miss->Unit
+                }
+            }
+            staged.forget(p.key)
+        }
         if (temp.usableSpace <= p.bytes + 128L * 1024 * 1024) staged.clear()
         check(temp.usableSpace > p.bytes + 128L * 1024 * 1024) { "本机可用空间不足" }
         val f = File.createTempFile("input-", p.extension, temp)
@@ -185,19 +217,23 @@ class Studio(private val app: Application, private val db: Archive) {
                 digest(it, f, syncDestination = verify && syncVerified) { context.ensureActive() }
             }
             check(p.bytes <= 0L || f.length() == p.bytes) { "读取不完整，请检查存储设备" }
-            val expected = SourceRevision.expected(p.revision) ?: hash.takeIf { it.isNotEmpty() }
-            if (expected != null && expected != actual) {
-                val key = SourceRevision.mappingKey(p.uri.toString(), p.revision)
-                check(revisions.edit().putString(key, actual).commit()) { "原片内容已变化；无法记录新版本，旧配方未更改" }
-                error("原片内容已变化，旧配方已保留；重新扫描后作为新照片")
-            }
+            ensureSourceIdentity(p,hash,actual)
             context.ensureActive()
             db.identify(p, actual)
-            staged.put(p.key, f, actual)
+            staged.put(p.key,f,actual,synced=verify && syncVerified)
             return f to actual
         } catch (e: Exception) {
             f.delete()
             throw e
+        }
+    }
+
+    private fun ensureSourceIdentity(p:Photo,hash:String,actual:String) {
+        val expected = SourceRevision.expected(p.revision) ?: hash.takeIf { it.isNotEmpty() }
+        if (expected != null && expected != actual) {
+            val key = SourceRevision.mappingKey(p.uri.toString(), p.revision)
+            check(revisions.edit().putString(key, actual).commit()) { "原片内容已变化；无法记录新版本，旧配方未更改" }
+            error("原片内容已变化，旧配方已保留；重新扫描后作为新照片")
         }
     }
 
