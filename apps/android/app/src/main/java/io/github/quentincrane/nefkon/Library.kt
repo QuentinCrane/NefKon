@@ -280,7 +280,7 @@ class Library(app: Application) : AndroidViewModel(app) {
 
     private fun putVisual(key: String, bitmap: Bitmap, status: DevelopStatus? = null): Unit =
         synchronized(cache) {
-            if (!visualCacheHidden) {
+            if (!visualCacheHidden && !VisualPreviewSpec.exceedsDetailBudget(key,renderBudget.value.detailZoomLimit)) {
                 cache.put(key, bitmap)
                 status?.let { proofStatus.put(key, it) }
             }
@@ -303,6 +303,13 @@ class Library(app: Application) : AndroidViewModel(app) {
     }
 
     init {
+        viewModelScope.launch {
+            renderBudget.map{it.detailZoomLimit}.distinctUntilChanged().collect{limit ->
+                synchronized(cache){
+                    cache.snapshot().keys.filter{VisualPreviewSpec.exceedsDetailBudget(it,limit)}.forEach{cache.remove(it)}
+                }
+            }
+        }
         refreshToolRecommendations()
         val tree = prefs.getString("tree", null)
         if (tree != null) open(tree.takeIf { it.isNotEmpty() }?.let(Uri::parse))
@@ -1257,15 +1264,19 @@ class Library(app: Application) : AndroidViewModel(app) {
             else Bitmap.createBitmap(buffer,0,0,width,height)
         }
 
-    suspend fun load(p: Photo, mode: Int): Bitmap? = withContext(Dispatchers.IO) {
-        val key = "${p.key}:$mode"
+    suspend fun load(p:Photo,mode:Int):Bitmap?=load(p,VisualPreviewSpec.of(mode,renderBudget.value.detailZoomLimit))
+
+    internal suspend fun load(p:Photo,spec:VisualPreviewSpec):Bitmap?=withContext(Dispatchers.IO) {
+        val mode=spec.mode
+        val key=spec.cacheKey(p.key)
+        if(!spec.allowedBy(renderBudget.value.detailZoomLimit))return@withContext null
         cache[key]?.let { return@withContext it }
         (if (mode == 0) thumbnails else previews).withPermit {
+            if(!spec.allowedBy(renderBudget.value.detailZoomLimit))return@withPermit null
             cache[key]?.let { return@withPermit it }
             try {
                 val uri = studio.source(p)
-                val zoomLimit = renderBudget.value.detailZoomLimit
-                val limit = intArrayOf(240, 1620, zoomLimit, 512)[mode]
+                val limit=spec.limit
                 val image = if (p.raw || p.tiff) {
                     decodeVisualBuffer(limit) {buffer ->
                         fun read(level:Int)=resolver.openFileDescriptor(uri,"r")?.use {
@@ -1291,6 +1302,10 @@ class Library(app: Application) : AndroidViewModel(app) {
                     }
                 }?:return@withPermit null
                 checkExclusiveResult(image,{ensureActive()},{it.recycle()})
+                if(!spec.allowedBy(renderBudget.value.detailZoomLimit)){
+                    image.recycle()
+                    return@withPermit null
+                }
                 putVisual(key,image)
                 image
             } catch(e:CancellationException){throw e}

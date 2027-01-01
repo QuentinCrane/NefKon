@@ -14,9 +14,6 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.unit.*
 import kotlinx.coroutines.*
 
-private data class DetailFrameKey(val point: Int, val recipe: Recipe, val mode: DevelopMode, val color: Int)
-private data class DetailFrame(val key: DetailFrameKey, val bitmap: Bitmap)
-
 @Composable
 internal fun BoxScope.DetailCanvas(
     p: Photo,
@@ -26,23 +23,23 @@ internal fun BoxScope.DetailCanvas(
     colorSpaceWire: Int = 0
 ) {
     var focus by remember(p.key) { mutableStateOf<Int?>(null) }
-    var current by remember(p.key) { mutableStateOf<DetailFrame?>(null) }
-    var before by remember(p.key) { mutableStateOf<DetailFrame?>(null) }
+    var current by remember(p.key) { mutableStateOf<DetailFrame<Bitmap>?>(null) }
+    var before by remember(p.key) { mutableStateOf<DetailFrame<Bitmap>?>(null) }
     var compare by remember(p.key) { mutableStateOf(false) }
     var error by remember(p.key) { mutableStateOf(false) }
     var retry by remember(p.key) { mutableIntStateOf(0) }
     val mode by lib.developMode.collectAsState()
     val baseline=remember(edit) { detailBaselineRecipe(edit) }
     val point=focus
-    val currentKey=point?.let { DetailFrameKey(it,edit,mode,colorSpaceWire) }
-    val beforeKey=point?.let { DetailFrameKey(it,baseline,mode,colorSpaceWire) }
+    val currentKey=point?.let { DetailFrameKey(p.key,it,edit,mode,colorSpaceWire) }
+    val beforeKey=point?.let { DetailFrameKey(p.key,it,baseline,mode,colorSpaceWire) }
     // Serial JNI operations avoid superseding each other; before is computed only
     // upon request. Retain matching current crop while switching compare modes.
     LaunchedEffect(p.key, currentKey, beforeKey, compare, retry) {
         error=false
         if(currentKey==null) { current=null;before=null;return@LaunchedEffect }
-        if(current?.key!=currentKey) current=null
-        if(!compare || before?.key!=beforeKey) before=null
+        current=matchingDetailFrame(current,currentKey)
+        before=matchingDetailFrame(before,beforeKey)
         try {
             if(current==null) {
                 val bmp=lib.studio.preview(p, edit, currentKey.point, mode, colorSpaceWire=colorSpaceWire)

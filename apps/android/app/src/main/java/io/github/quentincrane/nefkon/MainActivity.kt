@@ -493,18 +493,21 @@ fun Help(close: () -> Unit) {
 fun Picture(lib: Library, p: Photo, mode: Int, modifier: Modifier = Modifier, galleryScrolling:Boolean?=null) {
     var image by remember(p.key) { mutableStateOf<Bitmap?>(null) }
     var error by remember(p.key) { mutableStateOf(false) }
-    var loadedMode by remember(p.key) { mutableStateOf<Int?>(null) }
-    val requested=GalleryPreviewPolicy.requested(mode,galleryScrolling==true,loadedMode)
-    LaunchedEffect(p.key, requested) {
+    var loadedSpec by remember(p.key) { mutableStateOf<VisualPreviewSpec?>(null) }
+    val requested=GalleryPreviewPolicy.requested(mode,galleryScrolling==true,loadedSpec?.mode)
+    val detailLimit=if(requested==2)lib.renderBudget.collectAsState().value.detailZoomLimit else 0
+    val spec=VisualPreviewSpec.of(requested,detailLimit)
+    LaunchedEffect(p.key,spec) {
         error=false
-        if(image!=null && loadedMode==requested)return@LaunchedEffect
-        val result=lib.load(p,requested)
+        if(image!=null && loadedSpec==spec)return@LaunchedEffect
+        val result=lib.load(p,spec)
+        if(!spec.allowedBy(lib.renderBudget.value.detailZoomLimit))return@LaunchedEffect
         if(result==null){
             // Keep an already loaded smaller preview if a quality upgrade fails.
             error=galleryScrolling==null || image==null
         } else {
             image=result
-            loadedMode=requested
+            loadedSpec=spec
         }
     }
     image?.let { Image(it.asImageBitmap(), p.name, modifier.fillMaxSize(), contentScale = ContentScale.Fit) }

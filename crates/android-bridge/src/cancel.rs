@@ -23,6 +23,21 @@ impl CancelRegistry {
             .wrapping_add(1)
     }
 
+    /// Cancels only this still-current request, without invalidating any newer
+    /// render which has already superseded it.
+    pub(super) fn cancel_if_current(&self, token: u64) -> bool {
+        token != 0
+            && self
+                .generation
+                .compare_exchange(
+                    token,
+                    token.wrapping_add(1),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+    }
+
     /// Observe the foreground generation without superseding it.
     pub(super) fn snapshot(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
@@ -37,6 +52,21 @@ impl CancelRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_cancellation_cannot_advance_a_newer_request() {
+        let reg = CancelRegistry::new();
+        let old = reg.bump();
+        let current = reg.bump();
+        assert!(!reg.cancel_if_current(0));
+        assert!(!reg.cancel_if_current(old));
+        assert!(!reg.is_cancelled(current));
+        assert!(reg.cancel_if_current(current));
+        assert!(reg.is_cancelled(current));
+        let next = reg.bump();
+        assert!(!reg.cancel_if_current(current));
+        assert!(!reg.is_cancelled(next));
+    }
 
     #[test]
     fn newer_generation_cancels_prior_tokens_but_zero_token_never_cancels() {

@@ -21,6 +21,7 @@ internal object Native {
     init { System.loadLibrary("nefkon_android") }
     external fun decode(fd: Int, target: Bitmap, mode: Int): Int
     external fun cancelDevelop(): Long
+    external fun cancelDevelopIf(token:Long):Boolean
     external fun cancelMaskOverlay():Long
     external fun maskLayerAlpha(fd:Int,hash:ByteArray,recipeUtf8:ByteArray,engineMode:Int,overlayToken:Long,cacheSlots:Int,maxEdge:Int,layer:Int,maskRoot:ByteArray):ByteArray?
     external fun developToml(
@@ -302,8 +303,8 @@ class Studio(private val app: Application, private val db: Archive) {
                 val hashBytes = sourceDigest(hash)
                 val report = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                     nativePreviewPrepared = nativePreviewPrepared || point == null
-                    fun renderOnce(): PreviewReport {
-                        val packed = Native.developTomlMasks(
+                    suspend fun renderOnce(): PreviewReport {
+                        val packed=scopedNativeRun(token,{Native.cancelDevelopIf(it)}){Native.developTomlMasks(
                             pfd.fd,
                             hashBytes,
                             buffer,
@@ -315,7 +316,7 @@ class Studio(private val app: Application, private val db: Archive) {
                             colorSpaceWire,
                             token,
                             db.maskDirectory(hash).absolutePath.toByteArray(Charsets.UTF_8)
-                        )
+                        )}
                         if (packed == PreviewReport.CANCELLED) throw CancellationException("preview superseded")
                         return PreviewReport.fromPacked(packed)
                             ?: error("无法显影此照片，请检查格式或原片完整性")

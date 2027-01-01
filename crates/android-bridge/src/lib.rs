@@ -601,6 +601,15 @@ unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_cancelDevelo
     CANCEL.bump() as i64
 }
 
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_io_github_quentincrane_nefkon_Native_cancelDevelopIf(
+    _env: Handle,
+    _receiver: Handle,
+    token: i64,
+) -> u8 {
+    u8::from(token > 0 && CANCEL.cancel_if_current(token as u64))
+}
+
 unsafe fn local_mask_assets(
     env: Handle,
     root: Handle,
