@@ -2,6 +2,7 @@
 #![cfg(target_os = "android")]
 mod cancel;
 mod mask_overlay;
+mod neutral_raster_preview;
 mod owned_raster;
 mod preview_lru;
 mod preview_pixels;
@@ -756,6 +757,22 @@ unsafe fn develop_toml_impl(
                     return Ok(PREVIEW_CANCELLED);
                 }
                 return Ok(blit_preview_rgb8(env, bitmap, w, h, &rgb, status));
+            }
+            // A neutral cached sRGB raster already has the exact displayed samples.
+            // Borrow it through the bitmap copy instead of cloning and allocating RGB16.
+            if !wide_p3
+                && let Source::Raster(img) = source
+                && let Some(rows) = neutral_raster_preview::view(img, &edit)
+            {
+                if check_cancel() {
+                    return Ok(PREVIEW_CANCELLED);
+                }
+                use neutral_raster_preview::Rows;
+                return Ok(match rows {
+                    Rows::Rgb8(w, h, p) => blit_preview_rgb8(env, bitmap, w, h, p, status),
+                    Rows::Rgb16(w, h, p) =>
+                        blit_preview_rows(env, bitmap, w, h, p, status, preview_pixels::rgba16),
+                });
             }
             let mut rgb16 = match source.render_rgb16_controlled(&edit, &assets, &check_cancel) {
                 Ok(img) => img,
