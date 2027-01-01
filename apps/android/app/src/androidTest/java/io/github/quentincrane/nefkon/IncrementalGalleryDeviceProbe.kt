@@ -53,6 +53,11 @@ internal object IncrementalGalleryDeviceProbe {
                     check(runCatching { transaction(db){finishPhotoIndex(db,"tree",emptySequence())} }.exceptionOrNull() is SQLiteException)
                     check(rows(db)==after)
                     db.execSQL("DROP TRIGGER fail_hide")
+                    var checks=0
+                    check(runCatching { transaction(db){finishPhotoIndex(db,"tree",sequenceOf(a.key)){
+                        if(++checks==4)throw kotlinx.coroutines.CancellationException("cancel after hiding")
+                    }} }.exceptionOrNull() is kotlinx.coroutines.CancellationException)
+                    check(rows(db)==after)
                     // No leftover temp table after rollback, no changes on identical rescan.
                     transaction(db){finishPhotoIndex(db,"tree",sequenceOf(a.key,b.key,added.key,other.key))}
                     check(rows(db)==after)

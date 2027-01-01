@@ -172,19 +172,24 @@ internal fun indexPhotoRow(db: SQLiteDatabase, tree: String, p: Photo, legacySta
 
 /** Called within the archive transaction on its owning SQLite connection. The temporary key table
  * avoids a variable-count limit and updates only rows whose visibility actually changes. */
-internal fun finishPhotoIndex(db: SQLiteDatabase, tree: String, seen: Sequence<String>) {
+internal fun finishPhotoIndex(db: SQLiteDatabase, tree: String, seen: Sequence<String>, checkActive:()->Unit={}) {
     check(db.inTransaction())
+    checkActive()
     db.execSQL(GalleryIndexSql.createSeen)
     db.execSQL(GalleryIndexSql.emptySeen)
     db.compileStatement(GalleryIndexSql.insertSeen).use { stmt ->
-        for (key in seen) {
+        for ((i,key) in seen.withIndex()) {
+            if(i%128==0)checkActive()
             stmt.bindString(1,key)
             stmt.executeInsert()
         }
     }
+    checkActive()
     db.execSQL(GalleryIndexSql.hideMissing,arrayOf(tree))
+    checkActive()
     db.execSQL(GalleryIndexSql.reactivateSeen)
     db.execSQL(GalleryIndexSql.dropSeen)
+    checkActive()
 }
 
 class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
@@ -255,13 +260,18 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
 
     private var galleryUpsertAvailable: Boolean? = null
 
-    fun index(tree: String, batch: List<Photo>) = transaction { db ->
+    fun index(tree: String, batch: List<Photo>, checkActive:()->Unit={}) = transaction { db ->
+        checkActive()
         val upsert = galleryUpsertAvailable ?: db.rawQuery("SELECT sqlite_version()",null).use {
             (it.moveToFirst() && GalleryIndexSql.supportsUpsert(it.getString(0))).also { supported ->
                 galleryUpsertAvailable = supported
             }
         }
-        for (p in batch) indexPhotoRow(db, tree, p, legacy.getInt(p.key, 0), upsert)
+        for ((i,p) in batch.withIndex()) {
+            if(i%64==0)checkActive()
+            indexPhotoRow(db, tree, p, legacy.getInt(p.key, 0), upsert)
+        }
+        checkActive()
     }
 
     /**
@@ -335,13 +345,14 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
         }
     }
 
-    fun finish(tree: String, photos: List<Photo>) = transaction { db ->
-        finishPhotoIndex(db, tree, photos.asSequence().map { it.key })
+    fun finish(tree: String, photos: List<Photo>, checkActive:()->Unit={}) = transaction { db ->
+        finishPhotoIndex(db, tree, photos.asSequence().map { it.key },checkActive)
     }
 
     private fun Cursor.photo() = Photo(Uri.parse(getString(0)), getString(1), getString(2), getString(3))
 
-    fun shelf(tree: String?, studio: Studio, keys: Collection<String>? = null): Shelf {
+    fun shelf(tree: String?, studio: Studio, keys: Collection<String>? = null, checkActive:()->Unit={}): Shelf {
+        checkActive()
         val items = mutableListOf<Photo>()
         val marks = mutableMapOf<String, Mark>()
         val defaultRecipe = shelfDefaultRecipe()
@@ -351,7 +362,9 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
                WHERE ${selection.where} ORDER BY folder,name COLLATE NOCASE""",
             selection.args.toTypedArray()
         ).use { c ->
+            var scanned=0
             while (c.moveToNext()) {
+                if(scanned++%128==0)checkActive()
                 val p = c.photo()
                 // Cached automatic directory results may predate dotfile filtering. Keep offline/explicit shelf data intact.
                 if(tree!=null && !GalleryVisibility.automaticPath(p.name,p.folder))continue
@@ -373,6 +386,7 @@ class Archive(app: Application) : SQLiteOpenHelper(app, "library.db", null, 3) {
                 )
             }
         }
+        checkActive()
         return Shelf(items, marks)
     }
 

@@ -168,6 +168,7 @@ class Library(app: Application) : AndroidViewModel(app) {
     private val habitLastSeen = HashMap<ToolBlock, Long>()
 
     private var scan: Job? = null
+    private val scanOwner=GalleryScanOwner()
     private var prefetchJob: Job? = null
     private val storage = Dispatchers.IO.limitedParallelism(1)
     private val previews = Semaphore(1)
@@ -525,268 +526,284 @@ class Library(app: Application) : AndroidViewModel(app) {
             undo.clear();redo.clear();history.value=0;redoCount.value=0
         }
         scan = viewModelScope.launch(Dispatchers.IO) {
-            fun publish(shelf: Shelf, message: String, scanning: Boolean, restoreSession: Boolean = false) {
+            val signal=android.os.CancellationSignal()
+            scanOwner.run {
                 ensureActive()
-                state.update { old ->
-                    if (old.generation != generation) old else {
-                        var nextSelected = old.selected?.takeIf { it.key in shelf.marks }
-                        var nextBase = old.base?.takeIf { it.key in shelf.marks }
-                        if (restoreSession && nextSelected == null) {
-                            val snap = pendingRestoreSession
-                            if (snap != null) {
-                                val (s, b) = SessionRecovery.resolveSelection(snap, tree, shelf.photos)
-                                if (s != null) {
-                                    nextSelected = s
-                                    nextBase = b
+                fun publish(shelf: Shelf, message: String, scanning: Boolean, restoreSession: Boolean = false) {
+                    ensureActive()
+                    state.update { old ->
+                        if (old.generation != generation) old else {
+                            var nextSelected = old.selected?.takeIf { it.key in shelf.marks }
+                            var nextBase = old.base?.takeIf { it.key in shelf.marks }
+                            if (restoreSession && nextSelected == null) {
+                                val snap = pendingRestoreSession
+                                if (snap != null) {
+                                    val (s, b) = SessionRecovery.resolveSelection(snap, tree, shelf.photos)
+                                    if (s != null) {
+                                        nextSelected = s
+                                        nextBase = b
+                                    }
+                                    pendingRestoreSession = snap.copy(selectedKey = "", baseKey = "")
                                 }
-                                pendingRestoreSession = snap.copy(selectedKey = "", baseKey = "")
                             }
+                            old.copy(
+                                photos = shelf.photos,
+                                marks = shelf.marks + old.marks.filterKeys { it in shelf.marks },
+                                message = message,
+                                scanning = scanning,
+                                selected = nextSelected,
+                                base = nextBase
+                            )
                         }
-                        old.copy(
-                            photos = shelf.photos,
-                            marks = shelf.marks + old.marks.filterKeys { it in shelf.marks },
-                            message = message,
-                            scanning = scanning,
-                            selected = nextSelected,
-                            base = nextBase
-                        )
                     }
                 }
-            }
-            try {
-                studio.invalidateStage()
-                if (uri == null) {
-                    prefs.edit().putString("tree", "").apply()
-                    publish(db.shelf(null, studio), "离线原片", false, restoreSession = true)
-                    return@launch
-                }
-                checkNotNull(tree)
-                runCatching { resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-                prefs.edit().putString("tree", tree).apply()
-                val paths = (listOf(tree) + recent.value).distinct().take(8)
-                recent.value = paths
-                prefs.edit().putStringSet("recent", paths.toSet()).apply()
+                try {
+                    studio.invalidateStage()
+                    scopedGalleryScanRun(signal::cancel) {
+                        if (uri == null) {
+                            prefs.edit().putString("tree", "").apply()
+                            publish(db.shelf(null, studio,checkActive={ensureActive()}), "离线原片", false, restoreSession = true)
+                            return@scopedGalleryScanRun
+                        }
+                        checkNotNull(tree)
+                        runCatching { resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+                        prefs.edit().putString("tree", tree).apply()
+                        val paths = (listOf(tree) + recent.value).distinct().take(8)
+                        recent.value = paths
+                        prefs.edit().putStringSet("recent", paths.toSet()).apply()
 
-                val folders = ArrayDeque<Pair<String, String>>()
-                folders.add(DocumentsContract.getTreeDocumentId(uri) to "")
-                val seen = hashSetOf<String>()
-                val photos = mutableListOf<Photo>()
-                val desktopRecipes = HashMap<String, Uri>()
-                val desktopVersions = HashMap<String, MutableList<Pair<String, Uri>>>()
-                val desktopXmp = HashMap<String, Uri>()
-                val desktopMaskFolders = HashMap<String,String>()
-                var indexed = 0
-                val columns = arrayOf(
-                    Document.COLUMN_DOCUMENT_ID,
-                    Document.COLUMN_DISPLAY_NAME,
-                    Document.COLUMN_MIME_TYPE,
-                    Document.COLUMN_SIZE,
-                    Document.COLUMN_LAST_MODIFIED
-                )
-                while (folders.isNotEmpty()) {
-                    ensureActive()
-                    val (parent, folder) = folders.removeFirst()
-                    val children = DocumentsContract.buildChildDocumentsUriUsingTree(uri, parent)
-                    checkNotNull(resolver.query(children, columns, null, null, null)).use { c ->
-                        while (c.moveToNext()) {
+                        val folders = ArrayDeque<Pair<String, String>>()
+                        folders.add(DocumentsContract.getTreeDocumentId(uri) to "")
+                        val seen = hashSetOf<String>()
+                        val photos = mutableListOf<Photo>()
+                        val desktopRecipes = HashMap<String, Uri>()
+                        val desktopVersions = HashMap<String, MutableList<Pair<String, Uri>>>()
+                        val desktopXmp = HashMap<String, Uri>()
+                        val desktopMaskFolders = HashMap<String,String>()
+                        var indexed = 0
+                        val columns = arrayOf(
+                            Document.COLUMN_DOCUMENT_ID,
+                            Document.COLUMN_DISPLAY_NAME,
+                            Document.COLUMN_MIME_TYPE,
+                            Document.COLUMN_SIZE,
+                            Document.COLUMN_LAST_MODIFIED
+                        )
+                        while (folders.isNotEmpty()) {
                             ensureActive()
-                            val id = c.getString(0) ?: continue
-                            val name = c.getString(1) ?: continue
-                            if (!GalleryVisibility.automaticChild(name)) continue
-                            if (!seen.add(id)) continue
-                            if (c.getString(2) == Document.MIME_TYPE_DIR) {
-                                if (name.equals("NefKon Edits", true)) {
-                                    val editChildren = DocumentsContract.buildChildDocumentsUriUsingTree(uri, id)
-                                    runCatching {
-                                        resolver.query(editChildren, arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { ec ->
-                                            while (ec.moveToNext()) {
-                                                val eid = ec.getString(0) ?: continue
-                                                val ename = ec.getString(1) ?: continue
-                                                if (ename.endsWith(".toml", true)) {
-                                                    val photoName = ename.dropLast(5)
-                                                    desktopRecipes["$folder$photoName".lowercase()] =
-                                                        DocumentsContract.buildDocumentUriUsingTree(uri, eid)
-                                                }
-                                            }
-                                        }
-                                    }
-                                    continue
-                                }
-                                if (name.equals("NefKon Versions", true)) {
-                                    val verRoot = DocumentsContract.buildChildDocumentsUriUsingTree(uri, id)
-                                    runCatching {
-                                        resolver.query(verRoot, arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE), null, null, null)?.use { vc ->
-                                            while (vc.moveToNext()) {
-                                                val pid = vc.getString(0) ?: continue
-                                                val photoName = vc.getString(1) ?: continue
-                                                if (vc.getString(2) != Document.MIME_TYPE_DIR) continue
-                                                val sub = DocumentsContract.buildChildDocumentsUriUsingTree(uri, pid)
-                                                resolver.query(sub, arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { sc ->
-                                                    while (sc.moveToNext()) {
-                                                        val vid = sc.getString(0) ?: continue
-                                                        val vfile = sc.getString(1) ?: continue
-                                                        if (vfile.endsWith(".toml", true)) {
-                                                            val vName = vfile.dropLast(5)
-                                                            desktopVersions.getOrPut("$folder$photoName".lowercase()) { mutableListOf() } +=
-                                                                vName to DocumentsContract.buildDocumentUriUsingTree(uri, vid)
+                            val (parent, folder) = folders.removeFirst()
+                            val children = DocumentsContract.buildChildDocumentsUriUsingTree(uri, parent)
+                            checkNotNull(resolver.query(children, columns, null, null, null, signal)).use { c ->
+                                while (c.moveToNext()) {
+                                    ensureActive()
+                                    val id = c.getString(0) ?: continue
+                                    val name = c.getString(1) ?: continue
+                                    if (!GalleryVisibility.automaticChild(name)) continue
+                                    if (!seen.add(id)) continue
+                                    if (c.getString(2) == Document.MIME_TYPE_DIR) {
+                                        if (name.equals("NefKon Edits", true)) {
+                                            val editChildren = DocumentsContract.buildChildDocumentsUriUsingTree(uri, id)
+                                            runCatching {
+                                                resolver.query(editChildren, arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME), null, null, null, signal)?.use { ec ->
+                                                    while (ec.moveToNext()) {
+                                                        ensureActive()
+                                                        val eid = ec.getString(0) ?: continue
+                                                        val ename = ec.getString(1) ?: continue
+                                                        if (ename.endsWith(".toml", true)) {
+                                                            val photoName = ename.dropLast(5)
+                                                            desktopRecipes["$folder$photoName".lowercase()] =
+                                                                DocumentsContract.buildDocumentUriUsingTree(uri, eid)
                                                         }
                                                     }
                                                 }
                                             }
+                                            continue
                                         }
-                                    }
-                                    continue
-                                }
-                                if(name.equals("NefKon Masks",true)){
-                                    val root=DocumentsContract.buildChildDocumentsUriUsingTree(uri,id)
-                                    resolver.query(root,arrayOf(Document.COLUMN_DOCUMENT_ID,Document.COLUMN_DISPLAY_NAME,Document.COLUMN_MIME_TYPE),null,null,null)?.use{mc->
-                                        while(mc.moveToNext()){
-                                            ensureActive()
-                                            if(mc.getString(2)==Document.MIME_TYPE_DIR) {
-                                                val leaf=mc.getString(1) ?: continue
-                                                val pid=mc.getString(0) ?: continue
-                                                desktopMaskFolders["$folder$leaf".lowercase()]=pid
-                                            }
-                                        }
-                                    }
-                                    continue
-                                }
-                                if (name.equals("NefKon Metadata", true)) {
-                                    val metaRoot = DocumentsContract.buildChildDocumentsUriUsingTree(uri, id)
-                                    runCatching {
-                                        resolver.query(metaRoot, arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { mc ->
-                                            while (mc.moveToNext()) {
-                                                val mid = mc.getString(0) ?: continue
-                                                val mname = mc.getString(1) ?: continue
-                                                if (mname.endsWith(".xmp", true)) {
-                                                    val photoName = mname.dropLast(4)
-                                                    desktopXmp["$folder$photoName".lowercase()] =
-                                                        DocumentsContract.buildDocumentUriUsingTree(uri, mid)
+                                        if (name.equals("NefKon Versions", true)) {
+                                            val verRoot = DocumentsContract.buildChildDocumentsUriUsingTree(uri, id)
+                                            runCatching {
+                                                resolver.query(verRoot, arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE), null, null, null, signal)?.use { vc ->
+                                                    while (vc.moveToNext()) {
+                                                        ensureActive()
+                                                        val pid = vc.getString(0) ?: continue
+                                                        val photoName = vc.getString(1) ?: continue
+                                                        if (vc.getString(2) != Document.MIME_TYPE_DIR) continue
+                                                        val sub = DocumentsContract.buildChildDocumentsUriUsingTree(uri, pid)
+                                                        resolver.query(sub, arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME), null, null, null, signal)?.use { sc ->
+                                                            while (sc.moveToNext()) {
+                                                                ensureActive()
+                                                                val vid = sc.getString(0) ?: continue
+                                                                val vfile = sc.getString(1) ?: continue
+                                                                if (vfile.endsWith(".toml", true)) {
+                                                                    val vName = vfile.dropLast(5)
+                                                                    desktopVersions.getOrPut("$folder$photoName".lowercase()) { mutableListOf() } +=
+                                                                        vName to DocumentsContract.buildDocumentUriUsingTree(uri, vid)
+                                                                }
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
+                                            continue
+                                        }
+                                        if(name.equals("NefKon Masks",true)){
+                                            val root=DocumentsContract.buildChildDocumentsUriUsingTree(uri,id)
+                                            resolver.query(root,arrayOf(Document.COLUMN_DOCUMENT_ID,Document.COLUMN_DISPLAY_NAME,Document.COLUMN_MIME_TYPE),null,null,null,signal)?.use{mc->
+                                                while(mc.moveToNext()){
+                                                    ensureActive()
+                                                    if(mc.getString(2)==Document.MIME_TYPE_DIR) {
+                                                        val leaf=mc.getString(1) ?: continue
+                                                        val pid=mc.getString(0) ?: continue
+                                                        desktopMaskFolders["$folder$leaf".lowercase()]=pid
+                                                    }
+                                                }
+                                            }
+                                            continue
+                                        }
+                                        if (name.equals("NefKon Metadata", true)) {
+                                            val metaRoot = DocumentsContract.buildChildDocumentsUriUsingTree(uri, id)
+                                            runCatching {
+                                                resolver.query(metaRoot, arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME), null, null, null, signal)?.use { mc ->
+                                                    while (mc.moveToNext()) {
+                                                        ensureActive()
+                                                        val mid = mc.getString(0) ?: continue
+                                                        val mname = mc.getString(1) ?: continue
+                                                        if (mname.endsWith(".xmp", true)) {
+                                                            val photoName = mname.dropLast(4)
+                                                            desktopXmp["$folder$photoName".lowercase()] =
+                                                                DocumentsContract.buildDocumentUriUsingTree(uri, mid)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            continue
+                                        }
+                                        if (name.equals("NKSC_PARAM", true) || name.equals("NefKon Exports", true)) {
+                                            continue
+                                        }
+                                        folders.add(id to "$folder$name/")
+                                        continue
+                                    }
+                                    val ext = name.substringAfterLast('.', "").lowercase()
+                                    if (ext !in formats) continue
+                                    photos.add(
+                                        studio.currentRevision(Photo(
+                                            DocumentsContract.buildDocumentUriUsingTree(uri, id),
+                                            name,
+                                            "${c.getLong(3)}|${c.getLong(4)}",
+                                            folder
+                                        ))
+                                    )
+                                    if (photos.size == 12 || photos.size - indexed == 512) {
+                                        db.index(tree, photos.subList(indexed, photos.size)){ensureActive()}
+                                        indexed = photos.size
+                                        if (indexed == 12) {
+                                            val keys = photos.map { it.key }.toSet()
+                                            val shelf = db.shelf(tree, studio, keys){ensureActive()}
+                                            publish(Shelf(photos.toList(), shelf.marks), "扫描中", true)
+                                        } else state.update { if(it.generation!=generation)it else it.copy(message = "已扫描 $indexed 张") }
+                                    }
+                                }
+                            }
+                        }
+                        ensureActive()
+                        db.index(tree, photos.subList(indexed, photos.size)){ensureActive()}
+
+                        // Read-only bidirectional import of desktop NefKon Edits, Versions, and Metadata.
+                        var skippedDesktopRecipes = 0
+                        if (desktopRecipes.isNotEmpty() || desktopVersions.isNotEmpty() || desktopXmp.isNotEmpty()) {
+                            for (p in photos) {
+                                ensureActive()
+                                if (SourceRevision.expected(p.revision) != null) continue
+                                val relKey = "${p.folder}${p.name}".lowercase()
+                                var maskHash:String?=null
+                                // SAF direct import hashes full original lazily only when
+                                // a recipe or named version actually references a raster.
+                                fun installMasks(recipe:Recipe) {
+                                    val ids=recipe.maskStack.rasterIds
+                                    if(ids.isEmpty())return
+                                    val verified=maskHash ?: checkNotNull(resolver.openInputStream(studio.source(p))).use{input->
+                                        digest(input,checkActive={ensureActive()})
+                                    }.also { actual->
+                                        val old=db.hash(p)
+                                        check(old.isBlank() || old==actual) { "Original changed" }
+                                        db.identify(p,actual);maskHash=actual
+                                    }
+                                    val pid=desktopMaskFolders[relKey] ?: error("Missing AI mask folder")
+                                    val root=DocumentsContract.buildChildDocumentsUriUsingTree(uri,pid)
+                                    val files=HashMap<String,Uri>()
+                                    resolver.query(root,arrayOf(Document.COLUMN_DOCUMENT_ID,Document.COLUMN_DISPLAY_NAME,Document.COLUMN_MIME_TYPE),null,null,null,signal)?.use{mc->
+                                        while(mc.moveToNext()){
+                                            ensureActive()
+                                            val name=mc.getString(1) ?: continue
+                                            if(mc.getString(2)==Document.MIME_TYPE_DIR || !name.endsWith(".nkmask"))continue
+                                            val aid=mc.getString(0) ?: continue
+                                            check(files.put(name.removeSuffix(".nkmask"),DocumentsContract.buildDocumentUriUsingTree(uri,aid))==null) { "Duplicate mask asset" }
                                         }
                                     }
-                                    continue
+                                    for(id in ids){
+                                        ensureActive()
+                                        val asset=files[id] ?: error("Missing AI mask asset")
+                                        val bytes=checkNotNull(resolver.openInputStream(asset)).use(MaskEnvelope::read)
+                                        ensureActive()
+                                        db.installMaskAsset(p,verified,id,bytes)
+                                    }
                                 }
-                                if (name.equals("NKSC_PARAM", true) || name.equals("NefKon Exports", true)) {
-                                    continue
+                                desktopRecipes[relKey]?.let { rUri ->
+                                    try {
+                                        val doc = resolver.openInputStream(rUri)?.use { input ->
+                                            DesktopRecipeImport.parse(input, Native::normalizeRecipe){ensureActive()}
+                                        }
+                                        if (doc == null) skippedDesktopRecipes++
+                                        else {
+                                            installMasks(doc.recipe)
+                                            ensureActive()
+                                            db.importDesktopRecipeIfUnchanged(p,doc)
+                                        }
+                                        } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Exception) {
+                                        skippedDesktopRecipes++
+                                    }
                                 }
-                                folders.add(id to "$folder$name/")
-                                continue
-                            }
-                            val ext = name.substringAfterLast('.', "").lowercase()
-                            if (ext !in formats) continue
-                            photos.add(
-                                studio.currentRevision(Photo(
-                                    DocumentsContract.buildDocumentUriUsingTree(uri, id),
-                                    name,
-                                    "${c.getLong(3)}|${c.getLong(4)}",
-                                    folder
-                                ))
-                            )
-                            if (photos.size == 12 || photos.size - indexed == 512) {
-                                db.index(tree, photos.subList(indexed, photos.size))
-                                indexed = photos.size
-                                if (indexed == 12) {
-                                    val keys = photos.map { it.key }.toSet()
-                                    val shelf = db.shelf(tree, studio, keys)
-                                    publish(Shelf(photos.toList(), shelf.marks), "扫描中", true)
-                                } else state.update { it.copy(message = "已扫描 $indexed 张") }
-                            }
-                        }
-                    }
-                }
-                ensureActive()
-                db.index(tree, photos.subList(indexed, photos.size))
-
-                // Read-only bidirectional import of desktop NefKon Edits, Versions, and Metadata.
-                var skippedDesktopRecipes = 0
-                if (desktopRecipes.isNotEmpty() || desktopVersions.isNotEmpty() || desktopXmp.isNotEmpty()) {
-                    for (p in photos) {
-                        ensureActive()
-                        if (SourceRevision.expected(p.revision) != null) continue
-                        val relKey = "${p.folder}${p.name}".lowercase()
-                        var maskHash:String?=null
-                        // SAF direct import hashes full original lazily only when
-                        // a recipe or named version actually references a raster.
-                        fun installMasks(recipe:Recipe) {
-                            val ids=recipe.maskStack.rasterIds
-                            if(ids.isEmpty())return
-                            val verified=maskHash ?: checkNotNull(resolver.openInputStream(studio.source(p))).use{input->
-                                digest(input,checkActive={ensureActive()})
-                            }.also { actual->
-                                val old=db.hash(p)
-                                check(old.isBlank() || old==actual) { "Original changed" }
-                                db.identify(p,actual);maskHash=actual
-                            }
-                            val pid=desktopMaskFolders[relKey] ?: error("Missing AI mask folder")
-                            val root=DocumentsContract.buildChildDocumentsUriUsingTree(uri,pid)
-                            val files=HashMap<String,Uri>()
-                            resolver.query(root,arrayOf(Document.COLUMN_DOCUMENT_ID,Document.COLUMN_DISPLAY_NAME,Document.COLUMN_MIME_TYPE),null,null,null)?.use{mc->
-                                while(mc.moveToNext()){
+                                desktopVersions[relKey]?.forEach { (vName, vUri) ->
                                     ensureActive()
-                                    val name=mc.getString(1) ?: continue
-                                    if(mc.getString(2)==Document.MIME_TYPE_DIR || !name.endsWith(".nkmask"))continue
-                                    val aid=mc.getString(0) ?: continue
-                                    check(files.put(name.removeSuffix(".nkmask"),DocumentsContract.buildDocumentUriUsingTree(uri,aid))==null) { "Duplicate mask asset" }
+                                    runCatching {
+                                        resolver.openInputStream(vUri)?.use { input ->
+                                            DesktopRecipeImport.parse(input, Native::normalizeRecipe){ensureActive()}
+                                        }?.let { vDoc ->
+                                            installMasks(vDoc.recipe)
+                                            ensureActive()
+                                            db.importDesktopVersionIfMissing(p,vName,vDoc.recipe)
+                                        }
+                                    }
                                 }
-                            }
-                            for(id in ids){
-                                val asset=files[id] ?: error("Missing AI mask asset")
-                                val bytes=checkNotNull(resolver.openInputStream(asset)).use(MaskEnvelope::read)
-                                db.installMaskAsset(p,verified,id,bytes)
-                            }
-                        }
-                        desktopRecipes[relKey]?.let { rUri ->
-                            try {
-                                val doc = resolver.openInputStream(rUri)?.use { input ->
-                                    DesktopRecipeImport.parse(input, Native::normalizeRecipe)
-                                }
-                                if (doc == null) skippedDesktopRecipes++
-                                else {
-                                    installMasks(doc.recipe)
-                                    db.importDesktopRecipeIfUnchanged(p,doc)
-                                }
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (_: Exception) {
-                                skippedDesktopRecipes++
-                            }
-                        }
-                        desktopVersions[relKey]?.forEach { (vName, vUri) ->
-                            runCatching {
-                                resolver.openInputStream(vUri)?.use { input ->
-                                    DesktopRecipeImport.parse(input, Native::normalizeRecipe)
-                                }?.let { vDoc ->
-                                    installMasks(vDoc.recipe)
-                                    db.importDesktopVersionIfMissing(p,vName,vDoc.recipe)
+                                desktopXmp[relKey]?.let { xUri ->
+                                    ensureActive()
+                                    runCatching {
+                                        resolver.openInputStream(xUri)?.use { readBoundedScanPayload(it,4*1024*1024){ensureActive()} }
+                                            ?.let(studio::parseXmpXml)
+                                            ?.let { fields -> ensureActive();db.importDesktopXmpIfEmpty(p, fields) }
+                                    }
                                 }
                             }
                         }
-                        desktopXmp[relKey]?.let { xUri ->
-                            runCatching {
-                                resolver.openInputStream(xUri)?.use { it.readBytes() }
-                                    ?.takeIf { it.size <= 4 * 1024 * 1024 }
-                                    ?.let(studio::parseXmpXml)
-                                    ?.let { fields -> db.importDesktopXmpIfEmpty(p, fields) }
-                            }
-                        }
+                        ensureActive()
+                        db.finish(tree, photos){ensureActive()}
+                        val title = DocumentsContract.getTreeDocumentId(uri).substringAfterLast('/').substringAfterLast(':')
+                        publish(
+                            db.shelf(tree, studio,checkActive={ensureActive()}),
+                            if (photos.isEmpty()) "没有找到 NEF、NRW、JPEG、TIFF 或 PNG"
+                            else title.take(28) + (if (skippedDesktopRecipes > 0) " · 跳过 ${skippedDesktopRecipes} 个无效配方" else ""),
+                            false,
+                            restoreSession = true
+                        )
                     }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    ensureActive()
+                    publish(db.shelf(tree, studio,checkActive={ensureActive()}), "设备不可用，保留上次记录，请重新连接", false, restoreSession = true)
                 }
-                db.finish(tree, photos)
-                val title = DocumentsContract.getTreeDocumentId(uri).substringAfterLast('/').substringAfterLast(':')
-                publish(
-                    db.shelf(tree, studio),
-                    if (photos.isEmpty()) "没有找到 NEF、NRW、JPEG、TIFF 或 PNG"
-                    else title.take(28) + (if (skippedDesktopRecipes > 0) " · 跳过 ${skippedDesktopRecipes} 个无效配方" else ""),
-                    false,
-                    restoreSession = true
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                ensureActive()
-                publish(db.shelf(tree, studio), "设备不可用，保留上次记录，请重新连接", false, restoreSession = true)
             }
         }
     }
