@@ -78,6 +78,16 @@ class FreehandStrokeTest {
         assertTrue(crowded.overflow);assertNull(crowded.finish(1f,.02f,128))
         assertEquals(BrushStrokePath.RAW_LIMIT,crowded.view().size)
     }
+    @Test fun adaptivePaintingViewportKeepsControlsOutOfGestureSurface() {
+        val phone=ManualMaskViewport.plan(344,672)
+        assertFalse(phone.side);assertTrue(phone.sticky);assertTrue(phone.previewHeight in 122..300)
+        val landscape=ManualMaskViewport.plan(760,304)
+        assertTrue(landscape.side);assertTrue(landscape.controlWidth in 232..330)
+        val tablet=ManualMaskViewport.plan(1200,900)
+        assertEquals(780,tablet.width);assertEquals(670,tablet.height);assertTrue(tablet.side)
+        val short=ManualMaskViewport.plan(300,250)
+        assertFalse(short.side);assertFalse(short.sticky)
+    }
     @Test fun actualCrossPlatformRecipeWhenRequested() {
         val dir=System.getenv("NEFKON_STROKE_INTEROP_DIR")
         org.junit.Assume.assumeTrue(!dir.isNullOrBlank())
