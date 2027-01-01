@@ -83,6 +83,7 @@ pub fn fitted_raster_display(
         curves: e.curves,
         free_curves: e.free_curves,
         smooth_curves: e.smooth_curves,
+        crop: e.crop,
         ..Edits::default()
     };
     if e != allowed || (neutral_tone(&e) && e.lch == [0.; 3]) || cancelled() {
@@ -91,17 +92,21 @@ pub fn fitted_raster_display(
     // Eligibility uses the dormant-field projection; color math still sees
     // the same effective authored values as the ordinary renderer.
     let e = authored;
-    let w = source.width() as usize;
-    let h = source.height() as usize;
-    if w.min(h) == 0
-        || w.max(h) <= max_edge as usize
+    let sw = source.width() as usize;
+    let sh = source.height() as usize;
+    if sw.min(sh) == 0
+        || (e.crop == [0.; 4] && sw.max(sh) <= max_edge as usize)
         || max_edge == 0
         || source.color_space() != image::metadata::Cicp::SRGB
     {
         return None;
     }
-    let len = w.checked_mul(h)?;
-    let scale = f64::from(max_edge) / w.max(h) as f64;
+    let rect = crop_pixel_rect(source.width(), source.height(), e.crop)?.map(|n| n as usize);
+    let [_, _, w, h] = rect;
+    // The ordinary renderer chooses its exact transfer lookup using the
+    // entire source size, even when only a small rectangle is retained.
+    let len = sw.checked_mul(sh)?;
+    let scale = (f64::from(max_edge) / w.max(h) as f64).min(1.);
     let dim = |v: usize| ((v as f64 * scale).round() as usize).max(1);
     let dimensions = [dim(w), dim(h)];
     let linear = linear_table();
@@ -137,14 +142,16 @@ pub fn fitted_raster_display(
     match source {
         DynamicImage::ImageRgb8(source) => sample_boxes(
             source.as_raw().as_chunks::<3>().0,
-            [w, h],
+            [sw, sh],
+            rect,
             dimensions,
             cancelled,
             |p| transform(p.map(|v| u16::from(v) * 257)),
         ),
         DynamicImage::ImageRgb16(source) => sample_boxes(
             source.as_raw().as_chunks::<3>().0,
-            [w, h],
+            [sw, sh],
+            rect,
             dimensions,
             cancelled,
             transform,
@@ -155,13 +162,18 @@ pub fn fitted_raster_display(
 
 fn sample_boxes<T: Copy + Sync>(
     source: &[[T; 3]],
-    [w, h]: [usize; 2],
+    [sw, sh]: [usize; 2],
+    [x0, y0, w, h]: [usize; 4],
     [dw, dh]: [usize; 2],
     cancelled: &(dyn Fn() -> bool + Sync),
     transform: impl Fn([T; 3]) -> [u16; 3] + Sync,
 ) -> Option<DisplayPreview> {
     let len = dw.checked_mul(dh)?;
-    if len > u32::MAX as usize || source.len() != w.checked_mul(h)? {
+    if len > u32::MAX as usize
+        || source.len() != sw.checked_mul(sh)?
+        || x0.checked_add(w)? > sw
+        || y0.checked_add(h)? > sh
+    {
         return None;
     }
     let xs = spans(w, dw)?;
@@ -185,7 +197,7 @@ fn sample_boxes<T: Copy + Sync>(
                     let n = (x.len() * y.len()) as u32;
                     let mut sum = [n / 2; 3];
                     for sy in y.clone() {
-                        let offset = sy * w + x.start;
+                        let offset = (sy + y0) * sw + x0 + x.start;
                         for &pixel in &source[offset..offset + x.len()] {
                             let p = transform(pixel);
                             for i in 0..3 {
@@ -227,10 +239,12 @@ mod tests {
             DynamicImage::ImageRgb8(_) => DynamicImage::ImageRgb16(source.to_rgb16()),
             _ => source.clone(),
         };
-        let result = adjust_rgb(input, edit)
-            .unwrap()
-            .thumbnail(edge, edge)
-            .into_rgb16();
+        let adjusted = adjust_rgb(input, edit).unwrap();
+        let result = if adjusted.width().max(adjusted.height()) > edge {
+            adjusted.thumbnail(edge, edge)
+        } else {
+            adjusted
+        }.into_rgb16();
         let (w, h) = result.dimensions();
         let raw = result.into_raw();
         let mut hist = [[0; 256]; 3];
@@ -399,6 +413,29 @@ mod tests {
     }
 
     #[test]
+    fn crop_fitted_matches_full_render_without_upscaling() {
+        for (w, h, edge) in [(1045, 1027, 512), (449, 633, 256), (801, 16, 125), (31, 19, 128)] {
+            let source = DynamicImage::ImageRgb16(Rgb16::from_fn(w, h, |x, y| {
+                image::Rgb([(x * 1181 + y * 331) as u16, (x * 511 + y * 565) as u16, (x * y * 333) as u16])
+            }));
+            let eight = DynamicImage::ImageRgb8(source.to_rgb8());
+            for img in [&source, &eight] {
+                for crop in [[0.13, 0.27, 0.09, 0.06], [0.47, 0.46, 0.47, 0.46], [0.91, 0.01, 0.04, 0.29]] {
+                    for mut edit in edits() {
+                        edit.crop = crop;
+                        let original_edit = edit;
+                        let a = reference(img, &edit, edge);
+                        let b = fitted_raster_display(img, &edit, edge, &|| false).unwrap();
+                        assert!((a.0,a.1)==(b.0,b.1) && a.2==b.2 && a.3==b.3,
+                            "crop mismatch {w}x{h} crop {crop:?} {:?}", img.color());
+                        assert_eq!(edit, original_edit);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fitted_complex_raster_rejects_spatial_geometry_full_and_cancelled() {
         let source = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
             800,
@@ -412,6 +449,7 @@ mod tests {
             Edits { turns: 1, ..edit },
             Edits {
                 crop: [0.1, 0., 0., 0.],
+                straighten: 1.2,
                 ..edit
             },
             Edits {

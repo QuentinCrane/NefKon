@@ -1059,7 +1059,10 @@ impl Cache {
                 })
             };
             let mut rendered = if let Some((image, histogram)) = fast {
-                let label = info(decoded.width(), decoded.height());
+                let crop = r.edit.independent_effective().appearance().crop;
+                let [_, _, w, h] = render::crop_pixel_rect(decoded.width(), decoded.height(), crop)
+                    .ok_or("invalid fitted raster crop")?;
+                let label = info(w, h);
                 retain_source(decoded);
                 Frame {
                     histogram: Box::new(histogram),

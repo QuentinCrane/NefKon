@@ -8,20 +8,23 @@ use rayon::prelude::*;
 pub(super) const CACHE_BYTES: usize = 192 * 1024 * 1024;
 
 pub(super) fn preview(source: &DynamicImage, edits: &Edits, edge: u32) -> Option<ColorImage> {
-    let w = source.width() as usize;
-    let h = source.height() as usize;
-    if w.max(h) <= edge as usize
-        || edge == 0
-        || w.min(h) == 0
+    let sw = source.width() as usize;
+    let sh = source.height() as usize;
+    if edge == 0
+        || sw.min(sh) == 0
         || source.color_space() != image::metadata::Cicp::SRGB
     {
         return None;
     }
     edits.validate().ok()?;
     let authored = edits.effective().appearance();
+    if authored.crop == [0.; 4] && sw.max(sh) <= edge as usize {
+        return None;
+    }
     let e = render::raster_preview_active_fields(authored);
     // Only operations that transform each channel independently are eligible.
-    // New edit fields and all spatial/cross-channel tools use the normal path.
+    // The final axis-aligned crop can be represented by its exact source region;
+    // earlier spatial or cross-channel operations still use the normal path.
     let independent = Edits {
         ev: e.ev,
         warmth: e.warmth,
@@ -34,17 +37,24 @@ pub(super) fn preview(source: &DynamicImage, edits: &Edits, edge: u32) -> Option
         curves: e.curves,
         free_curves: e.free_curves,
         smooth_curves: e.smooth_curves,
+        crop: e.crop,
         ..Edits::default()
     };
     if independent != e {
         return None;
     }
-    let scale = f64::from(edge) / w.max(h) as f64;
+    let rect = render::crop_pixel_rect(source.width(), source.height(), e.crop)?.map(|n| n as usize);
+    let [_, _, w, h] = rect;
+    let scale = (f64::from(edge) / w.max(h) as f64).min(1.);
     let dim = |n: usize| ((n as f64 * scale).round() as usize).max(1);
     let size = [dim(w), dim(h)];
+    // Crop is applied with exact integer bounds in the sampler, not to the
+    // 1-row transfer ramp used to generate the channel lookup table.
+    let mut lookup_edit = authored;
+    lookup_edit.crop = [0.; 4];
     match source {
-        DynamicImage::ImageRgb8(p) => downsample::<u8>(p.as_raw(), [w, h], size, &authored, 256),
-        DynamicImage::ImageRgb16(p) => downsample::<u16>(p.as_raw(), [w, h], size, &authored, 65536),
+        DynamicImage::ImageRgb8(p) => downsample::<u8>(p.as_raw(), [sw, sh], rect, size, &lookup_edit, 256),
+        DynamicImage::ImageRgb16(p) => downsample::<u16>(p.as_raw(), [sw, sh], rect, size, &lookup_edit, 65536),
         _ => None,
     }
 }
@@ -65,7 +75,8 @@ fn spans(input: usize, output: usize) -> Option<Vec<std::ops::Range<usize>>> {
 
 fn downsample<T: Copy + Into<usize> + Sync>(
     src: &[T],
-    [w, h]: [usize; 2],
+    source: [usize; 2],
+    rect: [usize; 4],
     [dw, dh]: [usize; 2],
     edit: &Edits,
     levels: u32,
@@ -78,7 +89,7 @@ fn downsample<T: Copy + Into<usize> + Sync>(
         .ok()?
         .into_rgb16();
     let lut = table.as_raw().as_chunks::<3>().0;
-    box_sample(src, [w, h], [dw, dh], |value, channel| {
+    box_sample_region(src, source, rect, [dw, dh], |value, channel| {
         lut[value.into()][channel]
     })
 }
@@ -88,9 +99,24 @@ fn downsample<T: Copy + Into<usize> + Sync>(
 pub(super) fn box_sample<T: Copy + Sync>(
     src: &[T],
     [w, h]: [usize; 2],
+    size: [usize; 2],
+    channel: impl Fn(T, usize) -> u16 + Sync,
+) -> Option<ColorImage> {
+    box_sample_region(src, [w, h], [0, 0, w, h], size, channel)
+}
+
+fn box_sample_region<T: Copy + Sync>(
+    src: &[T],
+    [sw, sh]: [usize; 2],
+    [x0, y0, w, h]: [usize; 4],
     [dw, dh]: [usize; 2],
     channel: impl Fn(T, usize) -> u16 + Sync,
 ) -> Option<ColorImage> {
+    if w.min(h)==0 || dw.min(dh)==0 || x0.checked_add(w)? > sw || y0.checked_add(h)? > sh
+        || src.len() < sw.checked_mul(sh)?.checked_mul(3)?
+    {
+        return None;
+    }
     let xs = spans(w, dw)?;
     let ys = spans(h, dh)?;
     // Keep channel sums and the rounding offset within u32.
@@ -103,7 +129,7 @@ pub(super) fn box_sample<T: Copy + Sync>(
             let n = (x.len() * y.len()) as u32;
             let mut sum = [n / 2; 3];
             for sy in y.clone() {
-                let start = 3 * (w * sy + x.start);
+                let start = 3 * (sw * (sy + y0) + x0 + x.start);
                 for p in src[start..start + 3 * x.len()].as_chunks::<3>().0 {
                     for c in 0..3 {
                         sum[c] += u32::from(channel(p[c], c));
@@ -184,6 +210,28 @@ fn matches_full_adjustment_and_box_filter_in_both_precisions() {
                 )
                 .is_none()
             );
+        }
+    }
+}
+
+#[test]
+fn simple_crop_matches_full_render_in_rgb8_and_rgb16_without_upscaling() {
+    for (w,h,edge) in [(1045,1027,512),(449,633,256),(801,16,125),(31,19,128)] {
+        let source=DynamicImage::ImageRgb16(nefkon_core::Rgb16::from_fn(w,h,|x,y| image::Rgb([
+            (x*1181+y*331) as u16,(x*511+y*565) as u16,(x*y*333) as u16,
+        ])));
+        let eight=DynamicImage::ImageRgb8(source.to_rgb8());
+        for src in [&source,&eight] {
+            for crop in [[0.13,0.27,0.09,0.06],[0.47,0.46,0.47,0.46],[0.91,0.01,0.04,0.29]] {
+                for mut edit in [Edits::default(),Edits{ev:0.22,warmth:0.13,tone_ends:[-0.2,0.1],..Default::default()}] {
+                    edit.crop=crop;
+                    let output=render::adjust_rgb(src.clone(), &edit).unwrap();
+                    let wanted=if output.width().max(output.height())>edge {output.thumbnail(edge,edge)} else {output};
+                    assert!(preview(src,&edit,edge).unwrap()==to_color(&wanted),
+                        "crop mismatch {w}x{h} crop {crop:?} {:?}",src.color());
+                    assert!(preview(src,&Edits{turns:1,..edit},edge).is_none());
+                }
+            }
         }
     }
 }
