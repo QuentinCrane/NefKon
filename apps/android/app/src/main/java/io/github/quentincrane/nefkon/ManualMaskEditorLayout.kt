@@ -29,7 +29,7 @@ internal data class ManualMaskViewport(val width:Int,val height:Int,val side:Boo
  * and landscape/tablet windows. Extremely short windows provide separate image and control tabs. */
 @Composable
 internal fun ManualMaskEditorLayout(title:String,preview:(@Composable ()->Unit)?,canApply:Boolean,
-    onApply:()->Unit,onDismiss:()->Unit,controls:@Composable ()->Unit) {
+    onApply:()->Unit,onDismiss:()->Unit,icon:StudioIcon=StudioIcon.Mask,largePreview:Boolean=false,controls:@Composable ()->Unit) {
     Dialog(onDismissRequest=onDismiss,properties=DialogProperties(usePlatformDefaultWidth=false)) {
         BoxWithConstraints(Modifier.fillMaxSize().padding(8.dp),contentAlignment=Alignment.Center) {
             val plan=ManualMaskViewport.plan(maxWidth.value.toInt(),maxHeight.value.toInt())
@@ -38,7 +38,7 @@ internal fun ManualMaskEditorLayout(title:String,preview:(@Composable ()->Unit)?
             Surface(Modifier.size(plan.width.dp,plan.height.dp),shape=menuShape,color=deskPanel,tonalElevation=0.dp) {
                 Column(Modifier.fillMaxSize()) {
                     Row(Modifier.fillMaxWidth().heightIn(min=48.dp).padding(horizontal=12.dp),verticalAlignment=Alignment.CenterVertically){
-                        StudioGlyph(StudioIcon.Mask,deskOrange);Spacer(Modifier.width(8.dp));Text(title,fontSize=18.sp)
+                        StudioGlyph(icon,deskOrange);Spacer(Modifier.width(8.dp));Text(title,fontSize=18.sp)
                     }
                     HorizontalDivider(color=rule)
                     if(plan.side && preview!=null){
@@ -57,7 +57,7 @@ internal fun ManualMaskEditorLayout(title:String,preview:(@Composable ()->Unit)?
                     }else{
                         Column(Modifier.weight(1f).fillMaxWidth()){
                             if(preview!=null){
-                                Box(Modifier.fillMaxWidth().height(plan.previewHeight.dp).background(deskDark).padding(6.dp),contentAlignment=Alignment.Center){preview()}
+                                Box(Modifier.fillMaxWidth().height((if(largePreview)(plan.height*.58f).toInt().coerceIn(122,420) else plan.previewHeight).dp).background(deskDark).padding(6.dp),contentAlignment=Alignment.Center){preview()}
                                 HorizontalDivider(color=rule)
                             }
                             Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll).padding(10.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){controls()}

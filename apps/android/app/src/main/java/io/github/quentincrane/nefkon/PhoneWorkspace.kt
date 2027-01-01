@@ -213,29 +213,7 @@ internal fun PhoneInspector(
                                         activePatch, onSelectPatch, showLocalMask, onToggleLocalMask
                                     ) { change(it, null) }
                                 }
-                                "裁切" -> {
-                                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                                        DeskButton("顺时针90°") { change(edit.rotate(1), null) }
-                                        DeskButton("逆时针90°") { change(edit.rotate(3), null) }
-                                        val fullAspect = image?.let { it.width.toFloat() / it.height.coerceAtLeast(1) } ?: 1.5f
-                                        listOf("1:1" to 1f, "4:3" to 4f / 3f, "3:2" to 1.5f, "16:9" to 16f / 9f).forEach { (n, r) ->
-                                            DeskButton(n) { change(edit.cropWithAspect(fullAspect, r), null) }
-                                        }
-                                    }
-                                    listOf("裁左", "裁上", "裁右", "裁下").forEachIndexed { idx, name ->
-                                        val hi = minOf(95f, (96f - edit.crop[(idx + 2) % 4] * 100f).coerceAtLeast(0f))
-                                        FloatParam(name, edit.crop[idx] * 100f, 0f..hi.coerceAtLeast(1f), 1f, 0, "%", rowHeight, enabled = active) {
-                                            change(edit.setCropEdge(idx, it / 100f), "crop_$idx")
-                                        }
-                                    }
-                                    FloatParam("矫正", edit.straighten, -15f..15f, 0.1f, 1, "°", rowHeight, enabled = active) { change(edit.copy(straighten = it), "straighten") }
-                                    FloatParam("垂直透视", edit.perspective[1] * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) {
-                                        change(edit.copy(perspective = listOf(edit.perspective[0], it / 100f)), "persp_y")
-                                    }
-                                    FloatParam("水平透视", edit.perspective[0] * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) {
-                                        change(edit.copy(perspective = listOf(it / 100f, edit.perspective[1])), "persp_x")
-                                    }
-                                }
+                                "裁切" -> CropControls(p,lib,edit,rowHeight,displayColor?.activePreviewColorSpaceWire?:0,change)
                                 "镜头" -> {
                                     CameraFitPanel(p, lib, edit) { change(it, null) }
                                     FloatParam("畸变", edit.distortion * 100f, -100f..100f, 1f, 0, "%", rowHeight, enabled = active) { change(edit.copy(distortion = it / 100f), "distortion") }

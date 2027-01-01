@@ -605,6 +605,7 @@ internal fun Inspector(
                                 onBatchApplyPreset = onBatchApplyPreset,
                                 onCompareRecipe = onCompareRecipe,
                                 onAutoWb=onAutoWb,autoWbBusy=autoWbBusy,canAutoWb=canAutoWb,
+                                previewColorSpaceWire=displayColor?.activePreviewColorSpaceWire?:0,
                             )
                         }
                     }
@@ -692,7 +693,8 @@ internal fun ToolBlockBody(
     onCompareRecipe: ((Recipe) -> Unit)?,
     onAutoWb: () -> Unit,
     autoWbBusy:Boolean,
-    canAutoWb:Boolean
+    canAutoWb:Boolean,
+    previewColorSpaceWire:Int=0
 ) {
     val active = !edit.bypass
     val capability = PhotoEditCapability.of(p.raw)
@@ -834,45 +836,7 @@ internal fun ToolBlockBody(
                 activePatch, onSelectPatch, showLocalMask, onToggleLocalMask
             ) { change(it, null) }
         }
-        ToolBlock.Crop -> {
-            CheckRow("启用裁剪", edit.isGroupEnabled(GROUP_CROP), active) {
-                change(edit.setGroupEnabled(GROUP_CROP, it), null)
-            }
-            val fullAspect = image?.let { img ->
-                val l = edit.crop[0]; val t = edit.crop[1]; val r = edit.crop[2]; val b = edit.crop[3]
-                val w = (1f - l - r).coerceAtLeast(0.04f)
-                val h = (1f - t - b).coerceAtLeast(0.04f)
-                (img.width.toFloat() / img.height.coerceAtLeast(1)) * (h / w)
-            } ?: 1.5f
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                listOf("1:1" to 1f, "4:3" to 4f / 3f, "3:2" to 1.5f, "16:9" to 16f / 9f).forEach { (name, ratio) ->
-                    DeskButton(name) { change(edit.cropWithAspect(fullAspect, ratio), null) }
-                }
-                DeskButton("取消裁剪") { change(edit.copy(crop = listOf(0f, 0f, 0f, 0f)).setGroupEnabled(GROUP_CROP, true), null) }
-            }
-            val edges = listOf("裁左", "裁上", "裁右", "裁下")
-            edges.forEachIndexed { idx, name ->
-                val hi = minOf(95f, (96f - edit.crop[(idx + 2) % 4] * 100f).coerceAtLeast(0f))
-                FloatParam(name, edit.crop[idx] * 100f, 0f..hi.coerceAtLeast(1f), 1f, 0, "%", enabled = active && edit.isGroupEnabled(GROUP_CROP)) {
-                    change(edit.setCropEdge(idx, it / 100f), "crop_$idx")
-                }
-            }
-            HorizontalDivider(color = rule, modifier = Modifier.padding(vertical = 4.dp))
-            Row(Modifier.fillMaxWidth()) {
-                DeskButton("顺时针 90°", icon = StudioIcon.Rotate, showLabel = true) { change(edit.rotate(1), null) }
-                DeskButton("逆时针 90°", icon = StudioIcon.RotateLeft, showLabel = true) { change(edit.rotate(3), null) }
-            }
-            FloatParam("矫正角度", edit.straighten, -15f..15f, 0.1f, 1, "°", enabled = active) { change(edit.copy(straighten = it), "straighten") }
-            FloatParam("垂直透视", edit.perspective[1] * 100f, -100f..100f, 1f, 0, "%", enabled = active) {
-                change(edit.copy(perspective = listOf(edit.perspective[0], it / 100f)), "persp_y")
-            }
-            FloatParam("水平透视", edit.perspective[0] * 100f, -100f..100f, 1f, 0, "%", enabled = active) {
-                change(edit.copy(perspective = listOf(it / 100f, edit.perspective[1])), "persp_x")
-            }
-            DeskButton("恢复方向与透视") {
-                change(edit.rotate((4 - edit.turns) % 4).copy(straighten = 0f, perspective = listOf(0f, 0f), crop = listOf(0f, 0f, 0f, 0f)), null)
-            }
-        }
+        ToolBlock.Crop -> CropControls(p,lib,edit,colorSpaceWire=previewColorSpaceWire,change=change)
         ToolBlock.Lens -> {
             CameraFitPanel(p, lib, edit) { change(it, null) }
             FloatParam("畸变校正", edit.distortion * 100f, -100f..100f, 1f, 0, "%", enabled = active) { change(edit.copy(distortion = it / 100f), "distortion") }
