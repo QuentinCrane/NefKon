@@ -227,6 +227,31 @@ internal object MaskPostprocess {
         return maxOf(1,round(w*factor).toInt()) to maxOf(1,round(h*factor).toInt())
     }
     private fun probability(x:Float):Float = (1.0/(1.0+exp(-x.coerceIn(-88f,88f).toDouble()))).toFloat()
+    private fun softAlpha(p:Float):Byte=if(p>.5f)round(((p-.5f)*2f).coerceIn(0f,1f)*255f).toInt().toByte() else 0
+    private fun horizontal(probabilities:FloatArray,offset:Int,x0:IntArray,x1:IntArray,ax:FloatArray,invAx:FloatArray,dst:FloatArray){
+        for(x in dst.indices)dst[x]=probabilities[offset+x0[x]]*invAx[x]+probabilities[offset+x1[x]]*ax[x]
+    }
+    /** Shared row cache; the callback is inlined so no per-pixel dispatch or
+     * allocation is needed by either exact single-query or competition path. */
+    private inline fun visitRows(probabilities:FloatArray,x0:IntArray,x1:IntArray,ax:FloatArray,invAx:FloatArray,
+                                 y0:IntArray,y1:IntArray,ay:FloatArray,horizontalA:FloatArray,horizontalB:FloatArray,
+                                 check:()->Unit,visit:(Int,FloatArray,FloatArray,Float,Float)->Unit){
+        var low=horizontalA;var high=horizontalB
+        var cachedLow=-1;var cachedHigh=-1
+        for(y in ay.indices){
+            if(y%32==0)check()
+            val lo=y0[y];val hi=y1[y]
+            if(cachedLow!=lo){
+                if(cachedHigh==lo){
+                    val former=low;low=high;high=former
+                    val formerOffset=cachedLow;cachedLow=cachedHigh;cachedHigh=formerOffset
+                }else{horizontal(probabilities,lo,x0,x1,ax,invAx,low);cachedLow=lo}
+            }
+            if(hi!=cachedLow && hi!=cachedHigh){horizontal(probabilities,hi,x0,x1,ax,invAx,high);cachedHigh=hi}
+            val upper=if(hi==cachedLow)low else high
+            val fy=ay[y];visit(y,low,upper,fy,1-fy)
+        }
+    }
     internal fun select(logits:FloatBuffer,masks:FloatBuffer,w:Int,h:Int,check:()->Unit={}):List<MobileMaskCandidate> {
         require(w in 1..768 && h in 1..768)
         val mw=(w+3)/4; val mh=(h+3)/4
@@ -242,9 +267,6 @@ internal object MaskPostprocess {
         }
         val candidates=(0 until 100).filter { scores[it]>.5f && labels[it] in names }
         if(candidates.isEmpty())return emptyList()
-        val best=FloatArray(w*h)
-        // DETR has exactly 100 queries: signed byte safely represents -1..99.
-        val winner=ByteArray(w*h){-1}
         val probabilities=FloatArray(mw*mh)
         // Pixel-center bilinear enlargement with edge clamp (Pillow F-mode resize).
         val x0=IntArray(w);val x1=IntArray(w);val ax=FloatArray(w)
@@ -257,9 +279,29 @@ internal object MaskPostprocess {
         // the original Float multiply/add order, including clamped edge rows.
         val horizontalA=FloatArray(w);val horizontalB=FloatArray(w)
         val invAx=FloatArray(w){1-ax[it]}
-        fun horizontal(offset:Int,dst:FloatArray){
-            for(x in 0 until w)dst[x]=probabilities[offset+x0[x]]*invAx[x]+probabilities[offset+x1[x]]*ax[x]
+        // No competing query means every positive weighted sample wins. Keep
+        // the exact original support, winning coverage and nonzero tests while
+        // writing the sole result plane directly; no full score/winner buffers,
+        // no duplicate alpha staging plane and no scatter/sort are necessary.
+        if(candidates.size==1){
+            val q=candidates.single();check();prepare(q)
+            val alpha=ByteArray(w*h)
+            var support=0;var won=0;var nonzero=false
+            visitRows(probabilities,x0,x1,ax,invAx,y0,y1,ay,horizontalA,horizontalB,check){y,low,upper,fy,invFy->
+                for(x in 0 until w){
+                    val p=low[x]*invFy+upper[x]*fy;val weighted=p*scores[q]
+                    if(weighted>=.5f)support++
+                    if(weighted>0f){won++;val a=softAlpha(p);alpha[y*w+x]=a;if(a.toInt()!=0)nonzero=true}
+                }
+            }
+            check()
+            if(won==0 || support==0 || won.toDouble()/support<=.8 || !nonzero)return emptyList()
+            val c=labels[q];val thing=c<=90
+            return listOf(MobileMaskCandidate(c,names.getValue(c),thing,if(thing)q else null,scores[q],listOf(q),alpha,w,h))
         }
+        val best=FloatArray(w*h)
+        // DETR has exactly 100 queries: signed byte safely represents -1..99.
+        val winner=ByteArray(w*h){-1}
         // Each query's sigmoid + bilinear probability is computed once. Keep
         // the winning soft alpha (one byte per pixel) alongside its weighted
         // competition score. This avoids a second full-resolution resample
@@ -270,26 +312,12 @@ internal object MaskPostprocess {
         for(q in candidates){
             check();prepare(q)
             var count=0
-            var low=horizontalA;var high=horizontalB
-            var cachedLow=-1;var cachedHigh=-1
-            for(y in 0 until h){
-                if(y%32==0)check()
-                val lo=y0[y];val hi=y1[y]
-                if(cachedLow!=lo){
-                    if(cachedHigh==lo){
-                        val former=low;low=high;high=former
-                        val formerOffset=cachedLow;cachedLow=cachedHigh;cachedHigh=formerOffset
-                    }else{horizontal(lo,low);cachedLow=lo}
-                }
-                if(hi!=cachedLow && hi!=cachedHigh){horizontal(hi,high);cachedHigh=hi}
-                val upper=if(hi==cachedLow)low else high
-                val fy=ay[y];val invFy=1-fy
+            visitRows(probabilities,x0,x1,ax,invAx,y0,y1,ay,horizontalA,horizontalB,check){y,low,upper,fy,invFy->
                 for(x in 0 until w){
                     val i=y*w+x;val p=low[x]*invFy+upper[x]*fy;val weighted=p*scores[q]
                     if(weighted>=.5f)count++
                     if(weighted>best[i]){
-                        best[i]=weighted;winner[i]=q.toByte()
-                        winningAlpha[i]=if(p>.5f)round(((p-.5f)*2f).coerceIn(0f,1f)*255f).toInt().toByte() else 0
+                        best[i]=weighted;winner[i]=q.toByte();winningAlpha[i]=softAlpha(p)
                     }
                 }
             }
