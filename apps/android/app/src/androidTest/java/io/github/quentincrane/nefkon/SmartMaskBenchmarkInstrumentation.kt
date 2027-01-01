@@ -36,6 +36,12 @@ class SmartMaskBenchmarkInstrumentation : Instrumentation() {
     override fun onStart() {
         val bundle = Bundle()
         try {
+            if(args.getString("mode")=="layer_overlay") {
+                val result=MaskLayerOverlayDeviceProbe.run(targetContext,args.getString("raw"))
+                bundle.putString("report",result.toString())
+                finish(Activity.RESULT_OK,bundle)
+                return
+            }
             val result=runBlocking {
                 val directory=File(targetContext.filesDir,"smart-mask-benchmark")
                 val model=File(directory,"model.onnx")

@@ -144,7 +144,8 @@ private fun overlay(source: Bitmap, mask: MobileMaskCandidate, invert: Boolean,c
 }
 
 @Composable
-internal fun SmartMaskPanel(p: Photo, lib: Library, edit: Recipe, change: (Recipe, String?) -> Unit) {
+internal fun SmartMaskPanel(p: Photo, lib: Library, edit: Recipe, change: (Recipe, String?) -> Unit,
+                           overlayLayer:Int?=null, onLayerOverlay:((Int?)->Unit)?=null) {
     var dialog by remember(p.key) { mutableStateOf(false) }
     var manual by remember(p.key) { mutableStateOf<ManualMaskRequest?>(null) }
     var selected by remember(p.key) { mutableIntStateOf(0) }
@@ -157,12 +158,17 @@ internal fun SmartMaskPanel(p: Photo, lib: Library, edit: Recipe, change: (Recip
     }
     if (active.isNotEmpty()) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-            active.forEach { (index, _) -> DeskTab("层 ${index + 1}", active = selected == index) { selected = index } }
+            active.forEach { (index, layer) -> DeskTab("层 ${index + 1}", active = selected == index) {
+                selected = index
+                if(overlayLayer!=null) onLayerOverlay?.invoke(index.takeIf { !layer.disabled })
+            } }
         }
         val index = active.firstOrNull { it.index == selected }?.index ?: active.first().index
         val layer = edit.maskStack.layers[index]
         val raster = edit.maskStack.components.any { it.layer == index && it.rasterId != null }
         Text(if (raster) "照片专属区域 · 跨图粘贴时保留各自蒙版" else "已保存的局部蒙版", color = muted, fontSize = 11.sp)
+        if(onLayerOverlay!=null) DeskButton(if(overlayLayer==index) "隐藏蒙版覆盖" else "显示蒙版覆盖",
+            active=overlayLayer==index,enabled=enabled && !layer.disabled) { onLayerOverlay(if(overlayLayer==index)null else index) }
         val components = edit.maskStack.components.withIndex().filter { it.value.layer==index }
         Text("蒙版组件 · ${components.size}", color=muted, fontSize=12.sp)
         components.forEach { (componentIndex, component) ->
@@ -185,7 +191,10 @@ internal fun SmartMaskPanel(p: Photo, lib: Library, edit: Recipe, change: (Recip
         FloatParam("局部阴影", layer.shadows * 100f, -100f..100f, 1f, 0, "%", null, enabled = enabled && !layer.disabled) { set(layer.copy(shadows = it / 100f), "mask_shadows_$index") }
         FloatParam("局部冷暖", layer.warmth * 100f, -100f..100f, 1f, 0, "%", null, enabled = enabled && !layer.disabled) { set(layer.copy(warmth = it / 100f), "mask_warmth_$index") }
         FloatParam("局部饱和度", layer.saturation * 100f, -100f..100f, 1f, 0, "%", null, enabled = enabled && !layer.disabled) { set(layer.copy(saturation = it / 100f), "mask_sat_$index") }
-        DeskButton("删除选中蒙版") { change(edit.copy(maskStack = edit.maskStack.removeLayer(index)), null) }
+        DeskButton("删除选中蒙版") {
+            if(overlayLayer==index)onLayerOverlay?.invoke(null)
+            change(edit.copy(maskStack = edit.maskStack.removeLayer(index)), null)
+        }
     }
     HorizontalDivider(color = rule, modifier = Modifier.padding(vertical = 5.dp))
     manual?.let { request ->
@@ -199,11 +208,12 @@ internal fun SmartMaskPanel(p: Photo, lib: Library, edit: Recipe, change: (Recip
                 stack
             }
             change(edit.copy(maskStack=next).setGroupEnabled(GROUP_LOCAL,true),null)
+            if(overlayLayer!=null)onLayerOverlay?.invoke(selected)
             manual=null
         },onDismiss={ manual=null })
     }
     if (dialog) key(p.key) {
-        SmartMaskDialog(p, lib, edit, change, onCreated = { selected = it; dialog = false }, onDismiss = { dialog = false })
+        SmartMaskDialog(p, lib, edit, change, onCreated = { selected = it; if(overlayLayer!=null)onLayerOverlay?.invoke(it); dialog = false }, onDismiss = { dialog = false })
     }
 }
 

@@ -46,6 +46,8 @@ internal fun PhoneInspector(
     onSelectPatch: (Int) -> Unit,
     showLocalMask: Boolean = false,
     onToggleLocalMask: ((Boolean) -> Unit)? = null,
+    maskOverlayLayer:Int?=null,
+    onLayerOverlay:((Int?)->Unit)?=null,
     denoiseBusy: Boolean = false,
     onCancelDenoise: (() -> Unit)? = null,
     onBatchApplyPreset: ((AdjustmentPreset) -> Unit)? = null,
@@ -209,7 +211,7 @@ internal fun PhoneInspector(
                                     }
                                 }
                                 "局部" -> {
-                                    SmartMaskPanel(p, lib, edit, change)
+                                    SmartMaskPanel(p, lib, edit, change, maskOverlayLayer, onLayerOverlay)
                                     LocalRetouchPanel(
                                         edit, p.raw, canvasTool, onCanvasTool, activeLocal, onSelectLocal,
                                         activePatch, onSelectPatch, showLocalMask, onToggleLocalMask

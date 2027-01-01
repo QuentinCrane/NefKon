@@ -433,6 +433,8 @@ internal fun Inspector(
     onSelectPatch: (Int) -> Unit,
     showLocalMask: Boolean = false,
     onToggleLocalMask: ((Boolean) -> Unit)? = null,
+    maskOverlayLayer:Int?=null,
+    onLayerOverlay:((Int?)->Unit)?=null,
     denoiseBusy: Boolean = false,
     onCancelDenoise: (() -> Unit)? = null,
     displayColor: DisplayColorInfo? = null,
@@ -606,6 +608,8 @@ internal fun Inspector(
                                 onSelectPatch = onSelectPatch,
                                 showLocalMask = showLocalMask,
                                 onToggleLocalMask = onToggleLocalMask,
+                                maskOverlayLayer=maskOverlayLayer,
+                                onLayerOverlay=onLayerOverlay,
                                 denoiseBusy = denoiseBusy,
                                 onCancelDenoise = onCancelDenoise,
                                 onBatchApplyPreset = onBatchApplyPreset,
@@ -729,6 +733,8 @@ internal fun ToolBlockBody(
     onSelectPatch: (Int) -> Unit,
     showLocalMask: Boolean,
     onToggleLocalMask: ((Boolean) -> Unit)?,
+    maskOverlayLayer:Int?,
+    onLayerOverlay:((Int?)->Unit)?,
     denoiseBusy: Boolean,
     onCancelDenoise: (() -> Unit)?,
     onBatchApplyPreset: ((AdjustmentPreset) -> Unit)?,
@@ -879,7 +885,7 @@ internal fun ToolBlockBody(
             }
         }
         ToolBlock.Local -> {
-            SmartMaskPanel(p, lib, edit, change)
+            SmartMaskPanel(p, lib, edit, change, maskOverlayLayer, onLayerOverlay)
             LocalRetouchPanel(
                 edit, p.raw, canvasTool, onCanvasTool, activeLocal, onSelectLocal,
                 activePatch, onSelectPatch, showLocalMask, onToggleLocalMask

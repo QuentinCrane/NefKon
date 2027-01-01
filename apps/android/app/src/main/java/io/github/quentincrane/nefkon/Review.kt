@@ -92,7 +92,8 @@ internal fun CanvasPhoto(
     onSelectLocal: ((Int) -> Unit)? = null,
     onSelectPatch: ((Int) -> Unit)? = null,
     onDragCommit: ((Recipe) -> Unit)? = null,
-    onToolTap: ((nx: Float, ny: Float, sampledRgb: Triple<Int, Int, Int>?) -> Unit)? = null, tapToZoom: Boolean = false
+    onToolTap: ((nx: Float, ny: Float, sampledRgb: Triple<Int, Int, Int>?) -> Unit)? = null, tapToZoom: Boolean = false,
+    layerMaskOverlay:Bitmap?=null
 ) {
     val current by rememberUpdatedState(view)
     val update by rememberUpdatedState(change)
@@ -309,6 +310,12 @@ internal fun CanvasPhoto(
             if (proofError) Text("无法显示调整，请连接原片或切换机内图")
             else loadedProof?.let { Image(it.asImageBitmap(), "调整预览", transform.fillMaxSize()) }
                 ?: CircularProgressIndicator()
+        }
+
+        // This is a separate transparent plane. The base photo is untouched,
+        // so clipping, histogram, sampled colors and saved edits never see red.
+        layerMaskOverlay?.takeIf { activeBitmap!=null && it.width==activeBitmap.width && it.height==activeBitmap.height }?.let {
+            Image(it.asImageBitmap(),"选中蒙版覆盖",transform.fillMaxSize())
         }
 
         // Highlight / Shadow clipping zebra overlay

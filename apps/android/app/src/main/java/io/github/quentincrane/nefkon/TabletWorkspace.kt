@@ -15,6 +15,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
@@ -385,6 +389,11 @@ internal fun StudioWorkspace(
     var activeLocal by remember(p) { mutableIntStateOf(0) }
     var activePatch by remember(p) { mutableIntStateOf(0) }
     var showLocalMask by remember(p) { mutableStateOf(false) }
+    var maskOverlayLayer by remember(p,base) { mutableStateOf<Int?>(null) }
+    var maskOverlay by remember(p,base) { mutableStateOf<Pair<MaskLayerOverlayKey,Bitmap>?>(null) }
+    var maskOverlayError by remember(p,base) { mutableStateOf(false) }
+    var maskOverlayRetry by remember(p,base) { mutableIntStateOf(0) }
+    var overlayTaskToken by remember(p,base) { mutableLongStateOf(0L) }
     var pendingCloneSource by remember(p, canvasTool) { mutableStateOf<Pair<Float, Float>?>(null) }
 
     // Cancel-safe denoise transaction (Task 5)
@@ -420,6 +429,78 @@ internal fun StudioWorkspace(
     var rendered by remember(focus) { mutableStateOf<Recipe?>(null) }
     var renderedMode by remember(focus) { mutableStateOf<DevelopMode?>(null) }
     var renderedStatus by remember(focus) { mutableStateOf<DevelopStatus?>(null) }
+    var renderedSourceHash by remember(focus) { mutableStateOf<String?>(null) }
+    var renderedEdge by remember(focus) { mutableIntStateOf(0) }
+    var renderedColor by remember(focus) { mutableIntStateOf(0) }
+
+    // A view-only coverage request belongs to the single-image editor. Retain
+    // only one plane and reuse it across local strength-only slider edits.
+    val maskOverlayAllowed=p!=null && base==null && !original && !detail && !beforeAfter &&
+        pinnedSnapshot==null && comparedVersionRecipe==null
+    val selectedLayer=maskOverlayLayer?.let { edit.maskStack.layers.getOrNull(it) }
+    val layerAvailable=maskOverlayAllowed && !edit.bypass && edit.isGroupEnabled(GROUP_LOCAL) &&
+        selectedLayer?.active==true && !selectedLayer.disabled
+    LaunchedEffect(layerAvailable,maskOverlayLayer) {
+        if(maskOverlayLayer!=null && !layerAvailable) maskOverlayLayer=null
+    }
+    val wantedMaskOverlay=remember(layerAvailable,image,renderedSourceHash,maskOverlayLayer,p,edit,developMode,renderedEdge,previewColorSpace) {
+        if(layerAvailable && p!=null) {
+            val bmp=image; val sha=renderedSourceHash; val layer=maskOverlayLayer
+            if(bmp!=null && sha!=null && layer!=null)
+                MaskLayerOverlayKey.of(p.key,sha,edit,developMode,renderedEdge,previewColorSpace,layer,bmp.width,bmp.height)
+            else null
+        } else null
+    }
+    val readyMaskOverlay=wantedMaskOverlay?.takeIf { ready && rendered==edit && renderedMode==developMode && renderedColor==previewColorSpace }
+    LaunchedEffect(wantedMaskOverlay,readyMaskOverlay,maskOverlayRetry) {
+        if(overlayTaskToken!=0L){lib.studio.cancelMaskOverlay();overlayTaskToken=0L}
+        if(wantedMaskOverlay==null){maskOverlay=null;maskOverlayError=false;return@LaunchedEffect}
+        if(maskOverlay?.first!=wantedMaskOverlay){maskOverlay=null;maskOverlayError=false}
+        if(readyMaskOverlay==null || maskOverlay?.first==wantedMaskOverlay)return@LaunchedEffect
+        val photo=p ?: return@LaunchedEffect
+        val token=lib.studio.cancelMaskOverlay()
+        if(token==0L){maskOverlayError=true;return@LaunchedEffect}
+        overlayTaskToken=token;maskOverlayError=false
+        var unpublished:Bitmap?=null
+        try {
+            val result=lib.studio.maskLayerOverlay(photo,wantedMaskOverlay,token,renderBudget.nativeLruSlots)
+            unpublished=result
+            ensureActive()
+            maskOverlay=wantedMaskOverlay to result;unpublished=null
+        } catch(e:CancellationException){throw e}
+        catch(_:Exception){maskOverlayError=true}
+        catch(_:OutOfMemoryError){maskOverlayError=true}
+        finally {unpublished?.recycle();if(overlayTaskToken==token)overlayTaskToken=0L}
+    }
+    val shownMaskOverlay=remember(maskOverlay,wantedMaskOverlay,image,rendered,renderedSourceHash,renderedMode,renderedColor) {
+        maskOverlay?.takeIf { (key,_) ->
+            val bmp=image
+            bmp!=null && key==wantedMaskOverlay && key.matchesRendered(rendered,renderedSourceHash,bmp.width,bmp.height,renderedMode,renderedColor)
+        }?.second
+    }
+    val overlayContext=LocalContext.current
+    DisposableEffect(overlayContext,p?.key,base?.key) {
+        fun release() {
+            if(overlayTaskToken!=0L)lib.studio.cancelMaskOverlay()
+            overlayTaskToken=0L;maskOverlayLayer=null;maskOverlay=null;maskOverlayError=false
+        }
+        val owner=overlayContext as? LifecycleOwner
+        val observer=LifecycleEventObserver { _, event -> if(event==Lifecycle.Event.ON_STOP)release() }
+        val callbacks=object:android.content.ComponentCallbacks2 {
+            override fun onConfigurationChanged(newConfig:android.content.res.Configuration)=Unit
+            @Suppress("DEPRECATION")
+            override fun onTrimMemory(level:Int){if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)release()}
+            @Suppress("OVERRIDE_DEPRECATION","DEPRECATION")
+            override fun onLowMemory(){release()}
+        }
+        owner?.lifecycle?.addObserver(observer)
+        val app=overlayContext.applicationContext
+        app.registerComponentCallbacks(callbacks)
+        onDispose {
+            app.unregisterComponentCallbacks(callbacks);owner?.lifecycle?.removeObserver(observer)
+            if(overlayTaskToken!=0L)lib.studio.cancelMaskOverlay()
+        }
+    }
 
     // Neighbor preview prefetch when thermal & memory budget allow
     LaunchedEffect(p?.key, sequence) {
@@ -451,6 +532,7 @@ internal fun StudioWorkspace(
             val wait=pace.waitMs(android.os.SystemClock.elapsedRealtime(),if(heavy) 110L else latestPreviewBudget.debounceMs)
             if(wait>0) delay(wait)
             val requested=latestProof
+            val requestedBudget=latestPreviewBudget
             if(completed && lastRecipe==requested) {
                 ready=true
                 return@collect
@@ -464,8 +546,8 @@ internal fun StudioWorkspace(
                     val frame=when {
                         requested==null || p==null -> null
                         latestDirty -> lib.studio.previewFrame(selected,requested,mode=developMode,
-                            maxEdge=latestPreviewBudget.previewEdge,colorSpaceWire=previewColorSpace,
-                            lruSlots=latestPreviewBudget.nativeLruSlots)
+                            maxEdge=requestedBudget.previewEdge,colorSpaceWire=previewColorSpace,
+                            lruSlots=requestedBudget.nativeLruSlots)
                         else -> lib.proofFrame(selected,requested,developMode,previewColorSpace)
                     }
                     val result=frame?.bitmap ?: lib.load(selected,if(p==null) 0 else 1)
@@ -474,6 +556,7 @@ internal fun StudioWorkspace(
                     rendered=requested
                     renderedMode=developMode
                     renderedStatus=frame?.status
+                    renderedSourceHash=frame?.sourceHash;renderedEdge=requestedBudget.previewEdge;renderedColor=previewColorSpace
                     completed=true;lastRecipe=requested
                     // Intermediate same-photo frames are useful while adjusting;
                     // only the exact latest recipe is marked ready/saveable.
@@ -755,6 +838,7 @@ internal fun StudioWorkspace(
                     activeLocal = activeLocal, onSelectLocal = { activeLocal = it },
                     activePatch = activePatch, onSelectPatch = { activePatch = it },
                     showLocalMask = showLocalMask, onToggleLocalMask = { showLocalMask = it },
+                    maskOverlayLayer=maskOverlayLayer, onLayerOverlay=if(maskOverlayAllowed) { index -> maskOverlayLayer=index } else null,
                     denoiseBusy = denoiseBusy, onCancelDenoise = cancelDenoise,
                     onBatchApplyPreset = { pendingBatchPreset = it },
                     onCompareRecipe = { r ->
@@ -782,6 +866,7 @@ internal fun StudioWorkspace(
                     activeLocal = activeLocal, onSelectLocal = { activeLocal = it },
                     activePatch = activePatch, onSelectPatch = { activePatch = it },
                     showLocalMask = showLocalMask, onToggleLocalMask = { showLocalMask = it },
+                    maskOverlayLayer=maskOverlayLayer, onLayerOverlay=if(maskOverlayAllowed) { index -> maskOverlayLayer=index } else null,
                     denoiseBusy = denoiseBusy, onCancelDenoise = cancelDenoise,
                     displayColor = displayColor,
                     horizontal = horizontal
@@ -1099,6 +1184,7 @@ internal fun StudioWorkspace(
                                         activeLocal = activeLocal,
                                         activePatch = activePatch,
                                         showLocalMask = showLocalMask,
+                                        layerMaskOverlay = shownMaskOverlay,
                                         pendingCloneSource = pendingCloneSource,
                                         onSelectLocal = { activeLocal = it },
                                         onSelectPatch = { activePatch = it },
@@ -1169,6 +1255,17 @@ internal fun StudioWorkspace(
                                 } else if (!ready) {
                                     if (image == null) CircularProgressIndicator()
                                     else LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.BottomCenter))
+                                }
+                            }
+                            if(maskOverlayLayer!=null && maskOverlayAllowed) {
+                                Row(Modifier.align(Alignment.BottomEnd).padding(8.dp).clip(controlShape).background(ink.copy(alpha=.85f)).padding(start=9.dp),verticalAlignment=Alignment.CenterVertically) {
+                                    Text(when {
+                                        maskOverlayError -> "蒙版覆盖暂不可用"
+                                        shownMaskOverlay==null -> "载入蒙版…"
+                                        else -> "蒙版 ${(maskOverlayLayer ?: 0)+1}"
+                                    },fontSize=12.sp,color=Color.White)
+                                    if(maskOverlayError) DeskButton("重试") { maskOverlayRetry++ }
+                                    DeskButton("关闭覆盖",active=true) { maskOverlayLayer=null }
                                 }
                             }
                         }

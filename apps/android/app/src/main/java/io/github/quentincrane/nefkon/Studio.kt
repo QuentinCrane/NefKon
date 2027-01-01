@@ -21,6 +21,8 @@ internal object Native {
     init { System.loadLibrary("nefkon_android") }
     external fun decode(fd: Int, target: Bitmap, mode: Int): Int
     external fun cancelDevelop(): Long
+    external fun cancelMaskOverlay():Long
+    external fun maskLayerAlpha(fd:Int,hash:ByteArray,recipeUtf8:ByteArray,engineMode:Int,overlayToken:Long,cacheSlots:Int,maxEdge:Int,layer:Int,maskRoot:ByteArray):ByteArray?
     external fun developToml(
         fd: Int,
         hash: ByteArray,
@@ -156,6 +158,7 @@ class Studio(private val app: Application, private val db: Archive) {
     }
 
     fun cancelActiveRender(): Long = runCatching { Native.cancelDevelop() }.getOrDefault(0L)
+    internal fun cancelMaskOverlay():Long = runCatching { Native.cancelMaskOverlay() }.getOrDefault(0L)
 
     private suspend fun stage(p: Photo, verify: Boolean = false, syncVerified: Boolean = true): Pair<File, String> {
         val context = currentCoroutineContext()
@@ -335,6 +338,32 @@ class Studio(private val app: Application, private val db: Archive) {
                 throw t
             }
         }
+    }
+
+    /** Read-only native coverage. Independent overlay cancellation never interrupts the main viewer. */
+    internal suspend fun maskLayerOverlay(p:Photo,key:MaskLayerOverlayKey,token:Long,lruSlots:Int):Bitmap {
+        var produced:Bitmap?=null
+        try {
+            return withContext(Dispatchers.IO) {
+                val context=currentCoroutineContext()
+                val plane=gate.withLock {
+                    context.ensureActive()
+                    val (file,hash)=stage(p)
+                    check(p.key==key.photoKey && hash==key.sourceSha) { "蒙版来源已变化" }
+                    val payload=ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY).use {
+                        Native.maskLayerAlpha(it.fd,sourceDigest(hash),key.coverage.toToml().toByteArray(Charsets.UTF_8),
+                            key.mode.wire,token,lruSlots.coerceIn(1,2),key.edge,key.layer,
+                            db.maskDirectory(hash).absolutePath.toByteArray(Charsets.UTF_8))
+                    }
+                    context.ensureActive()
+                    checkNotNull(MaskLayerPlane.parse(payload)) { "蒙版预览暂不可用" }
+                }
+                check(plane.width==key.width && plane.height==key.height) { "蒙版与画面尺寸不一致" }
+                val pixels=plane.pixels { context.ensureActive() }
+                context.ensureActive()
+                Bitmap.createBitmap(pixels,plane.width,plane.height,Bitmap.Config.ARGB_8888).also { produced=it }
+            }
+        } catch(t:Throwable) { produced?.recycle();throw t }
     }
 
     internal suspend fun maskColorFrame(p:Photo,edit:Recipe,mode:DevelopMode):MaskColorFrame = withContext(Dispatchers.IO) {
